@@ -232,7 +232,8 @@ class FriendService:
 
         side_a = [int(pid) for pid in request.side_a_player_ids] if request is not None else []
         side_b = [int(pid) for pid in request.side_b_player_ids] if request is not None else []
-        if not side_a or not side_b or len(side_a) > 5 or len(side_b) > 5:
+        min_duration_ms = int(request.min_friend_duration_ms) if request is not None else 0
+        if not side_a or not side_b or len(side_a) > 5 or len(side_b) > 5 or min_duration_ms < 0:
             return fail(self._tip(ERR_INVALID_PARAMETER, "invalid side player list"))
         set_a: set[int] = set()
         for pid in side_a:
@@ -247,7 +248,7 @@ class FriendService:
 
         try:
             has_any_block, all_are_friends = await self._with_budget(
-                self._store.batch_check_social_relations(side_a, side_b)
+                self._store.batch_check_social_relations(side_a, side_b, min_duration_ms)
             )
         except Exception as exc:
             return fail(self._storage_failure_tip("BatchCheckSocialRelations", exc))

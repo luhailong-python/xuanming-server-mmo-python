@@ -47,6 +47,7 @@ from .model import (
     ASSET_STREAM_TRADE_DEBIT,
     COMMERCE_CANCELLED,
     COMMERCE_ESCROWING,
+    COMMERCE_KIND_CONSIGNMENT,
     COMMERCE_KIND_MARKET_MATCH,
     COMMERCE_KIND_SKILL_BOOK_WANTED,
     COMMERCE_MANUAL,
@@ -651,6 +652,27 @@ class _SqlTx:
             "WHERE `buyer_player_id`=%s AND `kind`=%s AND `status` NOT IN (%s,%s) "
             "ORDER BY `commerce_id` LIMIT %s FOR UPDATE",
             (int(buyer_player_id), COMMERCE_KIND_SKILL_BOOK_WANTED, COMMERCE_CANCELLED, COMMERCE_SETTLED, int(limit)),
+        )
+        rows = await self._cur.fetchall()
+        return len(rows)
+
+    async def count_active_seller_listings(self, seller_player_id: int, limit: int = 20) -> int:
+        """行锁统计卖家当前未结案的寄售(3)与集市限价主单(4, parent_id=0)数量（对齐 Go countActiveSellerListings）。"""
+        cap = int(limit)
+        if cap <= 0:
+            return 0
+        await self._cur.execute(
+            "SELECT `commerce_id` FROM `trade_commerce` "
+            "WHERE `seller_player_id`=%s AND `kind` IN (%s,%s) AND `parent_id`=0 AND `status` NOT IN (%s,%s) "
+            "ORDER BY `commerce_id` LIMIT %s FOR UPDATE",
+            (
+                int(seller_player_id),
+                COMMERCE_KIND_CONSIGNMENT,
+                COMMERCE_KIND_MARKET_MATCH,
+                COMMERCE_CANCELLED,
+                COMMERCE_SETTLED,
+                cap,
+            ),
         )
         rows = await self._cur.fetchall()
         return len(rows)

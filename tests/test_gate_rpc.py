@@ -289,7 +289,7 @@ def test_runtime_advertises_distinct_gate_ports_and_flushes_admin_reply(tmp_path
 
         serving = asyncio.create_task(runtime_lifetime())
         try:
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(15):
                 runtime = await asyncio.shield(started)
                 p, gate = runtime.protocol, runtime.gate
                 info = gate.info

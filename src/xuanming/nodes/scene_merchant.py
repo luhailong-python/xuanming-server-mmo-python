@@ -28,6 +28,16 @@ _FROZEN = 30008
 _INVALID_COUNT = 30009
 _ITEM_BLOCKED = 30010
 _INTERNAL = 30011
+_MASK64 = (1 << 64) - 1
+_PERSONAL_REROLL_DISCOUNTS = (60, 50, 40)
+
+
+def _splitmix64_step(state: int) -> tuple[int, int]:
+    state = (state + 0x9E3779B97F4A7C15) & _MASK64
+    z = state
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & _MASK64
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & _MASK64
+    return state, (z ^ (z >> 31)) & _MASK64
 
 
 def redis_key(zone: int) -> str:
@@ -117,6 +127,74 @@ class SceneMerchant:
             if player.session_id and player.disconnect_at is None:
                 self.scene._push(player, _SERVICE + "NotifyMysteryMerchant", push)
 
+    def effective_shelf_for_player(self, player, data, state):
+        """B4 槽位 4 个人换货有效货架（与 C++ EffectiveShelfForPlayer 同口径确定性 SplitMix64）。"""
+        ad = data.client_request_ledger.rewarded_ad if data is not None else None
+        personal_refreshed = (
+            ad is not None
+            and int(ad.merchant_reroll_round_id) == int(state.round_id)
+            and int(ad.merchant_reroll_seq) > 0
+        )
+        if not personal_refreshed:
+            return tuple(state.shelf)
+        goods_table = self.tables.tables.get("MysteryMerchantGoods")
+        candidates: list[int] = []
+        if goods_table is not None:
+            for row in goods_table.rows():
+                if int(row.weight) <= 0:
+                    continue
+                if self._goods_row_invalid_reason(row) is None:
+                    candidates.append(int(row.id))
+        if not candidates:
+            return tuple(state.shelf)
+        candidates.sort()
+        want_count = min(len(candidates), max(1, len(state.shelf)))
+        player_id = int(getattr(player, "player_id", 0)) if player is not None else 0
+        rng = (
+            (player_id & _MASK64)
+            ^ ((int(state.round_id) * 0x9E3779B97F4A7C15) & _MASK64)
+            ^ ((int(ad.merchant_reroll_seq) * 0xBF58476D1CE4E5B9) & _MASK64)
+        )
+        out = []
+        for i in range(want_count):
+            rng, pick_val = _splitmix64_step(rng)
+            pick_idx = i + (pick_val % (len(candidates) - i))
+            candidates[i], candidates[pick_idx] = candidates[pick_idx], candidates[i]
+            rng, disc_val = _splitmix64_step(rng)
+            out.append(
+                self.protocol.message(
+                    "MysteryMerchantShelfEntry",
+                    goods_id=candidates[i],
+                    discount_percent=_PERSONAL_REROLL_DISCOUNTS[disc_val % len(_PERSONAL_REROLL_DISCOUNTS)],
+                )
+            )
+        return tuple(out)
+
+    def validate_personal_shelf_refresh(
+        self,
+        world,
+        player,
+        data,
+        expected_round_id_low32: int,
+        now_ms: int,
+    ) -> tuple[int, int]:
+        """校验 B4 槽位 4 神秘商人个人换货资格（每轮限 1 次，不影响全服共享货架）。"""
+        state = self.state
+        if not _active(state, now_ms):
+            return _NOT_PRESENT, 0
+        if expected_round_id_low32 and (int(state.round_id) & 0xFFFF_FFFF) != int(expected_round_id_low32):
+            return _SHELF_CHANGED, 0
+        if world is None or int(world.info.scene_id) != int(state.scene_id):
+            return _NOT_HERE, 0
+        if getattr(player, "transform", None) is not None:
+            x, y, _ = player.transform.position
+            if math.hypot(x - state.position.x, y - state.position.y) > self._range():
+                return _TOO_FAR, 0
+        ad = data.client_request_ledger.rewarded_ad
+        if int(ad.merchant_reroll_round_id) == int(state.round_id) and int(ad.merchant_reroll_seq) > 0:
+            return _LIMIT_REACHED, 0
+        return 0, int(state.round_id)
+
     def _range(self) -> int:
         rules = self.tables["MysteryMerchantRule"].rows()
         return min(100, rules[0].interact_range or 8) if rules else 8
@@ -197,7 +275,7 @@ class SceneMerchant:
             return None
         return next((row for row in record.purchases if row.goods_id == goods_id), None)
 
-    def _info(self, world, data, now: int):
+    def _info(self, world, data, now: int, player=None):
         state = self.state
         info = self.protocol.message("MysteryMerchantInfo", server_time_ms=now)
         if state is None:
@@ -213,7 +291,7 @@ class SceneMerchant:
         info.interact_range = self._range()
         info.here = world is not None and world.info.scene_id == state.scene_id
         if info.here and data is not None:
-            for entry in state.shelf:
+            for entry in self.effective_shelf_for_player(player, data, state):
                 goods = self._goods(entry)
                 if goods is None:
                     continue
@@ -225,7 +303,7 @@ class SceneMerchant:
     def query(self, world, player, route, request):
         data = self.scene.rows.assemble(player.snapshot)
         return self.protocol.message(
-            "GetMysteryMerchantInfoResponse", info=self._info(world, data, self.clock()),
+            "GetMysteryMerchantInfoResponse", info=self._info(world, data, self.clock(), player=player),
         )
 
     async def buy(self, world, player, route, request):
@@ -309,7 +387,8 @@ class SceneMerchant:
         distance = math.hypot(x - state.position.x, y - state.position.y)
         if not distance <= self._range():
             return _TOO_FAR, None
-        entry = next((entry for entry in state.shelf if entry.goods_id == request.goods_id), None)
+        effective_shelf = self.effective_shelf_for_player(player, data, state)
+        entry = next((entry for entry in effective_shelf if entry.goods_id == request.goods_id), None)
         if entry is None:
             return _SHELF_CHANGED, None
         goods = self._goods(entry)
@@ -327,7 +406,7 @@ class SceneMerchant:
         return 0, goods
 
     def _success(self, response, world, player, data):
-        response.info.CopyFrom(self._info(world, data, self.clock()))
+        response.info.CopyFrom(self._info(world, data, self.clock(), player=player))
         bag = _bag(self.scene, self.tables, player, 0)
         if not bag.error_message.id:
             response.bag.CopyFrom(bag.bag)

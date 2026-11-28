@@ -90,6 +90,10 @@ ERR_GUILD_WAR_FEUD_COOLDOWN = 14072
 ERR_GUILD_WAR_FEUD_ALREADY_ACTIVE = 14073
 ERR_GUILD_WAR_FEUD_NOT_FOUND = 14074
 ERR_GUILD_WAR_FEUD_INVALID_TARGET = 14075
+ERR_GUILD_EMBLEM_INVALID = 14076
+ERR_GUILD_EMBLEM_ALREADY_UNLOCKED = 14077
+ERR_GUILD_EMBLEM_NOT_UNLOCKED = 14078
+ERR_GUILD_EMBLEM_PRICE_CHANGED = 14079
 
 # 资产错误码（AssetError，与 asset_inventory.py / scene_assets.py / Go table.AssetError 一致）
 ERR_ASSET_CURRENCY_INSUFFICIENT = 27000
@@ -248,6 +252,22 @@ class GuildAssetPendingError(GuildError):
 
 class GuildAssetRejectedError(GuildError):
     tip_id = ERR_GUILD_ASSET_REJECTED
+
+
+class GuildEmblemInvalidError(GuildError):
+    tip_id = ERR_GUILD_EMBLEM_INVALID
+
+
+class GuildEmblemAlreadyUnlockedError(GuildError):
+    tip_id = ERR_GUILD_EMBLEM_ALREADY_UNLOCKED
+
+
+class GuildEmblemNotUnlockedError(GuildError):
+    tip_id = ERR_GUILD_EMBLEM_NOT_UNLOCKED
+
+
+class GuildEmblemPriceChangedError(GuildError):
+    tip_id = ERR_GUILD_EMBLEM_PRICE_CHANGED
 
 
 class GuildShopGoodsNotFoundError(GuildError):

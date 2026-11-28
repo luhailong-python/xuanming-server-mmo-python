@@ -278,7 +278,12 @@ class GrpcProfileReader:
         if resp.retry:
             raise StoreUnavailableError(f"GetPlayerChannelIdentity requested retry player={player_id}")
         profile = (
-            PlayerProfile(level=int(resp.player_level), account_created_ms=int(resp.account_created_ms))
+            PlayerProfile(
+                level=int(resp.player_level),
+                account_created_ms=int(resp.account_created_ms),
+                bubble_skin_id=int(resp.chat_bubble_skin_id),
+                share_card_skin_id=int(resp.share_card_skin_id),
+            )
             if resp.found
             else PlayerProfile()
         )
@@ -650,16 +655,24 @@ class ChatStoreCore:
         return SendResult(tip=receipt.tip, duplicate=True)
 
     async def _load_profile_if_needed(self, actor: int, peer: int) -> tuple[PlayerProfile, bool]:
+        if self._profile_reader is None:
+            return PlayerProfile(), False
         need_level = peer == 0 and self._rules.world_min_level > 0
         need_age = (
             peer != 0
             and self._rules.new_account_age_hours > 0
             and self._rules.new_account_daily_private_limit > 0
         )
-        if (not need_level and not need_age) or self._profile_reader is None:
+        if need_level or need_age:
+            profile = await self._profile_reader.get_player_profile(actor)
+            return profile, True
+        # 仅用于权威聊天气泡与分享卡底纹时 fail-open，读取失败不阻断正常发言。
+        try:
+            profile = await self._profile_reader.get_player_profile(actor)
+            return profile, True
+        except Exception as exc:
+            logger.warning("chat showcase profile lookup failed actor=%d error=%s", actor, exc)
             return PlayerProfile(), False
-        profile = await self._profile_reader.get_player_profile(actor)
-        return profile, True
 
     async def _check_and_record_private_target(
         self,
@@ -787,7 +800,9 @@ class ChatStoreCore:
             if spam_tip != 0:
                 return await tx_reject_or_replay(spam_tip)
 
-            # 强制以已验签的会话 actor 覆盖 sender_player_id，杜绝客户端伪造发言人。
+            # 强制以已验签的会话 actor 覆盖 sender_player_id，并仅以权威档案覆写聊天气泡与分享卡底纹（忽略客户端自报值）。
+            bubble_skin_id = int(profile.bubble_skin_id) if has_profile else 0
+            share_card_skin_id = int(profile.share_card_skin_id) if has_profile else 0
             canonical_msg = self._protocol.message(
                 "chatpb.ChatMessage",
                 sender_player_id=actor,
@@ -795,6 +810,8 @@ class ChatStoreCore:
                 channel=channel,
                 content=content,
                 send_time_ms=now_ms,
+                bubble_skin_id=bubble_skin_id,
+                share_card_skin_id=share_card_skin_id,
             )
             payload = canonical_msg.SerializeToString(deterministic=True)
             inserted = await tx.insert_send_authority(

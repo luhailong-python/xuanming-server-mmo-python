@@ -20,6 +20,16 @@ from ..data import client_request
 from ..data.asset_anomaly import AssetGain
 from ..data.asset_inventory import BLOCKED, INVALID, UNAVAILABLE, balance, carries_unknown, clone
 from ..data.asset_ledger import UINT64_MAX
+from .battle_dropin_effects import (
+    realm_node_default_kind,
+    roll_realm_boon_offer,
+    wuxing_week_key,
+)
+from .scene_appearance import (
+    APPEARANCE_ALREADY_OWNED,
+    APPEARANCE_INVALID,
+    is_owned_appearance,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +51,12 @@ MAX_DAILY_LIMIT = 20
 MAX_SESSION_TTL_SEC = 3600
 MAX_REWARD_AMOUNT = 100_000
 ALL_PLATFORM_MASK = 0x0F  # bits 0..3: 微信小游戏 / 抖音小游戏 / iOS / Android
+
+REWARD_KIND_BIND_GOLD = 1
+REWARD_KIND_TOWER_BOON_REROLL = 2
+REWARD_KIND_WARDROBE_1H_TRIAL = 3
+REWARD_KIND_MERCHANT_PERSONAL_REFRESH = 4
+DEFAULT_WARDROBE_AD_TRIAL_SEC = 3600
 
 # 对应 C++ rewarded_ad_error_tip.pb.h 错误码（39000..39012）。
 REWARDED_AD_UNAVAILABLE = 39000
@@ -78,6 +94,31 @@ class SlotConfig:
     reward_amount: int
     require_ssv: bool
     platform_mask: int
+    reward_kind: int = REWARD_KIND_BIND_GOLD
+
+
+@dataclass(frozen=True, slots=True)
+class DistributionPolicy:
+    """Batch B5 M-8 渠道分发合规矩阵（严格对齐 Go/Unity 零外链切支付硬红线）。"""
+
+    channel: str
+    allow_iap: bool
+    allow_gifting: bool
+    allow_rewarded_ads: bool
+    allow_steam_dlc: bool
+    allow_external_payment: bool = False
+
+
+def resolve_distribution_policy(channel: str) -> DistributionPolicy:
+    """解析渠道分发功能门控矩阵：未知渠道 fail-closed 禁用全部付费与广告。"""
+    norm = (channel or "").strip().lower()
+    if norm in ("wechat_minigame_unlicensed", "douyin_minigame_unlicensed"):
+        return DistributionPolicy(norm, allow_iap=False, allow_gifting=False, allow_rewarded_ads=True, allow_steam_dlc=False)
+    if norm in ("wechat_minigame_licensed", "douyin_minigame_licensed", "ios_app_store", "google_play", "cn_android"):
+        return DistributionPolicy(norm, allow_iap=True, allow_gifting=True, allow_rewarded_ads=True, allow_steam_dlc=False)
+    if norm == "steam_pc":
+        return DistributionPolicy(norm, allow_iap=True, allow_gifting=True, allow_rewarded_ads=False, allow_steam_dlc=True)
+    return DistributionPolicy(norm or "unknown", allow_iap=False, allow_gifting=False, allow_rewarded_ads=False, allow_steam_dlc=False)
 
 
 def resolve_game_day(now_ms: int) -> tuple[int, int] | None:
@@ -115,7 +156,7 @@ def is_platform_allowed(client_platform: int, platform_mask: int) -> bool:
 
 
 def validate_slot_config(cfg: SlotConfig) -> str | None:
-    """强校验配置表行：激励视频仅允许发放物理不可交易的 CURRENCY_TYPE_BIND_GOLD(3)。"""
+    """强校验配置表行：槽位 1 仅发 CURRENCY_TYPE_BIND_GOLD(3)，槽位 2..4 严禁发放任何货币（reward_amount=0）。"""
     if cfg.slot_id == 0:
         return "slot id is 0"
     if cfg.daily_limit == 0 or cfg.daily_limit > MAX_DAILY_LIMIT:
@@ -127,27 +168,56 @@ def validate_slot_config(cfg: SlotConfig) -> str | None:
         or cfg.session_ttl_sec > MAX_SESSION_TTL_SEC
     ):
         return "invalid min_watch_sec or session_ttl_sec"
+    if not REWARD_KIND_BIND_GOLD <= cfg.reward_kind <= REWARD_KIND_MERCHANT_PERSONAL_REFRESH:
+        return "reward_kind out of range 1..4"
     if cfg.currency_type != CURRENCY_BIND_GOLD:
         return "rewarded ad slot must grant CURRENCY_TYPE_BIND_GOLD (3) only"
-    if cfg.reward_amount == 0 or cfg.reward_amount > MAX_REWARD_AMOUNT:
-        return "reward_amount out of range 1..100000"
+    if cfg.reward_kind == REWARD_KIND_BIND_GOLD:
+        if cfg.reward_amount == 0 or cfg.reward_amount > MAX_REWARD_AMOUNT:
+            return "reward_amount out of range 1..100000"
+    else:
+        if cfg.reward_amount != 0:
+            return "non-currency rewarded ad slot must have reward_amount == 0"
     if (cfg.platform_mask & ~ALL_PLATFORM_MASK) != 0:
         return "platform_mask has unknown bits"
     return None
 
 
 def effective_claimed_today(ad_ledger, current_day_start_ms: int) -> int:
-    """抗时钟回拨的今日已领次数查询：仅当游戏日起点严格前进才归零。"""
+    """抗时钟回拨的今日/本周已领次数查询：仅当周期起点严格前进才归零。"""
     if current_day_start_ms > int(ad_ledger.day_starts_at_ms):
         return 0
     return int(ad_ledger.claimed_today)
 
 
+def effective_slot_claimed(ad_ledger, slot_id: int, current_week_start_ms: int) -> int:
+    """按槽位独立查询本周已领次数（兼容旧档槽位 1 claimed_today 字段）。"""
+    if current_week_start_ms > int(ad_ledger.day_starts_at_ms):
+        return 0
+    per_slot = int(ad_ledger.slot_claimed_this_week.get(slot_id, 0))
+    if slot_id == 1 and per_slot == 0:
+        return int(ad_ledger.claimed_today)
+    return per_slot
+
+
+def increment_slot_claimed(ad_ledger, slot_id: int) -> int:
+    """递增指定槽位本周已领次数，并同步维护槽位 1 的 claimed_today 兼容计数。"""
+    cur = int(ad_ledger.slot_claimed_this_week.get(slot_id, 0))
+    if slot_id == 1 and cur == 0:
+        cur = int(ad_ledger.claimed_today)
+    nxt = cur + 1
+    ad_ledger.slot_claimed_this_week[slot_id] = nxt
+    if slot_id == 1:
+        ad_ledger.claimed_today = nxt
+    return nxt
+
+
 def advance_day_if_needed(ad_ledger, current_day_start_ms: int) -> None:
-    """推进日账本（仅前进不清倒退）。"""
+    """推进周期账本（仅前进不清倒退）。"""
     if current_day_start_ms > int(ad_ledger.day_starts_at_ms):
         ad_ledger.day_starts_at_ms = current_day_start_ms
         ad_ledger.claimed_today = 0
+        ad_ledger.slot_claimed_this_week.clear()
 
 
 def cooldown_until_ms(ad_ledger, cooldown_sec: int) -> int:
@@ -226,6 +296,7 @@ def _row_to_config(row) -> tuple[SlotConfig | None, str | None]:
     ssv_raw = int(row.require_ssv)
     if enabled_raw not in (0, 1) or ssv_raw not in (0, 1):
         return None, "enabled or require_ssv must be 0 or 1"
+    reward_kind = int(getattr(row, "reward_kind", 0)) or REWARD_KIND_BIND_GOLD
     cfg = SlotConfig(
         slot_id=int(row.id),
         enabled=enabled_raw != 0,
@@ -238,6 +309,7 @@ def _row_to_config(row) -> tuple[SlotConfig | None, str | None]:
         reward_amount=int(row.reward_amount),
         require_ssv=ssv_raw != 0,
         platform_mask=int(row.platform_mask),
+        reward_kind=reward_kind,
     )
     reason = validate_slot_config(cfg)
     if reason is not None:
@@ -261,12 +333,13 @@ def _fill_slot_view(
     out.enabled = bool(cfg.enabled and platform_ok and player_level >= cfg.min_level)
     out.min_level = cfg.min_level
     out.daily_limit = cfg.daily_limit
-    out.claimed_today = effective_claimed_today(ad_ledger, day_start_ms)
+    out.claimed_today = effective_slot_claimed(ad_ledger, cfg.slot_id, day_start_ms)
     out.next_reset_ms = next_day_ms
     cd = cooldown_until_ms(ad_ledger, cfg.cooldown_sec)
     out.cooldown_until_ms = cd if cd > now_ms else 0
     out.currency_type = cfg.currency_type
     out.reward_amount = cfg.reward_amount
+    out.reward_kind = cfg.reward_kind
 
 
 class SceneRewardedAd:
@@ -403,15 +476,16 @@ class SceneRewardedAd:
         day_start_ms, _ = day_pair
 
         ad_ledger = data.client_request_ledger.rewarded_ad
-        if effective_claimed_today(ad_ledger, day_start_ms) >= cfg.daily_limit:
+        if effective_slot_claimed(ad_ledger, cfg.slot_id, day_start_ms) >= cfg.daily_limit:
             return self._reject(route, REWARDED_AD_DAILY_LIMIT_REACHED)
         cd = cooldown_until_ms(ad_ledger, cfg.cooldown_sec)
         if cd > 0 and now_val < cd:
             return self._reject(route, REWARDED_AD_COOLDOWN)
-        if self.assets.currency_blocked(data, CURRENCY_BIND_GOLD):
-            return self._reject(route, REWARDED_AD_CURRENCY_BLOCKED)
-        if self.assets.credit_overflows(data, CURRENCY_BIND_GOLD, cfg.reward_amount, now_seconds=now_val // 1000):
-            return self._reject(route, REWARDED_AD_UNAVAILABLE)
+        if cfg.reward_kind == REWARD_KIND_BIND_GOLD:
+            if self.assets.currency_blocked(data, CURRENCY_BIND_GOLD):
+                return self._reject(route, REWARDED_AD_CURRENCY_BLOCKED)
+            if self.assets.credit_overflows(data, CURRENCY_BIND_GOLD, cfg.reward_amount, now_seconds=now_val // 1000):
+                return self._reject(route, REWARDED_AD_UNAVAILABLE)
 
         staged = clone(data)
         staged_ad = staged.client_request_ledger.rewarded_ad
@@ -459,6 +533,7 @@ class SceneRewardedAd:
         if error:
             return self._reject(route, error)
         if prior is not None:
+            cfg_prior, _ = self._resolve_slot(int(request.slot_id))
             resp = self.protocol.message(
                 route.response_type,
                 currency_type=int(prior.rewarded_ad_currency_type),
@@ -466,12 +541,12 @@ class SceneRewardedAd:
                 currency_balance=balance(data, CURRENCY_BIND_GOLD),
                 gold_balance=balance(data, CURRENCY_GOLD),
                 replayed=True,
+                reward_kind=cfg_prior.reward_kind if cfg_prior is not None else REWARD_KIND_BIND_GOLD,
             )
             day_pair = resolve_game_week(now_val)
-            cfg, _ = self._resolve_slot(int(request.slot_id))
-            if day_pair is not None and cfg is not None:
+            if day_pair is not None and cfg_prior is not None:
                 _fill_slot_view(
-                    cfg,
+                    cfg_prior,
                     data.client_request_ledger.rewarded_ad,
                     0,
                     int(data.level_component.level),
@@ -506,7 +581,7 @@ class SceneRewardedAd:
         day_start_ms, next_day_ms = day_pair
 
         ad_ledger = data.client_request_ledger.rewarded_ad
-        if effective_claimed_today(ad_ledger, day_start_ms) >= cfg.daily_limit:
+        if effective_slot_claimed(ad_ledger, cfg.slot_id, day_start_ms) >= cfg.daily_limit:
             return self._reject(route, REWARDED_AD_DAILY_LIMIT_REACHED)
         cd = cooldown_until_ms(ad_ledger, cfg.cooldown_sec)
         if cd > 0 and now_val < cd:
@@ -548,17 +623,97 @@ class SceneRewardedAd:
         if cfg.require_ssv and not str(request.ssv_proof):
             return self._reject(route, REWARDED_AD_SSV_REQUIRED)
 
-        # 5. 产出封禁与溢出预检。
-        if self.assets.currency_blocked(data, CURRENCY_BIND_GOLD):
-            return self._reject(route, REWARDED_AD_CURRENCY_BLOCKED)
-        if self.assets.credit_overflows(data, CURRENCY_BIND_GOLD, cfg.reward_amount, now_seconds=now_val // 1000):
+        # 5. 按 reward_kind 分派前置校验（槽位 2..4 零货币产出、零永久拥有污染）。
+        rerolled_offers: list[int] = []
+        merchant_round_id = 0
+        trial_target_id = ""
+        trial_duration_sec = DEFAULT_WARDROBE_AD_TRIAL_SEC
+
+        if cfg.reward_kind == REWARD_KIND_BIND_GOLD:
+            if self.assets.currency_blocked(data, CURRENCY_BIND_GOLD):
+                return self._reject(route, REWARDED_AD_CURRENCY_BLOCKED)
+            if self.assets.credit_overflows(data, CURRENCY_BIND_GOLD, cfg.reward_amount, now_seconds=now_val // 1000):
+                return self._reject(route, REWARDED_AD_UNAVAILABLE)
+        elif cfg.reward_kind == REWARD_KIND_TOWER_BOON_REROLL:
+            tower_ro = data.season_component.wuxing_tower
+            if (
+                not tower_ro.run_active
+                or int(tower_ro.run_id) == 0
+                or not tower_ro.pending_offer_sigil_ids
+            ):
+                return self._reject(route, INVALID)
+            expected_run_u32 = int(request.target_param_u32)
+            if expected_run_u32 and (int(tower_ro.run_id) & 0xFFFF_FFFF) != expected_run_u32:
+                return self._reject(route, INVALID)
+            # M-7 硬闸：每局五行幻境最多重随 1 次，杜绝反复 SL。
+            if int(tower_ro.ad_reroll_used_run_id) == int(tower_ro.run_id):
+                return self._reject(route, REWARDED_AD_DAILY_LIMIT_REACHED)
+            run_wk = int(tower_ro.run_week_key) or int(tower_ro.week_key) or wuxing_week_key(now_val)
+            floor = int(tower_ro.current_floor) or 1
+            node_kind = int(tower_ro.current_node_kind) or realm_node_default_kind(floor)
+            next_salt = int(tower_ro.event_reroll_count) + 1
+            rerolled_offers = list(
+                roll_realm_boon_offer(
+                    run_wk,
+                    int(tower_ro.run_id),
+                    floor,
+                    node_kind,
+                    next_salt,
+                    tuple(int(x) for x in tower_ro.active_sigil_ids),
+                )
+            )
+            if not rerolled_offers:
+                return self._reject(route, REWARDED_AD_UNAVAILABLE)
+        elif cfg.reward_kind == REWARD_KIND_WARDROBE_1H_TRIAL:
+            trial_target_id = str(request.target_param_str or "").strip()
+            char_table = self.tables.tables.get("CharacterAppearance")
+            matched_row = None
+            if char_table is not None and trial_target_id:
+                for row in char_table.rows():
+                    if str(row.appearance_id) == trial_target_id:
+                        matched_row = row
+                        break
+            if matched_row is None or int(matched_row.enabled) == 0:
+                return self._reject(route, APPEARANCE_INVALID)
+            bit_idx: int | None = None
+            try:
+                bit_idx = char_table.bit_index(int(matched_row.id))
+            except (AttributeError, KeyError):
+                bit_idx = None
+            profile_ro = data.profile_component
+            if is_owned_appearance(
+                bytes(profile_ro.appearance_owned_bits),
+                bit_idx,
+                str(profile_ro.appearance_id),
+                trial_target_id,
+            ):
+                return self._reject(route, APPEARANCE_ALREADY_OWNED)
+            rule_table = self.tables.tables.get("AppearanceRule")
+            if rule_table is not None:
+                rule_rows = rule_table.rows()
+                if rule_rows and int(rule_rows[0].trial_duration_seconds) > 0:
+                    trial_duration_sec = int(rule_rows[0].trial_duration_seconds)
+        elif cfg.reward_kind == REWARD_KIND_MERCHANT_PERSONAL_REFRESH:
+            merchant = getattr(self.scene, "merchant", None)
+            if merchant is None:
+                return self._reject(route, REWARDED_AD_UNAVAILABLE)
+            m_err, merchant_round_id = merchant.validate_personal_shelf_refresh(
+                _world,
+                player,
+                data,
+                int(request.target_param_u32),
+                now_val,
+            )
+            if m_err:
+                return self._reject(route, m_err)
+        else:
             return self._reject(route, REWARDED_AD_UNAVAILABLE)
 
-        # 6. 候选账本预演 + 仅发放绑定银两 + 同帧原子提交。
+        # 6. 候选账本预演 + 分派发放 + 同帧原子提交。
         staged = clone(data)
         staged_ad = staged.client_request_ledger.rewarded_ad
         advance_day_if_needed(staged_ad, day_start_ms)
-        staged_ad.claimed_today = int(staged_ad.claimed_today) + 1
+        slot_claimed = increment_slot_claimed(staged_ad, cfg.slot_id)
         staged_ad.last_claim_at_ms = now_val
         if int(staged_ad.total_claimed_lifetime) < UINT64_MAX:
             staged_ad.total_claimed_lifetime = int(staged_ad.total_claimed_lifetime) + 1
@@ -566,36 +721,54 @@ class SceneRewardedAd:
         staged_ad.active_session_issued_ms = 0
         staged_ad.active_session_slot_id = 0
 
+        reward_amount_out = cfg.reward_amount if cfg.reward_kind == REWARD_KIND_BIND_GOLD else 0
         client_request.remember(
             staged.client_request_ledger,
             req_id,
             CLIENT_REQUEST_KIND_CLAIM_REWARDED_AD,
             fingerprint,
             rewarded_ad_currency_type=CURRENCY_BIND_GOLD,
-            rewarded_ad_amount=cfg.reward_amount,
+            rewarded_ad_amount=reward_amount_out,
         )
         if not _ledger_is_valid(staged.client_request_ledger):
             return self._reject(route, UNAVAILABLE)
 
         gains: list[AssetGain] = []
-        add_err = self.assets.add_currency(
-            staged,
-            CURRENCY_BIND_GOLD,
-            cfg.reward_amount,
-            gains=gains,
-            now_seconds=now_val // 1000,
-        )
-        if add_err == BLOCKED:
-            return self._reject(route, REWARDED_AD_CURRENCY_BLOCKED)
-        if add_err:
-            logger.error(
-                "[RewardedAd] AddCurrency failed after precheck player_id=%d slot_id=%d amount=%d err=%d",
-                player.player_id,
-                cfg.slot_id,
+        if cfg.reward_kind == REWARD_KIND_BIND_GOLD:
+            add_err = self.assets.add_currency(
+                staged,
+                CURRENCY_BIND_GOLD,
                 cfg.reward_amount,
-                add_err,
+                gains=gains,
+                now_seconds=now_val // 1000,
             )
-            return self._reject(route, REWARDED_AD_UNAVAILABLE)
+            if add_err == BLOCKED:
+                return self._reject(route, REWARDED_AD_CURRENCY_BLOCKED)
+            if add_err:
+                logger.error(
+                    "[RewardedAd] AddCurrency failed after precheck player_id=%d slot_id=%d amount=%d err=%d",
+                    player.player_id,
+                    cfg.slot_id,
+                    cfg.reward_amount,
+                    add_err,
+                )
+                return self._reject(route, REWARDED_AD_UNAVAILABLE)
+        elif cfg.reward_kind == REWARD_KIND_TOWER_BOON_REROLL:
+            tower = staged.season_component.wuxing_tower
+            tower.event_reroll_count = int(tower.event_reroll_count) + 1
+            tower.ad_reroll_used_run_id = int(tower.run_id)
+            tower.ClearField("pending_offer_sigil_ids")
+            tower.pending_offer_sigil_ids.extend(rerolled_offers)
+            if int(tower.revision) < UINT64_MAX:
+                tower.revision = int(tower.revision) + 1
+        elif cfg.reward_kind == REWARD_KIND_WARDROBE_1H_TRIAL:
+            # 仅写临时试穿字段与到期时间，绝不置位永久拥有位图 appearance_owned_bits。
+            now_sec = now_val // 1000
+            staged.profile_component.trial_appearance_id = trial_target_id
+            staged.profile_component.trial_expires_at = now_sec + trial_duration_sec
+        elif cfg.reward_kind == REWARD_KIND_MERCHANT_PERSONAL_REFRESH:
+            staged_ad.merchant_reroll_round_id = merchant_round_id
+            staged_ad.merchant_reroll_seq = 1
 
         saved = await self.assets._save(
             player,
@@ -610,11 +783,14 @@ class SceneRewardedAd:
         resp = self.protocol.message(
             route.response_type,
             currency_type=CURRENCY_BIND_GOLD,
-            reward_amount=cfg.reward_amount,
+            reward_amount=reward_amount_out,
             currency_balance=balance(staged, CURRENCY_BIND_GOLD),
             gold_balance=balance(staged, CURRENCY_GOLD),
             replayed=False,
+            reward_kind=cfg.reward_kind,
         )
+        if rerolled_offers:
+            resp.rerolled_sigil_ids.extend(rerolled_offers)
         _fill_slot_view(
             cfg,
             staged.client_request_ledger.rewarded_ad,
@@ -626,12 +802,13 @@ class SceneRewardedAd:
             resp.slot,
         )
         logger.info(
-            "[RewardedAd] metric=rewarded_ad_claimed player_id=%d slot_id=%d currency_type=%d reward_amount=%d claimed_today=%d client_request_id=%d",
+            "[RewardedAd] metric=rewarded_ad_claimed player_id=%d slot_id=%d reward_kind=%d currency_type=%d reward_amount=%d claimed=%d client_request_id=%d",
             player.player_id,
             cfg.slot_id,
+            cfg.reward_kind,
             CURRENCY_BIND_GOLD,
-            cfg.reward_amount,
-            int(staged.client_request_ledger.rewarded_ad.claimed_today),
+            reward_amount_out,
+            slot_claimed,
             req_id,
         )
         return resp

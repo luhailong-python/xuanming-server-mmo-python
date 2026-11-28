@@ -381,12 +381,21 @@ PROXY_DIRECTORY_REFRESH_INTERVAL_SEC = 5.0
 PROXY_HOT_WINDOW_HOURS = 24
 _PROXY_HOT_BUCKET_TTL_SEC = 25 * 3600
 _MS_PER_HOUR = 3_600_000
-# 取走 = 同一段脚本里先 HMGET 再 HDEL：两个节点同时取同一名宗师，只有先执行的一方拿到值；热榜的 :24o / :24s 不取。
+# 取走 = 同一段脚本里先 HMGET 再 HDEL：两个节点同时取同一名宗师，只有先执行的一方拿到值；热榜在另外的小时桶键里。
 TAKE_PROXY_REPUTATION_LUA = (
     "local k=KEYS[1] local p=ARGV[1] "
     "local v=redis.call('HMGET',k,p..':o',p..':s',p..':r',p..':g',p..':b') "
     "redis.call('HDEL',k,p..':o',p..':s',p..':r',p..':g',p..':b') "
     "return v"
+)
+# 热榜桶写入：加单数、有极品时加极品数、续 25 小时过期在同一次执行里完成（分开发时两条之间断连会留下永不过期的桶）；
+# 与 C++ kAddProxyHotLua 同文。ARGV = 宗师 id、单数、极品数、过期秒数。
+ADD_PROXY_HOT_LUA = (
+    "local k=KEYS[1] local p=ARGV[1] "
+    "redis.call('HINCRBY',k,p..':o',ARGV[2]) "
+    "if tonumber(ARGV[3])>0 then redis.call('HINCRBY',k,p..':s',ARGV[3]) end "
+    "redis.call('EXPIRE',k,ARGV[4]) "
+    "return 1"
 )
 # 近 24 小时热榜 = KEYS 里的小时桶按字段求和（只读，同槽一次执行读完），应答同 HGETALL 的字段、值交替；与 C++ kSumProxyHotLua 同文。
 SUM_PROXY_HOT_LUA = (
@@ -526,7 +535,7 @@ def _share_active_team(scene, player_a_id: int, player_b_id: int) -> bool:
 class CraftProxyStallDirectory:
     """同区跨节点/离线名匠代打共享摊位目录与口碑/24h 热榜台账（r2-craft#4）。
 
-    权威数据在按区控制 Redis 的两个哈希里，本对象只持本节点镜像：摊位与热榜供西市列表读，待回账镜像只说明
+    权威数据在按区控制 Redis 里（摊位目录、待回账表、热榜小时桶），本对象只持本节点镜像：摊位与热榜供西市列表读，待回账镜像只说明
     「谁可能有待回账」，入账数额以原子取走的为准。没配控制 Redis（本地单进程模式）时镜像就是台账本身。
     """
 
@@ -631,7 +640,7 @@ class CraftProxyStallDirectory:
     async def record_order(
         self, master_player_id: int, supreme_delta: int, rare_delta: int, net_gold_earned: int, buyer_name: str,
     ) -> None:
-        """记一笔代打成交：待回账 HINCRBY / HSET 进按区台账，热榜 HINCRBY 进当前小时的桶；本节点镜像同步累加。"""
+        """记一笔代打成交：待回账 HINCRBY / HSET 进按区台账，热榜经 ADD_PROXY_HOT_LUA 加进当前小时的桶并续过期；本节点镜像同步累加。"""
         if not master_player_id:
             return
         hour = self._clock_ms() // _MS_PER_HOUR
@@ -651,11 +660,10 @@ class CraftProxyStallDirectory:
         self._queue_ledger_increments(
             pipe, master_player_id, {":o": 1, ":s": supreme_delta, ":r": rare_delta, ":g": net_gold_earned}, buyer_name,
         )
-        hot_key = proxy_hot_bucket_key(self._zone_id, hour)
-        pipe.hincrby(hot_key, f"{master_player_id}:o", 1)
-        if supreme_delta > 0:
-            pipe.hincrby(hot_key, f"{master_player_id}:s", supreme_delta)
-        pipe.expire(hot_key, _PROXY_HOT_BUCKET_TTL_SEC)
+        pipe.eval(
+            ADD_PROXY_HOT_LUA, 1, proxy_hot_bucket_key(self._zone_id, hour),
+            str(master_player_id), 1, max(0, supreme_delta), _PROXY_HOT_BUCKET_TTL_SEC,
+        )
         await self._guarded_write("record reputation", master_player_id, pipe.execute())
 
     def has_pending(self, master_player_id: int) -> bool:

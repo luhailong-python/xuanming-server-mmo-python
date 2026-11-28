@@ -30,7 +30,7 @@
 | `craft_proxy_stall:{ctl:<zone>}` | `<宗师 player_id 十进制>` | `CraftProxyStallInfo` 二进制 | 宗师所在节点开摊、收摊、回账后写穿（`HSET` / `HDEL`） | 各节点每 5 秒 `HGETALL` |
 | `craft_proxy_reputation:{ctl:<zone>}` | `<M>:o` / `:s` / `:r` / `:g` | 待回账单数 / 极品数 / 稀世数 / 净银两（`HINCRBY`） | 买家所在节点；归还时宗师所在节点 | 刷新与取走 |
 | 同上 | `<M>:b` | 最近一位买家角色名（`HSET` 覆盖） | 同上 | 同上 |
-| `craft_proxy_hot:{ctl:<zone>}:<UTC 秒 // 3600>` | `<M>:o` / `:s` | 这一个小时的热榜单数 / 极品数（`HINCRBY`，每写一次 `EXPIRE` 续 25 小时） | 买家所在节点 | 刷新读当前小时与前 23 个小时共 24 个桶；回账不取 |
+| `craft_proxy_hot:{ctl:<zone>}:<UTC 秒 // 3600>` | `<M>:o` / `:s` | 这一个小时的热榜单数 / 极品数（写脚本 `ADD_PROXY_HOT_LUA` 在同一次执行里 `HINCRBY` 并 `EXPIRE` 续 25 小时） | 买家所在节点 | 刷新读当前小时与前 23 个小时共 24 个桶；回账不取 |
 
 - 取走脚本 `TAKE_PROXY_REPUTATION_LUA` 与 C++ `kTakeProxyReputationLua` 同文，单测钉死文本。
 - 解析口径照 C++：负数（旧版回账多扣出来的）与非数字按 0，超出 int64 封顶，u32 计数饱和；取走应答不是 5 项数组、或元素不是字符串 / nil，算结果未知。
@@ -41,7 +41,7 @@
 
 1. **记账（买家的任务）**：`craft_skill_book` 与 `commit_equipment_craft` 在买家提交成功后调 `record_proxy_order_reputation`：
    - 本节点镜像先累加待回账，并在当前小时的热榜桶里加一笔；
-   - 一次非事务 pipeline 发出待回账 `HINCRBY :o/:s/:r/:g`，买家名非空时再发 `HSET :b`；为 0 的项不发，`:g` 只写 `(0, int64]`。同一个 pipeline 里再给当前小时的热榜桶 `HINCRBY <M>:o 1`，有极品时加 `<M>:s`，最后对这个桶 `EXPIRE 90000`；
+   - 一次非事务 pipeline 发出待回账 `HINCRBY :o/:s/:r/:g`，买家名非空时再发 `HSET :b`；为 0 的项不发，`:g` 只写 `(0, int64]`。同一个 pipeline 里再发一条 `EVAL ADD_PROXY_HOT_LUA`，与 C++ `kAddProxyHotLua` 同文：给当前小时的热榜桶 `HINCRBY <M>:o 1`，有极品时加 `<M>:s`，再 `EXPIRE 90000`，三步一次执行。分开发时，两步之间断连会留下永不过期的桶；
    - 等 pipeline 返回再往下走，保证随后投的回账能取到这一笔；
    - 宗师在本节点在线 → `scene.schedule_player_task(宗师, 回账)`；不在 → 什么都不做。他所在的节点在 5 秒内刷新时会看到，他上线时也会回账。
 2. **回账（宗师自己的锁内）**：`drain_pending_proxy_reputation(scene, 宗师)`。调用点有：进场 `_load_player`，宗师自己的 `GetSkillCraftingState`、`SetCraftProxyStall`、`AckCraftProxyDigest`，记账投来的回账任务，以及刷新后投的回账任务。
@@ -72,7 +72,7 @@
   - `_hot_local_buckets`：之后本节点按 UTC 小时记下的成交。
   - `hot_window()` 返回两者之和，并丢掉比窗口更早的本地桶。下次刷新成功时，桶和接替整个镜像，本地桶清空：这些成交已在 Redis 里，不会重复计。
   - 本地单进程模式没有刷新，只有本地桶，窗口靠它按小时滚动，镜像也不会无限长。
-- **11-27 中途改过一次**：起初 Python 用 pipeline 读回 24 个桶、在本地求和，数据格式与 C++ 相同。按统筹会话「Lua 与 C++ 逐字节一致」的要求改成现在这样：两边只维护一段读法，真实 Redis 上也只需验证一段脚本。
+- **11-27 中途改过一次**：起初 Python 用 pipeline 读回 24 个桶、在本地求和，数据格式与 C++ 相同。按统筹会话「Lua 与 C++ 逐字节一致」的要求改成现在这样：两边只维护一套写法与读法（`ADD_PROXY_HOT_LUA`、`SUM_PROXY_HOT_LUA`，均与 C++ 同文），真实 Redis 上每段脚本只需验证一次，两种语言共用结论。
 - **被否决的做法**：同 C++ §2.6，即表内按小时加字段由刷新方删、有序集合记每笔成交、自然日清零。
 
 ### 2.5 本轮顺带修掉的两处
@@ -111,6 +111,7 @@
 | 待回账宗师很多 | 刷新后按镜像逐个 O(1) 查是否在线，不遍历全部在线玩家 |
 | Redis 卡住 | 客户端 3 秒超时；这期间买家的代打请求在订单已提交后最多多等 3 秒，展示计数照丢 |
 | 热榜只累加不归零 | 按 UTC 小时分桶、桶带 25 小时过期，只加近 24 个桶（§2.4） |
+| 热榜桶加了数却没设上过期，永不回收 | 加数与续期在同一段写脚本 `ADD_PROXY_HOT_LUA` 里一次执行 |
 | 本地单进程热榜镜像无限长 | `hot_window()` 求和时丢掉比窗口更早的桶 |
 | 刷新代码出意料之外的异常 | 循环记日志后继续，不让后台任务结束（否则 runtime 判节点故障停机） |
 | 西市列表在线人数大时变慢 | 按 `locations` 一人一次遍历，不再是在线人数的平方 |

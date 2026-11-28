@@ -160,13 +160,16 @@ def test_play_first_buy_later_bound_rewards_and_never_expires(tmp_path):
         # 先玩：打 10 场高难 PVE 胜直接满 300 点
         data = scene.rows.assemble(player.snapshot)
         s_hard = protocol.message("BattleSettlementData", battle_id=20, player_id=2001, match_mode=4, battle_difficulty=2, outcome=1, player_team_index=0, total_rounds=5)
-        for _ in range(12):
+        for _ in range(10):
             tp.apply_battle_credit(data, s_hard, clock_box[0])
         await scene.commit_player_data(player, data)
 
-        # 查状态：300/300，10 档免费可领，10 档典藏待解锁可补领，不混淆绑定灵石
-        st = await _dispatch(scene, player, "GetTravelPassState", protocol.message("GetTravelPassStateRequest"))
+        # 查第 1 期状态：300/300，10 档免费可领，10 档典藏待解锁可补领，不混淆绑定灵石（满档后自动切到第 2 期）
+        st = await _dispatch(scene, player, "GetTravelPassState", protocol.message("GetTravelPassStateRequest", pass_id=1))
         assert st.error_message.id == 0
+        assert st.snapshot.pass_id == 1
+        assert st.snapshot.active_pass_id == 2
+        assert len(st.snapshot.bookshelf) == 6
         assert st.snapshot.progress_points == 300
         assert st.snapshot.claimable_free_count == 10
         assert st.snapshot.claimable_premium_count == 0
@@ -327,5 +330,34 @@ def test_bind_diamond_never_pays_for_premium_and_zero_key_rejected(tmp_path):
             protocol.message("ClaimTravelPassRewardRequest", client_request_id=302, pass_id=1, tier_index=1, premium_track=False),
         )
         assert unreached.error_message.id == TRAVEL_PASS_NOT_REACHED
+
+    asyncio.run(run())
+
+
+def test_bookshelf_select_active_pass_and_single_active_credit(tmp_path):
+    async def run():
+        clock_box = [_NOW_MS]
+        protocol, _, scene, _, tp, player, _ = await _make_harness(tmp_path, diamond=500, clock_box=clock_box)
+        sel = await _dispatch(
+            scene, player, "SelectActiveTravelPass",
+            protocol.message("SelectActiveTravelPassRequest", pass_id=3),
+        )
+        assert sel.error_message.id == 0
+        assert sel.snapshot.active_pass_id == 3
+        assert sel.snapshot.pass_id == 3
+        assert len(sel.snapshot.bookshelf) == 6
+
+        data = scene.rows.assemble(player.snapshot)
+        s_pve = protocol.message(
+            "BattleSettlementData", battle_id=99, player_id=2001, match_mode=4,
+            battle_difficulty=1, outcome=1, player_team_index=0, total_rounds=4,
+        )
+        assert tp.apply_battle_credit(data, s_pve, clock_box[0]) == 20
+        await scene.commit_player_data(player, data)
+
+        st3 = await _dispatch(scene, player, "GetTravelPassState", protocol.message("GetTravelPassStateRequest", pass_id=3))
+        st1 = await _dispatch(scene, player, "GetTravelPassState", protocol.message("GetTravelPassStateRequest", pass_id=1))
+        assert st3.snapshot.progress_points == 20
+        assert st1.snapshot.progress_points == 0
 
     asyncio.run(run())

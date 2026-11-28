@@ -15,6 +15,7 @@ from login_fakes import FakeRedis
 from xuanming.data import PlayerRowCodec, SqlitePlayerStore, StoreRejected, StoreUnavailable
 from xuanming.nodes.scene import SceneNode
 from xuanming.nodes.scene_skill_craft import (
+    ADD_PROXY_HOT_LUA,
     SUM_PROXY_HOT_LUA,
     TAKE_PROXY_REPUTATION_LUA,
     CraftProxyStallDirectory,
@@ -53,6 +54,15 @@ def craft_ledger_redis() -> FakeRedis:
             record.pop(field, None)
         return values
 
+    def add_hot(keys_, argv):
+        record = redis._hash(keys_[0])
+        prefix, orders, supreme, ttl_sec = argv[0], int(argv[1]), int(argv[2]), int(argv[3])
+        record[prefix + b":o"] = str(int(record.get(prefix + b":o", b"0")) + orders).encode()
+        if supreme > 0:
+            record[prefix + b":s"] = str(int(record.get(prefix + b":s", b"0")) + supreme).encode()
+        redis._px(keys_[0], ttl_sec * 1000)
+        return 1
+
     def sum_hot(keys_, _argv):
         acc: dict[bytes, int] = {}
         for key in keys_:
@@ -63,6 +73,7 @@ def craft_ledger_redis() -> FakeRedis:
         return [item for field, total in acc.items() for item in (field, str(total).encode())]
 
     redis.scripts[TAKE_PROXY_REPUTATION_LUA] = take
+    redis.scripts[ADD_PROXY_HOT_LUA] = add_hot
     redis.scripts[SUM_PROXY_HOT_LUA] = sum_hot
     return redis
 
@@ -116,6 +127,13 @@ def test_keys_and_take_script_match_cpp():
         "local v=redis.call('HMGET',k,p..':o',p..':s',p..':r',p..':g',p..':b') "
         "redis.call('HDEL',k,p..':o',p..':s',p..':r',p..':g',p..':b') "
         "return v"
+    )
+    assert ADD_PROXY_HOT_LUA == (  # C++ kAddProxyHotLua
+        "local k=KEYS[1] local p=ARGV[1] "
+        "redis.call('HINCRBY',k,p..':o',ARGV[2]) "
+        "if tonumber(ARGV[3])>0 then redis.call('HINCRBY',k,p..':s',ARGV[3]) end "
+        "redis.call('EXPIRE',k,ARGV[4]) "
+        "return 1"
     )
     assert SUM_PROXY_HOT_LUA == (  # C++ kSumProxyHotLua
         "local acc={} "

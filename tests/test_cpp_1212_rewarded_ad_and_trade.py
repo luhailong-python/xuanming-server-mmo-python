@@ -256,7 +256,8 @@ def test_rewarded_ad_default_off_and_invalid_currency_fail_closed(tmp_path):
                 protocol.message("GetRewardedAdInfoRequest", client_platform=1),
             )
             assert info_resp.error_message.id == 0
-            assert len(info_resp.slots) == 1
+            assert len(info_resp.slots) == 4
+            assert all(not s.enabled for s in info_resp.slots)
             assert info_resp.slots[0].slot_id == 1
             assert info_resp.slots[0].enabled is False
             assert info_resp.slots[0].currency_type == CURRENCY_BIND_GOLD

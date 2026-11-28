@@ -25,6 +25,9 @@ from .model import (
     MAX_PAYLOAD_BYTES_HARD_CAP,
     MAX_REASON_BYTES,
     MSG_BATTLE_SETTLEMENT,
+    MSG_COSMETIC_GIFT_CREDIT,
+    MSG_COSMETIC_GIFT_REFUND,
+    MSG_COSMETIC_GIFT_REVOKE,
     MSG_GM_ATTACH_CURRENCY_DEBT,
     MSG_GM_BLOCK_CURRENCY_GAIN,
     MSG_GM_BLOCK_ITEM_GAIN,
@@ -109,6 +112,23 @@ def _validate_battle_payload(msg: Message, _currency_types: frozenset[int]) -> b
     return False
 
 
+def _validate_cosmetic_gift_credit_payload(msg: Message, _currency_types: frozenset[int]) -> bool:
+    return (
+        int(msg.gift_id) != 0
+        and int(msg.sender_player_id) != 0
+        and 1 <= int(msg.target_kind) <= 5
+        and int(msg.paid_diamond) <= INT64_MAX
+    )
+
+
+def _validate_cosmetic_gift_refund_payload(msg: Message, _currency_types: frozenset[int]) -> bool:
+    return int(msg.gift_id) != 0 and 0 < int(msg.refund_diamond) <= INT64_MAX
+
+
+def _validate_cosmetic_gift_revoke_payload(msg: Message, _currency_types: frozenset[int]) -> bool:
+    return int(msg.gift_id) != 0 and 1 <= int(msg.target_kind) <= 5
+
+
 _PAYLOAD_RULES: dict[int, tuple[str, Callable[[Message, frozenset[int]], bool]]] = {
     MSG_GM_BLOCK_CURRENCY_GAIN: ("player_inbox.GmCurrencyGainPayload", _validate_gain_payload),
     MSG_GM_UNBLOCK_CURRENCY_GAIN: ("player_inbox.GmCurrencyGainPayload", _validate_gain_payload),
@@ -116,6 +136,9 @@ _PAYLOAD_RULES: dict[int, tuple[str, Callable[[Message, frozenset[int]], bool]]]
     MSG_BATTLE_SETTLEMENT: ("BattleSettlementData", _validate_battle_payload),
     MSG_GM_BLOCK_ITEM_GAIN: ("player_inbox.GmItemGainPayload", _validate_item_gain_payload),
     MSG_GM_UNBLOCK_ITEM_GAIN: ("player_inbox.GmItemGainPayload", _validate_item_gain_payload),
+    MSG_COSMETIC_GIFT_CREDIT: ("player_inbox.CosmeticGiftCreditPayload", _validate_cosmetic_gift_credit_payload),
+    MSG_COSMETIC_GIFT_REFUND: ("player_inbox.CosmeticGiftRefundPayload", _validate_cosmetic_gift_refund_payload),
+    MSG_COSMETIC_GIFT_REVOKE: ("player_inbox.CosmeticGiftRevokePayload", _validate_cosmetic_gift_revoke_payload),
 }
 
 

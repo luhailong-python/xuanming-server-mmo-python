@@ -21,7 +21,7 @@ from .asset_loop import (
     GrpcDataServiceLedgerReader,
     RedisEtcdSceneResolver,
 )
-from .commerce_engine import CommerceEngine
+from .commerce_engine import CommerceEngine, make_redis_afk_pass_checker
 from .config import TradeConfig
 from .economy_credit import (
     DirectoryOwnershipLookup,
@@ -159,6 +159,7 @@ async def open_service(
     asset_loop: AssetOpLoop | None = None
     asset_caller: AssetOpCaller | None = None
     ledger_reader: GrpcDataServiceLedgerReader | None = None
+    redis_client = None
     if config.asset_op_enabled and config.redis and etcd_directory is not None:
         from redis.asyncio import Redis
 
@@ -215,6 +216,7 @@ async def open_service(
             credits=seller_credits,
             player_trade_guard=player_trade_guard,
             wanted_skills=TableWantedSkillCatalog() if config.wanted_skill_book_enabled else None,
+            afk_pass_active=make_redis_afk_pass_checker(redis_client) if redis_client is not None else None,
         )
         if config.mall_url:
             mall_adapter = MallAdapter(

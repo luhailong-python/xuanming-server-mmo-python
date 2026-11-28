@@ -659,6 +659,135 @@ def test_appearance_bitset_trial_cancel_expiry_purchase_and_free_switch(tmp_path
                 client_request_id=605, appearance_id="01_ice_sword_girl",
             )
             assert trial_owned.error_message.id == APPEARANCE_ALREADY_OWNED
+
+            # B1：90天季享卡直赠定星保底符×3 + 头像框 + 每周3次轻享随心试穿 + Steam 8.5折系列补齐
+            afk_pass_b1 = SceneAfkPass(env.scene, env.tables, env.scene.assets, now_s=lambda: now[0])
+            afk_pass_b1.register()
+            data = env.scene.rows.assemble(player.snapshot)
+            assert env.scene.assets.add_currency(data, 1, 2000) == 0
+            await env.scene.commit_player_data(player, data)
+
+            buy_season = await _invoke_client_rpc(
+                env, player, "SceneAfkPassClientPlayer", "BuyAfkPass",
+                client_request_id=701, expected_currency_type=1, expected_price=780,
+                plan_id=2, expected_period_days=90,
+            )
+            assert not buy_season.error_message.id
+            assert buy_season.info.market_listing_limit == 20
+            assert buy_season.info.stall_duration_hours == 96
+            assert buy_season.info.weekly_free_trial_quota == 3
+            assert any(it.config_id == 3405 and it.count == 3 and it.bound for it in buy_season.bag.items)
+            saved_tp = env.scene.rows.assemble(player.snapshot).travel_pass
+            assert "frame_lightcard_season_s1" in saved_tp.bonus_cosmetic_keys
+
+            # 轻享卡允许对已试用过的形象再次免费试用（扣本周随心试穿额度）
+            extra_trial = await _invoke_client_rpc(
+                env, player, "SceneAppearanceClientPlayer", "StartAppearanceTrial",
+                client_request_id=702, appearance_id="02_fire_talisman_boy",
+            )
+            assert not extra_trial.error_message.id
+            assert extra_trial.info.light_card_trial_quota == 3
+            assert extra_trial.info.light_card_trial_used == 1
+
+            # Steam 式系列 8.5 折一键补齐（系列 1 缺失成员自动算价并原子解锁）
+            app_info = extra_trial.info
+            s1 = next(s for s in app_info.series_progress if s.series_id == 1)
+            assert not s1.completed and s1.bundle_discount_bps == 8500 and s1.bundle_discount_diamond > 0
+            bundle_res = await _invoke_client_rpc(
+                env, player, "SceneAppearanceClientPlayer", "BuyAppearanceSeriesBundle",
+                client_request_id=703,
+                series_id=1,
+                expected_missing_appearance_ids=list(s1.missing_appearance_ids),
+                expected_price_diamond=s1.bundle_discount_diamond,
+            )
+            assert not bundle_res.error_message.id
+            assert bundle_res.unlocked_count == len(s1.missing_appearance_ids)
+            assert bundle_res.spent_diamond == s1.bundle_discount_diamond
+            s1_after = next(s for s in bundle_res.info.series_progress if s.series_id == 1)
+            assert s1_after.completed is True
+
+            # B2：排面装饰穿戴 + M-6 战斗快照透传 + 全城同乐放灯/领绑银周限 + 好友赠礼与黑卡拒付撤销(M-4)
+            data = env.scene.rows.assemble(player.snapshot)
+            voucher_entry = data.bag_component.items.add(bag_type=0, pos=5)
+            env.scene.assets.write_entry(
+                voucher_entry,
+                env.protocol.message("ItemComp", item_id=990010, config_id=3417, size=1, acquire_seq=10),
+            )
+            lantern_entry = data.bag_component.items.add(bag_type=0, pos=6)
+            env.scene.assets.write_entry(
+                lantern_entry,
+                env.protocol.message("ItemComp", item_id=990011, config_id=3418, size=1, acquire_seq=11),
+            )
+            data.level_component.level = 15
+            await env.scene.commit_player_data(player, data)
+
+            eq_sc = await _invoke_client_rpc(
+                env, player, "SceneAppearanceClientPlayer", "EquipShowcaseCosmetic",
+                client_request_id=710, slot_kind=1, cosmetic_id=1, expect_free_equip=False,
+            )
+            assert not eq_sc.error_message.id and eq_sc.equipped_cosmetic_id == 1
+            assert eq_sc.info.equipped_showcase_cosmetics[1] == 1
+
+            from xuanming.nodes.scene_appearance import fill_battle_skill_vfx
+            snap = env.protocol.message("BattlePlayerSnapshot")
+            fill_battle_skill_vfx(env.tables, env.scene.rows.assemble(player.snapshot), snap)
+            assert snap.formation_skin_id == 1
+
+            # 主城安全区（scene_config_id=1）放天墉灵灯并领绑银
+            world_obj = env.scene.locations[player.player_id]
+            world_obj.scene_config_id = 1
+            cast_res = await _invoke_client_rpc(
+                env, player, "SceneAppearanceClientPlayer", "CastCityCelebration",
+                client_request_id=711, item_config_id=3418,
+            )
+            assert not cast_res.error_message.id and cast_res.celebration.celebration_id > 0
+            claim_res = await _invoke_client_rpc(
+                env, player, "SceneAppearanceClientPlayer", "ClaimCityCelebrationGift",
+                client_request_id=712, celebration_id=cast_res.celebration.celebration_id,
+            )
+            assert not claim_res.error_message.id and claim_res.granted_bind_gold == 150
+            dup_claim = await _invoke_client_rpc(
+                env, player, "SceneAppearanceClientPlayer", "ClaimCityCelebrationGift",
+                client_request_id=713, celebration_id=cast_res.celebration.celebration_id,
+            )
+            assert dup_claim.error_message.id == 33018
+
+            # 好友外观赠礼：未满 7 天拒绝；满 7 天成功扣真实灵石并入箱 + M-4 拒付撤销清除位图
+            inbox_events = []
+            appearance.check_friend_7days = lambda a, b: False
+            appearance.enqueue_gift_inbox = lambda target, msg_type, raw: inbox_events.append((target, msg_type, raw)) or True
+            not_friend = await _invoke_client_rpc(
+                env, player, "SceneAppearanceClientPlayer", "SendCosmeticGift",
+                client_request_id=714, target_player_id=watcher.player_id,
+                target_kind=5, target_id_u32=2, expected_price_diamond=80,
+            )
+            assert not_friend.error_message.id == 33021
+
+            appearance.check_friend_7days = lambda a, b: True
+            gift_ok = await _invoke_client_rpc(
+                env, player, "SceneAppearanceClientPlayer", "SendCosmeticGift",
+                client_request_id=715, target_player_id=watcher.player_id,
+                target_kind=5, target_id_u32=2, expected_price_diamond=80,
+            )
+            assert not gift_ok.error_message.id and gift_ok.spent_diamond == 80 and len(inbox_events) == 1
+
+            # 受赠方入账后可穿戴，拒付撤销后清位图并卸载
+            credit_payload = env.protocol.parse("player_inbox.CosmeticGiftCreditPayload", inbox_events[0][2])
+            watcher_data = env.scene.rows.assemble(watcher.snapshot)
+            ok, already = appearance.apply_cosmetic_gift_credit(watcher_data, credit_payload)
+            assert ok and not already
+            watcher_data.profile_component.equipped_showcase_cosmetics[1] = 2
+            revoke_payload = env.protocol.message(
+                "player_inbox.CosmeticGiftRevokePayload",
+                gift_id=credit_payload.gift_id,
+                sender_player_id=player.player_id,
+                target_kind=5,
+                target_id_u32=2,
+                reason="payment_reversal",
+            )
+            assert appearance.apply_cosmetic_gift_revoke(watcher_data, revoke_payload)
+            assert 1 not in watcher_data.profile_component.equipped_showcase_cosmetics
+            assert not test_packed_bit(bytes(watcher_data.profile_component.showcase_cosmetic_owned_bits), 1)
         finally:
             await env.scene.close()
             await env.scene.assets.close()

@@ -15,6 +15,8 @@ CREATE TABLE IF NOT EXISTS `guild` (
   `name_norm` VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL DEFAULT '' COMMENT 'pb:11',
   `score_version` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:12',
   `renamed_ms` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:13',
+  `emblem_skin_id` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:14',
+  `unlocked_emblem_bits` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:15',
   PRIMARY KEY (`guild_id`) /*T![clustered_index] NONCLUSTERED */,
   UNIQUE KEY `uk_guild` (`name_norm`),
   INDEX `idx_guild_0` (`zone_id`),

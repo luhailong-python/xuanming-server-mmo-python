@@ -126,12 +126,12 @@
 
 - **已校对 C++ 基线提交**：
   - 仓库：`xuanming-server-mmo-cpp`（分支 `main`）
-  - Commit SHA：`da97bfb11afc864a5778b67d95136d51ce148e7d`（短哈希 `da97bfb11`，557 条路由 / 83 张配表 version 106 / `battle_table_fingerprint = c51ba644116ac1ee8bdd8a2ed1fc055e`）
-  - 追平范围：涵盖 `f4947968a..da97bfb11` 全部 9 笔提交（退役旧 Scene 技能书悬赏单 `560~563` 统一迁聚宝斋 `582~584`，新增 6 条 RPC `585~590`）：五行秘境 V2（`585 ChooseWuxingRealmBranch`、`586 ResolveWuxingRealmEvent`、6 节点分支与奇遇/休整事件、15 枚 V2 秘宝与 5 元素 3 联动共鸣、公平 3x3 预设与自养/预设双榜、Battle 6 组 Prometheus 指标）、观战聊天全链路（Match `587 SendBattleSpectateChat` / `588 PullBattleSpectateChat` 60 条环形缓冲与 fail-closed 内容风控 + Scene `589 GetSpectateChatSetting` / `590 SetSpectateChatSetting` 与战斗脱敏透传）、Gate 请求/场景通道排空与入场重试统计、Scene 生命周期/释放护栏与冻结指标、江湖决斗未结清预扣银两重发拦截、帮会资产人工核销静默证人与角色围栏清理、Trade 尝试次数限流/RMB 缺口重发隔离及 PlayerInbox 启动建表校验。
+  - Commit SHA：`b2aa309f9612d2fd79a35cce47a489bfd6bf6763`（短哈希 `b2aa309f9`，并已同步工作区 `linghe-ferry` 严格导航与就近寻路；570 条路由 / 84 张配表 version 119 / `battle_table_fingerprint = 899975f67ea0cb88eb19da8bfa43f6a4`）
+  - 追平范围：涵盖 `da97bfb11..b2aa309f9` 全部 8 笔提交及工作区增量（新增 13 条 RPC `591~603`、新表 `CosmeticShowcase` 与 5 张新地图严格导航包）：公平商业化 V2（B1–B5 游历通行证切档 `591`、外观套装直购 `592`、展示外观穿戴 `593`、全城庆典撒喜与领礼 `594~596`、好友外观赠礼 `597` 与 PlayerInbox 赠礼/重复退还/撤回域 `7~9`、帮会定制徽记 `598~599`、背包/灵宠预设/战法构筑收藏扩容 `600~603`、Steam DLC 官方核验通道与 M-8 发行渠道策略、聚宝斋轻享卡挂单上限 10→20、Friend 结交时长门槛、DataService/Chat 气泡与分享卡皮肤权威覆写）、Scene 收件箱/外发箱/资产/战斗终端/组队跟随 Prometheus 观测指标聚合，以及青岚镇/水车庭院/沧澜港/凌雪峰/灵河渡口严格导航与就近可走点寻路。
 - **基线外的专题对齐（不改基线 SHA）**：
-  - 2026-11-27 名匠代打共享摊位目录、口碑待回账与西市热榜从进程内存改走按区控制 Redis，键、字段与取走脚本同 C++ r2-craft#4 → [craft-proxy-shared-ledger-redis.md](craft-proxy-shared-ledger-redis.md)（代码与单测已写，未运行）。
+  - 2026-11-27 名匠代打共享摊位目录、口碑待回账与西市热榜从进程内存改走按区控制 Redis，键、字段与取走脚本同 C++ r2-craft#4 → [craft-proxy-shared-ledger-redis.md](craft-proxy-shared-ledger-redis.md)（已通过全量回归）。
 - **本地/多节点运行范式（已写入 [docs/rules/runtime-modes-and-startup.md](../rules/runtime-modes-and-startup.md)）**：
   - Windows 单进程一键启动（`启动玄冥服务器.bat`）、PB 直转可读 ProtoJSON 本地存档（`JsonPlayerStore` v2 `rows_json`）、条件路由工厂（`create_player_store`，集群模式严禁静默降级）以及纯标准库并行多进程监管器（`tools/supervisor.py` + `启动-本地存档.bat` + `启动-多节点集群.bat`）。
 - **后续增量移植流程**：
-  1. 在 `xuanming-server-mmo-cpp` 查看该基线之后的新提交：`git log --oneline da97bfb11afc864a5778b67d95136d51ce148e7d..HEAD`。
+  1. 在 `xuanming-server-mmo-cpp` 查看该基线之后的新提交：`git log --oneline b2aa309f9612d2fd79a35cce47a489bfd6bf6763..HEAD`。
   2. 按需同步底层/框架及新增业务逻辑，确保 Python 端持续具备平替 C++ 服务端的能力；回归通过后同步更新本节、[README.md](../../README.md) 与 [AGENTS.md](../../AGENTS.md) 的基线 Commit SHA。

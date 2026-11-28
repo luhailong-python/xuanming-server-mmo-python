@@ -769,7 +769,7 @@ def test_spirit_shop_v2_season_honors_trial_journal_and_pet_bind_gold(tmp_path):
         player = env.scene.locations[1].players[1]
 
         info_out = await env.rpc("SceneSpiritShopClientPlayer", "GetSpiritShopInfo")
-        assert len(info_out.info.goods) == 11
+        assert len(info_out.info.goods) == 17
         buy_out = await env.rpc(
             "SceneSpiritShopClientPlayer", "BuySpiritShopGoods",
             client_request_id=6101, goods_id=401, count=1,

@@ -1,6 +1,6 @@
 # 玄冥服务端 · Python
 
-这是一个独立的纯 Python 服务端项目，已将玄冥 C++ 运行层（Gate、Scene、Battle 完整引擎）、全部 Go/Java 业务微服务及配套运维/离线工具移植为纯 Python，可直接平替 C++ 服务端。当前已校对的 C++ 仓库对照基线为 `main` 提交 `da97bfb11`（完整 SHA：`da97bfb11afc864a5778b67d95136d51ce148e7d`，含消息号 `585~590`、退役 `560~563`、83 张配表 v106 与 557 条路由，2026-11-27；运行模式与一键启动规范见 [docs/rules/runtime-modes-and-startup.md](docs/rules/runtime-modes-and-startup.md)，移植记录见 [全服务移植与基线记录](docs/design/python-full-service-port-plan.md)）。协议快照、消息号、事件号和启动代码都在本项目内，运行和构建仅需此目录。
+这是一个独立的纯 Python 服务端项目，已将玄冥 C++ 运行层（Gate、Scene、Battle 完整引擎）、全部 Go/Java 业务微服务及配套运维/离线工具移植为纯 Python，可直接平替 C++ 服务端。当前已校对的 C++ 仓库对照基线为 `main` 提交 `b2aa309f9`（完整 SHA：`b2aa309f9612d2fd79a35cce47a489bfd6bf6763`，含工作区 `linghe-ferry` 导航与就近寻路、消息号 `591~603`、84 张配表 v119 与 570 条路由，2026-11-28；运行模式与一键启动规范见 [docs/rules/runtime-modes-and-startup.md](docs/rules/runtime-modes-and-startup.md)，移植记录见 [全服务移植与基线记录](docs/design/python-full-service-port-plan.md)）。协议快照、消息号、事件号和启动代码都在本项目内，运行和构建仅需此目录。
 
 ## 游戏预览与类型简介（《五行奇谈》）
 

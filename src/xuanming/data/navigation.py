@@ -298,6 +298,60 @@ class NavigationMesh:
         self.mask = mask
         self.versioned_mask = versioned_mask
         self.authored_bounds = authored_bounds
+        self._poly_domains = self._build_poly_domains()
+        self._mask_domains_key = None
+        self._mask_domains: tuple[int, ...] = ()
+
+    def _build_poly_domains(self) -> tuple[int, ...]:
+        domains = [0] * len(self._polygons)
+        next_label = 0
+        for start_key, poly in enumerate(self._polygons):
+            if domains[start_key] != 0 or not poly.flags:
+                continue
+            next_label += 1
+            domains[start_key] = next_label
+            queue = deque((start_key,))
+            while queue:
+                current = queue.popleft()
+                for neighbor, _, _, _ in self._portals[current]:
+                    if domains[neighbor] != 0 or not self._polygons[neighbor].flags:
+                        continue
+                    domains[neighbor] = next_label
+                    queue.append(neighbor)
+        return tuple(domains)
+
+    def _get_mask_domains(self) -> tuple[int, ...]:
+        mask = self.mask
+        if mask is None:
+            return ()
+        if self._mask_domains_key is mask:
+            return self._mask_domains
+        cols, rows = mask.columns, mask.rows
+        domains = [0] * (cols * rows)
+        next_label = 0
+        for row in range(rows):
+            for col in range(cols):
+                idx = row * cols + col
+                if domains[idx] != 0 or not mask.cell(col, row) or mask.cell_bounds(col, row) is None:
+                    continue
+                next_label += 1
+                domains[idx] = next_label
+                queue = deque((idx,))
+                while queue:
+                    cur = queue.popleft()
+                    cr, cc = divmod(cur, cols)
+                    for dc, dr in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                        nc, nr = cc + dc, cr + dr
+                        if not mask.cell(nc, nr) or mask.cell_bounds(nc, nr) is None:
+                            continue
+                        nidx = nr * cols + nc
+                        if domains[nidx] != 0:
+                            continue
+                        domains[nidx] = next_label
+                        queue.append(nidx)
+        self._mask_domains_key = mask
+        self._mask_domains = tuple(domains)
+        return self._mask_domains
 
     @classmethod
     def from_bytes(cls, data: bytes, *, mask: NavMask | None = None, versioned_mask: bool = False,
@@ -541,6 +595,23 @@ class NavigationMesh:
         ):
             return False, start
         fraction = self._ray(key, snapped, target)
+        if fraction <= 0.0:
+            # 起点落在相邻多边形共边/共顶点上时，_nearest 可能选到背向射线的一侧；
+            # 仅在零推进时从紧贴同一点(≤0.1mm)的共边多边形重试，不放宽跨墙容差。
+            for alt_key in self._candidates(snapped):
+                if alt_key == key:
+                    continue
+                alt_snapped = _closest(self._polygons[alt_key], snapped)
+                if (abs(alt_snapped[0] - snapped[0]) > 1e-4
+                        or abs(alt_snapped[1] - snapped[1]) > 1e-4
+                        or abs(alt_snapped[2] - snapped[2]) > 0.02):
+                    continue
+                alt_fraction = self._ray(alt_key, alt_snapped, target)
+                if alt_fraction > fraction:
+                    fraction = alt_fraction
+                    snapped = alt_snapped
+                    if fraction == 1.0:
+                        break
         if fraction == 1.0 and (accepted := self.snap(target)) is not None:
             return True, accepted
         length = math.dist(snapped, target)
@@ -693,6 +764,233 @@ class NavigationMesh:
                 result.append(path[farthest])
             index = farthest
         return tuple(result)
+
+    def _validate_path_segments(self, path: tuple[Point, ...]) -> bool:
+        return bool(path) and all(self.validate_move(a, b)[0] for a, b in zip(path, path[1:]))
+
+    def _repair_corner_grazes(self, path: tuple[Point, ...]) -> tuple[Point, ...] | None:
+        """修正贴近多边形外顶点的拐点擦墙，确保整条路径每段通过严格 validate_move（对齐 C++ RepairCornerGrazes）。"""
+        if self._validate_path_segments(path):
+            return path
+        if len(path) <= 2:
+            return None
+        repaired = list(path)
+        bounds_limit = self.authored_bounds
+        for i in range(1, len(repaired) - 1):
+            if self.validate_move(repaired[i - 1], repaired[i])[0] and self.validate_move(repaired[i], repaired[i + 1])[0]:
+                continue
+            orig = repaired[i]
+            fixed = False
+            for radius in (0.05, 0.12, 0.25, 0.4):
+                for angle_idx in range(16):
+                    rad = angle_idx * (math.pi / 8.0)
+                    cand_z = bounds_limit.ground_y if bounds_limit is not None else orig[2]
+                    cand = (orig[0] + math.sin(rad) * radius, orig[1] + math.cos(rad) * radius, cand_z)
+                    snapped = self.snap(cand)
+                    if snapped is None:
+                        continue
+                    if self.validate_move(repaired[i - 1], snapped)[0] and self.validate_move(snapped, repaired[i + 1])[0]:
+                        repaired[i] = snapped
+                        fixed = True
+                        break
+                if fixed:
+                    break
+        candidate = tuple(repaired)
+        return candidate if self._validate_path_segments(candidate) else None
+
+    def find_approach_path(self, start: Point, target: Point) -> tuple[Point, ...] | None:
+        """贴近寻路：起点必须合法；终点在阻挡/越界/孤岛时，在起点连通域内求欧氏最近可走点并寻路。"""
+        if (len(start) != 3 or len(target) != 3
+                or not all(math.isfinite(v) for v in start)
+                or not all(math.isfinite(v) for v in target)):
+            return None
+        origin = self._nearest(start)
+        if origin is None:
+            return None
+        start_key, start_pos = origin
+
+        if self.mask is not None:
+            mask = self.mask
+            domains = self._get_mask_domains()
+            cols, rows = mask.columns, mask.rows
+            start_col = math.floor((start_pos[1] - mask.min_x) / mask.cell_size)
+            start_row = rows - 1 - math.floor((start_pos[0] - mask.min_z) / mask.cell_size)
+            if not (0 <= start_col < cols and 0 <= start_row < rows):
+                return None
+            start_domain = domains[start_row * cols + start_col]
+            if start_domain == 0:
+                return None
+
+            # 快速路径：目标可走且同连通域。
+            if mask.contains(target[1], target[0]) and abs(target[2]) <= 0.2:
+                t_col = math.floor((target[1] - mask.min_x) / mask.cell_size)
+                t_row = rows - 1 - math.floor((target[0] - mask.min_z) / mask.cell_size)
+                if 0 <= t_col < cols and 0 <= t_row < rows and domains[t_row * cols + t_col] == start_domain:
+                    flat_target = (target[0], target[1], 0.0)
+                    if math.hypot(start_pos[0] - flat_target[0], start_pos[1] - flat_target[1]) <= 0.05:
+                        return (start_pos,)
+                    direct = self.find_path(start_pos, flat_target)
+                    if direct is not None:
+                        return direct
+                    return self._versioned_mask_path(start_pos, flat_target)
+
+            best_cell = self._find_nearest_reachable_mask_cell(domains, start_domain, start_pos, target)
+            if best_cell is None:
+                return None
+            best_col, best_row = best_cell
+            bounds = mask.cell_bounds(best_col, best_row)
+            if bounds is None:
+                return None
+            x0, x1, z0, z1 = bounds
+            resolved = ((z0 + z1) / 2.0, (x0 + x1) / 2.0, 0.0)
+            if best_col == start_col and best_row == start_row:
+                if math.hypot(start_pos[0] - resolved[0], start_pos[1] - resolved[1]) <= 0.05:
+                    return (start_pos,)
+                ok, accepted = self.validate_move(start_pos, resolved)
+                return (start_pos, accepted) if ok and accepted is not None else (start_pos,)
+            path = self.find_path(start_pos, resolved)
+            return path if path is not None else self._versioned_mask_path(start_pos, resolved)
+
+        # 非 mask（手绘 authored_bounds 或传统 Detour 网格）：在起点多边形连通域内无截断求精确欧氏最近点。
+        start_domain = self._poly_domains[start_key]
+        if start_domain == 0:
+            return None
+
+        direct_dest = self._nearest(target)
+        if direct_dest is not None and self._poly_domains[direct_dest[0]] == start_domain:
+            dest_pos = direct_dest[1]
+            if math.dist(start_pos, dest_pos) <= 0.05:
+                return (start_pos,)
+            direct = self.find_path(start_pos, dest_pos)
+            if direct is not None:
+                repaired = self._repair_corner_grazes(direct)
+                if repaired is not None:
+                    return repaired
+
+        target_pt = (target[0], target[1], self.authored_bounds.ground_y) if self.authored_bounds is not None else target
+        candidates: list[tuple[float, float, Point, Point]] = []
+        bounds_limit = self.authored_bounds
+        for key, poly in enumerate(self._polygons):
+            if self._poly_domains[key] != start_domain:
+                continue
+            closest = _closest(poly, target_pt)
+            if bounds_limit is not None and (
+                not bounds_limit.contains(closest[1], closest[0])
+                or abs(closest[2] - bounds_limit.ground_y) > 0.02
+            ):
+                continue
+            if bounds_limit is not None:
+                dx, dy = closest[0] - target_pt[0], closest[1] - target_pt[1]
+                dist_sq = dx * dx + dy * dy
+                sx, sy = closest[0] - start_pos[0], closest[1] - start_pos[1]
+                start_dist_sq = sx * sx + sy * sy
+            else:
+                dist_sq = sum((a - b) ** 2 for a, b in zip(closest, target_pt))
+                start_dist_sq = sum((a - b) ** 2 for a, b in zip(closest, start_pos))
+            candidates.append((dist_sq, start_dist_sq, closest, poly.center))
+
+        candidates.sort(key=lambda item: (round(item[0], 6), item[1]))
+        for _, _, closest, centroid in candidates[:8]:
+            dx = centroid[0] - closest[0]
+            dy = centroid[1] - closest[1]
+            dz = centroid[2] - closest[2]
+            length = math.sqrt(dx * dx + dy * dy + dz * dz)
+            probes: list[Point] = [closest]
+            for inset in (0.02, 0.05, 0.1, 0.2):
+                if length > inset:
+                    ratio = inset / length
+                    probes.append((closest[0] + dx * ratio, closest[1] + dy * ratio, closest[2] + dz * ratio))
+            probes.append(centroid)
+            for probe in probes:
+                if bounds_limit is not None:
+                    probe = (probe[0], probe[1], bounds_limit.ground_y)
+                snapped = self.snap(probe)
+                if snapped is None:
+                    continue
+                if math.dist(start_pos, snapped) <= 0.05:
+                    return (start_pos,)
+                path = self.find_path(start_pos, snapped)
+                if path is not None:
+                    repaired = self._repair_corner_grazes(path)
+                    if repaired is not None:
+                        return repaired
+        return None
+
+    def _find_nearest_reachable_mask_cell(self, domains: tuple[int, ...], start_domain: int,
+                                          start_pos: Point, target: Point) -> tuple[int, int] | None:
+        mask = self.mask
+        assert mask is not None
+        cols, rows = mask.columns, mask.rows
+        tx, tz = target[1], target[0]
+        seed_col = max(0, min(cols - 1, math.floor((tx - mask.min_x) / mask.cell_size)))
+        seed_row = max(0, min(rows - 1, rows - 1 - math.floor((tz - mask.min_z) / mask.cell_size)))
+        max_radius = max(seed_col, cols - 1 - seed_col, seed_row, rows - 1 - seed_row)
+        outside_x = (mask.effective_x - tx if tx < mask.effective_x
+                     else tx - (mask.effective_x + mask.effective_width) if tx > mask.effective_x + mask.effective_width
+                     else 0.0)
+        outside_z = (mask.effective_z - tz if tz < mask.effective_z
+                     else tz - (mask.effective_z + mask.effective_height) if tz > mask.effective_z + mask.effective_height
+                     else 0.0)
+
+        best_cell: tuple[int, int] | None = None
+        best_dist_sq = math.inf
+        best_start_dist_sq = math.inf
+
+        def evaluate(col: int, row: int) -> None:
+            nonlocal best_cell, best_dist_sq, best_start_dist_sq
+            if domains[row * cols + col] != start_domain:
+                return
+            bounds = mask.cell_bounds(col, row)
+            if bounds is None:
+                return
+            x0, x1, z0, z1 = bounds
+            cx, cz = (x0 + x1) * 0.5, (z0 + z1) * 0.5
+            dist_sq = (cx - tx) ** 2 + (cz - tz) ** 2
+            start_dist_sq = (cx - start_pos[1]) ** 2 + (cz - start_pos[0]) ** 2
+            if (best_cell is None or dist_sq < best_dist_sq - 1e-6
+                    or (abs(dist_sq - best_dist_sq) <= 1e-6 and start_dist_sq < best_start_dist_sq)):
+                best_cell = (col, row)
+                best_dist_sq = dist_sq
+                best_start_dist_sq = start_dist_sq
+
+        for r in range(max_radius + 1):
+            if best_cell is not None and r > 0:
+                min_vert_x = math.inf
+                if seed_col + r < cols:
+                    min_vert_x = min(min_vert_x, max(0.0, mask.min_x + (seed_col + r) * mask.cell_size - tx))
+                if seed_col - r >= 0:
+                    min_vert_x = min(min_vert_x, max(0.0, tx - (mask.min_x + (seed_col - r + 1) * mask.cell_size)))
+
+                min_horiz_z = math.inf
+                if seed_row + r < rows:
+                    min_horiz_z = min(min_horiz_z, max(0.0, tz - (mask.min_z + (rows - (seed_row + r)) * mask.cell_size)))
+                if seed_row - r >= 0:
+                    min_horiz_z = min(min_horiz_z, max(0.0, mask.min_z + (rows - 1 - (seed_row - r)) * mask.cell_size - tz))
+
+                vert_min_sq = math.inf if math.isinf(min_vert_x) else min_vert_x ** 2 + outside_z ** 2
+                horiz_min_sq = math.inf if math.isinf(min_horiz_z) else outside_x ** 2 + min_horiz_z ** 2
+                if min(vert_min_sq, horiz_min_sq) > best_dist_sq + 1e-6:
+                    break
+
+            if r == 0:
+                evaluate(seed_col, seed_row)
+                continue
+
+            min_col, max_col = max(0, seed_col - r), min(cols - 1, seed_col + r)
+            min_row, max_row = max(0, seed_row - r + 1), min(rows - 1, seed_row + r - 1)
+            if seed_row - r >= 0:
+                for c in range(min_col, max_col + 1):
+                    evaluate(c, seed_row - r)
+            if seed_row + r < rows:
+                for c in range(min_col, max_col + 1):
+                    evaluate(c, seed_row + r)
+            if seed_col - r >= 0:
+                for rw in range(min_row, max_row + 1):
+                    evaluate(seed_col - r, rw)
+            if seed_col + r < cols:
+                for rw in range(min_row, max_row + 1):
+                    evaluate(seed_col + r, rw)
+        return best_cell
 
 
 def load_navigation(tables) -> dict[int, NavigationMesh]:

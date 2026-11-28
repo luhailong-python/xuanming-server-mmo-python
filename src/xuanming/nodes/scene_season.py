@@ -6,7 +6,7 @@ import logging
 import time
 
 from ..data import StoreRejected, StoreUnavailable, client_request
-from ..data.asset_inventory import INVALID, UNAVAILABLE, balance, clone
+from ..data.asset_inventory import INSUFFICIENT, INVALID, UNAVAILABLE, balance, clone
 from .battle_dropin_effects import (
     DEFAULT_FAIR_CHAR_PRESET_ID,
     DEFAULT_FAIR_PET_PRESET_ID,
@@ -82,6 +82,15 @@ SEASON_SKILL_NO_UPGRADE = 34010
 SEASON_UNAVAILABLE = 34011
 SEASON_HONOR_ALREADY_UNLOCKED = 34012
 SEASON_HONOR_TARGET_INVALID = 34013
+SEASON_BUILD_BOOKMARK_MAX_EXPANDED = 34014
+SEASON_BUILD_BOOKMARK_PRICE_CHANGED = 34015
+_CLIENT_REQUEST_KIND_BUILD_BOOKMARK_EXPAND = 38
+_TX_BUILD_BOOKMARK_EXPAND = 61
+_SAVED_BUILD_BASE_CAPACITY = MAX_SAVED_BUILD_BOOKMARKS
+_SAVED_BUILD_EXPAND_STEP = 12
+_SAVED_BUILD_MAX_CAPACITY = 48
+_SAVED_BUILD_EXPAND_PRICE_DIAMOND = 60
+_CURRENCY_DIAMOND = 1
 
 # 严格对齐 proto MatchMode 枚举值：PVE_SOLO=4, PVE_TEAM=5; PVP: 5V5=1, 1V1=3, PVP_TEAM=7。
 _PVE_MODES = frozenset({4, 5})
@@ -468,6 +477,11 @@ def _copy_bookmark_to_view(src, dst) -> None:
     dst.skill_table_ids.extend(src.skill_table_ids)
     dst.wuxing_sigil_ids.extend(src.wuxing_sigil_ids)
     dst.saved_at_ms = src.saved_at_ms
+    dst.pin_replay = bool(src.pin_replay)
+
+
+def _saved_build_capacity(comp) -> int:
+    return min(_SAVED_BUILD_MAX_CAPACITY, _SAVED_BUILD_BASE_CAPACITY + int(comp.extra_saved_build_slots))
 
 
 # 赛季全员对称周环境词缀常量（对齐 C++ season_rules.h）。
@@ -598,6 +612,7 @@ class SceneSeason:
         self.scene.register(_SERVICE, "SetRetroHonorTarget", self.set_retro_honor_target, mutating=True)
         self.scene.register(_SERVICE, "ChooseWuxingRealmBranch", self.choose_wuxing_realm_branch, mutating=True)
         self.scene.register(_SERVICE, "ResolveWuxingRealmEvent", self.resolve_wuxing_realm_event, mutating=True)
+        self.scene.register(_SERVICE, "ExpandSavedBuildSlots", self.expand_saved_build_slots, mutating=True)
 
     def validate_tables(self) -> bool:
         """启动前校验 SeasonRule 与 SeasonSeal 配表一致性（含无限循环与共鸣校验）。"""
@@ -887,6 +902,12 @@ class SceneSeason:
         out.equipped_formation_id = fid if is_valid_formation_id(fid) else 0
         for bookmark in comp.saved_builds:
             _copy_bookmark_to_view(bookmark, out.saved_builds.add())
+        bm_cap = _saved_build_capacity(comp)
+        out.saved_build_capacity = bm_cap
+        out.max_saved_build_capacity = _SAVED_BUILD_MAX_CAPACITY
+        out.next_saved_build_expand_price_diamond = (
+            _SAVED_BUILD_EXPAND_PRICE_DIAMOND if bm_cap < _SAVED_BUILD_MAX_CAPACITY else 0
+        )
 
         active = resolve_active_season(self.tables, stamp)
         active_sid = int(active[0].id) if active is not None else 0
@@ -1872,7 +1893,7 @@ class SceneSeason:
             if incoming.bookmark_id
             else None
         )
-        if existing is None and len(comp.saved_builds) >= MAX_SAVED_BUILD_BOOKMARKS:
+        if existing is None and len(comp.saved_builds) >= _saved_build_capacity(comp):
             return _finish_bm(INVALID)
 
         if existing is not None:
@@ -1908,6 +1929,7 @@ class SceneSeason:
                 if len(target.wuxing_sigil_ids) >= _MAX_BOOKMARK_SIGILS:
                     break
         target.saved_at_ms = stamp
+        target.pin_replay = bool(incoming.pin_replay)
 
         try:
             await self.scene.commit_player_data(player, data)
@@ -1950,3 +1972,65 @@ class SceneSeason:
             return _finish_del(UNAVAILABLE)
         logger.info("Deleted battle build bookmark player_id=%s bookmark_id=%s", player.player_id, request.bookmark_id)
         return _finish_del(0)
+
+    async def expand_saved_build_slots(self, _world, player, _route, request):
+        """603 永久扩容战报配装收藏夹（12->24->36->48，每次 60 真实灵石，绝不扣绑石，带幂等账本）。"""
+        response = self.protocol.message("ExpandSavedBuildSlotsResponse")
+        stamp = self.clock()
+        data = self.scene.rows.assemble(player.snapshot)
+        if not request.client_request_id:
+            return self._finish(response, player, data, stamp, INVALID)
+        ledger = data.client_request_ledger
+        err, fingerprint, prior = client_request.check(
+            ledger, request, _CLIENT_REQUEST_KIND_BUILD_BOOKMARK_EXPAND,
+        )
+        if err:
+            return self._finish(response, player, data, stamp, err)
+        if prior is not None:
+            response.replayed = True
+            response.new_capacity = int(prior.build_bookmark_new_capacity)
+            response.spent_diamond = int(prior.build_bookmark_spent_diamond)
+            return self._finish(response, player, data, stamp)
+        if not data.HasField("level_component") or self.assets is None:
+            return self._finish(response, player, data, stamp, SEASON_UNAVAILABLE)
+        if writable_err := self._writable_error(player):
+            return self._finish(response, player, data, stamp, writable_err)
+        comp = data.season_component
+        cur_cap = _saved_build_capacity(comp)
+        if cur_cap >= _SAVED_BUILD_MAX_CAPACITY:
+            return self._finish(response, player, data, stamp, SEASON_BUILD_BOOKMARK_MAX_EXPANDED)
+        if (
+            int(request.expected_capacity) != cur_cap
+            or int(request.expected_price_diamond) != _SAVED_BUILD_EXPAND_PRICE_DIAMOND
+        ):
+            return self._finish(response, player, data, stamp, SEASON_BUILD_BOOKMARK_PRICE_CHANGED)
+        if balance(data, _CURRENCY_DIAMOND) < _SAVED_BUILD_EXPAND_PRICE_DIAMOND:
+            return self._finish(response, player, data, stamp, INSUFFICIENT)
+        before = clone(data) if self.assets.audit_enabled else None
+        deduct_err = self.assets.deduct_currency(data, _CURRENCY_DIAMOND, _SAVED_BUILD_EXPAND_PRICE_DIAMOND)
+        if deduct_err:
+            return self._finish(response, player, self.scene.rows.assemble(player.snapshot), stamp, deduct_err)
+        new_cap = min(_SAVED_BUILD_MAX_CAPACITY, cur_cap + _SAVED_BUILD_EXPAND_STEP)
+        comp.extra_saved_build_slots = new_cap - _SAVED_BUILD_BASE_CAPACITY
+        client_request.remember(
+            ledger,
+            request.client_request_id,
+            _CLIENT_REQUEST_KIND_BUILD_BOOKMARK_EXPAND,
+            fingerprint,
+            build_bookmark_new_capacity=new_cap,
+            build_bookmark_spent_diamond=_SAVED_BUILD_EXPAND_PRICE_DIAMOND,
+        )
+        audit = (
+            self.assets.make_audit_callback(
+                player, before, data, _TX_BUILD_BOOKMARK_EXPAND, correlation=request.client_request_id,
+            )
+            if before is not None else None
+        )
+        try:
+            await self.scene.commit_player_data(player, data, on_committed=audit)
+        except (StoreRejected, StoreUnavailable, OSError):
+            return self._finish(response, player, self.scene.rows.assemble(player.snapshot), stamp, UNAVAILABLE)
+        response.replayed = False
+        response.new_capacity = new_cap
+        response.spent_diamond = _SAVED_BUILD_EXPAND_PRICE_DIAMOND
+        return self._finish(response, player, data, stamp)

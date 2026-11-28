@@ -31,6 +31,10 @@ from .errors import (
     ERR_GUILD_ASSET_REJECTED,
     ERR_GUILD_CANNOT_TARGET_SELF,
     ERR_GUILD_CURRENCY_INSUFFICIENT,
+    ERR_GUILD_EMBLEM_ALREADY_UNLOCKED,
+    ERR_GUILD_EMBLEM_INVALID,
+    ERR_GUILD_EMBLEM_NOT_UNLOCKED,
+    ERR_GUILD_EMBLEM_PRICE_CHANGED,
     ERR_GUILD_HOME_ZONE_UNKNOWN,
     ERR_GUILD_ID_GEN_UNAVAILABLE,
     ERR_GUILD_NAME_INVALID,
@@ -83,9 +87,11 @@ from .model import (
     LIFETIME_PERIOD_KEY,
     MAX_APPLIED_OPS_PAGE_LIMIT,
     MAX_APPLIED_OPS_PLAYER_IDS,
+    MAX_GUILD_EMBLEM_ID,
     MAX_RANK_PAGE_SIZE,
     MY_APPLICATIONS_LIMIT,
     OP_KIND_DONATE,
+    OP_KIND_EMBLEM_UNLOCK,
     OP_KIND_SHOP,
     OP_STATUS_APPLIED,
     ORDER_STATUS_REJECTED,
@@ -103,6 +109,7 @@ from .model import (
     activity_state_of,
     announcement_valid,
     day_key,
+    guild_emblem_price_diamond,
     guild_period_key,
     is_assignable_role,
     is_terminal_op_status,
@@ -161,6 +168,7 @@ CHANGE_ACTIVITY_CHANGED = 12
 CHANGE_DELIVERY_DONE = 13
 CHANGE_RENAMED = 14
 CHANGE_WAR_UPDATED = 15
+CHANGE_EMBLEM_CHANGED = 16
 
 
 def _has_session_metadata(context) -> bool:
@@ -256,6 +264,12 @@ class GuildService:
                 others = [m.player_id for m in guild.members if m.player_id != ev.player_id]
                 if others:
                     await self._notify_best_effort(CHANGE_FUNDS_CHANGED, ev.guild_id, ev.player_id, 0, others)
+        elif ev.kind == OP_KIND_EMBLEM_UNLOCK and ev.status == OP_STATUS_APPLIED and ev.guild_id != 0:
+            guild = await self.store.get_guild(ev.guild_id)
+            if guild is not None:
+                others = [m.player_id for m in guild.members if m.player_id != ev.player_id]
+                if others:
+                    await self._notify_best_effort(CHANGE_EMBLEM_CHANGED, ev.guild_id, ev.player_id, 0, others)
 
     def services(self) -> dict[str, dict[str, Callable]]:
         return {
@@ -303,6 +317,8 @@ class GuildService:
                 "IssueGuildWarFeud": self.issue_guild_war_feud,
                 "RespondGuildWarFeud": self.respond_guild_war_feud,
                 "GetGuildJianghuGrudgeWall": self.get_guild_jianghu_grudge_wall,
+                "UnlockGuildEmblem": self.unlock_guild_emblem,
+                "EquipGuildEmblem": self.equip_guild_emblem,
             },
             SERVICE_GUILD_INTERNAL: {
                 "ListAppliedAssetOpsSince": self.list_applied_asset_ops_since,
@@ -437,6 +453,8 @@ class GuildService:
             upgrade_cost_funds=upgrade_cost,
             pending_application_count=pending_count,
             renamed_ms=guild.renamed_ms,
+            emblem_skin_id=guild.emblem_skin_id,
+            unlocked_emblem_bits=guild.unlocked_emblem_bits,
         )
         for m in guild.members:
             info.members.add(
@@ -2290,3 +2308,176 @@ class GuildService:
             else:
                 await self._notify_best_effort(CHANGE_MEMBER_LEFT, res.guild_id, 0, res.player_id, res.members)
         return self.protocol.message("rolefence.PurgeRemovedRoleResponse", retry=False)
+
+    # -- 帮会定制徽记（598 UnlockGuildEmblem / 599 EquipGuildEmblem） --------------------------------
+
+    async def _replay_emblem_unlock(self, player_id: int, request: Message) -> Message | None:
+        key = int(request.client_request_id)
+        if key == 0:
+            return None
+        found, _, op = await self.store.get_client_request(player_id, key)
+        if not found:
+            return None
+        if op is None or op.kind != OP_KIND_EMBLEM_UNLOCK or op.ref_id != int(request.emblem_id):
+            return self.protocol.message(
+                "guildpb.UnlockGuildEmblemResponse",
+                error_message=self._tip(ERR_INVALID_PARAMETER, "client_request_id reused with different parameters"),
+            )
+        order_status, reason = order_status_view(op.status, op.last_reason, op.reason_tip_id)
+        price = guild_emblem_price_diamond(op.ref_id) or 0
+        err_tip = None
+        if order_status == ORDER_STATUS_REJECTED:
+            err_tip = (
+                self._tip(ERR_GUILD_CURRENCY_INSUFFICIENT, "currency insufficient")
+                if reason == ERR_ASSET_CURRENCY_INSUFFICIENT
+                else self._tip(ERR_GUILD_ASSET_REJECTED, "asset op rejected")
+            )
+        guild_msg = await self._current_guild_info(player_id)
+        return self.protocol.message(
+            "guildpb.UnlockGuildEmblemResponse",
+            error_message=err_tip,
+            replayed=True,
+            op_id=op.op_id,
+            status=order_status,
+            reason_tip_id=reason,
+            emblem_id=op.ref_id,
+            cost_diamond=price,
+            guild=guild_msg if guild_msg is not None and int(guild_msg.guild_id) == op.guild_id else None,
+        )
+
+    async def unlock_guild_emblem(self, request: Message, context, path: str) -> Message:
+        """598 帮主自愿以个人真实灵石买断本帮永久定制徽记（绝不扣帮会资金）。"""
+        actor = await self._admit_client(context, path)
+        now_ms = self._clock_ms()
+        if int(request.client_request_id) == 0:
+            return self.protocol.message(
+                "guildpb.UnlockGuildEmblemResponse",
+                error_message=self._tip(ERR_INVALID_PARAMETER, "client_request_id required"),
+            )
+        try:
+            replayed = await self._replay_emblem_unlock(actor.player_id, request)
+            if replayed is not None:
+                return replayed
+            guild = await self.store.get_player_guild(actor.player_id)
+            if guild is None:
+                return self.protocol.message(
+                    "guildpb.UnlockGuildEmblemResponse",
+                    error_message=self._tip(ERR_GUILD_NOT_IN_GUILD, "not in any guild"),
+                )
+            if not self._asset_op_enabled:
+                return self.protocol.message(
+                    "guildpb.UnlockGuildEmblemResponse",
+                    error_message=self._tip(ERR_GUILD_ASSET_PENDING, "guild asset channel disabled"),
+                )
+            emblem_id = int(request.emblem_id)
+            price = guild_emblem_price_diamond(emblem_id)
+            if price is None:
+                return self.protocol.message(
+                    "guildpb.UnlockGuildEmblemResponse",
+                    error_message=self._tip(ERR_GUILD_EMBLEM_INVALID, "invalid guild emblem"),
+                )
+            if int(request.expected_price_diamond) != price:
+                return self.protocol.message(
+                    "guildpb.UnlockGuildEmblemResponse",
+                    error_message=self._tip(ERR_GUILD_EMBLEM_PRICE_CHANGED, "guild emblem price mismatch"),
+                    emblem_id=emblem_id,
+                    cost_diamond=price,
+                )
+            if guild.leader_id != actor.player_id:
+                return self.protocol.message(
+                    "guildpb.UnlockGuildEmblemResponse",
+                    error_message=self._tip(ERR_GUILD_NOT_LEADER, "only leader can unlock guild emblem"),
+                )
+            if (guild.unlocked_emblem_bits & (1 << (emblem_id - 1))) != 0:
+                return self.protocol.message(
+                    "guildpb.UnlockGuildEmblemResponse",
+                    error_message=self._tip(ERR_GUILD_EMBLEM_ALREADY_UNLOCKED, "guild emblem already unlocked"),
+                    emblem_id=emblem_id,
+                    guild=await self._guild_info_for(guild, actor.player_id),
+                )
+            bundle = self.protocol.message("AssetBundle")
+            bundle.currencies.add(currency_type=1, amount=price)  # CURRENCY_TYPE_DIAMOND=1
+            payload = bundle.SerializeToString(deterministic=True)
+            deadline_ms = now_ms + self.store.catalog.rule.asset_op_deadline_seconds * 1000
+            op = await self._with_budget(
+                self.store.reserve_emblem_unlock(
+                    actor,
+                    guild_id=guild.guild_id,
+                    emblem_id=emblem_id,
+                    deadline_ms=deadline_ms,
+                    lease_until_ms=now_ms + self._asset_op_lease_ms,
+                    payload=payload,
+                    client_request_id=int(request.client_request_id),
+                    now_ms=now_ms,
+                )
+            )
+        except GuildClientRequestReplayedError:
+            replayed = await self._replay_emblem_unlock(actor.player_id, request)
+            if replayed is not None:
+                return replayed
+            return self.protocol.message(
+                "guildpb.UnlockGuildEmblemResponse",
+                error_message=self._tip(ERR_GUILD_ASSET_PENDING, "client request replay pending"),
+            )
+        except Exception as exc:
+            return self.protocol.message(
+                "guildpb.UnlockGuildEmblemResponse", error_message=tip_for_error(self.protocol, exc)
+            )
+
+        if self._asset_loop is not None:
+            try:
+                await self._asset_loop.process_one(self.store.op_to_pending(op))
+            except Exception as exc:
+                logger.warning("guild emblem unlock sync asset delivery failed op_id=%d err=%s", op.op_id, exc)
+            refreshed = await self.store.get_asset_op(op.op_id)
+            if refreshed is not None:
+                op = refreshed
+
+        order_status, reason = order_status_view(op.status, op.last_reason, op.reason_tip_id)
+        err_tip = None
+        if order_status == ORDER_STATUS_REJECTED:
+            err_tip = (
+                self._tip(ERR_GUILD_CURRENCY_INSUFFICIENT, "currency insufficient")
+                if reason == ERR_ASSET_CURRENCY_INSUFFICIENT
+                else self._tip(ERR_GUILD_ASSET_REJECTED, "asset op rejected")
+            )
+        fresh = await self._current_guild_info(actor.player_id)
+        return self.protocol.message(
+            "guildpb.UnlockGuildEmblemResponse",
+            error_message=err_tip,
+            op_id=op.op_id,
+            status=order_status,
+            reason_tip_id=reason,
+            emblem_id=emblem_id,
+            cost_diamond=price,
+            guild=fresh,
+        )
+
+    async def equip_guild_emblem(self, request: Message, context, path: str) -> Message:
+        """599 帮主免费切换默认帮徽（0）或本帮已解锁的定制帮徽（1..6）。"""
+        actor = await self._admit_client(context, path)
+        emblem_id = int(request.emblem_id)
+        if emblem_id > MAX_GUILD_EMBLEM_ID:
+            return self.protocol.message(
+                "guildpb.EquipGuildEmblemResponse",
+                error_message=self._tip(ERR_GUILD_EMBLEM_INVALID, "invalid guild emblem"),
+            )
+        try:
+            guild_id = await self.store.get_player_guild_id(actor.player_id)
+            if guild_id == 0:
+                return self.protocol.message(
+                    "guildpb.EquipGuildEmblemResponse",
+                    error_message=self._tip(ERR_GUILD_NOT_IN_GUILD, "not in any guild"),
+                )
+            updated = await self._with_budget(self.store.equip_guild_emblem(actor, guild_id, emblem_id))
+        except Exception as exc:
+            return self.protocol.message(
+                "guildpb.EquipGuildEmblemResponse", error_message=tip_for_error(self.protocol, exc)
+            )
+        others = [m.player_id for m in updated.members if m.player_id != actor.player_id]
+        if others:
+            await self._notify_best_effort(CHANGE_EMBLEM_CHANGED, guild_id, actor.player_id, 0, others)
+        return self.protocol.message(
+            "guildpb.EquipGuildEmblemResponse",
+            guild=await self._guild_info_for(updated, actor.player_id),
+        )

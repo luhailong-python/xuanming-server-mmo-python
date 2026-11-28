@@ -46,6 +46,7 @@ from .model import (
     COMMERCE_DELIVERED,
     COMMERCE_DELIVERING,
     COMMERCE_ESCROWING,
+    COMMERCE_KIND_CONSIGNMENT,
     COMMERCE_KIND_MARKET_MATCH,
     COMMERCE_KIND_OFFICIAL,
     COMMERCE_KIND_PLAYER_TRADE,
@@ -283,6 +284,7 @@ class TradeTx(TypingProtocol):
     async def find_market_counterparty(self, taker: Message) -> int | None: ...
     async def count_pending_market_fills(self, parent_id: int) -> int: ...
     async def count_active_wanted_orders(self, buyer_player_id: int, limit: int = MAX_ACTIVE_WANTED_ORDERS) -> int: ...
+    async def count_active_seller_listings(self, seller_player_id: int, limit: int = 20) -> int: ...
     async def allocate_seqs(
         self, now_ms: int, keys: Sequence[tuple[int, int]]
     ) -> dict[tuple[int, int], tuple[int, int]]: ...
@@ -691,6 +693,25 @@ class _MemoryTx:
             ):
                 count += 1
                 if count >= limit:
+                    break
+        return count
+
+    async def count_active_seller_listings(self, seller_player_id: int, limit: int = 20) -> int:
+        """统计卖家当前未结案的寄售(3)与集市限价主单(4, parent_id=0)数量（对齐 Go countActiveSellerListings）。"""
+        pid = int(seller_player_id)
+        cap = int(limit)
+        if cap <= 0:
+            return 0
+        count = 0
+        for rec in self._state.commerce.values():
+            if (
+                int(rec.seller_player_id) == pid
+                and int(rec.kind) in (COMMERCE_KIND_CONSIGNMENT, COMMERCE_KIND_MARKET_MATCH)
+                and int(rec.parent_id) == 0
+                and int(rec.status) not in (COMMERCE_CANCELLED, COMMERCE_SETTLED)
+            ):
+                count += 1
+                if count >= cap:
                     break
         return count
 

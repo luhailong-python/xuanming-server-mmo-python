@@ -346,18 +346,34 @@ class _SqlTx:
         )
         return await self._cur.fetchone() is not None
 
-    async def pair_mutual_friends_plain(self, a: int, b: int) -> bool:
+    async def pair_mutual_friends_plain(
+        self, a: int, b: int, *, now_ms: int = 0, min_duration_ms: int = 0
+    ) -> bool:
         await self._cur.execute(
-            "SELECT 1 FROM friend WHERE player_id = %s AND friend_player_id = %s LIMIT 1",
+            "SELECT since_ms FROM friend WHERE player_id = %s AND friend_player_id = %s LIMIT 1",
             (a, b),
         )
-        if await self._cur.fetchone() is None:
+        row_ab = await self._cur.fetchone()
+        if row_ab is None:
             return False
         await self._cur.execute(
-            "SELECT 1 FROM friend WHERE player_id = %s AND friend_player_id = %s LIMIT 1",
+            "SELECT since_ms FROM friend WHERE player_id = %s AND friend_player_id = %s LIMIT 1",
             (b, a),
         )
-        return await self._cur.fetchone() is not None
+        row_ba = await self._cur.fetchone()
+        if row_ba is None:
+            return False
+        if min_duration_ms > 0:
+            since_ab = int(row_ab[0] or 0)
+            since_ba = int(row_ba[0] or 0)
+            if (
+                since_ab <= 0
+                or since_ba <= 0
+                or now_ms - since_ab < min_duration_ms
+                or now_ms - since_ba < min_duration_ms
+            ):
+                return False
+        return True
 
     async def query_friend_list(self, player_id: int, limit: int) -> list[FriendEntry]:
         await self._cur.execute(

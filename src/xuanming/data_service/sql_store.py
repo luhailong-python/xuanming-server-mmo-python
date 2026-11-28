@@ -14,6 +14,7 @@ from pathlib import Path
 
 import aiomysql
 import pymysql
+from google.protobuf.message import DecodeError
 
 from .. import portal_sql
 from .errors import (Conflict, DirectoryError, Full, Invalid, Missing, NameConflict, NameInUse, NameOutsideWindow,
@@ -122,6 +123,28 @@ ACCOUNT_ROLE_TRADABLE_QUOTA_DDL = (
     "updated_ms BIGINT UNSIGNED NOT NULL DEFAULT 0 COMMENT 'pb:4',"
     "PRIMARY KEY(account,player_id)) ENGINE=InnoDB"
 )
+
+
+PLAYER_STORE_KIND_PROFILE = 4
+SHOWCASE_SLOT_CHAT_BUBBLE = 3
+SHOWCASE_SLOT_SHARE_CARD = 4
+
+
+def extract_chat_showcase_skins(database_type, payload: bytes) -> tuple[int, int]:
+    """从 player_store PROFILE(kind=4) payload 只读提取聊天气泡(slot=3)与分享卡底纹(slot=4)；非法或无拥有位图返回 (0, 0)。"""
+    if not payload:
+        return 0, 0
+    try:
+        row = database_type.FromString(bytes(payload))
+    except DecodeError:
+        return 0, 0
+    if not row.HasField("profile_component"):
+        return 0, 0
+    prof = row.profile_component
+    if len(prof.showcase_cosmetic_owned_bits) == 0:
+        return 0, 0
+    equipped = prof.equipped_showcase_cosmetics
+    return int(equipped.get(SHOWCASE_SLOT_CHAT_BUBBLE, 0)), int(equipped.get(SHOWCASE_SLOT_SHARE_CARD, 0))
 
 
 def _chunks(items, size):
@@ -741,6 +764,26 @@ class SqlStore(_SqlTradeMixin, _SqlAuditMixin):
             return True, released, b""
         return True, released, bytes(rows[0][0])
 
+    async def read_player_chat_showcase_skins(self, player_id: int) -> tuple[int, int]:
+        """从玩家持久 PROFILE(kind=4) 只读提取已穿戴且非空拥有位图的聊天气泡(slot=3)与分享卡底纹(slot=4)。"""
+        pid = int(player_id)
+        if pid <= 0:
+            return 0, 0
+        route = await self.route_detail(pid)
+        if route is None:
+            return 0, 0
+        pool = self.storage_pools.get(route[1])
+        if pool is None:
+            return 0, 0
+        _, rows = await self._one(
+            "SELECT payload FROM player_store WHERE player_id=%s AND kind=%s",
+            (pid, PLAYER_STORE_KIND_PROFILE),
+            pool=pool,
+        )
+        if not rows or rows[0][0] is None:
+            return 0, 0
+        return extract_chat_showcase_skins(self.database_type, bytes(rows[0][0]))
+
     async def player_displays(self, player_ids: list[int]) -> dict[int, dict]:
         """批量查询角色基础展示信息（名字/职业/性别/外观及默认等级）。"""
         if not player_ids:
@@ -791,12 +834,19 @@ class SqlStore(_SqlTradeMixin, _SqlAuditMixin):
         channel, open_id = (str(ch_rows[0][0]), str(ch_rows[0][1])) if ch_rows else ("", "")
         displays = await self.player_displays([player_id])
         level = int(displays[player_id]["level"]) if player_id in displays else 0
+        bubble_skin_id, share_card_skin_id = 0, 0
+        try:
+            bubble_skin_id, share_card_skin_id = await self.read_player_chat_showcase_skins(player_id)
+        except Exception as exc:
+            logger.warning("read_player_chat_showcase_skins failed player=%d error=%s", player_id, exc)
         return {
             "account": owned.account,
             "channel": channel,
             "open_id": open_id,
             "account_created_ms": created_ms,
             "player_level": level,
+            "chat_bubble_skin_id": bubble_skin_id,
+            "share_card_skin_id": share_card_skin_id,
         }
 
     # -- real name -----------------------------------------------------------------------------------

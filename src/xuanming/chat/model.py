@@ -140,10 +140,12 @@ class ChatRules:
 
 @dataclass(frozen=True, slots=True)
 class PlayerProfile:
-    """防刷/等级门槛所需的玩家基础档案。"""
+    """防刷/等级门槛与权威排面外观所需的玩家基础档案。"""
 
     level: int = 0
     account_created_ms: int = 0
+    bubble_skin_id: int = 0
+    share_card_skin_id: int = 0
 
 
 @dataclass(frozen=True, slots=True)

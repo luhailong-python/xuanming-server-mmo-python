@@ -70,6 +70,7 @@ TX_GUILD_ACTIVITY_REWARD = 26
 TX_GUILD_BOUNTY_ESCROW = 41
 TX_GUILD_WAR_REWARD = 42
 TX_GUILD_BOUNTY_PAYOUT = 43
+TX_GUILD_EMBLEM_UNLOCK = 62
 ASSET_OP_FRESH_ATTEMPT_LIMIT = 3
 
 OP_STATUS_UNSPECIFIED = 0
@@ -94,6 +95,18 @@ OP_KIND_ACTIVITY_REWARD = 3
 OP_KIND_WAR_REWARD = 5
 OP_KIND_BOUNTY_ESCROW = 6
 OP_KIND_BOUNTY_PAYOUT = 7
+OP_KIND_EMBLEM_UNLOCK = 8
+
+MAX_GUILD_EMBLEM_ID = 6
+
+
+def guild_emblem_price_diamond(emblem_id: int) -> int | None:
+    """帮会定制帮徽定价（仅帮主个人真实灵石买断，1..3=180 / 4..6=300，绝不扣帮会资金）。"""
+    if 1 <= emblem_id <= 3:
+        return 180
+    if 4 <= emblem_id <= MAX_GUILD_EMBLEM_ID:
+        return 300
+    return None
 
 COUNTER_KIND_UNSPECIFIED = 0
 COUNTER_KIND_DONATE = 1
@@ -438,6 +451,8 @@ class GuildData:
     funds: int = 0
     score_version: int = 0
     renamed_ms: int = 0
+    emblem_skin_id: int = 0
+    unlocked_emblem_bits: int = 0
     name_norm: str = ""
     members: tuple[MemberData, ...] = ()
 

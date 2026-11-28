@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import inspect
 import logging
 import random
 import struct
@@ -28,6 +30,7 @@ from .errors import (
     ERR_TRADE_BID_TOO_LOW,
     ERR_TRADE_CANNOT_TRADE_SELF,
     ERR_TRADE_FEATURE_DISABLED,
+    ERR_TRADE_ORDER_LIMIT,
     ERR_TRADE_ORDER_NOT_FOUND,
     ERR_TRADE_ORDER_STATE_CONFLICT,
     ERR_TRADE_REQUEST_CONFLICT,
@@ -135,6 +138,41 @@ _TICK_ROLE_CONFLICT_BACKOFF_MS = 300_000
 # 寄售与求购单尝试成交次数上限（对齐 Go engine.go r2-craft#1 复查）：先按人限 3 次防零成本耗尽，再按单限 256 次保 workflow 有界。
 MAX_ATTEMPTS_PER_ACTOR = 3
 MAX_ATTEMPTS_PER_LISTING = 256
+
+# 集市同时在售挂单上限：普通玩家 10 单，仙途轻享卡生效期扩容至 20 单（纯便利零战力，对齐 Go commerce/engine.go）。
+BASE_MARKET_LISTING_LIMIT = 10
+LIGHT_CARD_MARKET_LISTING_LIMIT = 20
+
+# Redis 仙途轻享卡投影键读取超时（秒，对齐 Go servicecontext.go 200ms 探测预算）。
+_AFK_PASS_PROBE_TIMEOUT_SEC = 0.2
+
+
+def make_redis_afk_pass_checker(
+    redis_client,
+    *,
+    timeout_sec: float = _AFK_PASS_PROBE_TIMEOUT_SEC,
+    clock_sec: Callable[[], float] = time.time,
+) -> Callable[[int], Awaitable[bool]]:
+    """构造基于玩家域 Redis 键 ``player:afk_pass:{<id>}`` 的轻享卡探活回调（fail-safe 返回 False）。"""
+
+    async def _check(player_id: int) -> bool:
+        pid = int(player_id)
+        if pid <= 0 or redis_client is None:
+            return False
+        try:
+            raw = await asyncio.wait_for(
+                redis_client.get(f"player:afk_pass:{{{pid}}}"),
+                timeout=timeout_sec,
+            )
+            if raw is None:
+                return False
+            text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
+            expiry = int(text.strip())
+            return clock_sec() < expiry
+        except Exception:
+            return False
+
+    return _check
 
 
 def attempt_allowed(w: Message, leg_prefix: str, player_id: int) -> bool:
@@ -847,6 +885,7 @@ class CommerceEngine:
         credits: SellerCreditService | None = None,
         player_trade_guard: PlayerTradeGuard | None = None,
         wanted_skills: WantedSkillCatalog | None = None,
+        afk_pass_active: Callable[[int], bool | Awaitable[bool]] | None = None,
         clock_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000,
     ) -> None:
         self.protocol = protocol
@@ -860,11 +899,26 @@ class CommerceEngine:
         self.credits = credits
         self.player_trade_guard = player_trade_guard
         self.wanted_skills = wanted_skills
+        self.afk_pass_active = afk_pass_active
         self._clock_ms = clock_ms
         self._ack_after_op_id = 0
 
     def now_ms(self) -> int:
         return int(self._clock_ms())
+
+    async def market_listing_limit(self, player_id: int) -> int:
+        """返回玩家当前集市同时在售挂单上限：普通 10 单，仙途轻享卡生效期 20 单（异常/缺回调 fail-safe 退回 10）。"""
+        pid = int(player_id)
+        if pid <= 0 or self.afk_pass_active is None:
+            return BASE_MARKET_LISTING_LIMIT
+        try:
+            active = self.afk_pass_active(pid)
+            if inspect.isawaitable(active):
+                active = await active
+        except Exception as exc:
+            logger.warning("trade afk_pass_active probe failed player=%d error=%s", pid, exc)
+            return BASE_MARKET_LISTING_LIMIT
+        return LIGHT_CARD_MARKET_LISTING_LIMIT if active else BASE_MARKET_LISTING_LIMIT
 
     async def next_commerce_id(self) -> int:
         return int(await self._commerce_ids())
@@ -1095,7 +1149,22 @@ class CommerceEngine:
             designated_buyer_player_id=designated,
         )
         w.seller_assets.CopyFrom(req.assets)
-        return await self._create(original, me, str(req.client_request_id), req, rec, w)
+        max_listings = await self.market_listing_limit(me)
+
+        async def _check_limit(tx: TradeTx) -> None:
+            active = await tx.count_active_seller_listings(me, max_listings)
+            if active >= max_listings:
+                raise TradeRejection(ERR_TRADE_ORDER_LIMIT, "active market listing limit reached")
+
+        return await self._create(
+            original,
+            me,
+            str(req.client_request_id),
+            req,
+            rec,
+            w,
+            in_role_lock=_check_limit,
+        )
 
     async def create_auction_lot(self, original: RoleOriginal, req: Message) -> Message:
         me = original.player_id
@@ -1165,7 +1234,22 @@ class CommerceEngine:
         )
         w = self.protocol.message("trade.TradeCommerceWorkflow", stage="escrow")
         w.seller_assets.CopyFrom(sel)
-        return await self._create(original, me, str(req.client_request_id), req, rec, w)
+        max_listings = await self.market_listing_limit(me)
+
+        async def _check_limit(tx: TradeTx) -> None:
+            active = await tx.count_active_seller_listings(me, max_listings)
+            if active >= max_listings:
+                raise TradeRejection(ERR_TRADE_ORDER_LIMIT, "active market listing limit reached")
+
+        return await self._create(
+            original,
+            me,
+            str(req.client_request_id),
+            req,
+            rec,
+            w,
+            in_role_lock=_check_limit,
+        )
 
     async def place_auction_bid(self, original: RoleOriginal, lot_id: int, req: Message) -> Message:
         me = original.player_id

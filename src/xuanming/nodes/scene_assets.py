@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+from enum import IntEnum
 from inspect import isawaitable
 from secrets import randbelow
 
@@ -58,6 +59,15 @@ _SOCKET_EMPTY = 28019
 _GEM_TYPE_MISMATCH = 28020
 _GEM_BAG_FULL = 28021
 _TEMPORARY_BUSY = 6017
+_BAG_EXPAND_MAX_REACHED = 6018
+_BAG_EXPAND_PRICE_CHANGED = 6019
+_CLIENT_REQUEST_KIND_BAG_EXPAND = 36
+_TX_BAG_EXPAND = 59
+_WAREHOUSE_BAG_TYPE = 1
+_WAREHOUSE_DEFAULT_CAPACITY = 200
+_WAREHOUSE_EXPAND_STEP = 20
+_WAREHOUSE_MAX_CAPACITY = 300
+_WAREHOUSE_EXPAND_PRICE_DIAMOND = 60
 _TX_AUCTION_RETURN = 30
 CURRENCY_GOLD = 0
 CURRENCY_DIAMOND = 1
@@ -67,13 +77,35 @@ CURRENCY_BIND_GOLD = 3
 ALWAYS_BOUND_ITEM_IDS = frozenset({3404, 3405, 3408, 3409, 3410})
 SEALED_SKILL_BOOK_CONFIG_ID = 3414
 _RULES = {
-    1: ("debit", (24,)),
-    2: ("credit", (25, 26)),
-    3: ("debit", (1, 3, 4)),
+    1: ("debit", (24, 41, 62)),
+    2: ("credit", (25, 26, 42, 43)),
+    3: ("debit", (1, 3, 4, 21)),
     4: ("credit", (1, 4, 30)),
     5: ("credit", (2, 8, 9)),
     6: ("debit", (19,)),
 }
+
+
+class AssetOpVersionSkewWhere(IntEnum):
+    """资产通道遇到版本错位回 RETRY+kFeatureUnavailable 的位置枚举（对齐 C++ asset_op_system::VersionSkewWhere）。"""
+
+    DEBIT = 0
+    RECALL_DEBT = 1
+    RECALL = 2
+    REQUEST = 3
+    CURRENCY = 4
+    CONFIG = 5
+
+
+ASSET_OP_VERSION_SKEW_NAMES: tuple[str, ...] = (
+    "asset_debit",
+    "asset_recall_debt",
+    "asset_recall",
+    "asset_request",
+    "asset_currency",
+    "asset_config",
+)
+assert len(ASSET_OP_VERSION_SKEW_NAMES) == len(AssetOpVersionSkewWhere)
 
 
 class SceneAssets(AssetInventory):
@@ -112,6 +144,34 @@ class SceneAssets(AssetInventory):
         self.anomaly = AssetAnomaly(
             self._is_current_player, emit_anomaly, journal_path=anomaly_journal_path,
         )
+        self._version_skew: list[int] = [0] * len(ASSET_OP_VERSION_SKEW_NAMES)
+        self._owner_epoch_unknown: int = 0
+
+    def _count_version_skew(self, where: AssetOpVersionSkewWhere) -> None:
+        self._version_skew[int(where)] += 1
+
+    def version_skew_count(self, where: AssetOpVersionSkewWhere) -> int:
+        """读取进程内指定资产通道版本错位累计计数。"""
+        return self._version_skew[int(where)]
+
+    def owner_epoch_unknown_count(self) -> int:
+        """读取进程内因 owner_epoch 未铸造被拦截的资产请求累计计数。"""
+        return self._owner_epoch_unknown
+
+    def render_metrics(self) -> str:
+        """导出 Prometheus 文本格式资产通道指标（对齐 C++ PlayerAssetOpSystem::WriteMetrics）。"""
+        lines = [
+            "# HELP scene_asset_op_version_skew_total Asset channel requests on this scene node since process start answered RETRY with kFeatureUnavailable because this version cannot interpret them, by where.",
+            "# TYPE scene_asset_op_version_skew_total counter",
+        ]
+        for idx, name in enumerate(ASSET_OP_VERSION_SKEW_NAMES):
+            lines.append(f'scene_asset_op_version_skew_total{{where="{name}"}} {self._version_skew[idx]}')
+        lines.extend([
+            "# HELP scene_asset_op_owner_epoch_unknown_total Asset channel requests on this scene node since process start answered RETRY because the player's ownership epoch was never minted.",
+            "# TYPE scene_asset_op_owner_epoch_unknown_total counter",
+            f"scene_asset_op_owner_epoch_unknown_total {self._owner_epoch_unknown}",
+        ])
+        return "\n".join(lines) + "\n"
 
     async def close(self) -> None:
         await self.anomaly.close()
@@ -163,6 +223,7 @@ class SceneAssets(AssetInventory):
         register("SceneBagClientPlayer", "EnhanceEquip", self._enhance_rpc, mutating=True)
         register("SceneBagClientPlayer", "InlayGem", self._gem_rpc, mutating=True)
         register("SceneBagClientPlayer", "RemoveGem", self._gem_rpc, mutating=True)
+        register("SceneBagClientPlayer", "ExpandBagCapacity", self._expand_bag_rpc, mutating=True)
         # 包装默认 GetBag 处理器，补充 bound / V1 强化预览 / will_bind_on_enhance / tradable_material_available。
         bag_handlers = getattr(self.scene, "_handlers", {}).get("SceneBagClientPlayer")
         if isinstance(bag_handlers, dict) and "GetBag" in bag_handlers and not getattr(bag_handlers["GetBag"], "_tb_wrapped", False):
@@ -241,6 +302,11 @@ class SceneAssets(AssetInventory):
         if outcome is not None:
             return self._replay(stream, request, outcome)
         if not player.snapshot.owner_epoch:
+            self._owner_epoch_unknown += 1
+            logger.warning(
+                "[AssetOp] blocked: owner_epoch unknown rpc=%s player_id=%s stream=%s seq=%s",
+                rpc, request.player_id, request.stream, request.seq,
+            )
             return self._answer(Outcome.RETRY, _FROZEN)
         if not self.scene.mutable(player):
             reason = _NOT_HERE if getattr(player, "disconnect_at", None) is not None else _FROZEN
@@ -259,12 +325,28 @@ class SceneAssets(AssetInventory):
         if not self._valid_bundle(rpc, request):
             return await self._finish(player, data, request, Outcome.REJECTED, _INVALID_BUNDLE)
         if carries_unknown(request):
+            self._count_version_skew(AssetOpVersionSkewWhere.REQUEST)
+            logger.warning(
+                "[AssetOp] metric=persist_version_skew where=asset_request rpc=%s player_id=%s stream=%s seq=%s",
+                rpc, request.player_id, request.stream, request.seq,
+            )
             return self._answer(Outcome.RETRY, FEATURE_UNAVAILABLE)
-        if (any(value.currency_type not in self.currency_types for value in request.bundle.currencies)
-                or any(self.tables["Item"].get(value.config_id) is None
-                       for value in (*request.bundle.items, *request.bundle.item_instances))
+        if any(value.currency_type not in self.currency_types for value in request.bundle.currencies):
+            self._count_version_skew(AssetOpVersionSkewWhere.CURRENCY)
+            logger.warning(
+                "[AssetOp] metric=persist_version_skew where=asset_currency rpc=%s player_id=%s stream=%s seq=%s",
+                rpc, request.player_id, request.stream, request.seq,
+            )
+            return self._answer(Outcome.RETRY, FEATURE_UNAVAILABLE)
+        if (any(self.tables["Item"].get(value.config_id) is None
+                for value in (*request.bundle.items, *request.bundle.item_instances))
                 or (request.bundle.HasField("pet_instance") and
                     self.tables["Pet"].get(request.bundle.pet_instance.pet_table_id) is None)):
+            self._count_version_skew(AssetOpVersionSkewWhere.CONFIG)
+            logger.warning(
+                "[AssetOp] metric=persist_version_skew where=asset_config rpc=%s player_id=%s stream=%s seq=%s",
+                rpc, request.player_id, request.stream, request.seq,
+            )
             return self._answer(Outcome.RETRY, FEATURE_UNAVAILABLE)
         snapshot = self.protocol.message("AssetSnapshot")
         gains = []
@@ -452,6 +534,13 @@ class SceneAssets(AssetInventory):
             result = self.consume_items(data, {item.config_id: item.count for item in bundle.items})
             if result == BAG_INSUFFICIENT:
                 return Outcome.REJECTED, _INVALID_BUNDLE, False
+            if result == FEATURE_UNAVAILABLE:
+                self._count_version_skew(AssetOpVersionSkewWhere.DEBIT)
+                logger.warning(
+                    "[AssetOp] metric=persist_version_skew where=asset_debit player_id=%s seq=%s correlation_id=%s",
+                    request.player_id, request.seq, request.correlation_id,
+                )
+                return Outcome.RETRY, result, False
             if result:
                 return Outcome.RETRY, result, False
         if ids:
@@ -545,6 +634,11 @@ class SceneAssets(AssetInventory):
         if debt:
             error = self.attach_debt(data, kind, debt, request.correlation_id)
             if error == FEATURE_UNAVAILABLE:
+                self._count_version_skew(AssetOpVersionSkewWhere.RECALL_DEBT)
+                logger.warning(
+                    "[AssetOp] metric=persist_version_skew where=asset_recall_debt player_id=%s seq=%s currency_type=%s",
+                    request.player_id, request.seq, kind,
+                )
                 return Outcome.RETRY, error, False
             if error and not taken:
                 return Outcome.REJECTED, _INVALID_BUNDLE, False
@@ -573,6 +667,11 @@ class SceneAssets(AssetInventory):
         matching = [stored for entries in ordered for _, stored in entries if stored.config_id == config]
         countable = sum(stored.size for stored in matching if not carries_unknown(stored))
         if countable < requested and any(carries_unknown(stored) for stored in matching):
+            self._count_version_skew(AssetOpVersionSkewWhere.RECALL)
+            logger.warning(
+                "[AssetOp] metric=persist_version_skew where=asset_recall player_id=%s seq=%s correlation_id=%s config_id=%s",
+                request.player_id, request.seq, request.correlation_id, config,
+            )
             return Outcome.RETRY, FEATURE_UNAVAILABLE, False
         row = self.tables["Item"].get(config)
         taken = 0
@@ -690,6 +789,73 @@ class SceneAssets(AssetInventory):
         if changed and not await self._save(player, data, 13, retirement_only=True):
             return self._client_answer(route, UNAVAILABLE)
         return self._bag_reply(route, player, request.bag_type, changed=changed)
+
+    async def _expand_bag_rpc(self, world, player, route, request):
+        """600 仓库永久扩容（每次 +20 格，最高 300 格，60 真实灵石，绝不扣绑石，带 client_request_id 幂等）。"""
+        def _expand_error(tip: int, *, cur_cap: int = 0, diamond_bal: int | None = None):
+            resp = self._client_answer(route, tip)
+            resp.max_capacity = _WAREHOUSE_MAX_CAPACITY
+            if cur_cap:
+                resp.new_capacity = cur_cap
+            if diamond_bal is not None:
+                resp.diamond_balance = diamond_bal
+            return resp
+
+        if not request.client_request_id or request.bag_type != _WAREHOUSE_BAG_TYPE:
+            return _expand_error(INVALID)
+        data = self.scene.rows.assemble(player.snapshot)
+        ledger = data.client_request_ledger
+        err, fingerprint, prior = client_request.check(ledger, request, _CLIENT_REQUEST_KIND_BAG_EXPAND)
+        if err:
+            return _expand_error(err)
+        if prior is not None:
+            resp = self._bag_reply(route, player, _WAREHOUSE_BAG_TYPE)
+            resp.replayed = True
+            resp.new_capacity = int(prior.bag_expand_new_capacity)
+            resp.max_capacity = _WAREHOUSE_MAX_CAPACITY
+            resp.spent_diamond = int(prior.bag_expand_spent_diamond)
+            resp.diamond_balance = balance(data, CURRENCY_DIAMOND)
+            return resp
+        if not self.scene.mutable(player) or self._player_in_battle(player):
+            return _expand_error(_EQUIP_IN_BATTLE if self._player_in_battle(player) else _EQUIP_FROZEN)
+        cur_cap = bag_capacity(data.bag_component, _WAREHOUSE_BAG_TYPE)
+        if cur_cap < _WAREHOUSE_DEFAULT_CAPACITY:
+            cur_cap = _WAREHOUSE_DEFAULT_CAPACITY
+        cur_diamond = balance(data, CURRENCY_DIAMOND)
+        if cur_cap >= _WAREHOUSE_MAX_CAPACITY:
+            return _expand_error(_BAG_EXPAND_MAX_REACHED, cur_cap=cur_cap, diamond_bal=cur_diamond)
+        if (
+            int(request.expected_capacity) != cur_cap
+            or int(request.expected_price_diamond) != _WAREHOUSE_EXPAND_PRICE_DIAMOND
+        ):
+            return _expand_error(_BAG_EXPAND_PRICE_CHANGED, cur_cap=cur_cap, diamond_bal=cur_diamond)
+        if cur_diamond < _WAREHOUSE_EXPAND_PRICE_DIAMOND:
+            return _expand_error(INSUFFICIENT, cur_cap=cur_cap, diamond_bal=cur_diamond)
+        deduct_err = self.deduct_currency(data, CURRENCY_DIAMOND, _WAREHOUSE_EXPAND_PRICE_DIAMOND)
+        if deduct_err:
+            return _expand_error(deduct_err, cur_cap=cur_cap, diamond_bal=balance(data, CURRENCY_DIAMOND))
+        caps = data.bag_component.capacities
+        while len(caps) < len(BAG_CAPACITY):
+            caps.append(BAG_CAPACITY[len(caps)])
+        new_cap = min(_WAREHOUSE_MAX_CAPACITY, cur_cap + _WAREHOUSE_EXPAND_STEP)
+        caps[_WAREHOUSE_BAG_TYPE] = new_cap
+        client_request.remember(
+            ledger,
+            request.client_request_id,
+            _CLIENT_REQUEST_KIND_BAG_EXPAND,
+            fingerprint,
+            bag_expand_new_capacity=new_cap,
+            bag_expand_spent_diamond=_WAREHOUSE_EXPAND_PRICE_DIAMOND,
+        )
+        if not await self._save(player, data, _TX_BAG_EXPAND, correlation=request.client_request_id):
+            return _expand_error(UNAVAILABLE)
+        resp = self._bag_reply(route, player, _WAREHOUSE_BAG_TYPE)
+        resp.replayed = False
+        resp.new_capacity = new_cap
+        resp.max_capacity = _WAREHOUSE_MAX_CAPACITY
+        resp.spent_diamond = _WAREHOUSE_EXPAND_PRICE_DIAMOND
+        resp.diamond_balance = balance(data, CURRENCY_DIAMOND)
+        return resp
 
     async def _grant_rpc(self, world, player, route, request):
         if not self.allow_gm:

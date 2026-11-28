@@ -251,7 +251,9 @@ class FriendTxHandle(TypingProtocol):
 
     async def pair_blocked_either_way_plain(self, a: int, b: int) -> bool: ...
 
-    async def pair_mutual_friends_plain(self, a: int, b: int) -> bool: ...
+    async def pair_mutual_friends_plain(
+        self, a: int, b: int, *, now_ms: int = 0, min_duration_ms: int = 0
+    ) -> bool: ...
 
     async def query_friend_list(self, player_id: int, limit: int) -> list[FriendEntry]: ...
 
@@ -860,9 +862,15 @@ class FriendStoreCore:
         return await self._run_role_tx(actor, (actor.player_id,), _anchor_work, read_only=True)
 
     async def batch_check_social_relations(
-        self, side_a: Sequence[int], side_b: Sequence[int]
+        self,
+        side_a: Sequence[int],
+        side_b: Sequence[int],
+        min_friend_duration_ms: int = 0,
     ) -> tuple[bool, bool]:
-        """内部只读批量关系检查（供 match 生死状校验两队拉黑与好友关系，不加容量守卫、不创建任何行）。"""
+        """内部只读批量关系检查（供 match 生死状与 scene 好友赠礼校验拉黑、双向好友及结交时长，不加容量守卫、不创建任何行）。"""
+        min_dur = int(min_friend_duration_ms)
+        if min_dur < 0:
+            raise ValueError(f"negative min_friend_duration_ms: {min_dur}")
         uniq_a = _dedupe_positive_ids(side_a)
         uniq_b = _dedupe_positive_ids(side_b)
         if not uniq_a or not uniq_b or len(uniq_a) > 5 or len(uniq_b) > 5:
@@ -870,13 +878,17 @@ class FriendStoreCore:
         if set(uniq_a) & set(uniq_b):
             raise ValueError("overlapping player id across sides")
 
+        now_ms = int(self._clock_ms())
+
         async def _work(tx: FriendTxHandle) -> tuple[bool, bool]:
             all_friends = True
             for a in uniq_a:
                 for b in uniq_b:
                     if await tx.pair_blocked_either_way_plain(a, b):
                         raise _TxRollbackReturn((True, False))
-                    if all_friends and not await tx.pair_mutual_friends_plain(a, b):
+                    if all_friends and not await tx.pair_mutual_friends_plain(
+                        a, b, now_ms=now_ms, min_duration_ms=min_dur
+                    ):
                         all_friends = False
             raise _TxRollbackReturn((False, all_friends))
 
@@ -1111,8 +1123,24 @@ class _MemoryTx:
     async def pair_blocked_either_way_plain(self, a: int, b: int) -> bool:
         return (a, b) in self._s.blocks or (b, a) in self._s.blocks
 
-    async def pair_mutual_friends_plain(self, a: int, b: int) -> bool:
-        return (a, b) in self._s.friends and (b, a) in self._s.friends
+    async def pair_mutual_friends_plain(
+        self, a: int, b: int, *, now_ms: int = 0, min_duration_ms: int = 0
+    ) -> bool:
+        since_ab = self._s.friends.get((a, b))
+        if since_ab is None:
+            return False
+        since_ba = self._s.friends.get((b, a))
+        if since_ba is None:
+            return False
+        if min_duration_ms > 0:
+            if (
+                since_ab <= 0
+                or since_ba <= 0
+                or now_ms - since_ab < min_duration_ms
+                or now_ms - since_ba < min_duration_ms
+            ):
+                return False
+        return True
 
     async def query_friend_list(self, player_id: int, limit: int) -> list[FriendEntry]:
         items = sorted(

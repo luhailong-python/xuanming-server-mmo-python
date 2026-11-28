@@ -314,6 +314,26 @@ class SceneNode:
             for name, prefix, counters in tags
         }
 
+    def render_prometheus_metrics(self) -> str:
+        """汇总本 Scene 节点已挂载子系统的 Prometheus 文本格式指标。"""
+        chunks: list[str] = []
+        if self.inbox is not None and hasattr(self.inbox, "render_metrics"):
+            chunks.append(self.inbox.render_metrics())
+        if self.mail_outbox is not None and hasattr(self.mail_outbox, "render_metrics"):
+            chunks.append(self.mail_outbox.render_metrics())
+        assets = getattr(self, "assets", None)
+        if assets is not None and hasattr(assets, "render_metrics"):
+            chunks.append(assets.render_metrics())
+        if self.battle is not None:
+            if hasattr(self.battle, "render_battle_freeze_metrics"):
+                chunks.append(self.battle.render_battle_freeze_metrics())
+            if hasattr(self.battle, "render_battle_settlement_metrics"):
+                chunks.append(self.battle.render_battle_settlement_metrics())
+        team_metrics = getattr(self, "team_follow_metrics", None)
+        if team_metrics is not None and hasattr(team_metrics, "render_metrics"):
+            chunks.append(team_metrics.render_metrics())
+        return "".join(chunks)
+
     def register(self, service: str, method: str, handler, *, mutating: bool = False) -> None:
         route = next((
             route for route in self.protocol.routes.values()

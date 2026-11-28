@@ -488,7 +488,7 @@ class _SqlTx:
     async def load_guild(self, guild_id: int) -> GuildData | None:
         await self._cur.execute(
             "SELECT `guild_id`,`name`,`leader_id`,`level`,COALESCE(`announcement`,''),`create_time_ms`,"
-            "`max_members`,`zone_id`,`score`,`funds`,`score_version`,`renamed_ms`,`name_norm` "
+            "`max_members`,`zone_id`,`score`,`funds`,`score_version`,`renamed_ms`,`emblem_skin_id`,`unlocked_emblem_bits`,`name_norm` "
             "FROM `guild` WHERE `guild_id`=%s",
             (guild_id,),
         )
@@ -509,14 +509,16 @@ class _SqlTx:
             funds=int(row[9]),
             score_version=int(row[10]),
             renamed_ms=int(row[11]),
-            name_norm=_to_str(row[12]),
+            emblem_skin_id=int(row[12]),
+            unlocked_emblem_bits=int(row[13]),
+            name_norm=_to_str(row[14]),
             members=tuple(members),
         )
 
     async def lock_guild(self, guild_id: int) -> _GuildLockRow | None:
         await self._cur.execute(
             "SELECT `guild_id`,`name`,`name_norm`,`leader_id`,`level`,`max_members`,`zone_id`,"
-            "`funds`,`score`,`score_version`,`renamed_ms` FROM `guild` WHERE `guild_id`=%s FOR UPDATE",
+            "`funds`,`score`,`score_version`,`renamed_ms`,`emblem_skin_id`,`unlocked_emblem_bits` FROM `guild` WHERE `guild_id`=%s FOR UPDATE",
             (guild_id,),
         )
         row = await self._cur.fetchone()
@@ -534,6 +536,8 @@ class _SqlTx:
             score=int(row[8]),
             score_version=int(row[9]),
             renamed_ms=int(row[10]),
+            emblem_skin_id=int(row[11]),
+            unlocked_emblem_bits=int(row[12]),
         )
 
     async def get_guild_level(self, guild_id: int) -> int | None:
@@ -545,8 +549,8 @@ class _SqlTx:
         try:
             await self._cur.execute(
                 "INSERT INTO `guild` (`guild_id`,`name`,`name_norm`,`leader_id`,`level`,`announcement`,"
-                "`create_time_ms`,`max_members`,`zone_id`,`score`,`score_version`,`funds`,`renamed_ms`) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                "`create_time_ms`,`max_members`,`zone_id`,`score`,`score_version`,`funds`,`renamed_ms`,`emblem_skin_id`,`unlocked_emblem_bits`) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                 (
                     guild.guild_id,
                     guild.name,
@@ -561,6 +565,8 @@ class _SqlTx:
                     guild.score_version,
                     guild.funds,
                     guild.renamed_ms,
+                    guild.emblem_skin_id,
+                    guild.unlocked_emblem_bits,
                 ),
             )
         except pymysql.MySQLError as exc:
@@ -623,6 +629,22 @@ class _SqlTx:
             (delta, guild_id),
         )
         return self._cur.rowcount == 1
+
+    async def unlock_guild_emblem_bit(self, guild_id: int, emblem_id: int) -> None:
+        if emblem_id <= 0:
+            return
+        bit = 1 << (emblem_id - 1)
+        await self._cur.execute(
+            "UPDATE `guild` SET `unlocked_emblem_bits`=`unlocked_emblem_bits`|%s,"
+            "`emblem_skin_id`=IF(`emblem_skin_id`=0,%s,`emblem_skin_id`) WHERE `guild_id`=%s",
+            (bit, emblem_id, guild_id),
+        )
+
+    async def set_guild_emblem(self, guild_id: int, emblem_id: int) -> None:
+        await self._cur.execute(
+            "UPDATE `guild` SET `emblem_skin_id`=%s WHERE `guild_id`=%s",
+            (emblem_id, guild_id),
+        )
 
     async def delete_guild(self, guild_id: int) -> bool:
         await self._cur.execute("DELETE FROM `guild` WHERE `guild_id`=%s", (guild_id,))

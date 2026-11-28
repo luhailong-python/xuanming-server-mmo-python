@@ -82,6 +82,28 @@ FREEZE_HOLD_EVENT_NAMES: tuple[str, ...] = (
 assert len(FREEZE_HOLD_EVENT_NAMES) == len(FreezeHoldEvent)
 
 
+class RecentResultEvent(IntEnum):
+    """近期战斗结果事件枚举（对齐 C++ player_battle::RecentResultEvent）。"""
+
+    RECORDED = 0
+    PUBLISHED = 1
+    DUPLICATE = 2
+    LINES_TRUNCATED = 3
+    RECORD_MISSING = 4
+    HISTORY_MISSING = 5
+
+
+RECENT_RESULT_EVENT_NAMES: tuple[str, ...] = (
+    "recorded",
+    "published",
+    "duplicate",
+    "lines_truncated",
+    "record_missing",
+    "history_missing",
+)
+assert len(RECENT_RESULT_EVENT_NAMES) == len(RecentResultEvent)
+
+
 def is_world_tide_active_on_scene(now_unix_sec: int, scene_config_id: int) -> bool:
     """判定指定野外地图当前是否处于灵潮珍兽潮激活窗口（默认轮换 [2,3,5]/3600s/2400s）。"""
     # shortcut: uses default tide schedule [2,3,5]/3600s/2400s, read WorldMapOverview snapshot if ops customizes tide schedule
@@ -163,6 +185,10 @@ class SceneBattle:
         self._hold_checked_seq: dict[int, int] = {}
         self._overdue_logged_at: dict[tuple[int, int], int] = {}
         self._freeze_events: list[int] = [0] * len(FREEZE_HOLD_EVENT_NAMES)
+        self._recent_result_events: list[int] = [0] * len(RECENT_RESULT_EVENT_NAMES)
+        self._item_guid_shortage_requested: int = 0
+        self._item_guid_shortage_cannot_help: int = 0
+        self._terminal_query_unknown: int = 0
         self._inventory = AssetInventory(self.protocol, tables)
 
     def _count_freeze_event(self, event: FreezeHoldEvent) -> None:
@@ -172,6 +198,24 @@ class SceneBattle:
         """读取进程内指定冻结/复核事件累计计数（对齐 C++ PlayerBattleSystem::FreezeHoldEventCount）。"""
         return self._freeze_events[int(event)]
 
+    def record_recent_result_event(self, event: RecentResultEvent) -> None:
+        """记录近期战斗结果事件（对齐 C++ CountRecentResultEvent）。"""
+        self._recent_result_events[int(event)] += 1
+
+    def recent_result_event_count(self, event: RecentResultEvent) -> int:
+        return self._recent_result_events[int(event)]
+
+    def record_item_guid_shortage(self, *, requested: bool) -> None:
+        """记录战斗结算因物品号段不足延后的续段状态（requested / cannot_help）。"""
+        if requested:
+            self._item_guid_shortage_requested += 1
+        else:
+            self._item_guid_shortage_cannot_help += 1
+
+    def terminal_query_unknown_count(self) -> int:
+        """读取 SQL 终局查询返回 unknown 的累计次数（对齐 C++ battle_terminal_query::UnknownAnswers）。"""
+        return self._terminal_query_unknown
+
     def render_battle_freeze_metrics(self) -> str:
         """导出 Prometheus 文本格式 scene_battle_freeze_events_total 指标（对齐 WriteBattleFreezeMetrics）。"""
         lines = [
@@ -180,6 +224,25 @@ class SceneBattle:
         ]
         for idx, name in enumerate(FREEZE_HOLD_EVENT_NAMES):
             lines.append(f'scene_battle_freeze_events_total{{event="{name}"}} {self._freeze_events[idx]}')
+        return "\n".join(lines) + "\n"
+
+    def render_battle_settlement_metrics(self) -> str:
+        """导出 Prometheus 文本格式结算/近期结果/终局查询指标（对齐 WriteBattleSettlementMetrics）。"""
+        lines = [
+            "# HELP scene_battle_result_events_total Recent battle result events on this scene node since process start, by event.",
+            "# TYPE scene_battle_result_events_total counter",
+        ]
+        for idx, name in enumerate(RECENT_RESULT_EVENT_NAMES):
+            lines.append(f'scene_battle_result_events_total{{event="{name}"}} {self._recent_result_events[idx]}')
+        lines.extend([
+            "# HELP scene_battle_settlement_item_guid_shortage_total Battle settlements deferred because the item guid segment could not cover the drops.",
+            "# TYPE scene_battle_settlement_item_guid_shortage_total counter",
+            f'scene_battle_settlement_item_guid_shortage_total{{top_up="requested"}} {self._item_guid_shortage_requested}',
+            f'scene_battle_settlement_item_guid_shortage_total{{top_up="cannot_help"}} {self._item_guid_shortage_cannot_help}',
+            "# HELP scene_battle_terminal_query_unknown_total SQL terminal queries to match whose answer was unknown.",
+            "# TYPE scene_battle_terminal_query_unknown_total counter",
+            f"scene_battle_terminal_query_unknown_total {self._terminal_query_unknown}",
+        ])
         return "\n".join(lines) + "\n"
 
     def current(self, player_id: int) -> int:
@@ -518,11 +581,21 @@ class SceneBattle:
             async with asyncio.timeout(6):
                 data = await self._match_call(TERMINAL, request.SerializeToString(deterministic=True))
             reply = self.protocol.parse("match.GetBattleTerminalDecisionResponse", data)
-        except (grpc.RpcError, DecodeError, TimeoutError):
+        except (grpc.RpcError, DecodeError, TimeoutError) as exc:
+            self._terminal_query_unknown += 1
+            logger.warning(
+                "[PlayerBattle] metric=battle_terminal_query_unknown battle_id=%s reply_present=0 message=%s",
+                battle_id, exc,
+            )
             return None
         if reply.retry or reply.request_digest != digest or not verify_service_call(
             TERMINAL + "/reply", reply, "match", self._clock(), self._terminal_secret,
         ):
+            self._terminal_query_unknown += 1
+            logger.warning(
+                "[PlayerBattle] metric=battle_terminal_query_unknown battle_id=%s reply_present=1 retry=%s",
+                battle_id, bool(reply.retry),
+            )
             return None
         return reply.decision, reply.terminal_expected if reply.decision == 0 else False
 

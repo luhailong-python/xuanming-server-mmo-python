@@ -70,13 +70,25 @@ message ClientRequestRecord {
   uint32 skill_loadout_rented_slots = 42;       // 7 套流派方案槽位租用：首次操作后的租用额外套数（1..5）。
   uint64 skill_loadout_rent_expires_at_sec = 43;// 7 套流派方案槽位租用：首次操作后的统一到期 Unix 秒。
   uint64 skill_loadout_rent_spent_diamond = 44; // 7 套流派方案槽位租用：首次实际扣除的真实灵石数。
+  uint32 appearance_bundle_unlocked_count = 45; // 衣柜系列补齐包：首次实际解锁的缺失角色数。
+  uint64 appearance_bundle_spent_diamond = 46;  // 衣柜系列补齐包：首次实际扣除的真实灵石数。
+  uint64 city_celebration_id = 47;              // 全城同乐施放：首次生成的场景同乐演出 ID。
+  uint32 city_celebration_bind_gold = 48;       // 全城同乐领礼：首次实际入账的绑定银两数。
+  uint64 cosmetic_gift_order_id = 49;           // 好友外观/手记赠礼：首次生成的全局赠礼单号。
+  uint64 cosmetic_gift_spent_diamond = 50;      // 好友外观/手记赠礼：首次扣除的真实充值灵石数。
+  uint32 bag_expand_new_capacity = 51;          // 仓库扩容：首次扩容后的最新仓库格数（220..300）。
+  uint64 bag_expand_spent_diamond = 52;         // 仓库扩容：首次扣除的真实充值灵石数。
+  uint32 pet_squad_unlocked_slots = 53;         // 灵宠编队预设扩容：首次解锁后的永久槽位数（3..5）。
+  uint64 pet_squad_spent_diamond = 54;          // 灵宠编队预设扩容：首次扣除的真实充值灵石数。
+  uint32 build_bookmark_new_capacity = 55;      // 战报配装收藏夹扩容：首次扩容后的最新容量（24..48）。
+  uint64 build_bookmark_spent_diamond = 56;     // 战报配装收藏夹扩容：首次扣除的真实充值灵石数。
 }
 
 // 与战斗结算、物品和请求回执同属完整玩家存档。未领取余额不随周期重置。
 // 来源防重由战斗收件箱的永久消费水位负责；不能用近期结果列表充当去重账本。
 // 合入 A 两阶段模型（docs/planning/season-pvp-pve-economy-unified-v1.md + anti-chore-remediation-v1.md）：
 //   阶段一（lifetime_earned < 660）：无每日/周清打卡，永久累计至 660 份，其中胜局基础含至多 60 份可交易；
-//   阶段二（lifetime_earned >= 660）：4 周滚存蓄水池（每周一 05:00 +150 份，未用额度滚存封顶 600 份，不强制周清）。
+//   阶段二（lifetime_earned >= 660）：4 周滚存蓄水池（每周一 05:00 +150 份，未用额度滚存封顶 600 份）。
 message EquipmentMaterialRewardLedger {
   uint64 day_starts_at_ms = 1; // 历史日账字段（旧档兼容保留）。
   uint32 earned_today = 2;
@@ -89,7 +101,7 @@ message EquipmentMaterialRewardLedger {
   uint32 earned_this_week = 9;          // 阶段二当前周周期内已获份数（<= stage2_pool_cap）。
   bool migrated_to_v2 = 10;             // 标记已进入两阶段新账（旧档历史余额全额保留为自用，不抵扣新 660）。
   uint32 stage1_tradable_confirmed = 11; // 已由 data_service 账号目录确认的本角色阶段一可交易份数（<= tradable_earned_total）。
-  uint32 stage2_pool_cap = 12;           // 阶段二当前周期生效滚存上限（150..600，步长 5；0=兼容旧档按 150 解释）。
+  uint32 stage2_pool_cap = 12;           // 阶段二当前周期生效滚存上限（150..600，步长 5；0=兼容旧档视为 150）。
 }
 
 // 战斗成长经济周滚存账本（docs/planning/player-leveling-and-battle-economy-v1.md + anti-chore-remediation-v1.md）：
@@ -99,20 +111,23 @@ message BattleEconomyLedger {
   uint64 week_starts_at_ms = 1;       // 当前游戏周起点（UTC+8 周一 05:00）
   uint64 battle_silver_this_week = 2; // 当前周周期内战斗结算累计实际入账银两
   uint64 battle_exp_this_week = 3;    // 当前周周期内战斗累计入账经验（统计监控用）
-  uint64 silver_rollover_soft_cap = 4; // 当前周期生效全额银两软上限滚存池（0=兼容旧档按单周软上限解释）
-  uint64 silver_rollover_hard_cap = 5; // 当前周期生效银两硬封顶滚存池（0=兼容旧档按单周硬封顶解释）
+  uint64 silver_rollover_soft_cap = 4; // 当前周期生效全额银两软上限滚存池（0=兼容旧档按单周软上限计）
+  uint64 silver_rollover_hard_cap = 5; // 当前周期生效银两硬封顶滚存池（0=兼容旧档按单周硬封顶计）
 }
 
 // 激励视频广告周账本与短效挂起会话（docs/design/rewarded-ad-system.md + anti-chore-remediation-v1.md）：
 // 与 CurrencyComp 同在 WALLET 存盘组原子提交，抗 30 秒全屏视频暂停心跳引发的断线重连丢会话。
 message RewardedAdLedger {
-  uint64 day_starts_at_ms = 1;         // 当前配额周期起点（UTC+8 周一 05:00，抗时钟回拨；沿用旧字段号保持存档兼容）
+  uint64 day_starts_at_ms = 1;         // 当前配额周期起点（UTC+8 周一 05:00，抗时钟回拨；沿用旧字段名保线兼容）
   uint32 claimed_today = 2;            // 当前周期内已成功领取次数（周池上限 14）
   uint64 last_claim_at_ms = 3;         // 最近一次成功领取时间（UTC 毫秒）
   uint64 total_claimed_lifetime = 4;   // 终身累计成功次数（仅监控统计）
   uint64 active_session_id = 5;        // 当前待核销的短效会话号（0 = 无）
   uint64 active_session_issued_ms = 6; // 会话签发时刻（UTC 毫秒）
   uint32 active_session_slot_id = 7;   // 会话对应广告位 ID
+  map<uint32, uint32> slot_claimed_this_week = 8; // 各槽位本周已领取次数（slot_id -> count，每周一 05:00 重置）
+  uint64 merchant_reroll_round_id = 9;            // 槽位 4 已执行个人换货的神秘商人 round_id（每轮限 1 次）
+  uint32 merchant_reroll_seq = 10;                // 槽位 4 个人换货确定性盐值序号（>=1 生效）
 }
 
 message ClientRequestLedgerComp {

@@ -4,13 +4,14 @@ import logging
 from secrets import randbelow
 from time import time
 
+from ..data import client_request
 from ..data.asset_inventory import (
     BAG_INSUFFICIENT, FEATURE_UNAVAILABLE, INSUFFICIENT, INVALID, INVALID_DATA, UNAVAILABLE,
     balance, carries_unknown, clone,
 )
 from ..data.asset_ledger import INT64_MAX, UINT64_MAX
 from ..data.attribute_allocation import AllocationError, distribute_points, evaluate_pool, validate_allocation
-from .scene_mission import effective_level
+from .scene_mission import effective_level, now_ms
 from .scene_skills import _rescale
 from .scene_stats import (
     UINT32_MAX,
@@ -35,6 +36,17 @@ PET_TIER_CHANGED = 26020
 PET_TIER_LEVEL_NOT_ENOUGH = 26021
 PET_TIER_MATERIAL_NOT_ENOUGH = 26022
 PET_ENTRY_PRESET_INVALID = 26023
+PET_SQUAD_SLOT_LOCKED = 26024
+PET_SQUAD_MAX_SLOTS_REACHED = 26025
+PET_SQUAD_PRICE_CHANGED = 26026
+_FREE_SQUAD_PRESET_SLOTS = 2
+_MAX_PAID_SQUAD_PRESET_SLOTS = 5
+_SQUAD_PRESET_SLOT_PRICE_DIAMOND = 60
+_MAX_PETS_PER_SQUAD_PRESET = 3
+_MAX_SQUAD_PRESET_NAME_BYTES = 24
+_CLIENT_REQUEST_KIND_PET_SQUAD_SLOT = 37
+_TX_PET_SQUAD_SLOT_UNLOCK = 60
+_CURRENCY_DIAMOND = 1
 _MAX_PRESET_SLOTS = 3
 _MAX_PRESET_TAG = 3
 _KEEP_PRESET_TAG = 0xFFFFFFFF
@@ -386,6 +398,8 @@ class ScenePets:
         self.scene.register(_SERVICE, "SavePetEntries", self.save_entries, mutating=True)
         self.scene.register(_SERVICE, "SwitchPetEntryPreset", self.switch_entry_preset, mutating=True)
         self.scene.register(_SERVICE, "AscendPetTier", self.ascend_tier, mutating=True)
+        self.scene.register(_SERVICE, "SavePetSquadPreset", self.save_squad_preset, mutating=True)
+        self.scene.register(_SERVICE, "UnlockPetSquadPresetSlot", self.unlock_squad_preset_slot, mutating=True)
 
     def _allocation(self, pet, level):
         current = {dim.id: pet.allocated.get(dim.id, 0) for dim in self.dimensions}
@@ -395,9 +409,72 @@ class ScenePets:
     def _reset_cost(self, level, allocation):
         return self.pool.reset_cost_gold if allocation.effective and level >= self.pool.reset_free_below_level else 0
 
+    @staticmethod
+    def _unlocked_squad_slots(comp) -> int:
+        raw = int(comp.unlocked_squad_preset_slots)
+        return max(_FREE_SQUAD_PRESET_SLOTS, min(_MAX_PAID_SQUAD_PRESET_SLOTS, raw if raw else _FREE_SQUAD_PRESET_SLOTS))
+
+    @classmethod
+    def _effective_squad_slots(cls, comp, data=None, *, now_unix: int | None = None) -> int:
+        base = cls._unlocked_squad_slots(comp)
+        if data is not None and data.HasField("uint64_pb_component"):
+            stamp = int(time()) if now_unix is None else now_unix
+            if int(data.uint64_pb_component.afk_pass_expires_at) > stamp:
+                return base + 1
+        return base
+
+    @staticmethod
+    def _prune_squad_presets(comp) -> bool:
+        alive = {int(p.pet_id) for p in comp.pets if p.pet_id}
+        changed = False
+        for preset in comp.squad_presets:
+            seen: set[int] = set()
+            kept: list[int] = []
+            for pid in preset.pet_ids:
+                val = int(pid)
+                if val in alive and val not in seen and len(kept) < _MAX_PETS_PER_SQUAD_PRESET:
+                    seen.add(val)
+                    kept.append(val)
+            if len(kept) != len(preset.pet_ids):
+                preset.ClearField("pet_ids")
+                preset.pet_ids.extend(kept)
+                changed = True
+        return changed
+
+    @staticmethod
+    def _truncate_utf8(text: str, max_bytes: int) -> str:
+        cleaned = text.strip()
+        raw = cleaned.encode("utf-8")
+        if len(raw) <= max_bytes:
+            return cleaned
+        return raw[:max_bytes].decode("utf-8", errors="ignore").strip()
+
+    def _fill_squad_presets(self, comp, listing, *, data=None) -> None:
+        unlocked = self._unlocked_squad_slots(comp)
+        effective = self._effective_squad_slots(comp, data)
+        listing.unlocked_squad_preset_slots = unlocked
+        listing.effective_squad_preset_slots = effective
+        listing.max_squad_preset_slots = _MAX_PAID_SQUAD_PRESET_SLOTS
+        listing.next_squad_slot_price_diamond = (
+            _SQUAD_PRESET_SLOT_PRICE_DIAMOND if unlocked < _MAX_PAID_SQUAD_PRESET_SLOTS else 0
+        )
+        alive = {int(p.pet_id) for p in comp.pets if p.pet_id}
+        for preset in sorted(comp.squad_presets, key=lambda p: int(p.slot_id)):
+            out_p = listing.squad_presets.add(
+                slot_id=int(preset.slot_id),
+                tag=int(preset.tag),
+            )
+            seen: set[int] = set()
+            for pid in preset.pet_ids:
+                val = int(pid)
+                if val in alive and val not in seen and len(out_p.pet_ids) < _MAX_PETS_PER_SQUAD_PRESET:
+                    seen.add(val)
+                    out_p.pet_ids.append(val)
+
     def _fill_list(self, comp, listing, *, player=None, data=None):
         listing.active_pet_id = comp.active_pet_id
         listing.max_pets, listing.rename_cost_gold = self.max_pets, self.rename_cost
+        self._fill_squad_presets(comp, listing, data=data)
         if self.pool is None:
             return
         from .scene_appearance import resolve_pet_cosmetic_visual
@@ -466,6 +543,7 @@ class ScenePets:
         comp.SetInParent()
         if comp.active_pet_id and _find(comp, comp.active_pet_id) is None:
             comp.active_pet_id = 0
+        self._prune_squad_presets(comp)
         for pet in comp.pets:
             if not pet.cultivation_tier:
                 row = self.tables["Pet"].get(pet.pet_table_id)
@@ -1356,3 +1434,117 @@ class ScenePets:
             cost_gold, cost_item_id, cost_item_count,
         )
         return response
+
+    # ── 灵宠编队快捷预设（601 SavePetSquadPreset / 602 UnlockPetSquadPresetSlot） ──
+
+    async def save_squad_preset(self, _world, player, route, request):
+        """601 保存灵宠编队快捷预设（2 套免费 + 月卡期 +1 + 灵石解锁至 5 套；自动校验并去重在库宠物）。"""
+        if error := self._writable(player):
+            return self._reply(route, error)
+        data = self.scene.rows.assemble(player.snapshot)
+        if not data.HasField("pet_component"):
+            return self._reply(route, UNAVAILABLE)
+        comp = data.pet_component
+        slot_id = int(request.slot_id)
+        effective = self._effective_squad_slots(comp, data)
+        if slot_id == 0 or slot_id > _MAX_PAID_SQUAD_PRESET_SLOTS + 1:
+            return self._reply(route, INVALID)
+        if slot_id > effective:
+            return self._reply(route, PET_SQUAD_SLOT_LOCKED)
+        if int(request.tag) > _MAX_PRESET_TAG:
+            return self._reply(route, INVALID)
+        alive = {int(p.pet_id) for p in comp.pets if p.pet_id}
+        cleaned: list[int] = []
+        seen: set[int] = set()
+        for pid in request.pet_ids:
+            val = int(pid)
+            if val not in alive:
+                return self._reply(route, _NOT_FOUND)
+            if val not in seen:
+                seen.add(val)
+                cleaned.append(val)
+                if len(cleaned) > _MAX_PETS_PER_SQUAD_PRESET:
+                    return self._reply(route, INVALID)
+        self._prune_squad_presets(comp)
+        target = next((p for p in comp.squad_presets if int(p.slot_id) == slot_id), None)
+        if target is None:
+            target = comp.squad_presets.add(slot_id=slot_id)
+        target.tag = int(request.tag)
+        target.ClearField("pet_ids")
+        target.pet_ids.extend(cleaned)
+        if request.summon_first and cleaned:
+            first_pet = _find(comp, cleaned[0])
+            if first_pet is not None:
+                row = self.tables["Pet"].get(first_pet.pet_table_id)
+                if row is not None and (
+                    not data.HasField("level_component")
+                    or effective_level(data) >= max(row.unlock_level, pet_level(first_pet.level, row))
+                ):
+                    comp.active_pet_id = first_pet.pet_id
+        await self.scene.commit_player_data(player, data)
+        return self._reply(route, data=data, player=player)
+
+    async def unlock_squad_preset_slot(self, _world, player, route, request):
+        """602 永久解锁 1 个灵宠编队预设槽位（60 真实灵石，绝不扣绑石，最高付费至 5 套，幂等）。"""
+        if not request.client_request_id:
+            return self._reply(route, INVALID)
+        data = self.scene.rows.assemble(player.snapshot)
+        if not data.HasField("pet_component") or self.assets is None:
+            return self._reply(route, UNAVAILABLE)
+        ledger = data.client_request_ledger
+        err, fingerprint, prior = client_request.check(ledger, request, _CLIENT_REQUEST_KIND_PET_SQUAD_SLOT)
+        if err:
+            return self._reply(route, err)
+        if prior is not None:
+            return self._reply(
+                route,
+                data=data,
+                player=player,
+                replayed=True,
+                unlocked_slots=int(prior.pet_squad_unlocked_slots),
+                spent_diamond=int(prior.pet_squad_spent_diamond),
+                diamond_balance=balance(data, _CURRENCY_DIAMOND),
+            )
+        if error := self._writable(player):
+            return self._reply(route, error)
+        comp = data.pet_component
+        cur_unlocked = self._unlocked_squad_slots(comp)
+        if cur_unlocked >= _MAX_PAID_SQUAD_PRESET_SLOTS:
+            return self._reply(route, PET_SQUAD_MAX_SLOTS_REACHED)
+        if (
+            int(request.expected_unlocked_slots) != cur_unlocked
+            or int(request.expected_price_diamond) != _SQUAD_PRESET_SLOT_PRICE_DIAMOND
+        ):
+            return self._reply(route, PET_SQUAD_PRICE_CHANGED)
+        if balance(data, _CURRENCY_DIAMOND) < _SQUAD_PRESET_SLOT_PRICE_DIAMOND:
+            return self._reply(route, INSUFFICIENT)
+        before = clone(data) if self.assets.audit_enabled else None
+        deduct_err = self.assets.deduct_currency(data, _CURRENCY_DIAMOND, _SQUAD_PRESET_SLOT_PRICE_DIAMOND)
+        if deduct_err:
+            return self._reply(route, deduct_err)
+        new_unlocked = cur_unlocked + 1
+        comp.unlocked_squad_preset_slots = new_unlocked
+        client_request.remember(
+            ledger,
+            request.client_request_id,
+            _CLIENT_REQUEST_KIND_PET_SQUAD_SLOT,
+            fingerprint,
+            pet_squad_unlocked_slots=new_unlocked,
+            pet_squad_spent_diamond=_SQUAD_PRESET_SLOT_PRICE_DIAMOND,
+        )
+        audit = (
+            self.assets.make_audit_callback(
+                player, before, data, _TX_PET_SQUAD_SLOT_UNLOCK, correlation=request.client_request_id,
+            )
+            if before is not None else None
+        )
+        await self.scene.commit_player_data(player, data, on_committed=audit)
+        return self._reply(
+            route,
+            data=data,
+            player=player,
+            replayed=False,
+            unlocked_slots=new_unlocked,
+            spent_diamond=_SQUAD_PRESET_SLOT_PRICE_DIAMOND,
+            diamond_balance=balance(data, _CURRENCY_DIAMOND),
+        )

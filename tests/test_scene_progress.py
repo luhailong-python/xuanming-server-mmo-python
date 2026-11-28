@@ -63,7 +63,7 @@ def test_client_mission_dungeon_and_durable_battle_inbox(tmp_path):
                     data = await control.call("/scene_node.SceneNodeGrpc/PrepareBattle", prepare.SerializeToString())
                     ready = p.parse("PrepareBattleResponse", data)
                     assert not ready.error_message.id
-                    assert ready.table_fingerprint == "c51ba644116ac1ee8bdd8a2ed1fc055e"
+                    assert ready.table_fingerprint == "899975f67ea0cb88eb19da8bfa43f6a4"
                     assert ready.snapshot.max_health >= ready.snapshot.base_attributes.health > 0
                     await scene.battle.confirm(p.message("BattleConfirmedEvent", player_id=1, battle_id=42,
                                                          deadline_ms=now + 60000))

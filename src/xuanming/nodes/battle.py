@@ -575,6 +575,8 @@ class TurnEngine:
             for skill_id, vfx_id in dict(getattr(player, "equipped_skill_vfx", {})).items():
                 if skill_id and vfx_id:
                     actor.equipped_skill_vfx[int(skill_id)] = int(vfx_id)
+            actor.formation_skin_id = int(getattr(player, "formation_skin_id", 0))
+            actor.entrance_victory_skin_id = int(getattr(player, "entrance_victory_skin_id", 0))
             actor.class_id = player.class_id
             actor.gender = player.gender
             if self.is_ranked_battle and self.ranked_context is not None:

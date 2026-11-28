@@ -314,3 +314,152 @@ def should_broadcast(last: TeamFollowBroadcastState, now: TeamFollowBroadcastSta
         return True
     direction = (last.velocity_x * now.velocity_x + last.velocity_y * now.velocity_y) / (old_speed * speed)
     return direction < TURN_BROADCAST_COS or abs(speed - old_speed) > SPEED_CHANGE_RATIO * old_speed
+
+
+class TeamFollowSkipReason(IntEnum):
+    """跟随检查中止原因（对齐 C++ team_follow_stats::SkipReason）。"""
+
+    IN_BATTLE = 0
+    OWNERSHIP_IN_FLIGHT = 1
+    SCENE_CHANGE_IN_FLIGHT = 2
+    REDIS_ERROR = 3
+    BATTLE_LOCK = 4
+    CROSS_ZONE = 5
+    SESSION_NOT_LIVE = 6
+    FORMATION_FULL = 7
+
+
+TEAM_FOLLOW_SKIP_REASON_NAMES: tuple[str, ...] = (
+    "in_battle",
+    "ownership_in_flight",
+    "scene_change_in_flight",
+    "redis_error",
+    "battle_lock",
+    "cross_zone",
+    "session_not_live",
+    "formation_full",
+)
+assert len(TEAM_FOLLOW_SKIP_REASON_NAMES) == len(TeamFollowSkipReason)
+
+
+class TeamFollowRecheckReason(IntEnum):
+    """未接上队员重新检查跟随的原因（对齐 C++ team_follow_stats::RecheckReason）。"""
+
+    HOSTING_HEARTBEAT = 0
+    LEADER_SETTLED = 1
+
+
+TEAM_FOLLOW_RECHECK_REASON_NAMES: tuple[str, ...] = ("hosting_heartbeat", "leader_settled")
+assert len(TEAM_FOLLOW_RECHECK_REASON_NAMES) == len(TeamFollowRecheckReason)
+
+
+class TeamFollowIntentChange(IntEnum):
+    """跟随意图设置或清除来源（对齐 C++ team_follow_stats::IntentChange）。"""
+
+    CLIENT_FOLLOW = 0
+    CLIENT_LEAVE = 1
+    OFFLINE_HOSTING = 2
+
+
+TEAM_FOLLOW_INTENT_CHANGE_NAMES: tuple[str, ...] = ("client_follow", "client_leave", "offline_hosting")
+assert len(TEAM_FOLLOW_INTENT_CHANGE_NAMES) == len(TeamFollowIntentChange)
+
+
+class TeamFollowAttachPlacement(IntEnum):
+    """接入队长身后轨迹的落位方式（对齐 C++ team_follow_system::AttachPlacement）。"""
+
+    SNAP = 0
+    WALK = 1
+    TELEPORT = 2
+
+
+TEAM_FOLLOW_PLACEMENT_NAMES: tuple[str, ...] = ("snap", "walk", "teleport")
+assert len(TEAM_FOLLOW_PLACEMENT_NAMES) == len(TeamFollowAttachPlacement)
+
+
+TEAM_FOLLOW_STOP_REASON_NAMES: tuple[str, ...] = (
+    "TEAM_FOLLOW_STOP_REASON_UNSPECIFIED",
+    "TEAM_FOLLOW_STOP_REASON_LEFT_FOLLOW",
+    "TEAM_FOLLOW_STOP_REASON_TEAM_CHANGED",
+    "TEAM_FOLLOW_STOP_REASON_LEADER_CHANGED",
+    "TEAM_FOLLOW_STOP_REASON_BECAME_LEADER",
+    "TEAM_FOLLOW_STOP_REASON_SCENE_CHANGED",
+    "TEAM_FOLLOW_STOP_REASON_LEADER_GONE",
+    "TEAM_FOLLOW_STOP_REASON_LEAVING",
+)
+
+
+class TeamFollowMetrics:
+    """Scene 侧队伍跟随 Prometheus 指标累计器（对齐 C++ TeamFollowSystem::WriteMetrics）。"""
+
+    def __init__(self) -> None:
+        self._skipped: list[int] = [0] * len(TEAM_FOLLOW_SKIP_REASON_NAMES)
+        self._rechecks: list[int] = [0] * len(TEAM_FOLLOW_RECHECK_REASON_NAMES)
+        self._intents: list[int] = [0] * len(TEAM_FOLLOW_INTENT_CHANGE_NAMES)
+        self._attached: list[int] = [0] * len(TEAM_FOLLOW_PLACEMENT_NAMES)
+        self._detached: list[int] = [0] * len(TEAM_FOLLOW_STOP_REASON_NAMES)
+        self._dissolved: list[int] = [0] * len(TEAM_FOLLOW_STOP_REASON_NAMES)
+        self.placed_fell_behind: int = 0
+        self.restarted: int = 0
+        self.await_leader_expired: int = 0
+
+    def count_skipped(self, reason: TeamFollowSkipReason) -> None:
+        self._skipped[int(reason)] += 1
+
+    def count_recheck(self, reason: TeamFollowRecheckReason) -> None:
+        self._rechecks[int(reason)] += 1
+
+    def count_intent(self, change: TeamFollowIntentChange) -> None:
+        self._intents[int(change)] += 1
+
+    def count_attached(self, placement: TeamFollowAttachPlacement) -> None:
+        self._attached[int(placement)] += 1
+
+    def count_detached(self, stop_reason: int) -> None:
+        idx = int(stop_reason) if 0 <= int(stop_reason) < len(self._detached) else 0
+        self._detached[idx] += 1
+
+    def count_dissolved(self, stop_reason: int) -> None:
+        idx = int(stop_reason) if 0 <= int(stop_reason) < len(self._dissolved) else 0
+        self._dissolved[idx] += 1
+
+    def count_placed_fell_behind(self) -> None:
+        self.placed_fell_behind += 1
+
+    def count_restarted(self) -> None:
+        self.restarted += 1
+
+    def count_await_leader_expired(self) -> None:
+        self.await_leader_expired += 1
+
+    def skipped_count(self, reason: TeamFollowSkipReason) -> int:
+        return self._skipped[int(reason)]
+
+    def attached_count(self, placement: TeamFollowAttachPlacement) -> int:
+        return self._attached[int(placement)]
+
+    def render_metrics(self) -> str:
+        """导出 Prometheus 文本格式 scene_team_follow_events_total 与 scene_team_follow_attached_total。"""
+        lines = [
+            "# HELP scene_team_follow_events_total Team follow events on this scene node since process start.",
+            "# TYPE scene_team_follow_events_total counter",
+        ]
+        for idx, name in enumerate(TEAM_FOLLOW_SKIP_REASON_NAMES):
+            lines.append(f'scene_team_follow_events_total{{event="skipped",reason="{name}"}} {self._skipped[idx]}')
+        for idx, name in enumerate(TEAM_FOLLOW_RECHECK_REASON_NAMES):
+            lines.append(f'scene_team_follow_events_total{{event="recheck",reason="{name}"}} {self._rechecks[idx]}')
+        for idx, name in enumerate(TEAM_FOLLOW_INTENT_CHANGE_NAMES):
+            lines.append(f'scene_team_follow_events_total{{event="intent",reason="{name}"}} {self._intents[idx]}')
+        for idx, name in enumerate(TEAM_FOLLOW_STOP_REASON_NAMES):
+            lines.append(f'scene_team_follow_events_total{{event="detached",reason="{name}"}} {self._detached[idx]}')
+            lines.append(f'scene_team_follow_events_total{{event="dissolved",reason="{name}"}} {self._dissolved[idx]}')
+        lines.append(f'scene_team_follow_events_total{{event="placed",reason="fell_behind"}} {self.placed_fell_behind}')
+        lines.append(f'scene_team_follow_events_total{{event="restarted"}} {self.restarted}')
+        lines.append(f'scene_team_follow_events_total{{event="await_leader_expired"}} {self.await_leader_expired}')
+        lines.extend([
+            "# HELP scene_team_follow_attached_total Members attached behind their leader on this scene node since process start, by placement.",
+            "# TYPE scene_team_follow_attached_total counter",
+        ])
+        for idx, name in enumerate(TEAM_FOLLOW_PLACEMENT_NAMES):
+            lines.append(f'scene_team_follow_attached_total{{placement="{name}"}} {self._attached[idx]}')
+        return "\n".join(lines) + "\n"

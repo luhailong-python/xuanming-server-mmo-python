@@ -14,14 +14,20 @@ from dataclasses import dataclass
 
 from ..data import StoreRejected, StoreUnavailable, client_request
 from ..data.asset_inventory import (
+    BAG_FULL,
     FEATURE_UNAVAILABLE,
     INSUFFICIENT,
     INVALID,
+    MAX_NEW_STACKS,
     UNAVAILABLE,
+    bag_capacity,
     balance,
     clone,
 )
+from ..data.asset_ledger import UINT64_MAX
 from .scene_connection_hold import afk_pass_key
+from .scene_player import _bag
+from .scene_travel_pass import add_bonus_cosmetic, is_valid_cosmetic_key
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +43,13 @@ GM_MAX_REMAINING_SECONDS = 366 * SECONDS_PER_DAY
 BASE_LOADOUT_SLOTS = 2
 LIGHT_CARD_BONUS_LOADOUT_SLOTS = 2
 LIGHT_CARD_LOADOUT_SLOTS = BASE_LOADOUT_SLOTS + LIGHT_CARD_BONUS_LOADOUT_SLOTS
+BASE_MARKET_LISTING_LIMIT = 10
+LIGHT_CARD_MARKET_LISTING_LIMIT = 20
+BASE_STALL_DURATION_HOURS = 48
+LIGHT_CARD_STALL_DURATION_HOURS = 96
+LIGHT_CARD_WEEKLY_FREE_TRIAL_QUOTA = 3
+_UTC8_MONDAY_05_ANCHOR_MS = 334_800_000  # 1970-01-05 05:00:00 UTC+8
+_WEEK_MS = 7 * 86_400_000
 _UINT32_MAX = 0xFFFFFFFF
 _UINT64_MAX = (1 << 64) - 1
 
@@ -46,6 +59,14 @@ AFK_PASS_CURRENCY_NOT_ENOUGH = 32001
 AFK_PASS_STACK_LIMIT = 32002
 AFK_PASS_FROZEN = 32003
 AFK_PASS_UNAVAILABLE = 32004
+AFK_PASS_BAG_FULL = 32005
+AFK_PASS_PLAN_INVALID = 32006
+
+
+def utc8_monday_05_week_start_ms(now_ms: int) -> int:
+    if now_ms < _UTC8_MONDAY_05_ANCHOR_MS:
+        return 0
+    return _UTC8_MONDAY_05_ANCHOR_MS + ((now_ms - _UTC8_MONDAY_05_ANCHOR_MS) // _WEEK_MS) * _WEEK_MS
 
 
 def is_active(expires_at: int, now_unix_sec: int) -> bool:
@@ -72,17 +93,25 @@ def clear_hosted_recap_fields(profile) -> None:
 
 @dataclass(frozen=True, slots=True)
 class AfkPassRuleData:
-    """挂机月卡单行规则快照。"""
+    """挂机月卡/季享卡套餐规则快照。"""
 
     period_days: int
     price_currency_type: int
     price: int
     max_remaining_days: int
     remind_before_hours: int
+    plan_id: int = 1
+    bonus_item_id: int = 0
+    bonus_item_count: int = 0
+    bonus_frame_key: str = ""
+    plan_name: str = ""
+    icon_key: str = ""
 
 
 def rule_problem(rule: AfkPassRuleData, valid_currencies: frozenset[int]) -> str | None:
     """校验规则表取值；合法返回 ``None``，否则返回英文原因供日志记录。"""
+    if rule.plan_id == 0:
+        return "plan_id must be non-zero"
     if not 1 <= rule.period_days <= MAX_PERIOD_DAYS:
         return "period_days is not in 1..366"
     if rule.price_currency_type not in valid_currencies:
@@ -93,6 +122,12 @@ def rule_problem(rule: AfkPassRuleData, valid_currencies: frozenset[int]) -> str
         return "max_remaining_days is not in period_days..3660"
     if not 0 <= rule.remind_before_hours <= MAX_REMIND_BEFORE_HOURS:
         return "remind_before_hours is not in 0..720"
+    if (rule.bonus_item_id == 0) != (rule.bonus_item_count == 0):
+        return "bonus_item_id and bonus_item_count must both be zero or both non-zero"
+    if rule.bonus_item_count > 99:
+        return "bonus_item_count exceeds 99"
+    if rule.bonus_frame_key and not is_valid_cosmetic_key(rule.bonus_frame_key):
+        return "bonus_frame_key is invalid"
     return None
 
 
@@ -182,29 +217,57 @@ class SceneAfkPass:
         now_unix = self.now_s() if now_sec is None else int(now_sec)
         return is_active(int(data.uint64_pb_component.afk_pass_expires_at), now_unix)
 
-    def current_rule(self) -> tuple[AfkPassRuleData | None, str | None]:
-        try:
-            table = self.tables["AfkPassRule"]
-        except KeyError:
-            table = None
-        rows = table.rows() if table is not None else ()
-        if not rows:
-            return None, "AfkPassRule table is empty"
-        row = rows[0]
-        rule = AfkPassRuleData(
+    def _parse_rule_row(self, row) -> AfkPassRuleData:
+        return AfkPassRuleData(
+            plan_id=int(row.id),
             period_days=int(row.period_days),
             price_currency_type=int(row.price_currency_type),
             price=int(row.price),
             max_remaining_days=int(row.max_remaining_days),
             remind_before_hours=int(row.remind_before_hours),
+            bonus_item_id=int(getattr(row, "bonus_item_id", 0)),
+            bonus_item_count=int(getattr(row, "bonus_item_count", 0)),
+            bonus_frame_key=str(getattr(row, "bonus_frame_key", "")),
+            plan_name=str(getattr(row, "plan_name", "")),
+            icon_key=str(getattr(row, "icon_key", "")),
         )
-        problem = rule_problem(rule, self.assets.currency_types)
-        if problem is not None:
-            return None, problem
-        return rule, None
+
+    def all_plans(self) -> tuple[list[AfkPassRuleData], str | None]:
+        try:
+            table = self.tables["AfkPassRule"]
+        except KeyError:
+            table = None
+        rows = sorted(table.rows(), key=lambda r: int(r.id)) if table is not None else []
+        if not rows:
+            return [], "AfkPassRule table is empty"
+        try:
+            item_table = self.tables["Item"]
+        except KeyError:
+            item_table = None
+        plans: list[AfkPassRuleData] = []
+        for row in rows:
+            rule = self._parse_rule_row(row)
+            problem = rule_problem(rule, self.assets.currency_types)
+            if problem is not None:
+                return [], f"plan_id={rule.plan_id}: {problem}"
+            if rule.bonus_item_id and item_table is not None and item_table.get(rule.bonus_item_id) is None:
+                return [], f"plan_id={rule.plan_id}: bonus_item_id {rule.bonus_item_id} missing from Item"
+            plans.append(rule)
+        return plans, None
+
+    def current_rule(self, plan_id: int = 0) -> tuple[AfkPassRuleData | None, str | None]:
+        plans, problem = self.all_plans()
+        if problem is not None or not plans:
+            return None, problem or "AfkPassRule table is empty"
+        if plan_id == 0:
+            return plans[0], None
+        for p in plans:
+            if p.plan_id == plan_id:
+                return p, None
+        return None, f"plan_id={plan_id} not found"
 
     def validate_tables(self) -> bool:
-        _, problem = self.current_rule()
+        _, problem = self.all_plans()
         if problem is not None:
             logger.error("AfkPass table validation failed: %s", problem)
             return False
@@ -220,6 +283,15 @@ class SceneAfkPass:
         info.unlocked_loadout_slots = unlocked_loadout_slots(active)
         info.stage2_tradable_enabled = active
         info.auto_return_city_on_team_end = bool(profile.afk_auto_return_city_on_team_end)
+        info.market_listing_limit = LIGHT_CARD_MARKET_LISTING_LIMIT if active else BASE_MARKET_LISTING_LIMIT
+        info.stall_duration_hours = LIGHT_CARD_STALL_DURATION_HOURS if active else BASE_STALL_DURATION_HOURS
+        info.weekly_free_trial_quota = LIGHT_CARD_WEEKLY_FREE_TRIAL_QUOTA if active else 0
+        week_start_ms = utc8_monday_05_week_start_ms(int(now_sec) * 1000)
+        if active and data.HasField("profile_component"):
+            pcomp = data.profile_component
+            stored_week = int(getattr(pcomp, "light_card_trial_week_start_ms", 0))
+            used = int(getattr(pcomp, "light_card_trial_used", 0)) if stored_week >= week_start_ms else 0
+            info.weekly_free_trial_used = min(LIGHT_CARD_WEEKLY_FREE_TRIAL_QUOTA, used)
         if profile.hosted_recap_pending_ack or profile.hosted_recap_started_at:
             recap = info.hosted_recap
             recap.started_at = int(profile.hosted_recap_started_at)
@@ -230,15 +302,38 @@ class SceneAfkPass:
             recap.silver_gained = int(profile.hosted_recap_silver_gained)
             recap.item_count = int(profile.hosted_recap_item_count)
             recap.pending_ack = bool(profile.hosted_recap_pending_ack)
-        rule, _ = self.current_rule()
-        if rule is None:
+        plans, _ = self.all_plans()
+        if not plans:
             return
+        rule = plans[0]
         info.price_currency_type = rule.price_currency_type
         info.price = rule.price
         info.period_days = rule.period_days
         info.max_remaining_days = rule.max_remaining_days
         info.remind_before_hours = rule.remind_before_hours
         info.balance = balance(data, rule.price_currency_type)
+        try:
+            item_table = self.tables["Item"]
+        except KeyError:
+            item_table = None
+        for p in plans:
+            item_name = ""
+            if p.bonus_item_id and item_table is not None:
+                irow = item_table.get(p.bonus_item_id)
+                if irow is not None:
+                    item_name = str(irow.name)
+            info.plans.add(
+                plan_id=p.plan_id,
+                plan_name=p.plan_name,
+                period_days=p.period_days,
+                price_currency_type=p.price_currency_type,
+                price=p.price,
+                bonus_item_id=p.bonus_item_id,
+                bonus_item_count=p.bonus_item_count,
+                bonus_item_name=item_name,
+                bonus_frame_key=p.bonus_frame_key,
+                icon_key=p.icon_key,
+            )
 
     def _reject(self, route, tip: int):
         response = self.protocol.message(route.response_type)
@@ -275,6 +370,73 @@ class SceneAfkPass:
         self._fill_info(data, self.now_s(), response.info)
         return response
 
+    async def _grant_bound_bonus_item(self, data, item_id: int, count: int) -> int:
+        if item_id == 0 or count <= 0:
+            return 0
+        try:
+            item_table = self.tables["Item"]
+        except KeyError:
+            return AFK_PASS_UNAVAILABLE
+        row = item_table.get(item_id)
+        if row is None or int(row.max_stack_size) <= 0:
+            return AFK_PASS_UNAVAILABLE
+        bag = clone(data.bag_component)
+        entries = self.assets.entries(bag, 0)
+        capacity = bag_capacity(bag, 0)
+        if not self.assets._usable(entries, capacity):
+            return AFK_PASS_UNAVAILABLE
+        occupied = {entry.pos for entry, _ in entries}
+        free_slots = iter(slot for slot in range(capacity) if slot not in occupied)
+        max_stack = int(row.max_stack_size)
+        remaining = count
+        if max_stack > 1:
+            for entry, item in sorted(entries, key=lambda pair: (pair[1].acquire_seq, pair[1].item_id)):
+                if int(item.config_id) != item_id or not bool(item.bound) or not self.assets._mergeable(item, max_stack):
+                    continue
+                added = min(remaining, max_stack - int(item.size))
+                if added:
+                    item.size += added
+                    remaining -= added
+                    self.assets.write_entry(entry, item)
+                    if remaining == 0:
+                        break
+        plan: list[tuple[int, int]] = []
+        while remaining > 0:
+            slot = next(free_slots, None)
+            if slot is None:
+                return AFK_PASS_BAG_FULL
+            if len(plan) >= MAX_NEW_STACKS:
+                return AFK_PASS_UNAVAILABLE
+            stack = min(remaining, max_stack)
+            plan.append((slot, stack))
+            remaining -= stack
+        if plan and self.assets.allocate_item_id is None:
+            return AFK_PASS_UNAVAILABLE
+        ids = self.assets.all_ids(bag)
+        watermark = max((int(item.acquire_seq) for _, item in entries), default=0)
+        for slot, stack in plan:
+            try:
+                guid = await self.assets.allocate_item_id()
+            except (OSError, RuntimeError, ValueError):
+                return AFK_PASS_UNAVAILABLE
+            if type(guid) is not int or not 1 <= guid <= UINT64_MAX or guid in ids or watermark >= UINT64_MAX:
+                return AFK_PASS_UNAVAILABLE
+            ids.add(guid)
+            watermark += 1
+            item = self.protocol.message(
+                "ItemComp",
+                item_id=guid,
+                config_id=item_id,
+                size=stack,
+                bound=True,
+                acquire_seq=watermark,
+            )
+            self.assets._initialize_equipment(item)
+            self.assets.write_entry(bag.items.add(pos=slot, bag_type=0), item)
+        self.assets._order(bag.items)
+        data.bag_component.CopyFrom(bag)
+        return 0
+
     async def buy_pass(self, _world, player, route, request):
         now_sec = self.now_s()
         if not request.client_request_id:
@@ -289,16 +451,26 @@ class SceneAfkPass:
             self._fill_info(data, now_sec, response.info)
             return response
 
-        rule, problem = self.current_rule()
-        if rule is None:
+        plans, plans_problem = self.all_plans()
+        if plans_problem is not None or not plans:
             logger.error(
                 "AfkPass purchase refused: AfkPassRule is not usable (%s) player_id=%d",
-                problem,
+                plans_problem,
                 player.player_id,
             )
             return self._reject(route, AFK_PASS_UNAVAILABLE)
 
-        if request.expected_currency_type != rule.price_currency_type or request.expected_price != rule.price:
+        requested_plan_id = int(getattr(request, "plan_id", 0))
+        rule = plans[0] if requested_plan_id == 0 else next((p for p in plans if p.plan_id == requested_plan_id), None)
+        if rule is None:
+            return self._reject(route, AFK_PASS_PLAN_INVALID)
+
+        expected_days = int(getattr(request, "expected_period_days", 0))
+        if (
+            request.expected_currency_type != rule.price_currency_type
+            or request.expected_price != rule.price
+            or (expected_days != 0 and expected_days != rule.period_days)
+        ):
             return self._reject(route, AFK_PASS_PRICE_CHANGED)
 
         if not self.scene.mutable(player):
@@ -313,7 +485,18 @@ class SceneAfkPass:
             return self._reject(route, AFK_PASS_CURRENCY_NOT_ENOUGH)
 
         before_data = clone(data) if self.assets.audit_enabled else None
-        deduct_err = self.assets.deduct_currency(data, rule.price_currency_type, rule.price)
+        staged = clone(data)
+        if rule.bonus_item_id and rule.bonus_item_count:
+            bonus_err = await self._grant_bound_bonus_item(staged, rule.bonus_item_id, rule.bonus_item_count)
+            if bonus_err:
+                return self._reject(route, bonus_err)
+            if not self.scene.mutable(player):
+                return self._reject(route, AFK_PASS_FROZEN)
+        if rule.bonus_frame_key:
+            if not add_bonus_cosmetic(staged.travel_pass, rule.bonus_frame_key):
+                return self._reject(route, AFK_PASS_UNAVAILABLE)
+
+        deduct_err = self.assets.deduct_currency(staged, rule.price_currency_type, rule.price)
         if deduct_err == INSUFFICIENT:
             return self._reject(route, AFK_PASS_CURRENCY_NOT_ENOUGH)
         if deduct_err:
@@ -326,10 +509,10 @@ class SceneAfkPass:
             )
             return self._reject(route, AFK_PASS_UNAVAILABLE)
 
-        data.uint64_pb_component.afk_pass_expires_at = after_expires
-        client_request.remember(ledger, request.client_request_id, _BUY_AFK_PASS_KIND, fingerprint)
+        staged.uint64_pb_component.afk_pass_expires_at = after_expires
+        client_request.remember(staged.client_request_ledger, request.client_request_id, _BUY_AFK_PASS_KIND, fingerprint)
         audit = self.assets.make_audit_callback(
-            player, before_data, data, self.buy_tx, correlation=request.client_request_id,
+            player, before_data, staged, self.buy_tx, correlation=request.client_request_id,
         )
 
         attributes = getattr(self.scene, "attributes", None)
@@ -342,14 +525,15 @@ class SceneAfkPass:
                 attributes.notify(player)
 
         try:
-            await self.scene.commit_player_data(player, data, on_committed=on_committed)
+            await self.scene.commit_player_data(player, staged, on_committed=on_committed)
         except (StoreRejected, StoreUnavailable, OSError):
             logger.warning("AfkPass purchase save failed player_id=%d", player.player_id, exc_info=True)
             return self._reject(route, UNAVAILABLE)
 
         logger.info(
-            "AfkPass bought player_id=%d expires_before=%d expires_after=%d currency=%d price=%d client_request_id=%d",
+            "AfkPass bought player_id=%d plan_id=%d expires_before=%d expires_after=%d currency=%d price=%d client_request_id=%d",
             player.player_id,
+            rule.plan_id,
             before_expires,
             after_expires,
             rule.price_currency_type,
@@ -357,7 +541,12 @@ class SceneAfkPass:
             request.client_request_id,
         )
         response = self.protocol.message(route.response_type)
-        self._fill_info(data, now_sec, response.info)
+        self._fill_info(staged, now_sec, response.info)
+        if rule.bonus_item_id and rule.bonus_item_count:
+            bag_resp = _bag(self.scene, self.tables, player, 0)
+            if not bag_resp.error_message.id and bag_resp.HasField("bag"):
+                response.bag.CopyFrom(bag_resp.bag)
+                self.assets.enrich_bag_enhance_preview(staged, 0, response.bag)
         return response
 
     async def gm_set_pass(self, _world, player, route, request):

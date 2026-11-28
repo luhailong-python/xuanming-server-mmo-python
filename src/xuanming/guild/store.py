@@ -37,6 +37,8 @@ from .errors import (
     GuildConfigMissingError,
     GuildContributionInsufficientError,
     GuildDonateLimitError,
+    GuildEmblemAlreadyUnlockedError,
+    GuildEmblemNotUnlockedError,
     GuildFullError,
     GuildFundsInsufficientError,
     GuildLeaderCantLeaveError,
@@ -46,6 +48,7 @@ from .errors import (
     GuildNoPermissionError,
     GuildNotFoundError,
     GuildNotInGuildError,
+    GuildNotLeaderError,
     GuildOfficerLimitError,
     GuildRankTooLowError,
     GuildRenameCooldownError,
@@ -99,6 +102,7 @@ from .model import (
     MergedZones,
     OP_KIND_ACTIVITY_REWARD,
     OP_KIND_DONATE,
+    OP_KIND_EMBLEM_UNLOCK,
     OP_KIND_SHOP,
     OP_STATUS_ABANDONED,
     OP_STATUS_ABORTED,
@@ -151,6 +155,7 @@ from .model import (
     TRIAL_SETTLE_RESULT_WIN,
     TX_GUILD_ACTIVITY_REWARD,
     TX_GUILD_DONATE,
+    TX_GUILD_EMBLEM_UNLOCK,
     TX_GUILD_SHOP,
     TrialBattleKey,
     TrialBattleRecord,
@@ -511,6 +516,8 @@ class _GuildLockRow:
     score: int
     score_version: int
     renamed_ms: int
+    emblem_skin_id: int = 0
+    unlocked_emblem_bits: int = 0
 
 
 class GuildTx(TypingProtocol):
@@ -542,6 +549,8 @@ class GuildTx(TypingProtocol):
     ) -> bool: ...
     async def set_guild_funds(self, guild_id: int, new_funds: int) -> None: ...
     async def credit_guild_funds(self, guild_id: int, delta: int) -> bool: ...
+    async def unlock_guild_emblem_bit(self, guild_id: int, emblem_id: int) -> None: ...
+    async def set_guild_emblem(self, guild_id: int, emblem_id: int) -> None: ...
     async def delete_guild(self, guild_id: int) -> bool: ...
     async def list_guild_zones(self) -> list[int]: ...
     async def list_rank_rows(self) -> list[tuple[int, int, int, int]]: ...
@@ -1478,6 +1487,105 @@ class GuildStoreCore:
 
         return await self._run_write_tx(_op, actor=actor)
 
+    async def reserve_emblem_unlock(
+        self,
+        actor: RoleOriginal,
+        *,
+        guild_id: int,
+        emblem_id: int,
+        deadline_ms: int,
+        lease_until_ms: int,
+        payload: bytes,
+        client_request_id: int,
+        now_ms: int,
+    ) -> AssetOpRow:
+        """帮主自愿以个人真实灵石买断本帮永久定制徽记：仅帮主可发起、绝不扣帮会资金。"""
+        op_id = await self._op_ids()
+        if op_id <= 0:
+            raise StoreUnavailableError("minted op_id is zero")
+        lease_token = _new_lease_token()
+
+        async def _op(tx: GuildTx) -> AssetOpRow:
+            locked_g = await tx.lock_guild(guild_id)
+            if locked_g is None:
+                raise GuildNotFoundError("guild not found")
+            if locked_g.leader_id != actor.player_id:
+                raise GuildNotLeaderError("only leader can unlock guild emblem")
+            member = await tx.lock_member(guild_id, actor.player_id)
+            if member is None:
+                raise GuildNotInGuildError("not a member of the guild")
+            if member.role != ROLE_LEADER:
+                raise GuildNotLeaderError("only leader can unlock guild emblem")
+            if (locked_g.unlocked_emblem_bits & (1 << (emblem_id - 1))) != 0:
+                raise GuildEmblemAlreadyUnlockedError("guild emblem already unlocked")
+            if client_request_id != 0:
+                existing_op = await tx.get_client_request_op_id(actor.player_id, client_request_id)
+                if existing_op is not None:
+                    raise GuildClientRequestReplayedError(existing_op)
+            seq, epoch = await tx.allocate_seq(actor.player_id, ASSET_STREAM_GUILD_DEBIT, now_ms)
+            op = AssetOpRow(
+                op_id=op_id,
+                player_id=actor.player_id,
+                stream=ASSET_STREAM_GUILD_DEBIT,
+                seq=seq,
+                guild_id=guild_id,
+                kind=OP_KIND_EMBLEM_UNLOCK,
+                status=OP_STATUS_PENDING,
+                durable=0,
+                attempts=0,
+                next_attempt_ms=lease_until_ms,
+                deadline_ms=deadline_ms,
+                payload=payload,
+                ref_id=emblem_id,
+                ref_count=1,
+                period_key=0,
+                contribution_delta=0,
+                funds_delta=0,
+                reason_tip_id=0,
+                created_ms=now_ms,
+                updated_ms=now_ms,
+                lease_until_ms=lease_until_ms,
+                lease_token=lease_token,
+                tx_type=TX_GUILD_EMBLEM_UNLOCK,
+                last_outcome=0,
+                last_reason=0,
+                stream_epoch=epoch,
+                last_send_ms=now_ms,
+            )
+            await tx.insert_asset_op(op)
+            if client_request_id != 0:
+                try:
+                    await tx.insert_client_request(actor.player_id, client_request_id, op_id, now_ms)
+                except _DuplicateKeyError as exc:
+                    raise GuildClientRequestReplayedError(op_id) from exc
+            return op
+
+        return await self._run_write_tx(_op, actor=actor)
+
+    async def equip_guild_emblem(self, actor: RoleOriginal, guild_id: int, emblem_id: int) -> GuildData:
+        """帮主免费在默认帮徽（0）与本帮已解锁的定制帮徽（1..6）之间切换。"""
+
+        async def _op(tx: GuildTx) -> GuildData:
+            locked_g = await tx.lock_guild(guild_id)
+            if locked_g is None:
+                raise GuildNotFoundError("guild not found")
+            if locked_g.leader_id != actor.player_id:
+                raise GuildNotLeaderError("only leader can equip guild emblem")
+            member = await tx.lock_member(guild_id, actor.player_id)
+            if member is None:
+                raise GuildNotInGuildError("not a member of the guild")
+            if member.role != ROLE_LEADER:
+                raise GuildNotLeaderError("only leader can equip guild emblem")
+            if emblem_id != 0 and (locked_g.unlocked_emblem_bits & (1 << (emblem_id - 1))) == 0:
+                raise GuildEmblemNotUnlockedError("guild emblem not unlocked")
+            await tx.set_guild_emblem(guild_id, emblem_id)
+            refreshed = await tx.load_guild(guild_id)
+            if refreshed is None:
+                raise GuildNotFoundError("guild not found")
+            return refreshed
+
+        return await self._run_write_tx(_op, actor=actor)
+
     async def reserve_shop_order(
         self,
         actor: RoleOriginal,
@@ -1823,6 +1931,9 @@ class GuildStoreCore:
                 guild_ok = locked_g is not None
                 if guild_ok:
                     member_ok = await tx.lock_member(row.guild_id, row.player_id) is not None
+            elif row.kind == OP_KIND_EMBLEM_UNLOCK and final_status == OP_STATUS_APPLIED:
+                locked_g = await tx.lock_guild(row.guild_id)
+                guild_ok = locked_g is not None
             elif row.kind == OP_KIND_SHOP and refunded:
                 member_ok = await tx.lock_member(row.guild_id, row.player_id) is not None
 
@@ -1859,6 +1970,16 @@ class GuildStoreCore:
                         )
                     elif row.contribution_delta > 0:
                         await tx.credit_member_contribution(row.guild_id, row.player_id, row.contribution_delta)
+            elif row.kind == OP_KIND_EMBLEM_UNLOCK and final_status == OP_STATUS_APPLIED:
+                if not guild_ok:
+                    logger.info(
+                        "guild asset orphan kind=emblem_unlock what=guild_gone op_id=%d guild=%d player=%d",
+                        op_id,
+                        row.guild_id,
+                        row.player_id,
+                    )
+                elif row.ref_id > 0:
+                    await tx.unlock_guild_emblem_bit(row.guild_id, row.ref_id)
             elif row.kind == OP_KIND_SHOP and refunded:
                 if not member_ok:
                     logger.info(
@@ -3374,6 +3495,8 @@ class _MemoryTx:
             score=g.score,
             score_version=g.score_version,
             renamed_ms=g.renamed_ms,
+            emblem_skin_id=g.emblem_skin_id,
+            unlocked_emblem_bits=g.unlocked_emblem_bits,
         )
 
     async def get_guild_level(self, guild_id: int) -> int | None:
@@ -3428,6 +3551,20 @@ class _MemoryTx:
     async def set_guild_funds(self, guild_id: int, new_funds: int) -> None:
         g = self._s.guilds[guild_id]
         self._s.guilds[guild_id] = replace(g, funds=new_funds)
+
+    async def unlock_guild_emblem_bit(self, guild_id: int, emblem_id: int) -> None:
+        g = self._s.guilds.get(guild_id)
+        if g is None or emblem_id <= 0:
+            return
+        new_bits = g.unlocked_emblem_bits | (1 << (emblem_id - 1))
+        new_skin = emblem_id if g.emblem_skin_id == 0 else g.emblem_skin_id
+        self._s.guilds[guild_id] = replace(g, emblem_skin_id=new_skin, unlocked_emblem_bits=new_bits)
+
+    async def set_guild_emblem(self, guild_id: int, emblem_id: int) -> None:
+        g = self._s.guilds.get(guild_id)
+        if g is None:
+            return
+        self._s.guilds[guild_id] = replace(g, emblem_skin_id=emblem_id)
 
     async def credit_guild_funds(self, guild_id: int, delta: int) -> bool:
         g = self._s.guilds.get(guild_id)

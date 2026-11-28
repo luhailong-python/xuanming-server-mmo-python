@@ -81,8 +81,8 @@ def test_config_tables_loads_synced_tables_with_json_pb_parity():
     assert tip_text
 
     # 战斗/场景表指纹与最新配表基线严格一致（JSON/PB 双格式逐字节同值）。
-    assert battle_table_fingerprint(tables_json) == "c51ba644116ac1ee8bdd8a2ed1fc055e"
-    assert battle_table_fingerprint(tables_pb) == "c51ba644116ac1ee8bdd8a2ed1fc055e"
+    assert battle_table_fingerprint(tables_json) == "899975f67ea0cb88eb19da8bfa43f6a4"
+    assert battle_table_fingerprint(tables_pb) == "899975f67ea0cb88eb19da8bfa43f6a4"
 
 
 def test_ranked_rule_and_presets_load_from_config_tables_with_fallback():

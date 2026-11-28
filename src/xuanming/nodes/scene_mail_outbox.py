@@ -5,6 +5,7 @@ import logging
 import os
 import random
 import time
+from enum import IntEnum
 
 import grpc
 
@@ -26,6 +27,26 @@ SOURCE_BATTLE_OVERFLOW = 1
 SOURCE_CRAFT_PROXY_FEE = 2
 _REJECTED = {1005, 17002, 17003, 17004}
 _RECIPIENT_DELETED = 17011
+
+
+class MailOutboxStuckReason(IntEnum):
+    """出箱寄送重试无法自愈的失败原因枚举（对齐 C++ player_mail_outbox::StuckReason）。"""
+
+    NO_SECRET = 0
+    INVALID_ENTRY = 1
+    SIGN_FAILED = 2
+    SIGNATURE_REJECTED = 3
+    MAIL_REJECTED = 4
+
+
+MAIL_OUTBOX_STUCK_REASON_NAMES: tuple[str, ...] = (
+    "no_secret",
+    "invalid_entry",
+    "sign_failed",
+    "signature_rejected",
+    "mail_rejected",
+)
+assert len(MAIL_OUTBOX_STUCK_REASON_NAMES) == len(MailOutboxStuckReason)
 
 
 def split_items(items):
@@ -148,8 +169,26 @@ class SceneMailOutbox:
     def __init__(self, scene, allocate_id, sender, *, clock=time.monotonic):
         self.scene, self.allocate_id, self.sender, self.clock = scene, allocate_id, sender, clock
         self._jobs, self._due, self._failures = {}, {}, {}
+        self._stuck_counts: list[int] = [0] * len(MAIL_OUTBOX_STUCK_REASON_NAMES)
         self._next_tick = 0.0
         self._closed = False
+
+    def _count_stuck(self, reason: MailOutboxStuckReason) -> None:
+        self._stuck_counts[int(reason)] += 1
+
+    def stuck_count(self, reason: MailOutboxStuckReason) -> int:
+        """读取进程内指定不可自愈出箱失败原因的累计计数。"""
+        return self._stuck_counts[int(reason)]
+
+    def render_metrics(self) -> str:
+        """导出 Prometheus 文本格式 scene_mail_outbox_stuck_total（对齐 PlayerMailOutboxSystem::WriteMetrics）。"""
+        lines = [
+            "# HELP scene_mail_outbox_stuck_total Battle overflow mail send attempts on this scene node since process start that failed in a way retrying will not fix, by reason.",
+            "# TYPE scene_mail_outbox_stuck_total counter",
+        ]
+        for idx, name in enumerate(MAIL_OUTBOX_STUCK_REASON_NAMES):
+            lines.append(f'scene_mail_outbox_stuck_total{{reason="{name}"}} {self._stuck_counts[idx]}')
+        return "\n".join(lines) + "\n"
 
     def can_accept(self, data) -> bool:
         return (
@@ -259,6 +298,7 @@ class SceneMailOutbox:
     async def _send_one(self, player):
         key = player.player_id
         rejected = False
+        entry_request_id = 0
         try:
             async with self.scene._lock(key):
                 if not self._current(player):
@@ -271,7 +311,21 @@ class SceneMailOutbox:
                     return
                 entry = type(data.mail_outbox.entries[0])()
                 entry.CopyFrom(data.mail_outbox.entries[0])
+                entry_request_id = int(entry.request_id)
+                secret_fn = getattr(self.sender, "secret", None)
+                if callable(secret_fn) and not secret_fn():
+                    self._count_stuck(MailOutboxStuckReason.NO_SECRET)
+                    _LOG.error(
+                        "[MailOutbox] metric=mail_outbox_stuck player_id=%s request_id=%s reason=no_secret",
+                        key, entry_request_id,
+                    )
+                    raise RuntimeError("mail producer secret missing")
                 if not valid_entry(entry):
+                    self._count_stuck(MailOutboxStuckReason.INVALID_ENTRY)
+                    _LOG.error(
+                        "[MailOutbox] metric=mail_outbox_stuck player_id=%s request_id=%s reason=invalid_entry",
+                        key, entry_request_id,
+                    )
                     raise ValueError("invalid persisted mail outbox entry")
             reply = await self.sender(key, entry)
             err_id = reply.error_message.id
@@ -282,6 +336,12 @@ class SceneMailOutbox:
                 )
             elif err_id not in (0, 1000) or not reply.mail_id:
                 rejected = err_id in _REJECTED
+                if rejected:
+                    self._count_stuck(MailOutboxStuckReason.MAIL_REJECTED)
+                    _LOG.error(
+                        "[MailOutbox] metric=mail_outbox_stuck player_id=%s request_id=%s reason=mail_rejected tip=%s",
+                        key, entry_request_id, err_id,
+                    )
                 raise RuntimeError(f"mail did not confirm delivery: {err_id}")
             async with self.scene._lock(key):
                 if not self._current(player):
@@ -301,6 +361,11 @@ class SceneMailOutbox:
                 return
             if isinstance(exc, grpc.RpcError) and exc.code() == grpc.StatusCode.UNAUTHENTICATED:
                 rejected = True
+                self._count_stuck(MailOutboxStuckReason.SIGNATURE_REJECTED)
+                _LOG.error(
+                    "[MailOutbox] metric=mail_outbox_stuck player_id=%s request_id=%s reason=signature_rejected",
+                    key, entry_request_id,
+                )
             streak = min(self._failures.get(key, 0) + 1, 256)
             self._failures[key] = streak
             delay = min((30 if rejected else 1) * (1 << min(streak - 1, 8)), 300 if rejected else 60)

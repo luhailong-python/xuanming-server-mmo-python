@@ -57,9 +57,10 @@ ENTRY_KIND_TRAVEL_PASS = 3
 ENTRY_KIND_APPEARANCE_SHOWCASE = 4
 ENTRY_KIND_SPIRIT_SHOP_SHOWCASE = 5
 
-MAX_PASS_RECORDS = 32
+MAX_PASS_RECORDS = 64
 MAX_TIERS_PER_PASS = 64
 MAX_COSMETICS_PER_SEASON = 64
+MAX_BONUS_COSMETICS = 64
 MAX_COSMETIC_KEY_BYTES = 64
 MAX_PRICE = 1_000_000_000
 MAX_POINTS = 100_000
@@ -137,6 +138,8 @@ class ResolvedSeason:
     hard_or_pvp_win_points: int
     pvp_qualified_other_points: int
     tiers: tuple[ResolvedTier, ...]
+    sort_order: int = 0
+    is_archived: bool = False
 
 
 def is_valid_cosmetic_key(key: str) -> bool:
@@ -170,7 +173,22 @@ def mark_claimed_tier(mask: int, tier_index: int) -> int:
 def has_cosmetic(comp, key: str) -> bool:
     if not key:
         return False
+    if any(k == key for k in comp.bonus_cosmetic_keys):
+        return True
     return any(k == key for rec in comp.seasons for k in rec.unlocked_cosmetic_keys)
+
+
+def add_bonus_cosmetic(comp, key: str) -> bool:
+    if not key:
+        return True
+    if not is_valid_cosmetic_key(key):
+        return False
+    if any(k == key for k in comp.bonus_cosmetic_keys):
+        return True
+    if len(comp.bonus_cosmetic_keys) >= MAX_BONUS_COSMETICS:
+        return False
+    comp.bonus_cosmetic_keys.append(key)
+    return True
 
 
 def add_cosmetic(season_rec, key: str) -> bool:
@@ -189,8 +207,18 @@ def add_cosmetic(season_rec, key: str) -> bool:
 def validate_comp(comp) -> str | None:
     if len(comp.seasons) > MAX_PASS_RECORDS:
         return "seasons exceeds capacity"
+    if len(comp.bonus_cosmetic_keys) > MAX_BONUS_COSMETICS:
+        return "bonus_cosmetic_keys exceeds capacity"
     seen_passes: set[int] = set()
     owned: set[str] = set()
+    bonus_keys: set[str] = set()
+    for key in comp.bonus_cosmetic_keys:
+        if not is_valid_cosmetic_key(key):
+            return "bonus_cosmetic_keys contains invalid key"
+        if key in bonus_keys:
+            return "bonus_cosmetic_keys contains duplicate key"
+        bonus_keys.add(key)
+        owned.add(key)
     for rec in comp.seasons:
         pid = int(rec.pass_id)
         if pid == 0:
@@ -294,6 +322,7 @@ class SceneTravelPass:
         self.scene.register(_SERVICE, "UnlockTravelPassPremium", self.unlock_premium, mutating=True)
         self.scene.register(_SERVICE, "ClaimTravelPassReward", self.claim_reward, mutating=True)
         self.scene.register(_SERVICE, "EquipTravelPassCosmetic", self.equip_cosmetic, mutating=True)
+        self.scene.register(_SERVICE, "SelectActiveTravelPass", self.select_active_pass, mutating=True)
 
     def _table(self, name: str):
         try:
@@ -388,22 +417,62 @@ class SceneTravelPass:
                 hard_or_pvp_win_points=int(row.hard_or_pvp_win_points),
                 pvp_qualified_other_points=int(row.pvp_qualified_other_points),
                 tiers=tuple(resolved_tiers),
+                sort_order=int(getattr(row, "sort_order", 0)),
+                is_archived=bool(int(getattr(row, "is_archived", 0))),
             ),
             "",
         )
 
-    def _active_season(self, now_ms: int) -> ResolvedSeason | None:
+    def _all_enabled_seasons(self) -> list[ResolvedSeason]:
         table = self._table("TravelPassSeason")
         if table is None:
-            return None
-        for row in sorted(table.rows(), key=lambda r: int(r.id)):
+            return []
+        seasons: list[ResolvedSeason] = []
+        for row in table.rows():
             if int(row.enabled) == 0:
                 continue
             season, reason = self._resolve_season(int(row.id))
             if season is None:
                 logger.error("[TravelPass] Invalid enabled season id=%d reason=%s", int(row.id), reason)
                 continue
-            if is_in_window(season, now_ms):
+            seasons.append(season)
+        seasons.sort(key=lambda s: (s.sort_order, s.pass_id))
+        return seasons
+
+    def _is_season_open_for_player(self, season: ResolvedSeason, now_ms: int, unlocked: bool) -> bool:
+        if not season.enabled:
+            return unlocked
+        return unlocked or season.is_archived or is_in_window(season, now_ms)
+
+    def _active_season(self, now_ms: int) -> ResolvedSeason | None:
+        for season in self._all_enabled_seasons():
+            if is_in_window(season, now_ms) or season.is_archived:
+                return season
+        return None
+
+    def _resolve_active_season(self, comp, now_ms: int) -> ResolvedSeason | None:
+        enabled = self._all_enabled_seasons()
+        if not enabled:
+            return None
+        chosen_id = int(getattr(comp, "active_pass_id", 0))
+        if chosen_id != 0:
+            for season in enabled:
+                if season.pass_id == chosen_id:
+                    rec = self._find_record(comp, season.pass_id)
+                    unlocked = bool(rec.premium_unlocked) if rec is not None else False
+                    if self._is_season_open_for_player(season, now_ms, unlocked):
+                        return season
+                    break
+        for season in enabled:
+            rec = self._find_record(comp, season.pass_id)
+            pts = int(rec.progress_points) if rec is not None else 0
+            unlocked = bool(rec.premium_unlocked) if rec is not None else False
+            if self._is_season_open_for_player(season, now_ms, unlocked) and pts < season.max_points:
+                return season
+        for season in enabled:
+            rec = self._find_record(comp, season.pass_id)
+            unlocked = bool(rec.premium_unlocked) if rec is not None else False
+            if self._is_season_open_for_player(season, now_ms, unlocked):
                 return season
         return None
 
@@ -411,10 +480,9 @@ class SceneTravelPass:
         if requested_pass_id != 0:
             season, _ = self._resolve_season(requested_pass_id)
             return season
-        active = self._active_season(now_ms)
+        active = self._resolve_active_season(comp, now_ms)
         if active is not None:
             return active
-        # 没有当前期次时，仍向已解锁玩家展示其未过期/未领完的历史典藏期次。
         for rec in comp.seasons:
             if not rec.premium_unlocked:
                 continue
@@ -454,43 +522,55 @@ class SceneTravelPass:
         return ok
 
     def apply_battle_credit(self, data, settlement, now_ms: int) -> int:
-        """在战斗结算事务内原子累加游历点（不产生单独存盘；已解锁期次永不过期）。"""
+        """在战斗结算事务内原子累加游历点（M-1 单册在研防多期同时吃满；满档自动切下一未满册）。"""
         comp = data.travel_pass
         if validate_comp(comp) is not None:
             return 0
-        # 若有活跃期次则优先给活跃期次；已解锁的旧期次即使过期仍继续累计直至满档。
-        targets: list[ResolvedSeason] = []
-        active = self._active_season(now_ms)
-        if active is not None:
-            targets.append(active)
-        for rec in comp.seasons:
-            if not rec.premium_unlocked:
+        active = self._resolve_active_season(comp, now_ms)
+        if active is None:
+            return 0
+        delta = evaluate_battle_points(active, settlement)
+        if delta <= 0:
+            return 0
+        rec = self._find_or_create_record(comp, active.pass_id)
+        if rec is None:
+            return 0
+        before = int(rec.progress_points)
+        if before >= active.max_points:
+            return 0
+        after = min(active.max_points, before + delta)
+        if after <= before:
+            return 0
+        rec.progress_points = after
+        rec.last_updated_at_ms = now_ms
+        if after >= active.max_points:
+            for nxt in self._all_enabled_seasons():
+                if nxt.pass_id == active.pass_id:
+                    continue
+                nxt_rec = self._find_record(comp, nxt.pass_id)
+                nxt_pts = int(nxt_rec.progress_points) if nxt_rec is not None else 0
+                nxt_unlocked = bool(nxt_rec.premium_unlocked) if nxt_rec is not None else False
+                if self._is_season_open_for_player(nxt, now_ms, nxt_unlocked) and nxt_pts < nxt.max_points:
+                    comp.active_pass_id = nxt.pass_id
+                    break
+        if int(comp.pass_revision) < UINT64_MAX:
+            comp.pass_revision = int(comp.pass_revision) + 1
+        return after - before
+
+    def _count_claimable_for_season(self, season: ResolvedSeason, rec) -> int:
+        pts = int(rec.progress_points) if rec is not None else 0
+        unlocked = bool(rec.premium_unlocked) if rec is not None else False
+        free_mask = int(rec.free_claimed_mask) if rec is not None else 0
+        prem_mask = int(rec.premium_claimed_mask) if rec is not None else 0
+        count = 0
+        for tier in season.tiers:
+            if pts < tier.required_points:
                 continue
-            pid = int(rec.pass_id)
-            if any(s.pass_id == pid for s in targets):
-                continue
-            season, _ = self._resolve_season(pid)
-            if season is not None and int(rec.progress_points) < season.max_points:
-                targets.append(season)
-        total_added = 0
-        for season in targets:
-            delta = evaluate_battle_points(season, settlement)
-            if delta <= 0:
-                continue
-            rec = self._find_or_create_record(comp, season.pass_id)
-            if rec is None:
-                continue
-            before = int(rec.progress_points)
-            if before >= season.max_points:
-                continue
-            after = min(season.max_points, before + delta)
-            if after > before:
-                rec.progress_points = after
-                rec.last_updated_at_ms = now_ms
-                if int(comp.pass_revision) < UINT64_MAX:
-                    comp.pass_revision = int(comp.pass_revision) + 1
-                total_added += after - before
-        return total_added
+            if not has_claimed_tier(free_mask, tier.tier_index):
+                count += 1
+            if unlocked and not has_claimed_tier(prem_mask, tier.tier_index):
+                count += 1
+        return count
 
     def _fill_snapshot(self, data, requested_pass_id: int, now_ms: int, out) -> None:
         comp = data.travel_pass
@@ -498,8 +578,10 @@ class SceneTravelPass:
         out.pass_revision = int(comp.pass_revision)
         out.diamond_balance = balance(data, CURRENCY_DIAMOND)
         out.bind_diamond_balance = balance(data, CURRENCY_BIND_DIAMOND)
-        all_cosmetics = sorted({k for rec in comp.seasons for k in rec.unlocked_cosmetic_keys})
-        out.unlocked_cosmetic_keys.extend(all_cosmetics)
+        cosmetic_set = set(comp.bonus_cosmetic_keys)
+        for rec_item in comp.seasons:
+            cosmetic_set.update(rec_item.unlocked_cosmetic_keys)
+        out.unlocked_cosmetic_keys.extend(sorted(cosmetic_set))
         out.equipped_frame_key = comp.equipped_frame_key
         out.equipped_title_key = comp.equipped_title_key
 
@@ -507,6 +589,28 @@ class SceneTravelPass:
             out.available = False
             out.unavailable_reason = "游历手记数据异常，请联系客服处理"
             return
+
+        active_season = self._resolve_active_season(comp, now_ms)
+        active_id = active_season.pass_id if active_season is not None else 0
+        out.active_pass_id = active_id
+        for shelf in self._all_enabled_seasons():
+            s_rec = self._find_record(comp, shelf.pass_id)
+            s_unlocked = bool(s_rec.premium_unlocked) if s_rec is not None else False
+            if not self._is_season_open_for_player(shelf, now_ms, s_unlocked):
+                continue
+            out.bookshelf.add(
+                pass_id=shelf.pass_id,
+                name=shelf.name,
+                sort_order=shelf.sort_order,
+                is_archived=shelf.is_archived,
+                is_active=(shelf.pass_id == active_id),
+                progress_points=int(s_rec.progress_points) if s_rec is not None else 0,
+                max_points=shelf.max_points,
+                premium_unlocked=s_unlocked,
+                claimable_count=self._count_claimable_for_season(shelf, s_rec),
+                icon_key=shelf.icon_key,
+                banner_asset_key=shelf.banner_asset_key,
+            )
 
         season = self._select_season_for_view(comp, requested_pass_id, now_ms)
         if season is None:
@@ -519,7 +623,7 @@ class SceneTravelPass:
         unlocked = bool(rec.premium_unlocked) if rec is not None else False
         free_mask = int(rec.free_claimed_mask) if rec is not None else 0
         prem_mask = int(rec.premium_claimed_mask) if rec is not None else 0
-        in_window = is_in_window(season, now_ms)
+        in_window = is_in_window(season, now_ms) or season.is_archived
 
         out.available = True
         out.pass_id = season.pass_id
@@ -614,10 +718,13 @@ class SceneTravelPass:
                 completion_count_known=True,
                 completed_count=snap.progress_points,
                 completion_limit=snap.max_points,
-                completion_period="当期游历 · 解锁典藏永不过期",
+                completion_period="永不绝版书架 · 解锁典藏永不过期",
                 can_participate=True,
                 entry_kind=ENTRY_KIND_TRAVEL_PASS,
-                has_claimable_reward=(snap.claimable_free_count + snap.claimable_premium_count) > 0,
+                has_claimable_reward=(
+                    (snap.claimable_free_count + snap.claimable_premium_count) > 0
+                    or any(b.claimable_count > 0 for b in snap.bookshelf)
+                ),
             )
             tp.reward_types.append(3)
             # 精选免费轨代表奖励预览
@@ -719,7 +826,7 @@ class SceneTravelPass:
         rec = self._find_record(data.travel_pass, season.pass_id)
         if rec is not None and rec.premium_unlocked:
             return self._reject(route, TRAVEL_PASS_ALREADY_UNLOCKED)
-        if not is_in_window(season, now_val):
+        if not (is_in_window(season, now_val) or season.is_archived):
             return self._reject(route, TRAVEL_PASS_NOT_OPEN)
         if (
             int(request.expected_currency_type) != season.premium_currency_type
@@ -1043,3 +1150,78 @@ class SceneTravelPass:
         resp = self.protocol.message(route.response_type)
         self._fill_snapshot(staged, 0, now_val, resp.snapshot)
         return resp
+
+    async def select_active_pass(self, _world, player, route, request):
+        """591 切换永不绝版书架的当前在研手记（仅 1 册累计游历点，零消耗随时切换）。"""
+        now_val = int(self.now_ms())
+        if carries_unknown(request):
+            return self._reject(route, INVALID)
+        pass_id = int(request.pass_id)
+        if pass_id == 0:
+            return self._reject(route, INVALID)
+        if not self.scene.mutable(player):
+            return self._reject(route, TRAVEL_PASS_FROZEN)
+        if self.assets._player_in_battle(player):
+            return self._reject(route, TRAVEL_PASS_IN_BATTLE)
+
+        data = self.scene.rows.assemble(player.snapshot)
+        if validate_comp(data.travel_pass) is not None:
+            return self._reject(route, TRAVEL_PASS_UNAVAILABLE)
+
+        season, _ = self._resolve_season(pass_id)
+        if season is None:
+            return self._reject(route, TRAVEL_PASS_NOT_OPEN)
+        rec = self._find_record(data.travel_pass, pass_id)
+        unlocked = bool(rec.premium_unlocked) if rec is not None else False
+        if not self._is_season_open_for_player(season, now_val, unlocked):
+            return self._reject(route, TRAVEL_PASS_NOT_OPEN)
+
+        staged = clone(data)
+        if int(staged.travel_pass.active_pass_id) != pass_id:
+            staged.travel_pass.active_pass_id = pass_id
+            if int(staged.travel_pass.pass_revision) < UINT64_MAX:
+                staged.travel_pass.pass_revision = int(staged.travel_pass.pass_revision) + 1
+            saved = await self.assets._save(player, staged, 0)
+            if not saved:
+                return self._reject(route, UNAVAILABLE)
+            logger.info(
+                "[TravelPass] metric=travel_pass_active_selected player_id=%d active_pass_id=%d",
+                player.player_id, pass_id,
+            )
+
+        resp = self.protocol.message(route.response_type)
+        self._fill_snapshot(staged, pass_id, now_val, resp.snapshot)
+        return resp
+
+    def grant_premium_from_gift(self, data, pass_id: int, now_ms: int) -> tuple[int, bool]:
+        """受赠好友游历手记：返回 (err_tip, already_owned)。"""
+        season, _ = self._resolve_season(pass_id)
+        if season is None:
+            return TRAVEL_PASS_NOT_OPEN, False
+        if validate_comp(data.travel_pass) is not None:
+            return TRAVEL_PASS_UNAVAILABLE, False
+        rec = self._find_record(data.travel_pass, pass_id)
+        if rec is not None and rec.premium_unlocked:
+            return 0, True
+        if rec is None:
+            if len(data.travel_pass.seasons) >= MAX_PASS_RECORDS:
+                return TRAVEL_PASS_UNAVAILABLE, False
+            rec = data.travel_pass.seasons.add(pass_id=pass_id)
+        rec.premium_unlocked = True
+        rec.premium_unlocked_at_ms = int(now_ms)
+        rec.last_updated_at_ms = int(now_ms)
+        if int(data.travel_pass.pass_revision) < UINT64_MAX:
+            data.travel_pass.pass_revision = int(data.travel_pass.pass_revision) + 1
+        return 0, False
+
+    def revoke_premium_from_chargeback(self, data, pass_id: int, now_ms: int) -> bool:
+        """黑卡拒付撤销好友赠送的游历手记典藏轨（M-4）。"""
+        rec = self._find_record(data.travel_pass, pass_id)
+        if rec is None or not rec.premium_unlocked:
+            return True
+        rec.premium_unlocked = False
+        rec.premium_unlocked_at_ms = 0
+        rec.last_updated_at_ms = int(now_ms)
+        if int(data.travel_pass.pass_revision) < UINT64_MAX:
+            data.travel_pass.pass_revision = int(data.travel_pass.pass_revision) + 1
+        return True

@@ -9,6 +9,7 @@ import grpc
 
 from ..grpc_runtime import service_digest, verify_service_call
 from . import names
+from .sql_store import PLAYER_STORE_KIND_PROFILE, extract_chat_showcase_skins
 from .errors import (
     Conflict,
     Full,
@@ -467,7 +468,27 @@ class DataService:
             return self.protocol.message("data_service.GetPlayerChannelIdentityResponse", retry=True)
         if info is None:
             return self.protocol.message("data_service.GetPlayerChannelIdentityResponse", found=False)
-        return self.protocol.message("data_service.GetPlayerChannelIdentityResponse", found=True, **info)
+        out = dict(info)
+        if "chat_bubble_skin_id" not in out or "share_card_skin_id" not in out:
+            bubble_skin, share_card_skin = 0, 0
+            try:
+                reader = getattr(self.store, "read_player_chat_showcase_skins", None)
+                if callable(reader):
+                    bubble_skin, share_card_skin = await reader(request.player_id)
+                else:
+                    row_reader = getattr(self.store, "read_store_row", None)
+                    if callable(row_reader):
+                        found_row, raw_row = await row_reader(request.player_id, PLAYER_STORE_KIND_PROFILE)
+                        if found_row and raw_row:
+                            bubble_skin, share_card_skin = extract_chat_showcase_skins(
+                                self.protocol.message_class("player_database"), raw_row
+                            )
+            except Exception as error:
+                logger.warning("GetPlayerChannelIdentity showcase skins fallback failed player=%d error=%s",
+                               request.player_id, error)
+            out.setdefault("chat_bubble_skin_id", bubble_skin)
+            out.setdefault("share_card_skin_id", share_card_skin)
+        return self.protocol.message("data_service.GetPlayerChannelIdentityResponse", found=True, **out)
 
     # -- role trade & transfer -----------------------------------------------------------------------
     async def begin_account_role_trade(self, request, context, path):
