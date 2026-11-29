@@ -13,7 +13,7 @@ def test_original_maps_snap_spawns_and_share_identical_config_paths():
     tables = ConfigTables()
     meshes = load_navigation(tables)
     rows = [row for row in tables["BaseScene"].rows() if row.nav_bin_file]
-    assert set(meshes) == {row.id for row in rows} == set(range(1, 22)) | {18000, 20000}
+    assert set(meshes) == {row.id for row in rows} == set(range(1, 22)) | {8100, 10100, 18000, 19002, 19003, 20000}
     assert meshes[1] is meshes[16] and meshes[17] is meshes[19]
     assert meshes[1] is not meshes[2]
     for row in rows:
@@ -182,3 +182,302 @@ def test_linghe_ferry_scene_7_strict_nav_and_approach_pathfinding():
     assert mesh.snap(approach_outside[-1]) is not None
     assert all(mesh.validate_move(a, b)[0] for a, b in zip(approach_outside, approach_outside[1:]))
     assert mesh.find_approach_path(approach_outside[-1], far_outside) == (approach_outside[-1],)
+
+
+def test_yunxiao_palace_scene_8_strict_nav_and_approach_pathfinding():
+    tables = ConfigTables()
+    row8 = tables["BaseScene"].get(8)
+    assert row8 is not None and "yunxiao-palace/yunxiao-palace-20261128-v001/scene.bin" in row8.nav_bin_file
+    spawn = (row8.spawn_x, row8.spawn_y, row8.spawn_z)
+    assert spawn == (73.0, 80.0, 0.0)
+
+    mesh = load_navigation(tables)[8]
+    assert mesh.versioned_mask and mesh.mask is not None
+    assert mesh.snap(spawn) == spawn
+
+    for target in (
+        (24.0, 33.25, 0.0),    # 西南山门门洞
+        (93.5, 57.5, 0.0),     # 演武堂院中
+        (149.75, 51.0, 0.0),   # 莲花池石桥中段
+        (152.25, 96.0, 0.0),   # 上层悬崖主桥中段
+        (151.0, 159.0, 0.0),   # 凌霄主殿广场东侧
+        (77.75, 108.0, 0.0),   # 下层悬崖石桥中段
+        (54.0, 145.0, 0.0),    # 工坊庭院中央
+    ):
+        path = mesh.find_path(spawn, target)
+        assert path is not None and path[0] == spawn and path[-1] == target
+        assert all(mesh.validate_move(a, b)[0] for a, b in zip(path, path[1:]))
+
+    for blocked in (
+        (94.5, 42.0, 0.0),     # 演武堂战鼓
+        (150.0, 62.0, 0.0),    # 莲花池东侧水面
+        (104.5, 100.0, 0.0),   # 中央悬崖沟壑
+        (153.0, 147.5, 0.0),   # 主殿中轴香炉
+        (113.0, 168.5, 0.0),   # 钟亭古钟
+        (58.5, 222.5, 0.0),    # 旧碧渊占位出生点（越界）
+    ):
+        assert mesh.snap(blocked) is None
+        assert mesh.find_path(spawn, blocked) is None
+
+    approach_chasm = mesh.find_approach_path(spawn, (104.5, 100.0, 0.0))
+    assert approach_chasm is not None and len(approach_chasm) >= 2
+    assert mesh.snap(approach_chasm[-1]) is not None
+    assert all(mesh.validate_move(a, b)[0] for a, b in zip(approach_chasm, approach_chasm[1:]))
+
+
+def test_xuanyuan_tomb_f1_scene_10_strict_nav_and_approach_pathfinding():
+    tables = ConfigTables()
+    row10 = tables["BaseScene"].get(10)
+    assert row10 is not None and "xuanyuan-tomb-f1/xuanyuan-tomb-f1-20261128-v001/scene.bin" in row10.nav_bin_file
+    spawn = (row10.spawn_x, row10.spawn_y, row10.spawn_z)
+    assert spawn == (55.0, 90.0, 0.0)
+
+    mesh = load_navigation(tables)[10]
+    assert mesh.versioned_mask and mesh.mask is not None
+    assert mesh.snap(spawn) == spawn
+
+    for target in (
+        (101.25, 71.6796875, 0.0),   # 北侧供台门廊
+        (71.953125, 51.5625, 0.0),   # 左石阶
+        (76.0546875, 130.859375, 0.0), # 右石阶
+        (37.578125, 56.640625, 0.0), # 西南长沟外廊
+        (32.890625, 143.75, 0.0),    # 东南洞口
+    ):
+        path = mesh.find_path(spawn, target)
+        assert path is not None and path[0] == spawn and path[-1] == target
+        assert all(mesh.validate_move(a, b)[0] for a, b in zip(path, path[1:]))
+
+    for blocked in (
+        (91.484375, 51.5625, 0.0),   # 双节供台
+        (67.65625, 96.875, 0.0),     # 中央巨骨
+        (45.78125, 150.0, 0.0),      # 东南双节道具
+        (61.40625, 183.59375, 0.0),  # 右侧补边
+        (4.375, 78.125, 0.0),        # 底部补边
+    ):
+        assert mesh.snap(blocked) is None
+        assert mesh.find_path(spawn, blocked) is None
+
+    approach = mesh.find_approach_path(spawn, (67.65625, 96.875, 0.0))
+    assert approach is not None and len(approach) >= 2
+    assert mesh.snap(approach[-1]) is not None
+    assert all(mesh.validate_move(a, b)[0] for a, b in zip(approach, approach[1:]))
+
+
+def test_map19002_scene_19002_strict_nav_and_approach_pathfinding():
+    tables = ConfigTables()
+    row = tables["BaseScene"].get(19002)
+    assert row is not None and "map19002/pc19002-hd8-20261128/scene.bin" in row.nav_bin_file
+    spawn = (row.spawn_x, row.spawn_y, row.spawn_z)
+    assert spawn == (117.5, 177.5, 0.0)
+
+    mesh = load_navigation(tables)[19002]
+    assert mesh.versioned_mask and mesh.mask is not None
+    assert mesh.snap(spawn) == spawn
+
+    for target in (
+        (150.0, 175.78125, 0.0),      # 望星阁圆台
+        (116.015625, 129.6875, 0.0),  # 中央石拱桥
+        (176.171875, 75.78125, 0.0),  # 西北山门上院
+        (95.3125, 46.09375, 0.0),     # 月洞门
+        (61.71875, 60.15625, 0.0),    # 西南木桥
+        (21.875, 134.375, 0.0),       # 南主入口大道
+        (67.96875, 209.375, 0.0),     # 东南作坊院
+    ):
+        path = mesh.find_path(spawn, target)
+        assert path is not None and path[0] == spawn and path[-1] == target
+        assert all(mesh.validate_move(a, b)[0] for a, b in zip(path, path[1:]))
+
+    for blocked in (
+        (170.3125, 210.9375, 0.0),    # 望星阁本体
+        (78.90625, 117.1875, 0.0),    # 莲池水面
+        (57.8125, 232.421875, 0.0),   # 作坊水井
+        (106.25, 273.4375, 0.0),      # 右侧补边
+        (5.46875, 132.8125, 0.0),     # 底部补边
+    ):
+        assert mesh.snap(blocked) is None
+        assert mesh.find_path(spawn, blocked) is None
+
+    approach = mesh.find_approach_path(spawn, (78.90625, 117.1875, 0.0))
+    assert approach is not None and len(approach) >= 2
+    assert mesh.snap(approach[-1]) is not None
+    assert all(mesh.validate_move(a, b)[0] for a, b in zip(approach, approach[1:]))
+
+
+def test_guideng_market_scene_9_strict_nav_and_approach_pathfinding():
+    tables = ConfigTables()
+    row9 = tables["BaseScene"].get(9)
+    assert row9 is not None and "guideng-market/guideng-market-20261128-v001/scene.bin" in row9.nav_bin_file
+    spawn = (row9.spawn_x, row9.spawn_y, row9.spawn_z)
+    assert spawn == (62.96875, 85.15625, 0.0)
+
+    mesh = load_navigation(tables)[9]
+    assert mesh.versioned_mask and mesh.mask is not None
+    assert mesh.snap(spawn) == spawn
+
+    for target in (
+        (24.8828125, 10.3515625, 0.0),  # 西南石桥中段
+        (54.9609375, 57.03125, 0.0),    # 绸缎庄门前
+        (98.90625, 84.765625, 0.0),     # 北石巷民居院
+        (73.7109375, 115.625, 0.0),     # 东侧茶馆前
+        (102.03125, 150.0, 0.0),        # 东北牌坊官道
+        (18.828125, 71.09375, 0.0),     # 陶铺前南街
+        (32.890625, 127.34375, 0.0),    # 东南糕点铺南街
+    ):
+        path = mesh.find_path(spawn, target)
+        assert path is not None and path[0] == spawn and path[-1] == target
+        assert all(mesh.validate_move(a, b)[0] for a, b in zip(path, path[1:]))
+
+    for blocked in (
+        (41.484375, 111.71875, 0.0),    # 广场中心大树
+        (86.40625, 111.71875, 0.0),     # 茶馆建筑主体
+        (46.5625, 125.0, 0.0),          # 东侧双节装修改动区
+        (26.25, 17.96875, 0.0),         # 西南石桥护栏
+        (6.71875, 80.0, 0.0),           # 底部填充边
+    ):
+        assert mesh.snap(blocked) is None
+        assert mesh.find_path(spawn, blocked) is None
+
+    approach = mesh.find_approach_path(spawn, (41.484375, 111.71875, 0.0))
+    assert approach is not None and len(approach) >= 2
+    assert mesh.snap(approach[-1]) is not None
+    assert all(mesh.validate_move(a, b)[0] for a, b in zip(approach, approach[1:]))
+
+
+def test_map19003_scene_19003_strict_nav_and_approach_pathfinding():
+    tables = ConfigTables()
+    row = tables["BaseScene"].get(19003)
+    assert row is not None and "map19003/pc19003-hd8-20261128/scene.bin" in row.nav_bin_file
+    spawn = (row.spawn_x, row.spawn_y, row.spawn_z)
+    assert spawn == (51.25, 125.0, 0.0)
+
+    mesh = load_navigation(tables)[19003]
+    assert mesh.versioned_mask and mesh.mask is not None
+    assert mesh.snap(spawn) == spawn
+
+    for target in (
+        (71.7578125, 125.0, 0.0),
+        (58.28125, 206.25, 0.0),
+        (98.125, 154.296875, 0.0),
+        (82.890625, 57.03125, 0.0),
+        (36.2109375, 51.5625, 0.0),
+        (5.15625, 107.8125, 0.0),
+    ):
+        path = mesh.find_path(spawn, target)
+        assert path is not None and path[0] == spawn and path[-1] == target
+        assert all(mesh.validate_move(a, b)[0] for a, b in zip(path, path[1:]))
+
+    for blocked in (
+        (61.40625, 226.5625, 0.0),
+        (0.234375, 105.46875, 0.0),
+        (91.09375, 100.0, 0.0),
+        (65.3125, 157.03125, 0.0),
+        (46.5625, 50.78125, 0.0),
+    ):
+        assert mesh.snap(blocked) is None
+        assert mesh.find_path(spawn, blocked) is None
+
+    approach = mesh.find_approach_path(spawn, (91.09375, 100.0, 0.0))
+    assert approach is not None and len(approach) >= 2
+    assert mesh.snap(approach[-1]) is not None
+    assert all(mesh.validate_move(a, b)[0] for a, b in zip(approach, approach[1:]))
+
+
+def test_map08100_scene_8100_strict_nav_and_approach_pathfinding():
+    tables = ConfigTables()
+    row = tables["BaseScene"].get(8100)
+    assert row is not None and "map08100/pc08100-hd8-20261128/scene.bin" in row.nav_bin_file
+    spawn = (row.spawn_x, row.spawn_y, row.spawn_z)
+    assert spawn == (47.5, 102.5, 0.0)
+
+    mesh = load_navigation(tables)[8100]
+    assert mesh.versioned_mask and mesh.mask is not None
+    assert mesh.snap(spawn) == spawn
+
+    for target in (
+        (98.125, 85.0, 0.0),    # 北洞口门廊
+        (85.625, 65.0, 0.0),    # 北殿西翼
+        (87.5, 120.0, 0.0),     # 东北供台前
+        (67.5, 65.0, 0.0),      # 左侧宽石阶中段
+        (72.5, 145.0, 0.0),     # 右侧石阶中段
+        (52.5, 35.0, 0.0),      # 西侧弯道
+        (33.125, 72.5, 0.0),    # 西南外道中段
+        (20.0, 110.0, 0.0),     # 南侧路口
+        (32.5, 145.0, 0.0),     # 东南大厅中央
+        (33.75, 170.0, 0.0),    # 东南洞口前
+    ):
+        path = mesh.find_path(spawn, target)
+        assert path is not None and path[0] == spawn and path[-1] == target
+        assert all(mesh.validate_move(a, b)[0] for a, b in zip(path, path[1:]))
+
+    for blocked in (
+        (93.125, 78.75, 0.0),   # 左石台
+        (95.0, 118.75, 0.0),    # 春节聚宝盆供台
+        (96.25, 116.25, 0.0),   # 中秋大玉兔供台
+        (63.125, 110.0, 0.0),   # 中央石雕碎石
+        (61.875, 37.5, 0.0),    # 西侧小方坑
+        (42.5, 80.0, 0.0),      # 左下长沟
+        (45.0, 135.0, 0.0),     # 右下长沟
+        (30.625, 172.5, 0.0),   # 东南洞口灯笼
+        (60.0, 7.5, 0.0),       # 左侧留边
+        (60.0, 192.5, 0.0),     # 右侧留边
+        (118.125, 100.0, 0.0),  # 顶部留边
+        (1.875, 100.0, 0.0),    # 底部留边
+    ):
+        assert mesh.snap(blocked) is None
+        assert mesh.find_path(spawn, blocked) is None
+
+    approach = mesh.find_approach_path(spawn, (42.5, 80.0, 0.0))
+    assert approach is not None and len(approach) >= 2
+    assert mesh.snap(approach[-1]) is not None
+    assert all(mesh.validate_move(a, b)[0] for a, b in zip(approach, approach[1:]))
+
+
+def test_map10100_scene_10100_strict_nav_and_approach_pathfinding():
+    tables = ConfigTables()
+    row = tables["BaseScene"].get(10100)
+    assert row is not None and "map10100/pc10100-hd8-20261128/scene.bin" in row.nav_bin_file
+    spawn = (row.spawn_x, row.spawn_y, row.spawn_z)
+    assert spawn == (83.75, 113.75, 0.0)
+
+    mesh = load_navigation(tables)[10100]
+    assert mesh.versioned_mask and mesh.mask is not None
+    assert mesh.snap(spawn) == spawn
+
+    for target in (
+        (36.25, 34.25, 0.0),    # 左下阶梯北侧平台
+        (30.25, 33.25, 0.0),    # 左下阶梯南侧平台
+        (52.25, 7.25, 0.0),     # 西端外弯
+        (45.25, 43.25, 0.0),    # 西南鞭炮下方通道
+        (64.25, 56.25, 0.0),    # 西侧主岔口
+        (106.25, 97.75, 0.0),   # 北端山顶主弯
+        (69.25, 146.75, 0.0),   # 东侧折返北端
+        (58.75, 148.75, 0.0),   # 东侧折返弯头
+        (26.75, 82.25, 0.0),    # 南端底部大弯
+        (80.25, 175.25, 0.0),   # 东端石门洞口内廊
+    ):
+        path = mesh.find_path(spawn, target)
+        assert path is not None and path[0] == spawn and path[-1] == target
+        assert all(mesh.validate_move(a, b)[0] for a, b in zip(path, path[1:]))
+
+    for blocked in (
+        (33.25, 34.25, 0.0),    # 左下下沉阶梯坑口
+        (64.25, 44.25, 0.0),    # 西深谷尖峰顶
+        (83.75, 80.25, 0.0),    # 中央大裂谷
+        (38.75, 78.25, 0.0),    # 南侧长沟裂谷
+        (32.75, 46.25, 0.0),    # 阶梯右春节鞭炮/福垫
+        (47.25, 42.75, 0.0),    # 西南春节鞭炮/福垫
+        (68.75, 44.25, 0.0),    # 西石龛下春节鞭炮/福垫
+        (80.25, 96.25, 0.0),    # 太极台西南春节鞭炮/福垫
+        (50.75, 116.75, 0.0),   # 东南弯春节鞭炮/福垫
+        (82.75, 171.25, 0.0),   # 东石门左柱灯笼
+        (80.25, 179.75, 0.0),   # 东石门右柱灯笼
+        (74.75, 191.25, 0.0),   # 右侧透明补边
+        (7.75, 90.25, 0.0),     # 底部透明补边
+    ):
+        assert mesh.snap(blocked) is None
+        assert mesh.find_path(spawn, blocked) is None
+
+    approach = mesh.find_approach_path(spawn, (83.75, 80.25, 0.0))
+    assert approach is not None and len(approach) >= 2
+    assert mesh.snap(approach[-1]) is not None
+    assert all(mesh.validate_move(a, b)[0] for a, b in zip(approach, approach[1:]))
