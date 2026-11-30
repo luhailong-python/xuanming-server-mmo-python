@@ -13,7 +13,7 @@ def test_original_maps_snap_spawns_and_share_identical_config_paths():
     tables = ConfigTables()
     meshes = load_navigation(tables)
     rows = [row for row in tables["BaseScene"].rows() if row.nav_bin_file]
-    assert set(meshes) == {row.id for row in rows} == set(range(1, 22)) | {8100, 10100, 18000, 19002, 19003, 20000}
+    assert set(meshes) == {row.id for row in rows} == set(range(1, 22)) | {8000, 8100, 10100, 18000, 19000, 19002, 19003, 20000}
     assert meshes[1] is meshes[16] and meshes[17] is meshes[19]
     assert meshes[1] is not meshes[2]
     for row in rows:
@@ -478,6 +478,97 @@ def test_map10100_scene_10100_strict_nav_and_approach_pathfinding():
         assert mesh.find_path(spawn, blocked) is None
 
     approach = mesh.find_approach_path(spawn, (83.75, 80.25, 0.0))
+    assert approach is not None and len(approach) >= 2
+    assert mesh.snap(approach[-1]) is not None
+    assert all(mesh.validate_move(a, b)[0] for a, b in zip(approach, approach[1:]))
+
+
+@pytest.mark.parametrize(
+    "scene_id,nav_fragment,expected_spawn,walk_targets,blocked_points,approach_target",
+    [
+        (
+            11,
+            "xuanyuan-tomb-f2/xuanyuan-tomb-f2-20261128-v001/scene.bin",
+            (77.75, 93.75, 0.0),
+            [(95.75, 96.25, 0.0), (54.25, 75.25, 0.0), (23.75, 73.25, 0.0), (56.75, 154.25, 0.0)],
+            [(102.75, 96.25, 0.0), (68.25, 96.25, 0.0), (34.75, 70.25, 0.0), (61.25, 187.75, 0.0)],
+            (68.25, 96.25, 0.0),
+        ),
+        (
+            12,
+            "hefeng-water-pavilion/hefeng-water-pavilion-20261128-v002/scene.bin",
+            (70.25, 80.25, 0.0),
+            [(197.75, 131.25, 0.0), (157.75, 66.25, 0.0), (123.75, 74.25, 0.0), (53.75, 133.75, 0.0), (70.25, 227.25, 0.0)],
+            [(175.75, 33.75, 0.0), (117.75, 36.75, 0.0), (114.25, 179.75, 0.0), (102.25, 237.75, 0.0)],
+            (114.25, 179.75, 0.0),
+        ),
+        (
+            13,
+            "xuanchao-marsh/xuanchao-marsh-20261128-v001/scene.bin",
+            (174.5, 199.5, 0.0),
+            [(9.5, 20.5, 0.0), (127.5, 86.5, 0.0), (154.5, 172.5, 0.0), (184.5, 235.5, 0.0), (261.5, 186.5, 0.0)],
+            [(264.5, 64.5, 0.0), (238.5, 162.5, 0.0), (127.5, 108.5, 0.0), (94.5, 227.5, 0.0)],
+            (182.5, 102.5, 0.0),
+        ),
+        (
+            14,
+            "tingzhu-village/tingzhu-village-20261128-v001/scene.bin",
+            (49.147705078125, 78.75, 0.0),
+            [(5.147705078125, 77.25, 0.0), (109.147705078125, 75.75, 0.0), (114.647705078125, 127.75, 0.0), (39.647705078125, 141.25, 0.0)],
+            [(129.147705078125, 78.75, 0.0), (82.647705078125, 124.25, 0.0), (100.647705078125, 132.25, 0.0), (72.147705078125, 154.25, 0.0)],
+            (100.647705078125, 132.25, 0.0),
+        ),
+        (
+            15,
+            "yunyin-estate/yunyin-estate-20261128-v001/scene.bin",
+            (65.25, 125.25, 0.0),
+            [(18.25, 64.25, 0.0), (76.75, 53.25, 0.0), (89.25, 69.75, 0.0), (91.25, 156.25, 0.0), (50.25, 180.25, 0.0), (82.25, 196.25, 0.0)],
+            [(58.25, 54.25, 0.0), (82.25, 53.25, 0.0), (96.25, 68.25, 0.0), (92.25, 184.25, 0.0), (64.25, 232.25, 0.0), (2.25, 120.25, 0.0)],
+            (58.25, 54.25, 0.0),
+        ),
+        (
+            8000,
+            "map08000/pc08000-taiji-20261129-v001/scene.bin",
+            (82.75, 134.25, 0.0),
+            [(28.25, 96.25, 0.0), (52.25, 52.25, 0.0), (62.25, 166.25, 0.0), (115.25, 176.25, 0.0), (96.25, 33.25, 0.0), (133.25, 70.75, 0.0)],
+            [(55.25, 32.25, 0.0), (95.25, 132.25, 0.0), (123.25, 167.25, 0.0), (28.25, 159.25, 0.0), (64.25, 112.25, 0.0), (139.25, 70.25, 0.0)],
+            (64.25, 112.25, 0.0),
+        ),
+        (
+            19000,
+            "map19000/pc19000-hd8-20261128/scene.bin",
+            (87.75, 75.25, 0.0),
+            [(117.75, 46.25, 0.0), (84.75, 32.25, 0.0), (96.75, 126.75, 0.0), (45.25, 133.75, 0.0)],
+            [(135.75, 39.25, 0.0), (122.25, 76.75, 0.0), (127.75, 99.25, 0.0), (115.25, 124.25, 0.0), (34.75, 78.25, 0.0)],
+            (34.75, 78.25, 0.0),
+        ),
+    ],
+)
+def test_batch_20261129_maps_strict_nav_and_approach_pathfinding(
+    scene_id, nav_fragment, expected_spawn, walk_targets, blocked_points, approach_target
+):
+    tables = ConfigTables()
+    row = tables["BaseScene"].get(scene_id)
+    assert row is not None and nav_fragment in row.nav_bin_file
+    spawn = (row.spawn_x, row.spawn_y, row.spawn_z)
+    assert spawn == pytest.approx(expected_spawn, abs=1e-9)
+
+    mesh = load_navigation(tables)[scene_id]
+    assert mesh.versioned_mask and mesh.mask is not None
+    assert mesh.snap(spawn) == pytest.approx(spawn, abs=1e-9)
+
+    for target in walk_targets:
+        path = mesh.find_path(spawn, target)
+        assert path is not None and len(path) >= 2
+        assert path[0] == pytest.approx(spawn, abs=1e-6)
+        assert path[-1] == pytest.approx(target, abs=1e-6)
+        assert all(mesh.validate_move(a, b)[0] for a, b in zip(path, path[1:]))
+
+    for blocked in blocked_points:
+        assert mesh.snap(blocked) is None
+        assert mesh.find_path(spawn, blocked) is None
+
+    approach = mesh.find_approach_path(spawn, approach_target)
     assert approach is not None and len(approach) >= 2
     assert mesh.snap(approach[-1]) is not None
     assert all(mesh.validate_move(a, b)[0] for a, b in zip(approach, approach[1:]))
