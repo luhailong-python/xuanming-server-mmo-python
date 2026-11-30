@@ -13,7 +13,7 @@ def test_original_maps_snap_spawns_and_share_identical_config_paths():
     tables = ConfigTables()
     meshes = load_navigation(tables)
     rows = [row for row in tables["BaseScene"].rows() if row.nav_bin_file]
-    assert set(meshes) == {row.id for row in rows} == set(range(1, 24)) | {8000, 8100, 8200, 10100, 18000, 19000, 19002, 19003, 20000}
+    assert set(meshes) == {row.id for row in rows} == set(range(1, 25)) | {8000, 8100, 8200, 10100, 18000, 19000, 19002, 19003, 20000}
     assert meshes[1] is meshes[5] and meshes[17] is meshes[19]
     assert meshes[1] is not meshes[2] and meshes[1] is not meshes[16]
     for row in rows:
@@ -573,6 +573,14 @@ def test_map10100_scene_10100_strict_nav_and_approach_pathfinding():
             [(122.25, 78.25, 0.0), (132.25, 108.25, 0.0), (136.25, 144.25, 0.0), (53.25, 102.25, 0.0), (67.25, 139.25, 0.0), (94.25, 148.25, 0.0)],
             [(124.25, 28.25, 0.0), (58.25, 16.25, 0.0), (54.25, 44.25, 0.0), (96.25, 62.25, 0.0), (10.25, 80.25, 0.0)],
             (96.25, 62.25, 0.0),
+        ),
+        (
+            24,
+            "wuming-town/wuming-town-20261128-hd8/scene.bin",
+            (86.25, 108.25, 0.0),
+            [(55.25, 55.25, 0.0), (45.25, 32.25, 0.0), (30.25, 174.25, 0.0), (166.25, 184.25, 0.0), (204.25, 134.25, 0.0), (232.25, 124.25, 0.0), (198.25, 56.25, 0.0)],
+            [(222.25, 54.25, 0.0), (160.25, 150.25, 0.0), (136.25, 34.25, 0.0), (90.25, 142.25, 0.0), (48.25, 148.25, 0.0), (120.25, 196.25, 0.0), (0.25, 100.25, 0.0)],
+            (136.25, 34.25, 0.0),
         ),
         (
             8200,
