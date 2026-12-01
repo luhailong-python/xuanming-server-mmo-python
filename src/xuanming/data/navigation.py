@@ -199,8 +199,6 @@ class NavMask:
 def navigation_contract(nav_bin_file: str) -> str:
     """Return the safety contract declared by a scene navigation path."""
     path = str(nav_bin_file).replace("\\", "/")
-    if path.startswith("data/scene_nav_bin/festival_maps/"):
-        return "exact_mask"
     if path.startswith("data/scene_nav_bin/current_maps/"):
         return "versioned_mask"
     if path.startswith("data/scene_nav_bin/authored_maps/"):

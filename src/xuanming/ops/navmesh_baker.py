@@ -769,8 +769,6 @@ def _infer_contract_for_bin(bin_path: Path, nav_root: Path | None = None) -> str
                 return "authored_flat"
             if head == "current_maps":
                 return "versioned_mask"
-            if head == "festival_maps":
-                return "exact_mask"
     if (bin_path.parent / (bin_path.name + ".authored")).is_file():
         return "authored_flat"
     if (bin_path.parent / (bin_path.name + ".mask")).is_file():
