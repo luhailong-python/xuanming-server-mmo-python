@@ -592,7 +592,7 @@ def test_battle_v5_mid_battle_ladder_pet_summon_and_redaction():
     outcomes: list = []
     node = _make_node(protocol, tables, clock, lobby_pushes, outcomes)
 
-    pet1 = _pet(protocol, 7001, 101, 1, "灵狐", hp=3000, speed=260)
+    pet1 = _pet(protocol, 7001, 101, 6, "绛铃", hp=3000, speed=260)
     pet2 = _pet(protocol, 7002, 101, 2, "石灵", hp=5200, speed=150)
     p101 = _player(protocol, 101, 0, pets=(pet1,), standby_pets=(pet2,))
     p201 = _player(protocol, 201, 1, pets=(_pet(protocol, 8001, 201, 3, "金猊", hp=3200, speed=240),))

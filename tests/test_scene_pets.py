@@ -47,11 +47,11 @@ def test_pet_rpc_lifecycle_and_durable_battle_push(tmp_path, monkeypatch):
                 assert not empty.error_message.id and not empty.pets.pets and empty.pets.max_pets == 22
                 assert (await _rpc(client, calls, "GmGrantPet", pet_table_id=0)).error_message.id == 26001
 
-                granted = await _rpc(client, calls, "GmGrantPet", pet_table_id=1)
+                granted = await _rpc(client, calls, "GmGrantPet", pet_table_id=6)
                 assert not granted.error_message.id and granted.pet_id
                 pet_id = granted.pet_id
                 pet = granted.pets.pets[0]
-                assert (pet.pet_id, pet.level, pet.name, pet.total_points, pet.remaining_points) == (pet_id, 1, "灵狐", 5, 5)
+                assert (pet.pet_id, pet.level, pet.name, pet.total_points, pet.remaining_points) == (pet_id, 1, "绛铃", 5, 5)
                 assert list(pet.skill_table_ids) == [10006] and pet.derived.health == pet.derived.max_health
                 assert [item.aptitude for item in pet.dimensions] == [8000, 10_000, 7000, 11_000]
 
@@ -69,13 +69,13 @@ def test_pet_rpc_lifecycle_and_durable_battle_push(tmp_path, monkeypatch):
                 assert not reset.error_message.id and reset.pets.pets[0].derived == pet.derived
 
                 assert (await _rpc(client, calls, "RenamePet", pet_id=pet_id, name="　")).error_message.id == 26007
-                assert (await _rpc(client, calls, "RenamePet", pet_id=pet_id, name="小灵狐")).error_message.id == 26013
+                assert (await _rpc(client, calls, "RenamePet", pet_id=pet_id, name="小绛铃")).error_message.id == 26013
                 funded = await _rpc(client, calls, "GmAddCurrency", service="SceneCurrencyClientPlayer",
                                     currency_type=0, amount=250)
                 assert not funded.error_message.id
-                named = await _rpc(client, calls, "RenamePet", pet_id=pet_id, name="小灵狐")
-                assert not named.error_message.id and named.pets.pets[0].name == "小灵狐"
-                assert (await _rpc(client, calls, "RenamePet", pet_id=pet_id, name="小灵狐")).error_message.id == 26015
+                named = await _rpc(client, calls, "RenamePet", pet_id=pet_id, name="小绛铃")
+                assert not named.error_message.id and named.pets.pets[0].name == "小绛铃"
+                assert (await _rpc(client, calls, "RenamePet", pet_id=pet_id, name="小绛铃")).error_message.id == 26015
 
                 summoned = await _rpc(client, calls, "SummonPet", pet_id=pet_id)
                 assert not summoned.error_message.id and summoned.pets.active_pet_id == pet_id
@@ -106,7 +106,7 @@ def test_pet_rpc_lifecycle_and_durable_battle_push(tmp_path, monkeypatch):
             async with _enter(runtime) as (client, restored_id):
                 assert restored_id == player_id
                 saved = await _rpc(client, calls, "GetPetList")
-                assert saved.pets.active_pet_id == pet_id and saved.pets.pets[0].name == "小灵狐"
+                assert saved.pets.active_pet_id == pet_id and saved.pets.pets[0].name == "小绛铃"
                 assert (saved.pets.pets[0].derived.health, saved.pets.pets[0].derived.mana) == (7, 3)
                 wallet = await _rpc(client, calls, "GetCurrencyList", service="SceneCurrencyClientPlayer")
                 assert wallet.currency.values[0] == 50
@@ -125,7 +125,7 @@ def test_loaded_pet_keeps_unknown_points_and_owner_level_fence(tmp_path, monkeyp
         data.level_component.level = 1
         data.currency.values.append(500)
         data.pet_component.active_pet_id = 101
-        data.pet_component.pets.add(pet_id=101, pet_table_id=1, level=40, health=23, mana=19,
+        data.pet_component.pets.add(pet_id=101, pet_table_id=6, level=40, health=23, mana=19,
                                     allocated={401: 1, 9999: 300})
         store = SqlitePlayerStore(settings.database)
         snapshot = await store.load_and_claim(1, b"pet-fixture")
@@ -135,7 +135,7 @@ def test_loaded_pet_keeps_unknown_points_and_owner_level_fence(tmp_path, monkeyp
         calls = count(3)
         async with Runtime(settings, "local", dev_token=TOKEN) as runtime:
             async with _enter(runtime) as (client, player_id):
-                assert (await _rpc(client, calls, "GmGrantPet", pet_table_id=1)).error_message.id == 1006
+                assert (await _rpc(client, calls, "GmGrantPet", pet_table_id=6)).error_message.id == 1006
                 loaded = await _rpc(client, calls, "GetPetList")
                 assert loaded.pets.active_pet_id == 101
                 assert (loaded.pets.pets[0].level, loaded.pets.pets[0].remaining_points) == (40, 0)

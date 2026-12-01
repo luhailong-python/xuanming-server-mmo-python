@@ -233,7 +233,7 @@ def test_tactical_prep_504_505_privacy_swap_and_early_lockin():
         0,
         equipped_seal=seal101,
         available_seals=(seal101, seal103),
-        pets=(_pet(protocol, 5001, 101, 1, "灵狐", hp=3000, speed=260),),
+        pets=(_pet(protocol, 5001, 101, 6, "绛铃", hp=3000, speed=260),),
         standby_pets=(_pet(protocol, 5002, 101, 2, "石灵", hp=5500, speed=140),),
     )
     p2 = _player(
@@ -476,7 +476,7 @@ def test_tactical_prep_timer_expiry_and_skip_rules():
                 protocol,
                 101,
                 0,
-                pets=(_pet(protocol, 7001, 101, 1, "灵狐"),),
+                pets=(_pet(protocol, 7001, 101, 6, "绛铃"),),
             ),
             _player(
                 protocol,

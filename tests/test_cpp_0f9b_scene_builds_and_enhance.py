@@ -274,7 +274,7 @@ def test_pet_entry_presets_500_and_tier_ascension_501(tmp_path):
             assert protocol.message_ids["ScenePetClientPlayerSwitchPetEntryPreset"] == 500
             assert protocol.message_ids["ScenePetClientPlayerAscendPetTier"] == 501
 
-            bought = await rpc("ScenePetClientPlayer", "BuyPet", pet_table_id=1, purchase_sequence=1, price_gold=1000)
+            bought = await rpc("ScenePetClientPlayer", "BuyPet", pet_table_id=6, purchase_sequence=1, price_gold=1000)
             assert not bought.error_message.id
             pet_id = bought.pet_id
             pet_info = bought.pets.pets[0]
@@ -615,7 +615,7 @@ def test_prepare_battle_v3_standby_pets_available_seals_and_active_loadout(tmp_p
             for idx in range(7):
                 pet = data.pet_component.pets.add(
                     pet_id=5001 + idx,
-                    pet_table_id=1 + (idx % 2),
+                    pet_table_id=6 if idx % 2 == 0 else 2,
                     level=30,
                     health=0 if idx == 2 else 300,
                     mana=100,

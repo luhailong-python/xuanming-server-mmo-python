@@ -386,8 +386,8 @@ async def _make_multi_player_scene(tmp_path, players_spec: list[dict], *, clock_
         for pet_spec in spec.get("pets", ()):
             p = data.pet_component.pets.add(
                 pet_id=pet_spec["pet_id"],
-                pet_table_id=pet_spec.get("pet_table_id", 1),
-                name=pet_spec.get("name", "灵狐"),
+                pet_table_id=pet_spec.get("pet_table_id", 6),
+                name=pet_spec.get("name", "绛铃"),
                 level=pet_spec.get("level", 20),
                 health=pet_spec.get("health", 500),
                 mana=pet_spec.get("mana", 200),
@@ -493,7 +493,7 @@ def test_skill_craft_six_rpcs_and_proxy_stall(tmp_path):
                         (RARE_SCROLL_PAGE_ITEM_ID, 1, False),
                         (RARE_SCROLL_INK_ITEM_ID, 1, True),
                     ],
-                    "pets": [{"pet_id": 7001, "pet_table_id": 1, "health": 500, "active": True}],
+                    "pets": [{"pet_id": 7001, "pet_table_id": 6, "health": 500, "active": True}],
                 },
                 {
                     "player_id": 2,
@@ -684,7 +684,7 @@ def test_festival_beast_three_rpcs_and_permanent_reward_claim(tmp_path):
                 {
                     "player_id": 1,
                     "level": 30,
-                    "pets": [{"pet_id": 9001, "pet_table_id": 1, "health": 0, "active": False}],
+                    "pets": [{"pet_id": 9001, "pet_table_id": 6, "health": 0, "active": False}],
                 },
             ],
             clock_ref=clock,

@@ -154,8 +154,8 @@ def _player_snapshot(
         p = snap.pets.add(
             pet_id=pet.get("pet_id", 0),
             owner_player_id=player_id,
-            pet_name=pet.get("pet_name", "灵狐"),
-            pet_table_id=pet.get("pet_table_id", 1),
+            pet_name=pet.get("pet_name", "绛铃"),
+            pet_table_id=pet.get("pet_table_id", 6),
             level=30,
             max_health=pet.get("health", 800),
             max_mana=pet.get("mana", 400),
@@ -467,7 +467,7 @@ def test_scene_v2_festival_beast_appearance_pets_season_and_battle_snapshot():
     # 3) Pet V2 专属栏位与禁交易流转策略 + SceneAssets 拒绝交易绑定神兽 101（26018）。
     pet_scene = SimpleNamespace(protocol=protocol, assets=None, battle=None, mutable=lambda _: True)
     pets = ScenePets(pet_scene, tables)
-    assert pets.is_transferable_species(1) is True
+    assert pets.is_transferable_species(6) is True
     assert pets.is_transferable_species(101) is False
     assert pets.is_exclusive_gift_species(101) is True
     data = protocol.message("player_database", player_id=101, level_component={"level": 30})
@@ -475,7 +475,7 @@ def test_scene_v2_festival_beast_appearance_pets_season_and_battle_snapshot():
     data.derived_attributes_component.mana = 0
     # 放满普通栏位 + 1 只专属神兽 101：专属神兽不计入普通栏位计数。
     for idx in range(pets.max_pets):
-        data.pet_component.pets.add(pet_id=1000 + idx, pet_table_id=1, level=20, health=500, mana=200)
+        data.pet_component.pets.add(pet_id=1000 + idx, pet_table_id=6, level=20, health=500, mana=200)
     assert not pets.has_normal_pet_slot(data.pet_component)
     assert pets.has_exclusive_gift_slot(data.pet_component, 101)
     data.pet_component.pets.add(pet_id=9901, pet_table_id=101, name="春禧兽", level=30, health=1000, mana=500)

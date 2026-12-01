@@ -99,7 +99,7 @@ def test_b3_warehouse_pet_squad_bookmark_and_skill_scrolls(tmp_path, monkeypatch
                 assert wallet.currency.values[1] == 540 and wallet.currency.values[2] == 999
 
                 # 3. 灵宠编队快捷预设（默认 2 套免费，第 3 套未解锁拒，解锁后可保存）
-                g1 = await _rpc(client, calls, "ScenePetClientPlayer", "GmGrantPet", pet_table_id=1)
+                g1 = await _rpc(client, calls, "ScenePetClientPlayer", "GmGrantPet", pet_table_id=6)
                 assert not g1.error_message.id and g1.pet_id
                 locked = await _rpc(
                     client,

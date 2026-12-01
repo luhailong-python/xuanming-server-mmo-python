@@ -246,7 +246,7 @@ def test_trial_journal_progress_milestones_and_bound_artifact_voucher(tmp_path):
                 total_rounds=5,
                 initial_human_count=1,
                 boss_guard_heal_total=0,
-                used_pet_table_id=1,
+                used_pet_table_id=6,
                 used_artifact_effect_ids=(6, 1, 99),
                 used_season_seal_id=101,
             )
@@ -563,25 +563,25 @@ def test_pet_shop_buy_and_entries_preview_save_replay(tmp_path):
         try:
             shop = await rpc("ScenePetClientPlayer", "GetPetShop")
             assert not shop.error_message.id
-            assert len(shop.offers) == 22 and shop.gold == 2500 and shop.next_purchase_sequence == 1
-            offer1 = next(o for o in shop.offers if o.pet_table_id == 1)
+            assert len(shop.offers) == 10 and shop.gold == 2500 and shop.next_purchase_sequence == 1
+            offer1 = next(o for o in shop.offers if o.pet_table_id == 6)
             offer3 = next(o for o in shop.offers if o.pet_table_id == 3)
             assert offer1.price_gold == 1000 and offer3.price_gold == 20_000
 
             # 报价过期拒绝、主人等级不足拒绝（pet 3 需要 10 级）、序号错误拒绝。
             assert (await rpc(
-                "ScenePetClientPlayer", "BuyPet", pet_table_id=1, purchase_sequence=1, price_gold=999,
+                "ScenePetClientPlayer", "BuyPet", pet_table_id=6, purchase_sequence=1, price_gold=999,
             )).error_message.id == 1005
             assert (await rpc(
                 "ScenePetClientPlayer", "BuyPet", pet_table_id=3, purchase_sequence=1, price_gold=20_000,
             )).error_message.id == 26003
             assert (await rpc(
-                "ScenePetClientPlayer", "BuyPet", pet_table_id=1, purchase_sequence=2, price_gold=1000,
+                "ScenePetClientPlayer", "BuyPet", pet_table_id=6, purchase_sequence=2, price_gold=1000,
             )).error_message.id == 1005
 
-            # 购买宠物 1 成功，扣 1000 银两，序号推进至 2；同序号重放返回同一 pet_id 不双扣。
+            # 购买宠物 6 成功，扣 1000 银两，序号推进至 2；同序号重放返回同一 pet_id 不双扣。
             bought = await rpc(
-                "ScenePetClientPlayer", "BuyPet", pet_table_id=1, purchase_sequence=1, price_gold=1000,
+                "ScenePetClientPlayer", "BuyPet", pet_table_id=6, purchase_sequence=1, price_gold=1000,
             )
             assert not bought.error_message.id and bought.pet_id > 0
             assert bought.gold == 1500 and bought.next_purchase_sequence == 2
@@ -589,7 +589,7 @@ def test_pet_shop_buy_and_entries_preview_save_replay(tmp_path):
             assert bought.pets.pets[0].cultivation_tier == 1 and bought.pets.pets[0].cultivation_tier_name == "普通"
 
             replay_buy = await rpc(
-                "ScenePetClientPlayer", "BuyPet", pet_table_id=1, purchase_sequence=1, price_gold=1000,
+                "ScenePetClientPlayer", "BuyPet", pet_table_id=6, purchase_sequence=1, price_gold=1000,
             )
             assert not replay_buy.error_message.id and replay_buy.pet_id == pet_id and replay_buy.gold == 1500
 
@@ -604,7 +604,7 @@ def test_pet_shop_buy_and_entries_preview_save_replay(tmp_path):
             )
             assert not bought2.error_message.id and bought2.gold == 500
             poor = await rpc(
-                "ScenePetClientPlayer", "BuyPet", pet_table_id=1, purchase_sequence=3, price_gold=1000,
+                "ScenePetClientPlayer", "BuyPet", pet_table_id=6, purchase_sequence=3, price_gold=1000,
             )
             assert poor.error_message.id == 26013
 
