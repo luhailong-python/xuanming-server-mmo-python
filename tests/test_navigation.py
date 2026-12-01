@@ -13,7 +13,7 @@ def test_original_maps_snap_spawns_and_share_identical_config_paths():
     tables = ConfigTables()
     meshes = load_navigation(tables)
     rows = [row for row in tables["BaseScene"].rows() if row.nav_bin_file]
-    assert set(meshes) == {row.id for row in rows} == set(range(1, 26)) | {1007, 5000, 8000, 8100, 8200, 9000, 10100, 15000, 18000, 19000, 19002, 19003, 20000, 23007}
+    assert set(meshes) == {row.id for row in rows} == set(range(1, 27)) | {1007, 5000, 8000, 8100, 8200, 9000, 10100, 15000, 18000, 19000, 19002, 19003, 20000, 23007}
     assert meshes[1] is meshes[5] and meshes[17] is meshes[19]
     assert meshes[1] is not meshes[2] and meshes[1] is not meshes[16]
     for row in rows:
@@ -637,6 +637,14 @@ def test_map10100_scene_10100_strict_nav_and_approach_pathfinding():
             [(88.125, 58.125, 0.0), (51.875, 90.0, 0.0), (38.125, 200.0, 0.0), (116.875, 72.5, 0.0), (264.375, 81.25, 0.0)],
             [(20.0, 37.5, 0.0), (20.0, 218.75, 0.0), (44.375, 130.625, 0.0), (119.375, 106.25, 0.0), (210.0, 87.5, 0.0)],
             (44.375, 130.625, 0.0),
+        ),
+        (
+            26,
+            "yunqi-island/yunqi-island-hd8x-20261127/scene.bin",
+            (191.0, 137.5, 0.0),
+            [(177.25, 148.125, 0.0), (206.3125, 63.75, 0.0), (56.625, 70.0, 0.0), (246.0, 244.0625, 0.0), (70.6875, 241.875, 0.0)],
+            [(171.625, 65.625, 0.0), (179.125, 127.5, 0.0), (193.65625, 253.4375, 0.0), (143.5, 285.625, 0.0), (15.375, 140.625, 0.0)],
+            (193.65625, 253.4375, 0.0),
         ),
     ],
 )
