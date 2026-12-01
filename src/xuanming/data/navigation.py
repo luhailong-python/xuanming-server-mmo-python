@@ -688,7 +688,7 @@ class NavigationMesh:
         if mask is None:
             return None
         total = mask.columns * mask.rows
-        if total > 262144:
+        if total > 1048576:
             return None
 
         def index(point):
