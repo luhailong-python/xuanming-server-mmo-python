@@ -234,7 +234,7 @@ def test_tactical_prep_504_505_privacy_swap_and_early_lockin():
         equipped_seal=seal101,
         available_seals=(seal101, seal103),
         pets=(_pet(protocol, 5001, 101, 6, "绛铃", hp=3000, speed=260),),
-        standby_pets=(_pet(protocol, 5002, 101, 2, "石灵", hp=5500, speed=140),),
+        standby_pets=(_pet(protocol, 5002, 101, 12, "苍嶂麟", hp=5500, speed=140),),
     )
     p2 = _player(
         protocol,
@@ -249,7 +249,7 @@ def test_tactical_prep_504_505_privacy_swap_and_early_lockin():
         1,
         equipped_seal=seal101,
         available_seals=(seal101, seal103),
-        pets=(_pet(protocol, 6001, 201, 3, "金猊", hp=3200, speed=280),),
+        pets=(_pet(protocol, 6001, 201, 18, "绯耳灵", hp=3200, speed=280),),
     )
     p4 = _player(protocol, 202, 1, ai_controlled=True)
 
@@ -334,7 +334,7 @@ def test_tactical_prep_504_505_privacy_swap_and_early_lockin():
     )
     assert bad_pet.error_message.id == 1005
 
-    # 101 切换固阵守印(103) + 石灵(5002) 并锁定；同队 101/102 收到 505，对手 201 与观众 9001 绝不收到 505。
+    # 101 切换固阵守印(103) + 苍嶂麟(5002) 并锁定；同队 101/102 收到 505，对手 201 与观众 9001 绝不收到 505。
     ok_101 = node.dispatch(
         tickets[101],
         504,
@@ -368,7 +368,7 @@ def test_tactical_prep_504_505_privacy_swap_and_early_lockin():
     assert {pid for pid, _, _ in new_starts} == {101, 102, 201, 202}
     assert any(mid == 161 for mid, _ in frames[9001])
 
-    # 验证最终阵容：101 赛季印为 103，灵宠原地替换为石灵(5002)并保留 actor_id 与阵位，AI 单位 202 仍为自动。
+    # 验证最终阵容：101 赛季印为 103，灵宠原地替换为苍嶂麟(5002)并保留 actor_id 与阵位，AI 单位 202 仍为自动。
     post = node.dispatch(tickets[101], 140, protocol.message("GetBattleStateRequest", battle_id=99301))
     assert not post.HasField("prep_state")
     assert set(post.pending_actor_ids) == {101, 102, 201}
@@ -378,7 +378,7 @@ def test_tactical_prep_504_505_privacy_swap_and_early_lockin():
     assert actor_101.equipment_effects.season_seal.seal_id == 103
     assert swapped_pet.actor_id == initial_pet_actor_id
     assert swapped_pet.formation_slot == initial_pet_slot
-    assert swapped_pet.pet_id == 5002 and swapped_pet.pet_table_id == 2 and swapped_pet.max_health == 5500
+    assert swapped_pet.pet_id == 5002 and swapped_pet.pet_table_id == 12 and swapped_pet.max_health == 5500
     assert actor_202.is_auto is True
 
     # 亮牌后第 1 回合正常接收指令并结算。

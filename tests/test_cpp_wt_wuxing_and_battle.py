@@ -508,8 +508,8 @@ def test_scene_wuxing_rpcs_515_to_521_and_prepare_battle_over_local_tcp(tmp_path
                     class_id=1,
                     formation_id=1,
                     season_seal_id=101,
-                    active_pet_table_id=3,
-                    active_pet_name="碧水玄龟",
+                    active_pet_table_id=18,
+                    active_pet_name="绯耳灵",
                     skill_table_ids=list(range(10001, 10020)),  # 超 12 条应自动截断为 12
                     wuxing_sigil_ids=[101, 99999, 202, 101],    # 过滤非法并去重
                 )
@@ -694,7 +694,7 @@ def test_tournament_v3_mvp_metrics_and_replay_actor_builds():
     )
     p_a = _make_player(
         protocol, 101, 0, hp=1000, phys=1000, speed=200, formation_id=1, skills=(109, 110),
-        pets=(_make_pet(protocol, 501, 101, 3, name="水灵宠"),),
+        pets=(_make_pet(protocol, 501, 101, 18, name="水灵宠"),),
     )
     p_a.base_attributes.health = 500
     p_b = _make_player(protocol, 201, 1, hp=5000, phys=100, speed=50, formation_id=2)
@@ -723,7 +723,7 @@ def test_tournament_v3_mvp_metrics_and_replay_actor_builds():
     assert len(room.replay._replay.actor_builds) == 2
     build_a = room.replay._replay.actor_builds[0]
     assert build_a.player_id == 101 and build_a.formation_id == 1 and build_a.wuxing_element == WUXING_ELEMENT_METAL
-    assert build_a.active_pet_table_id == 3 and build_a.active_pet_element == WUXING_ELEMENT_WATER
+    assert build_a.active_pet_table_id == 18 and build_a.active_pet_element == WUXING_ELEMENT_WATER
 
     # 回合 1 普攻，回合 2 沉默控制，回合 3 周期回血
     engine.pending[101] = protocol.message("BattleAction", action_type=1, target_id=201)
@@ -782,8 +782,8 @@ def test_wuxing_formations_counter_ring_and_human_pet_synergy_event_23():
     assert f1_vs_f2_total > f0_vs_f2_total  # 天覆阵直伤 + 克地载阵 +5%
     assert 0 <= f2_shield_after < 400  # 地载阵 4% 护盾(400)参与了吸收
 
-    # 2) 人宠五行相生合击（金 class_id=1 + 水 pet_table_id=3）：第 3 回合触发 BATTLE_EVENT_WUXING_SYNERGY = 23 且增伤 +10%
-    pet = _make_pet(protocol, 501, 101, pet_table_id=3, phys=1000, speed=150)
+    # 2) 人宠五行相生合击（金 class_id=1 + 水 pet_table_id=18）：第 3 回合触发 BATTLE_EVENT_WUXING_SYNERGY = 23 且增伤 +10%
+    pet = _make_pet(protocol, 501, 101, pet_table_id=18, phys=1000, speed=150)
     p_a = _make_player(protocol, 101, 0, hp=20_000, phys=1000, speed=200, class_id=1, pets=(pet,))
     p_b = _make_player(protocol, 201, 1, hp=50_000, phys=10, speed=50)
     eng = TurnEngine(protocol, _create_req(protocol, 7100, [p_a, p_b]), skills={}, items={}, max_rounds=20)
@@ -818,7 +818,7 @@ def test_wuxing_tower_battle_scaling_sigils_and_settlement_echo():
         leyline_element=TOURNAMENT_LEYLINE_FIRE,
         active_sigil_ids=[101, 103, 203, 301, 302, 401, 403, 501, 502],
     )
-    pet = _make_pet(protocol, 501, 101, pet_table_id=2, hp=4_000, phys=600, speed=180)
+    pet = _make_pet(protocol, 501, 101, pet_table_id=12, hp=4_000, phys=600, speed=180)
     p_a = _make_player(
         protocol, 101, 0, hp=10_000, mana=200, max_mana=1_000, phys=2_000, speed=200, crit=100,
         pets=(pet,), tower_context=tc,

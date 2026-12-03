@@ -593,9 +593,9 @@ def test_battle_v5_mid_battle_ladder_pet_summon_and_redaction():
     node = _make_node(protocol, tables, clock, lobby_pushes, outcomes)
 
     pet1 = _pet(protocol, 7001, 101, 6, "绛铃", hp=3000, speed=260)
-    pet2 = _pet(protocol, 7002, 101, 2, "石灵", hp=5200, speed=150)
+    pet2 = _pet(protocol, 7002, 101, 12, "苍嶂麟", hp=5200, speed=150)
     p101 = _player(protocol, 101, 0, pets=(pet1,), standby_pets=(pet2,))
-    p201 = _player(protocol, 201, 1, pets=(_pet(protocol, 8001, 201, 3, "金猊", hp=3200, speed=240),))
+    p201 = _player(protocol, 201, 1, pets=(_pet(protocol, 8001, 201, 18, "绯耳灵", hp=3200, speed=240),))
     req = _create_ranked_request(protocol, 55003, [p101, p201], now_ms=clock())
     assert not node.create(req).error_message.id
 
@@ -986,7 +986,7 @@ async def _run_match_v4_ranked_streaks_rivalry_and_featured_builds():
     st_a = protocol.message(
         "BattleSettlementData",
         final_season_seal_id=101,
-        starter_pet_table_id=3,
+        starter_pet_table_id=18,
         core_skill_ids=[10025, 10002, 10035, 10039],
         player_display_name="剑仙甲",
     )

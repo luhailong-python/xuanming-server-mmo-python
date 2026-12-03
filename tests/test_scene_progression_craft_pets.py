@@ -261,7 +261,7 @@ def test_trial_journal_progress_milestones_and_bound_artifact_voucher(tmp_path):
                 total_rounds=6,
                 initial_human_count=3,
                 guard_stance_dispelled=True,
-                used_pet_table_id=2,
+                used_pet_table_id=12,
                 teammate_names=("青衣", "赤羽"),
             )
             assert delta2["changed"] and delta2["new_coop_best"]
@@ -563,17 +563,17 @@ def test_pet_shop_buy_and_entries_preview_save_replay(tmp_path):
         try:
             shop = await rpc("ScenePetClientPlayer", "GetPetShop")
             assert not shop.error_message.id
-            assert len(shop.offers) == 10 and shop.gold == 2500 and shop.next_purchase_sequence == 1
+            assert len(shop.offers) == 8 and shop.gold == 2500 and shop.next_purchase_sequence == 1
             offer1 = next(o for o in shop.offers if o.pet_table_id == 6)
-            offer3 = next(o for o in shop.offers if o.pet_table_id == 3)
-            assert offer1.price_gold == 1000 and offer3.price_gold == 20_000
+            offer16 = next(o for o in shop.offers if o.pet_table_id == 16)
+            assert offer1.price_gold == 1000 and offer16.price_gold == 20_000
 
-            # 报价过期拒绝、主人等级不足拒绝（pet 3 需要 10 级）、序号错误拒绝。
+            # 报价过期拒绝、主人等级不足拒绝（pet 16 需要 10 级）、序号错误拒绝。
             assert (await rpc(
                 "ScenePetClientPlayer", "BuyPet", pet_table_id=6, purchase_sequence=1, price_gold=999,
             )).error_message.id == 1005
             assert (await rpc(
-                "ScenePetClientPlayer", "BuyPet", pet_table_id=3, purchase_sequence=1, price_gold=20_000,
+                "ScenePetClientPlayer", "BuyPet", pet_table_id=16, purchase_sequence=1, price_gold=20_000,
             )).error_message.id == 26003
             assert (await rpc(
                 "ScenePetClientPlayer", "BuyPet", pet_table_id=6, purchase_sequence=2, price_gold=1000,
@@ -594,13 +594,13 @@ def test_pet_shop_buy_and_entries_preview_save_replay(tmp_path):
             assert not replay_buy.error_message.id and replay_buy.pet_id == pet_id and replay_buy.gold == 1500
 
             bad_replay = await rpc(
-                "ScenePetClientPlayer", "BuyPet", pet_table_id=2, purchase_sequence=1, price_gold=1000,
+                "ScenePetClientPlayer", "BuyPet", pet_table_id=12, purchase_sequence=1, price_gold=1000,
             )
             assert bad_replay.error_message.id == 1005
 
             # 再买第二只并耗尽余额，验证银两不足（26013）。
             bought2 = await rpc(
-                "ScenePetClientPlayer", "BuyPet", pet_table_id=2, purchase_sequence=2, price_gold=1000,
+                "ScenePetClientPlayer", "BuyPet", pet_table_id=12, purchase_sequence=2, price_gold=1000,
             )
             assert not bought2.error_message.id and bought2.gold == 500
             poor = await rpc(
