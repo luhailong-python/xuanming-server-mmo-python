@@ -449,7 +449,7 @@ def test_scene_v2_festival_beast_appearance_pets_season_and_battle_snapshot():
     )
     assert validate_activity_row(good_spec, tables["Dungeon"].get(111), tables["Pet"].get(101), list(tier_rows))
 
-    # 2) Appearance V2 人物志校验：全部 17 个启用外观（9 原有 + 8 名著纯Q 2D骨骼角色）均具备完整人物志且不含移除旧名「闻砚生」。
+    # 2) Appearance V2 人物志校验：全部 41 个启用外观（9 原有 + 16 名著纯Q基础 + 16 名著纯Q春节）均具备完整人物志且不含移除旧名「闻砚生」。
     assert biography_fields_valid("", "", "", "", "")
     assert biography_fields_valid("霜见雪", "", "小传", "霜阶扫雪", "正文")
     assert not biography_fields_valid("霜见雪", "", "", "霜阶扫雪", "正文")
@@ -459,7 +459,7 @@ def test_scene_v2_festival_beast_appearance_pets_season_and_battle_snapshot():
     appearance = SceneAppearance(mock_scene_app, tables, AssetInventory(protocol, tables))
     assert appearance.validate_tables() is True
     active_apps = [r for r in tables["CharacterAppearance"].rows() if r.enabled]
-    assert len(active_apps) == 17
+    assert len(active_apps) == 41
     for row in active_apps:
         assert biography_fields_valid(row.archive_name, row.nickname, row.biography_summary, row.story_title, row.story_body)
         assert "闻砚生" not in row.biography_summary and "闻砚生" not in row.story_body
