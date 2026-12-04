@@ -563,7 +563,10 @@ def test_pet_shop_buy_and_entries_preview_save_replay(tmp_path):
         try:
             shop = await rpc("ScenePetClientPlayer", "GetPetShop")
             assert not shop.error_message.id
-            assert len(shop.offers) == 8 and shop.gold == 2500 and shop.next_purchase_sequence == 1
+            # 8 原有商城宠 + 10 名著纯Q新宠 (ID 21..30) = 18
+            assert len(shop.offers) == 18 and shop.gold == 2500 and shop.next_purchase_sequence == 1
+            offer_ids = {o.pet_table_id for o in shop.offers}
+            assert set(range(21, 31)).issubset(offer_ids)
             offer1 = next(o for o in shop.offers if o.pet_table_id == 6)
             offer16 = next(o for o in shop.offers if o.pet_table_id == 16)
             assert offer1.price_gold == 1000 and offer16.price_gold == 20_000

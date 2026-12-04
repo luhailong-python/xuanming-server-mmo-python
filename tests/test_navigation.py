@@ -18,7 +18,8 @@ def nav_context():
 def test_original_maps_snap_spawns_and_share_identical_config_paths(nav_context):
     tables, meshes = nav_context
     rows = [row for row in tables["BaseScene"].rows() if row.nav_bin_file]
-    assert set(meshes) == {row.id for row in rows} == set(range(1, 31)) | {1000, 1007, 2000, 3000, 4000, 6000, 7001, 8000, 8001, 8100, 8200, 9000, 10100, 11000, 11005, 15000, 18000, 19000, 19002, 19003, 20000, 23000, 23007, 24000, 33009, 40140, 41081, 50001, 60000}
+    assert set(meshes) == {row.id for row in rows} == set(range(1, 31)) | {1000, 1007, 2000, 3000, 4000, 6000, 7001, 8000, 8001, 8100, 8200, 9000, 10100, 11000, 11005, 15000, 18000, 19000, 19002, 20000, 23000, 23007, 24000, 33009, 40140, 41081, 50001, 60000}
+    assert 19003 not in meshes and tables["BaseScene"].get(19003) is None and tables["World"].get(19003) is None
     assert meshes[1] is not meshes[5] and meshes[17] is meshes[19]
     assert meshes[1] is not meshes[2] and meshes[1] is not meshes[16]
     for row in rows:
@@ -354,49 +355,10 @@ def test_guideng_market_scene_9_strict_nav_and_approach_pathfinding(nav_context)
     assert all(mesh.validate_move(a, b)[0] for a, b in zip(approach, approach[1:]))
 
 
-def test_map19003_scene_19003_strict_nav_and_approach_pathfinding(nav_context):
-    tables, meshes = nav_context
-    row = tables["BaseScene"].get(19003)
-    assert row is not None and "map19003/pc19003-hd8-20261128/scene.bin" in row.nav_bin_file
-    spawn = (row.spawn_x, row.spawn_y, row.spawn_z)
-    assert spawn == (51.25, 125.0, 0.0)
-
-    mesh = meshes[19003]
-    assert mesh.versioned_mask and mesh.mask is not None
-    assert mesh.snap(spawn) == spawn
-
-    for target in (
-        (71.7578125, 125.0, 0.0),
-        (58.28125, 206.25, 0.0),
-        (98.125, 154.296875, 0.0),
-        (82.890625, 57.03125, 0.0),
-        (36.2109375, 51.5625, 0.0),
-        (5.15625, 107.8125, 0.0),
-    ):
-        path = mesh.find_path(spawn, target)
-        assert path is not None and path[0] == spawn and path[-1] == target
-        assert all(mesh.validate_move(a, b)[0] for a, b in zip(path, path[1:]))
-
-    for blocked in (
-        (61.40625, 226.5625, 0.0),
-        (0.234375, 105.46875, 0.0),
-        (91.09375, 100.0, 0.0),
-        (65.3125, 157.03125, 0.0),
-        (46.5625, 50.78125, 0.0),
-    ):
-        assert mesh.snap(blocked) is None
-        assert mesh.find_path(spawn, blocked) is None
-
-    approach = mesh.find_approach_path(spawn, (91.09375, 100.0, 0.0))
-    assert approach is not None and len(approach) >= 2
-    assert mesh.snap(approach[-1]) is not None
-    assert all(mesh.validate_move(a, b)[0] for a, b in zip(approach, approach[1:]))
-
-
 def test_map08100_scene_8100_strict_nav_and_approach_pathfinding(nav_context):
     tables, meshes = nav_context
     row = tables["BaseScene"].get(8100)
-    assert row is not None and "map08100/pc08100-hd8-20261128/scene.bin" in row.nav_bin_file
+    assert row is not None and "map08100/pc08100-hd4x-20261202/scene.bin" in row.nav_bin_file
     spawn = (row.spawn_x, row.spawn_y, row.spawn_z)
     assert spawn == (47.5, 102.5, 0.0)
 
@@ -547,7 +509,7 @@ def test_map10100_scene_10100_strict_nav_and_approach_pathfinding(nav_context):
         ),
         (
             19000,
-            "map19000/pc19000-hd8-20261128/scene.bin",
+            "map19000/pc19000-hd4x-20261202-v001/scene.bin",
             (87.75, 75.25, 0.0),
             [(117.75, 46.25, 0.0), (84.75, 32.25, 0.0), (96.75, 126.75, 0.0), (45.25, 133.75, 0.0)],
             [(135.75, 39.25, 0.0), (122.25, 76.75, 0.0), (127.75, 99.25, 0.0), (115.25, 124.25, 0.0), (34.75, 78.25, 0.0)],
@@ -563,7 +525,7 @@ def test_map10100_scene_10100_strict_nav_and_approach_pathfinding(nav_context):
         ),
         (
             16,
-            "palace-gallery/palace-gallery-20261129-v001/scene.bin",
+            "palace-gallery/palace-gallery-hd4-20261202-v001/scene.bin",
             (58.25, 100.25, 0.0),
             [(36.25, 20.25, 0.0), (31.25, 58.25, 0.0), (90.25, 37.25, 0.0), (102.25, 93.25, 0.0), (76.25, 138.25, 0.0), (28.25, 134.25, 0.0)],
             [(16.25, 36.25, 0.0), (19.25, 124.25, 0.0), (35.25, 38.25, 0.0), (112.25, 93.25, 0.0), (60.25, 186.25, 0.0)],
@@ -579,7 +541,7 @@ def test_map10100_scene_10100_strict_nav_and_approach_pathfinding(nav_context):
         ),
         (
             23,
-            "beihai-beach/beihai-beach-20261128-v001/scene.bin",
+            "beihai-beach/beihai-beach-hd4x-20261202-v001/scene.bin",
             (78.25, 58.25, 0.0),
             [(122.25, 78.25, 0.0), (132.25, 108.25, 0.0), (136.25, 144.25, 0.0), (53.25, 102.25, 0.0), (67.25, 139.25, 0.0), (94.25, 148.25, 0.0)],
             [(124.25, 28.25, 0.0), (58.25, 16.25, 0.0), (54.25, 44.25, 0.0), (96.25, 62.25, 0.0), (10.25, 80.25, 0.0)],
@@ -611,7 +573,7 @@ def test_map10100_scene_10100_strict_nav_and_approach_pathfinding(nav_context):
         ),
         (
             1007,
-            "map01007/pc01007-hd8-20261128/scene.bin",
+            "map01007/pc01007-hd8x-2048-20261202/scene.bin",
             (64.0, 112.1875, 0.0),
             [(79.625, 120.0, 0.0), (112.125, 118.125, 0.0), (107.28125, 83.75, 0.0), (120.25, 43.125, 0.0), (116.8125, 160.3125, 0.0)],
             [(115.875, 14.0625, 0.0), (75.25, 92.1875, 0.0), (50.25, 32.0, 0.0), (106.5, 193.75, 0.0), (54.9375, 140.625, 0.0)],
@@ -627,7 +589,7 @@ def test_map10100_scene_10100_strict_nav_and_approach_pathfinding(nav_context):
         ),
         (
             15000,
-            "map15000/pc15000-hd4x-20261128/scene.bin",
+            "map15000/pc15000-spring-393-7680x9192-20261202/scene.bin",
             (42.5, 32.0, 0.0),
             [(24.375, 22.5, 0.0), (36.5625, 57.5, 0.0), (60.0, 13.75, 0.0), (57.1875, 41.875, 0.0), (87.5, 55.0, 0.0)],
             [(153.75, 10.0, 0.0), (91.25, 3.125, 0.0), (128.75, 75.0, 0.0), (103.75, 88.75, 0.0), (48.75, 62.5, 0.0)],
@@ -635,7 +597,7 @@ def test_map10100_scene_10100_strict_nav_and_approach_pathfinding(nav_context):
         ),
         (
             23007,
-            "map23007/pc23007-hd8-20261128-v002/scene.bin",
+            "map23007/pc23007-hd4x-v003-495-492/scene.bin",
             (75.625, 108.75, 0.0),
             [(88.125, 58.125, 0.0), (51.875, 90.0, 0.0), (38.125, 200.0, 0.0), (116.875, 72.5, 0.0), (264.375, 81.25, 0.0)],
             [(20.0, 37.5, 0.0), (20.0, 218.75, 0.0), (44.375, 130.625, 0.0), (119.375, 106.25, 0.0), (210.0, 87.5, 0.0)],
@@ -675,7 +637,7 @@ def test_map10100_scene_10100_strict_nav_and_approach_pathfinding(nav_context):
         ),
         (
             4000,
-            "map04000/pc04000-hd-20261128-v001/scene.bin",
+            "map04000/pc04000-hd4x-20261202-v001/scene.bin",
             (160.0, 112.0, 0.0),
             [(246.0, 170.0, 0.0), (192.0, 72.0, 0.0), (118.0, 168.0, 0.0), (80.0, 192.0, 0.0), (80.0, 48.0, 0.0), (8.0, 114.0, 0.0), (24.0, 168.0, 0.0)],
             [(240.0, 64.0, 0.0), (208.0, 160.0, 0.0), (124.0, 104.0, 0.0), (64.0, 88.0, 0.0), (60.0, 208.0, 0.0)],
@@ -731,10 +693,10 @@ def test_map10100_scene_10100_strict_nav_and_approach_pathfinding(nav_context):
         ),
         (
             28,
-            "wulong-cavern/map20-wulong-hd-20261128-v002/scene.bin",
+            "wulong-cavern/map20-wulong-hd-20261202-v003/scene.bin",
             (56.0, 78.0, 0.0),
-            [(43.0, 12.0, 0.0), (22.5, 68.0, 0.0), (46.0, 114.0, 0.0), (72.0, 53.0, 0.0), (84.0, 68.0, 0.0), (62.0, 138.0, 0.0)],
-            [(44.0, 32.0, 0.0), (44.0, 66.0, 0.0), (82.0, 88.0, 0.0), (68.0, 88.0, 0.0), (32.0, 136.0, 0.0), (48.0, 152.0, 0.0), (6.0, 80.0, 0.0)],
+            [(43.0, 12.0, 0.0), (22.5, 68.0, 0.0), (46.0, 114.0, 0.0), (72.0, 53.0, 0.0), (81.5, 68.0, 0.0), (62.0, 138.0, 0.0)],
+            [(44.0, 32.0, 0.0), (44.0, 66.0, 0.0), (82.0, 88.0, 0.0), (68.0, 88.0, 0.0), (32.0, 136.0, 0.0), (48.0, 152.0, 0.0), (6.0, 80.0, 0.0), (52.0, 56.0, 0.0), (84.0, 68.0, 0.0), (72.0, 70.0, 0.0), (48.0, 102.0, 0.0)],
             (44.0, 66.0, 0.0),
         ),
         (
