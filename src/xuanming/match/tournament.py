@@ -39,6 +39,7 @@ from .errors import (
     set_tip,
 )
 from .model import CallerIdentity
+from .ranked import _default_config_tables
 
 logger = logging.getLogger(__name__)
 
@@ -684,19 +685,20 @@ class TournamentRewardSpec:
     desc: str = ""
 
 
-_FALLBACK_PREDICTION_REWARD = TournamentRewardSpec(
-    9,
-    REWARD_TIER_PREDICTION,
-    0,
-    0,
-    12000,
-    ((3406, 6), (20, 10)),
-    "tournament_oracle",
-    "badge_tournament_oracle",
-    "群仙问道赛·神机慧眼礼",
-    "恭喜道友在群仙问道赛神机竞猜中料事如神达到领奖门槛！特赐绑定修炼物资与慧眼识仙称号。",
-    "免费神机竞猜命中达标奖励(绑定自用)",
-)
+def required_reward_tiers(rule: TournamentRuleSpec) -> set[int]:
+    """按规则返回必须在 TournamentReward 表中存在的档位（淘汰赛规模/季军战/神机竞猜开关决定）。"""
+    tiers = {REWARD_TIER_CHAMPION, REWARD_TIER_RUNNER_UP, REWARD_TIER_PARTICIPANT, REWARD_TIER_CHEER}
+    if rule.knockout_max_teams >= 4:
+        tiers.add(REWARD_TIER_TOP4)
+    if rule.knockout_max_teams >= 8:
+        tiers.add(REWARD_TIER_TOP8)
+    if rule.knockout_max_teams >= 16:
+        tiers.add(REWARD_TIER_TOP16)
+    if rule.third_place_match_enabled:
+        tiers.add(REWARD_TIER_THIRD_PLACE)
+    if rule.prediction_enabled:
+        tiers.add(REWARD_TIER_PREDICTION)
+    return tiers
 
 
 class TournamentCatalog:
@@ -734,18 +736,24 @@ class TournamentCatalog:
         self.rewards_by_tier: dict[int, tuple[TournamentRewardSpec, ...]] = {
             k: tuple(v) for k, v in by_tier.items()
         }
+        # 奖励只认权威表：规则会发的档位缺行即构造失败（fail-closed），绝不用代码常量补发
+        missing = sorted(t for t in required_reward_tiers(rule) if t not in self.rewards_by_tier)
+        if missing:
+            raise ValueError(f"tournament: TournamentReward missing required tier_kind={missing}")
 
     @classmethod
     def from_tables(cls, tables) -> TournamentCatalog:
+        source = tables if tables is not None else _default_config_tables()
         if (
-            tables is None
-            or "TournamentRule" not in tables.tables
-            or "TournamentReward" not in tables.tables
+            source is None
+            or "TournamentRule" not in source.tables
+            or "TournamentReward" not in source.tables
         ):
-            return cls.default_fallback()
+            raise ValueError("tournament: TournamentRule/TournamentReward table is missing")
+        tables = source
         row = tables["TournamentRule"].get(1)
         if row is None:
-            return cls.default_fallback()
+            raise ValueError("tournament: TournamentRule id=1 is missing")
         rule = TournamentRuleSpec(
             id=int(row.id),
             rule_version=int(row.rule_version),
@@ -801,23 +809,6 @@ class TournamentCatalog:
             )
         return cls(rule, tuple(rewards))
 
-    @classmethod
-    def default_fallback(cls) -> TournamentCatalog:
-        return cls(
-            TournamentRuleSpec(),
-            (
-                TournamentRewardSpec(1, REWARD_TIER_CHAMPION, 1, 1, 120000, ((3403, 30), (3406, 30), (20, 60)), "tournament_champion", "badge_tournament_champion", "群仙问道赛·全服总冠军奖励", "恭喜你的战队夺得本赛季群仙问道赛全服总冠军！", "全服总冠军（第1名）"),
-                TournamentRewardSpec(2, REWARD_TIER_RUNNER_UP, 2, 2, 80000, ((3403, 20), (3406, 20), (20, 40)), "tournament_runner_up", "badge_tournament_runner_up", "群仙问道赛·全服亚军奖励", "恭喜你的战队斩获本赛季群仙问道赛全服亚军！", "全服亚军（第2名）"),
-                TournamentRewardSpec(3, REWARD_TIER_TOP4, 3, 4, 50000, ((3403, 14), (3406, 14), (20, 30)), "tournament_top4", "badge_tournament_top4", "群仙问道赛·全服四强奖励", "恭喜你的战队晋级本赛季群仙问道赛全服四强！", "全服四强（第3-4名）"),
-                TournamentRewardSpec(4, REWARD_TIER_TOP8, 5, 8, 35000, ((3403, 10), (3406, 10), (20, 20)), "", "badge_tournament_top8", "群仙问道赛·全服八强奖励", "恭喜你的战队闯入本赛季群仙问道赛全服八强！", "全服八强（第5-8名）"),
-                TournamentRewardSpec(5, REWARD_TIER_TOP16, 9, 16, 20000, ((3403, 6), (3406, 6), (20, 15)), "", "badge_tournament_top16", "群仙问道赛·全服十六强奖励", "恭喜你的战队入围本赛季群仙问道赛十六强！", "全服十六强（第9-16名）"),
-                TournamentRewardSpec(6, REWARD_TIER_PARTICIPANT, 0, 0, 12000, ((3403, 4), (3406, 4), (20, 10)), "", "badge_tournament_participant", "群仙问道赛·赛季参赛保底奖", "感谢参与本赛季群仙问道赛并完成达标场次！", "参赛保底（完赛≥2场）"),
-                TournamentRewardSpec(7, REWARD_TIER_CHEER, 0, 0, 5000, ((3403, 1), (20, 5)), "", "badge_tournament_cheer", "群仙问道赛·观赛助威纪念奖", "你免费助威的战队闯入四强或夺冠，奉上纪念礼！", "免费助威命中（进四强/夺冠）"),
-                TournamentRewardSpec(8, REWARD_TIER_THIRD_PLACE, 3, 3, 65000, ((3403, 18), (3406, 18), (20, 35)), "tournament_third_place", "badge_tournament_third_place", "群仙问道赛·季军嘉奖", "恭喜阁下在群仙问道赛季军争夺战中力克群雄斩获季军！特赐绑定修炼物资与季军荣耀。", "季军争夺战第3名专属奖励(绑定自用)"),
-                _FALLBACK_PREDICTION_REWARD,
-            ),
-        )
-
     def reward_for_placement(self, final_rank: int, qualifier_played: int) -> TournamentRewardSpec | None:
         if final_rank == 3 and self.rule.third_place_match_enabled:
             rows = self.rewards_by_tier.get(REWARD_TIER_THIRD_PLACE)
@@ -843,7 +834,7 @@ class TournamentCatalog:
         rows = self.rewards_by_tier.get(REWARD_TIER_PREDICTION)
         if rows:
             return rows[0]
-        return _FALLBACK_PREDICTION_REWARD if self.rule.prediction_enabled else None
+        return None
 
 
 # -- 内部数据记录 ------------------------------------------------------------------------------------

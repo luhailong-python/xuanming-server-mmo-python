@@ -219,7 +219,7 @@ def _default_config_tables() -> ConfigTables | None:
 def load_guild_war_tables(
     tables: ConfigTables | None = None,
 ) -> tuple[GuildWarRuleConfig, dict[int, GuildWarMilestoneConfig]]:
-    """从配置表加载 GuildWarRule 与 GuildWarMilestone；缺表时使用首测基准常量兜底。"""
+    """从配置表加载 GuildWarRule 与 GuildWarMilestone；GuildWarMilestone 缺表/空表直接抛 ConfigTableError。"""
     source = tables if tables is not None else _default_config_tables()
     rule = GuildWarRuleConfig()
     milestones: dict[int, GuildWarMilestoneConfig] = {}
@@ -282,13 +282,8 @@ def load_guild_war_tables(
             )
 
     if not milestones:
-        for mid, req, contrib, silver, items, preview in (
-            (1, 300, 80, 5000, ((3403, 2),), "重铸砂×2 + 银两×5000 + 帮贡×80"),
-            (2, 1200, 120, 8000, ((3406, 4), (3403, 3)), "悟道残页×4 + 重铸砂×3 + 银两×8000"),
-            (3, 3000, 180, 12000, ((3406, 6), (20, 20)), "悟道残页×6 + 灵兽口粮×20 + 银两×12000"),
-            (4, 6000, 300, 20000, ((3403, 5), (3406, 8)), "重铸砂×5 + 悟道残页×8 + 帮贡×300"),
-        ):
-            milestones[mid] = GuildWarMilestoneConfig(mid, req, contrib, silver, items, preview)
+        # 里程碑直接发奖，缺表/空表启动即失败（fail-closed），绝不用代码常量发出与权威表不一致的奖励
+        raise ConfigTableError("GuildWarMilestone table is missing or empty")
 
     return rule, milestones
 

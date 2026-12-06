@@ -181,7 +181,7 @@ async def _v3_tournament_harness(clock_ref: list[int]):
     spectate = SpectateManager(protocol, store, config, rpc_pool, presence)
     tournament = TournamentManager(
         protocol,
-        catalog=TournamentCatalog.default_fallback(),
+        catalog=TournamentCatalog.from_tables(None),
         clock_ms=lambda: clock_ref[0],
     )
     match_svc = MatchGrpcService(
@@ -507,7 +507,7 @@ def test_custom_duel_rules_tournament_context_and_wuxing_tower_forwarding():
         rpc = _RecordingRpc(protocol)
         gather = GatherPipeline(protocol, store, config, rpc, presence, nodes)
         spectate = SpectateManager(protocol, store, config, rpc, presence)
-        tm = TournamentManager(protocol, catalog=TournamentCatalog.default_fallback())
+        tm = TournamentManager(protocol, catalog=TournamentCatalog.from_tables(None))
         svc = MatchGrpcService(
             protocol,
             store,
