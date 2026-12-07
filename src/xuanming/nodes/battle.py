@@ -51,7 +51,12 @@ from .battle_dropin_effects import (
     BOSS_TRIAL_KIND_NONE,
     BOSS_TRIAL_KIND_POLARITY_5V5,
     BOSS_TRIAL_KIND_PRACTICE_DUMMY,
+    BOSS_TRIAL_KIND_SKILL_CLONE_GLOBAL,
+    BOSS_TRIAL_KIND_SKILL_CLONE_SINGLE,
+    BOSS_TRIAL_KIND_SKILL_CLONE_TEAM_SPLIT,
     BOSS_TRIAL_KIND_TACTICAL_PUZZLE,
+    CLONE_POOL_MASK_GENERAL,
+    CLONE_POOL_MASK_SINGLE,
     CLUTCH_COMEBACK_LOW_HP_DENOMINATOR,
     CLUTCH_COMEBACK_MIN_ESCALATION_STACKS,
     ERR_RATE_LIMIT_EXCEEDED,
@@ -70,9 +75,17 @@ from .battle_dropin_effects import (
     MATCH_MODE_PVE_SOLO,
     MATCH_MODE_PVE_TEAM,
     MATCH_MODE_SEASON_TOURNAMENT,
+    MATCH_MODE_SKILL_CLONE,
     MAX_BATTLE_PINGS_PER_ROUND,
     MIN_WIN_STREAK_HIGHLIGHT,
     POLARITY_DEFAULT_MAX_ROUNDS,
+    PREP_CLONE_FALLBACK_HASH_SALT,
+    PREP_CLONE_GLOBAL_HASH_SALT,
+    PREP_CLONE_GLOBAL_SLOTS,
+    PREP_CLONE_SINGLE_HASH_SALT,
+    PREP_CLONE_SINGLE_SLOTS,
+    PREP_CLONE_TEAM_HASH_SALT,
+    PREP_CLONE_TEAM_SPLIT_SLOTS,
     PREP_PROTECT_HASH_SALT,
     PREP_SKILL_BAN_SLOTS_PER_TEAM,
     PREP_SKILL_PROTECT_SLOTS_PER_TEAM,
@@ -89,6 +102,16 @@ from .battle_dropin_effects import (
     PVP_SURRENDER_REJECT_COOLDOWN_ROUNDS,
     PVP_SURRENDER_UNLOCK_ROUND,
     RANKED_DEFAULT_MAX_ROUNDS,
+    SKILL_CLONE_BASE_MANA_RESTORE_SKILL_ID,
+    SKILL_CLONE_DEFAULT_MAX_ROUNDS,
+    SKILL_CLONE_FALLBACK_DAMAGE_SKILL_ID,
+    SKILL_CLONE_GLOBAL_SET,
+    SKILL_CLONE_NONE,
+    SKILL_CLONE_SINGLE_MAX_ROUNDS,
+    SKILL_CLONE_SINGLE_SKILL,
+    SKILL_CLONE_TEAM_SPLIT,
+    TACTICAL_PREP_CLONE_SINGLE_DURATION_SECONDS,
+    TACTICAL_PREP_CLONE_SINGLE_TIMEOUT_MS,
     TACTICAL_PREP_DURATION_SECONDS,
     TACTICAL_PREP_TIMEOUT_MS,
     TACTICAL_PREP_WITH_BAN_DURATION_SECONDS,
@@ -144,11 +167,13 @@ from .battle_dropin_effects import (
     formation_of,
     is_boss_trial_kind,
     is_realm_combat_node_kind,
+    is_skill_clone_boss_trial_kind,
     is_synergy_round,
     is_valid_boss_affix_override,
     is_valid_custom_duel_round_limit,
     is_valid_formation_id,
     is_valid_realm_boon_id,
+    is_valid_skill_clone_rule,
     is_valid_tactical_puzzle_context,
     is_valid_tower_sigil_id,
     is_valid_vow_mask,
@@ -158,6 +183,8 @@ from .battle_dropin_effects import (
     realm_boon_bit,
     realm_monster_attack_pct,
     realm_monster_health_pct,
+    skill_clone_rule_from_boss_trial_kind,
+    skill_clone_vote_slots,
     tactical_puzzle_apply_speed_delta,
     tactical_puzzle_enemy_buff_table_id,
     tactical_puzzle_player_debuff_table_id,
@@ -278,6 +305,7 @@ class _PrepPlayerOptions:
     available_pets: list[Message] = field(default_factory=list)
     nominated_ban_skill_ids: list[int] = field(default_factory=list)
     nominated_protect_skill_id: int = 0
+    nominated_clone_skill_ids: list[int] = field(default_factory=list)
 
 
 def _uuid(value: str) -> bool:
@@ -329,6 +357,16 @@ class TurnEngine:
                 raise BattleError("invalid custom duel skill_ban_slots_per_team")
             if ban_slots > 0 and bool(self.custom_duel_rules.use_free_preset):
                 raise BattleError("custom duel skill ban cannot be enabled with use_free_preset")
+            duel_clone = int(getattr(self.custom_duel_rules, "skill_clone_rule", 0))
+            if not is_valid_skill_clone_rule(duel_clone):
+                raise BattleError("invalid custom duel skill_clone_rule")
+            if duel_clone != SKILL_CLONE_NONE:
+                if (
+                    not bool(self.custom_duel_rules.use_free_preset)
+                    or ban_slots != 0
+                    or int(getattr(self.custom_duel_rules, "rematch_source_battle_id", 0)) != 0
+                ):
+                    raise BattleError("invalid custom duel skill_clone_rule combination")
             if self.custom_duel_rules.round_limit_override > 0:
                 max_rounds = self.custom_duel_rules.round_limit_override
         if not is_valid_boss_affix_override(int(getattr(request, "boss_weekly_affix_id", 0))):
@@ -388,6 +426,50 @@ class TurnEngine:
             boss_trial_kind = BOSS_TRIAL_KIND_POLARITY_5V5
             if max_rounds == _MAX_ROUNDS:
                 max_rounds = POLARITY_DEFAULT_MAX_ROUNDS
+
+        # 万法同源 · 技能克隆规则解析与 fail-closed 前置校验（支持匹配入口 13 与道友切磋坊自定义规则）。
+        clone_from_duel = (
+            int(getattr(self.custom_duel_rules, "skill_clone_rule", 0))
+            if self.custom_duel_rules is not None
+            else SKILL_CLONE_NONE
+        )
+        clone_from_ranked = (
+            int(getattr(self.ranked_context, "skill_clone_rule", 0))
+            if self.ranked_context is not None
+            else SKILL_CLONE_NONE
+        )
+        if not is_valid_skill_clone_rule(clone_from_ranked):
+            raise BattleError("invalid ranked_context skill_clone_rule")
+        clone_from_dungeon = skill_clone_rule_from_boss_trial_kind(boss_trial_kind)
+        resolved_clone = SKILL_CLONE_NONE
+        for candidate in (clone_from_duel, clone_from_ranked, clone_from_dungeon):
+            if candidate == SKILL_CLONE_NONE:
+                continue
+            if resolved_clone != SKILL_CLONE_NONE and resolved_clone != candidate:
+                raise BattleError("conflicting skill_clone_rule sources")
+            resolved_clone = candidate
+        if request.match_mode == MATCH_MODE_SKILL_CLONE and resolved_clone == SKILL_CLONE_NONE:
+            raise BattleError("MATCH_MODE_SKILL_CLONE requires valid skill_clone_rule")
+        self.skill_clone_rule: int = resolved_clone
+        if self.skill_clone_rule != SKILL_CLONE_NONE:
+            if (
+                self.pve
+                or not self.uses_free_preset
+                or self.is_ranked_battle
+                or self.tournament_context is not None
+                or self.tower_context is not None
+                or request.match_mode in (MATCH_MODE_GUILD_WAR_PVP, MATCH_MODE_GUILD_WAR_SIEGE, MATCH_MODE_JIANGHU_DUEL)
+                or any(len(p.pets) > 0 or len(getattr(p, "standby_pets", ())) > 0 for p in request.players)
+            ):
+                raise BattleError("skill clone preconditions violated")
+            if not has_explicit_round_limit and (
+                self.custom_duel_rules is None or self.custom_duel_rules.round_limit_override == 0
+            ):
+                max_rounds = (
+                    SKILL_CLONE_SINGLE_MAX_ROUNDS
+                    if self.skill_clone_rule == SKILL_CLONE_SINGLE_SKILL
+                    else SKILL_CLONE_DEFAULT_MAX_ROUNDS
+                )
 
         # 万象残局坊（Dungeon 314）开局门禁：必须携带合法 TacticalPuzzleBattleContext 且为单人免费公平预设局。
         self.tactical_puzzle_context: Message | None = None
@@ -513,6 +595,12 @@ class TurnEngine:
         self.countered_ban_skill_ids: list[int] = []
         self.banned_skill_ids: list[int] = []
         self.banned_skill_set: set[int] = set()
+        self.prep_clone_vote_slots_per_player: int = 0
+        self.clone_candidate_skill_ids: list[int] = []
+        self.clone_candidate_skill_set: set[int] = set()
+        self.cloned_skill_ids: list[int] = []
+        self.team_a_cloned_skill_ids: list[int] = []
+        self.team_b_cloned_skill_ids: list[int] = []
         self.validated_pets_by_player: dict[int, list[Message]] = {}
         self.standby_pet_pool_by_player: dict[int, list[Message]] = {}
         self.summon_pet_remaining_by_player: dict[int, int] = {}
@@ -523,6 +611,7 @@ class TurnEngine:
             self.tower_context is None
             and self.custom_duel_rules is None
             and self.tactical_puzzle_context is None
+            and not self.is_skill_clone_battle
             and self.active_leyline == TOURNAMENT_LEYLINE_UNSPECIFIED
             and boss_trial_kind != BOSS_TRIAL_KIND_FESTIVAL_BEAST
             and not has_festival_activity
@@ -567,10 +656,14 @@ class TurnEngine:
             if slots[player.team_index] >= 5:
                 raise BattleError("too many players on one side")
             actor = self._actor(player, actor_id, _PLAYER, player.team_index, slots, player.player_name)
-            fid = int(getattr(player, "formation_id", 0))
+            fid = 0 if self.is_skill_clone_battle else int(getattr(player, "formation_id", 0))
             if team_formation_min_slot[player.team_index] is None or actor.formation_slot < team_formation_min_slot[player.team_index]:
                 team_formation_min_slot[player.team_index] = actor.formation_slot
                 self.team_formation_ids[player.team_index] = fid if is_valid_formation_id(fid) else 0
+            if self.is_skill_clone_battle:
+                mirror_atk = max(int(actor.physical_attack), int(actor.magic_attack))
+                actor.physical_attack = mirror_atk
+                actor.magic_attack = mirror_atk
             actor.appearance_id = player.appearance_id
             for skill_id, vfx_id in dict(getattr(player, "equipped_skill_vfx", {})).items():
                 if skill_id and vfx_id:
@@ -604,6 +697,11 @@ class TurnEngine:
                 else:
                     if not self.equipment_effects.initialize_equipment(actor, player.equipment_effects):
                         raise BattleError("invalid equipment effects snapshot")
+            if self.is_skill_clone_battle and actor.HasField("equipment_effects"):
+                if actor.equipment_effects.HasField("season_seal"):
+                    actor.equipment_effects.ClearField("season_seal")
+                actor.ClearField("season_seal_state")
+                self.equipment_effects.clear_season_seal_runtime(actor_id)
             self.items[actor_id] = []
             for item in player.items:
                 if item.count:
@@ -708,16 +806,28 @@ class TurnEngine:
         return self.prep_active
 
     @property
+    def is_skill_clone_battle(self) -> bool:
+        return self.skill_clone_rule != SKILL_CLONE_NONE
+
+    @property
+    def is_skill_clone_single_skill_rapid_rhythm(self) -> bool:
+        return self.skill_clone_rule == SKILL_CLONE_SINGLE_SKILL
+
+    @property
     def prep_timeout_ms(self) -> int:
-        return TACTICAL_PREP_WITH_BAN_TIMEOUT_MS if self.prep_skill_ban_slots_per_team > 0 else TACTICAL_PREP_TIMEOUT_MS
+        if self.skill_clone_rule == SKILL_CLONE_SINGLE_SKILL:
+            return TACTICAL_PREP_CLONE_SINGLE_TIMEOUT_MS
+        if self.is_skill_clone_battle or self.prep_skill_ban_slots_per_team > 0:
+            return TACTICAL_PREP_WITH_BAN_TIMEOUT_MS
+        return TACTICAL_PREP_TIMEOUT_MS
 
     @property
     def prep_duration_seconds(self) -> int:
-        return (
-            TACTICAL_PREP_WITH_BAN_DURATION_SECONDS
-            if self.prep_skill_ban_slots_per_team > 0
-            else TACTICAL_PREP_DURATION_SECONDS
-        )
+        if self.skill_clone_rule == SKILL_CLONE_SINGLE_SKILL:
+            return TACTICAL_PREP_CLONE_SINGLE_DURATION_SECONDS
+        if self.is_skill_clone_battle or self.prep_skill_ban_slots_per_team > 0:
+            return TACTICAL_PREP_WITH_BAN_DURATION_SECONDS
+        return TACTICAL_PREP_DURATION_SECONDS
 
     def is_skill_banned(self, skill_id: int) -> bool:
         return skill_id != 0 and skill_id in self.banned_skill_set
@@ -791,10 +901,65 @@ class TurnEngine:
         self.countered_ban_skill_ids.clear()
         self.banned_skill_ids.clear()
         self.banned_skill_set.clear()
+        self.prep_clone_vote_slots_per_player = 0
+        self.clone_candidate_skill_ids.clear()
+        self.clone_candidate_skill_set.clear()
+        self.cloned_skill_ids.clear()
+        self.team_a_cloned_skill_ids.clear()
+        self.team_b_cloned_skill_ids.clear()
         self.prep_options_by_player.clear()
         self.validated_pets_by_player.clear()
         self.standby_pet_pool_by_player.clear()
         self.summon_pet_remaining_by_player.clear()
+
+        if self.is_skill_clone_battle:
+            required_mask = (
+                CLONE_POOL_MASK_SINGLE
+                if self.skill_clone_rule == SKILL_CLONE_SINGLE_SKILL
+                else CLONE_POOL_MASK_GENERAL
+            )
+            battle_active_season_id = 0
+            for snap in request.players:
+                if snap.active_season_id:
+                    battle_active_season_id = int(snap.active_season_id)
+                    break
+            for sid, rule in sorted(self.skills.rules.items()):
+                if (
+                    rule.battle_model != 1
+                    or rule.ability_kind != 1
+                    or (rule.clone_pool_mask & required_mask) != required_mask
+                ):
+                    continue
+                if rule.season_id != 0 and (battle_active_season_id == 0 or rule.season_id != battle_active_season_id):
+                    continue
+                if self.ban_control_skills and self.is_control_skill(rule):
+                    continue
+                if sid not in self.clone_candidate_skill_set:
+                    self.clone_candidate_skill_set.add(sid)
+                    self.clone_candidate_skill_ids.append(sid)
+            self.clone_candidate_skill_ids.sort()
+            if not self.clone_candidate_skill_ids:
+                raise BattleError("empty skill clone candidate pool")
+            self.prep_clone_vote_slots_per_player = skill_clone_vote_slots(self.skill_clone_rule)
+            has_human = False
+            for snapshot in request.players:
+                ai_ctrl = bool(getattr(snapshot, "ai_controlled", False))
+                opt = _PrepPlayerOptions(
+                    team_index=snapshot.team_index,
+                    active_season_id=0,
+                    ai_controlled=ai_ctrl,
+                    is_team_captain=bool(getattr(snapshot, "is_team_captain", False)),
+                    ready=ai_ctrl,
+                )
+                if not ai_ctrl:
+                    has_human = True
+                self.prep_options_by_player[snapshot.player_id] = opt
+            if has_human:
+                self.prep_active = True
+            else:
+                self._resolve_skill_clone_selection()
+                self._apply_cloned_skills_to_players()
+            return
 
         is_formal_competitive = (
             not self.pve
@@ -919,6 +1084,175 @@ class TurnEngine:
             self.ban_candidate_skill_set.clear()
             self.prep_options_by_player.clear()
 
+    @staticmethod
+    def _is_damage_clone_skill(rule: BattleSkill | None) -> bool:
+        if rule is None:
+            return False
+        return (rule.action_tags & 3) != 0 or (rule.clone_pool_mask & CLONE_POOL_MASK_SINGLE) != 0
+
+    def aggregate_team_clone_votes(self, team_index: int, max_slots: int) -> list[int]:
+        """按队内得票 → 顺位 → 队长优先 → SplitMix64(seed^TEAM_SALT^sid) → sid 确定性聚合本队克隆意向。"""
+        if not self.is_skill_clone_battle or max_slots <= 0:
+            return []
+        tally: dict[int, list[int | bool]] = {}
+        for opt in self.prep_options_by_player.values():
+            if opt.ai_controlled or opt.team_index != team_index:
+                continue
+            for idx, sid in enumerate(opt.nominated_clone_skill_ids):
+                entry = tally.get(sid)
+                if entry is None:
+                    tally[sid] = [1, idx, opt.is_team_captain]
+                else:
+                    entry[0] = int(entry[0]) + 1
+                    if idx < int(entry[1]):
+                        entry[1] = idx
+                    if opt.is_team_captain:
+                        entry[2] = True
+        if not tally:
+            return []
+        seed = int(self.create_request.seed) & U64_MAX
+        team_salt = (PREP_CLONE_TEAM_HASH_SALT ^ ((int(team_index) & 0xFFFFFFFF) << 32)) & U64_MAX
+        ordered = sorted(
+            tally.items(),
+            key=lambda item: (
+                -int(item[1][0]),
+                int(item[1][1]),
+                not bool(item[1][2]),
+                mix_seed_u64(seed ^ team_salt ^ (int(item[0]) & 0xFFFFFFFF)),
+                int(item[0]),
+            ),
+        )
+        return [sid for sid, _ in ordered[:max_slots]]
+
+    def aggregate_global_clone_votes(self, max_slots: int, hash_salt: int) -> list[int]:
+        """按全场得票 → 顺位 → SplitMix64(seed^SALT^sid) → sid 确定性聚合全场克隆投票。"""
+        if not self.is_skill_clone_battle or max_slots <= 0:
+            return []
+        tally: dict[int, list[int]] = {}
+        for opt in self.prep_options_by_player.values():
+            if opt.ai_controlled:
+                continue
+            for idx, sid in enumerate(opt.nominated_clone_skill_ids):
+                entry = tally.get(sid)
+                if entry is None:
+                    tally[sid] = [1, idx]
+                else:
+                    entry[0] += 1
+                    if idx < entry[1]:
+                        entry[1] = idx
+        if not tally:
+            return []
+        seed = int(self.create_request.seed) & U64_MAX
+        salt = int(hash_salt) & U64_MAX
+        ordered = sorted(
+            tally.items(),
+            key=lambda item: (
+                -item[1][0],
+                item[1][1],
+                mix_seed_u64(seed ^ salt ^ (int(item[0]) & 0xFFFFFFFF)),
+                int(item[0]),
+            ),
+        )
+        return [sid for sid, _ in ordered[:max_slots]]
+
+    def _pick_deterministic_clone_fallback(self, count: int, extra_salt: int, ensure_damage: bool) -> list[int]:
+        if count <= 0 or not self.clone_candidate_skill_ids:
+            return []
+        seed = int(self.create_request.seed) & U64_MAX
+        salt = (PREP_CLONE_FALLBACK_HASH_SALT ^ int(extra_salt)) & U64_MAX
+
+        def hash_key(sid: int) -> tuple[int, int]:
+            return (mix_seed_u64(seed ^ salt ^ (int(sid) & 0xFFFFFFFF)), int(sid))
+
+        result: list[int] = []
+        picked: set[int] = set()
+        if ensure_damage:
+            damage_pool = [
+                sid for sid in self.clone_candidate_skill_ids
+                if self._is_damage_clone_skill(self.skills.rules.get(sid))
+            ]
+            damage_pool.sort(key=hash_key)
+            min_damage = min(len(damage_pool), 2 if count >= 4 else 1)
+            for sid in damage_pool[:min_damage]:
+                if len(result) >= count:
+                    break
+                if sid not in picked:
+                    picked.add(sid)
+                    result.append(sid)
+        combined = sorted(self.clone_candidate_skill_ids, key=hash_key)
+        for sid in combined:
+            if len(result) >= count:
+                break
+            if sid not in picked:
+                picked.add(sid)
+                result.append(sid)
+        return result
+
+    def _resolve_skill_clone_selection(self) -> None:
+        self.team_a_cloned_skill_ids.clear()
+        self.team_b_cloned_skill_ids.clear()
+        self.cloned_skill_ids.clear()
+        if self.skill_clone_rule == SKILL_CLONE_GLOBAL_SET:
+            self.cloned_skill_ids.extend(
+                self.aggregate_global_clone_votes(PREP_CLONE_GLOBAL_SLOTS, PREP_CLONE_GLOBAL_HASH_SALT)
+            )
+            if not self.cloned_skill_ids:
+                self.cloned_skill_ids.extend(self._pick_deterministic_clone_fallback(PREP_CLONE_GLOBAL_SLOTS, 1, True))
+        elif self.skill_clone_rule == SKILL_CLONE_TEAM_SPLIT:
+            self.team_a_cloned_skill_ids.extend(self.aggregate_team_clone_votes(0, PREP_CLONE_TEAM_SPLIT_SLOTS))
+            self.team_b_cloned_skill_ids.extend(self.aggregate_team_clone_votes(1, PREP_CLONE_TEAM_SPLIT_SLOTS))
+            if not self.team_a_cloned_skill_ids:
+                self.team_a_cloned_skill_ids.extend(
+                    self._pick_deterministic_clone_fallback(PREP_CLONE_TEAM_SPLIT_SLOTS, 0x10, True)
+                )
+            if not self.team_b_cloned_skill_ids:
+                self.team_b_cloned_skill_ids.extend(
+                    self._pick_deterministic_clone_fallback(PREP_CLONE_TEAM_SPLIT_SLOTS, 0x20, True)
+                )
+            merged = sorted(set(self.team_a_cloned_skill_ids) | set(self.team_b_cloned_skill_ids))
+            self.cloned_skill_ids.extend(merged)
+        elif self.skill_clone_rule == SKILL_CLONE_SINGLE_SKILL:
+            self.cloned_skill_ids.extend(
+                self.aggregate_global_clone_votes(PREP_CLONE_SINGLE_SLOTS, PREP_CLONE_SINGLE_HASH_SALT)
+            )
+            if not self.cloned_skill_ids:
+                self.cloned_skill_ids.extend(
+                    self._pick_deterministic_clone_fallback(PREP_CLONE_SINGLE_SLOTS, 0x30, True)
+                )
+
+    def _apply_cloned_skills_to_players(self) -> None:
+        if not self.is_skill_clone_battle:
+            return
+        final_skills = list(self.cloned_skill_ids)
+        if self.skill_clone_rule != SKILL_CLONE_SINGLE_SKILL:
+            has_damage = any(self._is_damage_clone_skill(self.skills.rules.get(sid)) for sid in final_skills)
+            if not has_damage:
+                fallback_damage_id = 0
+                if SKILL_CLONE_FALLBACK_DAMAGE_SKILL_ID in self.skills.rules:
+                    fallback_damage_id = SKILL_CLONE_FALLBACK_DAMAGE_SKILL_ID
+                else:
+                    for sid in self.clone_candidate_skill_ids:
+                        if self._is_damage_clone_skill(self.skills.rules.get(sid)):
+                            fallback_damage_id = sid
+                            break
+                if fallback_damage_id != 0 and fallback_damage_id not in final_skills:
+                    final_skills.append(fallback_damage_id)
+                    self.cloned_skill_ids.append(fallback_damage_id)
+                    self.cloned_skill_ids.sort()
+        if (
+            SKILL_CLONE_BASE_MANA_RESTORE_SKILL_ID in self.skills.rules
+            and SKILL_CLONE_BASE_MANA_RESTORE_SKILL_ID not in final_skills
+        ):
+            final_skills.append(SKILL_CLONE_BASE_MANA_RESTORE_SKILL_ID)
+        for actor in self.actors.values():
+            if actor.actor_type != _PLAYER:
+                continue
+            actor.ClearField("skill_table_ids")
+            actor.skill_ranks.clear()
+            for sid in final_skills:
+                actor.skill_table_ids.append(sid)
+                actor.skill_ranks[sid] = 1
+
     def aggregate_team_bans(self, team_index: int) -> list[int]:
         """按队内得票 → 顺位 → 队长优先 → SplitMix64(seed^sid) → sid 确定性聚合本队禁招。"""
         if self.prep_skill_ban_slots_per_team == 0:
@@ -1000,8 +1334,10 @@ class TurnEngine:
         banned_skill_ids: Iterable[int] = (),
         update_protected_skill: bool = False,
         protected_skill_id: int = 0,
+        update_cloned_skills: bool = False,
+        cloned_skill_ids: Iterable[int] = (),
     ) -> tuple[int, Message | None]:
-        """处理单个参战者的战前变阵与 3-Ban + 1-Protect 提名提交，返回 `(tip_error, viewer_prep_state)`。"""
+        """处理单个参战者的战前变阵、3-Ban + 1-Protect 与技能克隆投票提名提交，返回 `(tip_error, viewer_prep_state)`。"""
         if self.outcome != 0 or not self.prep_active:
             return _FEATURE, None
         opt = self.prep_options_by_player.get(player_id)
@@ -1010,12 +1346,14 @@ class TurnEngine:
 
         ban_list = [int(sid) for sid in banned_skill_ids]
         protect_id = int(protected_skill_id)
+        clone_list = [int(sid) for sid in cloned_skill_ids]
         if opt.ready:
             seal_changed = selected_seal_id != 0 and selected_seal_id != opt.selected_seal_id
             pet_changed = selected_pet_id != 0 and selected_pet_id != opt.selected_pet_id
             ban_changed = update_banned_skills and ban_list != opt.nominated_ban_skill_ids
             protect_changed = update_protected_skill and protect_id != opt.nominated_protect_skill_id
-            if seal_changed or pet_changed or ban_changed or protect_changed:
+            clone_changed = update_cloned_skills and clone_list != opt.nominated_clone_skill_ids
+            if seal_changed or pet_changed or ban_changed or protect_changed or clone_changed:
                 return _FEATURE, None
             return 0, self.build_prep_state_for_viewer(player_id, deadline_ms)
 
@@ -1041,6 +1379,18 @@ class TurnEngine:
                     return _FEATURE, None
             elif protect_id != 0 and protect_id not in self.ban_candidate_skill_set:
                 return _INVALID, None
+        if update_cloned_skills:
+            if not self.is_skill_clone_battle or self.prep_clone_vote_slots_per_player == 0:
+                if clone_list:
+                    return _FEATURE, None
+            else:
+                if len(clone_list) > self.prep_clone_vote_slots_per_player:
+                    return _INVALID, None
+                seen_clones: set[int] = set()
+                for sid in clone_list:
+                    if sid not in self.clone_candidate_skill_set or sid in seen_clones:
+                        return _INVALID, None
+                    seen_clones.add(sid)
         resulting_bans = ban_list if update_banned_skills else opt.nominated_ban_skill_ids
         resulting_protect = protect_id if update_protected_skill else opt.nominated_protect_skill_id
         if resulting_protect != 0 and resulting_protect in resulting_bans:
@@ -1054,6 +1404,8 @@ class TurnEngine:
             opt.nominated_ban_skill_ids = ban_list
         if update_protected_skill:
             opt.nominated_protect_skill_id = protect_id
+        if update_cloned_skills:
+            opt.nominated_clone_skill_ids = clone_list
         if ready:
             opt.ready = True
         return 0, self.build_prep_state_for_viewer(player_id, deadline_ms)
@@ -1088,6 +1440,10 @@ class TurnEngine:
             self.banned_skill_set = banned_set
             self.banned_skill_ids = sorted(banned_set)
             self.countered_ban_skill_ids = sorted(countered_set)
+
+        if self.is_skill_clone_battle:
+            self._resolve_skill_clone_selection()
+            self._apply_cloned_skills_to_players()
 
         snap_by_player = {snap.player_id: snap for snap in self.create_request.players}
         for player_id, opt in sorted(self.prep_options_by_player.items()):
@@ -1298,6 +1654,9 @@ class TurnEngine:
         out.duration_seconds = self.prep_duration_seconds
         out.skill_ban_slots_per_team = self.prep_skill_ban_slots_per_team
         out.skill_protect_slots_per_team = self.prep_skill_protect_slots_per_team
+        if self.is_skill_clone_battle:
+            out.skill_clone_rule = self.skill_clone_rule
+            out.clone_vote_slots_per_player = self.prep_clone_vote_slots_per_player
         if not viewer_player_id:
             return out
         self_opt = self.prep_options_by_player.get(viewer_player_id)
@@ -1308,6 +1667,8 @@ class TurnEngine:
         for pet in self_opt.available_pets:
             self._populate_pet_option(pet, out.self_available_pets.add())
         out.ban_candidate_skill_ids.extend(self.ban_candidate_skill_ids)
+        if self.is_skill_clone_battle:
+            out.clone_candidate_skill_ids.extend(self.clone_candidate_skill_ids)
         teammate_equipped: set[int] = set()
         for member_id, opt in sorted(self.prep_options_by_player.items()):
             if opt.team_index != self_opt.team_index:
@@ -1322,6 +1683,8 @@ class TurnEngine:
             ps.nominated_ban_skill_ids.extend(opt.nominated_ban_skill_ids)
             if opt.nominated_protect_skill_id:
                 ps.nominated_protect_skill_id = opt.nominated_protect_skill_id
+            if self.is_skill_clone_battle and opt.nominated_clone_skill_ids:
+                ps.nominated_clone_skill_ids.extend(opt.nominated_clone_skill_ids)
             if opt.selected_pet_id != 0:
                 chosen = next((p for p in opt.available_pets if p.pet_id == opt.selected_pet_id), None)
                 if chosen is not None:
@@ -1348,6 +1711,10 @@ class TurnEngine:
                                 if sid in self.ban_candidate_skill_set:
                                     teammate_equipped.add(int(sid))
         out.team_effective_ban_skill_ids.extend(self.aggregate_team_bans(self_opt.team_index))
+        if self.is_skill_clone_battle:
+            out.team_effective_clone_skill_ids.extend(
+                self.aggregate_team_clone_votes(self_opt.team_index, self.prep_clone_vote_slots_per_player)
+            )
         if self.prep_skill_protect_slots_per_team > 0:
             effective_protect = self.aggregate_team_protect(self_opt.team_index)
             if effective_protect:
@@ -1823,7 +2190,8 @@ class TurnEngine:
         return not self.pve and (
             self.is_ranked_battle
             or self.encounter.boss_trial_kind == BOSS_TRIAL_KIND_POLARITY_5V5
-            or self.match_mode in (MATCH_MODE_POLARITY_5V5, MATCH_MODE_SEASON_TOURNAMENT)
+            or self.match_mode in (MATCH_MODE_POLARITY_5V5, MATCH_MODE_SEASON_TOURNAMENT, MATCH_MODE_SKILL_CLONE)
+            or self.is_skill_clone_battle
             or self.is_guild_war_battle
             or self.is_jianghu_duel_battle
         )
@@ -2037,6 +2405,14 @@ class TurnEngine:
             state.team_b_protected_skill_id = self.team_b_protected_skill_id
         if self.countered_ban_skill_ids:
             state.countered_ban_skill_ids.extend(self.countered_ban_skill_ids)
+        if self.is_skill_clone_battle:
+            state.skill_clone_rule = self.skill_clone_rule
+            if self.cloned_skill_ids:
+                state.cloned_skill_ids.extend(self.cloned_skill_ids)
+            if self.team_a_cloned_skill_ids:
+                state.team_a_cloned_skill_ids.extend(self.team_a_cloned_skill_ids)
+            if self.team_b_cloned_skill_ids:
+                state.team_b_cloned_skill_ids.extend(self.team_b_cloned_skill_ids)
         if self.summon_pet_unlock_round:
             state.summon_pet_unlock_round = self.summon_pet_unlock_round
         if unredacted:
@@ -2045,6 +2421,9 @@ class TurnEngine:
                 state.prep_state.duration_seconds = self.prep_duration_seconds
                 state.prep_state.skill_ban_slots_per_team = self.prep_skill_ban_slots_per_team
                 state.prep_state.skill_protect_slots_per_team = self.prep_skill_protect_slots_per_team
+                if self.is_skill_clone_battle:
+                    state.prep_state.skill_clone_rule = self.skill_clone_rule
+                    state.prep_state.clone_vote_slots_per_player = self.prep_clone_vote_slots_per_player
                 if prep_deadline_ms:
                     state.prep_state.deadline_ms = prep_deadline_ms
         else:
@@ -2181,7 +2560,8 @@ class TurnEngine:
             elif (
                 self.is_ranked_battle
                 or self.encounter.boss_trial_kind == BOSS_TRIAL_KIND_POLARITY_5V5
-                or self.match_mode == MATCH_MODE_POLARITY_5V5
+                or self.match_mode in (MATCH_MODE_POLARITY_5V5, MATCH_MODE_SKILL_CLONE)
+                or self.is_skill_clone_battle
                 or self.is_guild_war_battle
                 or self.custom_duel_rules is not None
                 or self.is_jianghu_duel_battle
@@ -3933,6 +4313,8 @@ class BattleNode:
                 banned_skill_ids=getattr(request, "banned_skill_ids", ()),
                 update_protected_skill=bool(getattr(request, "update_protected_skill", False)),
                 protected_skill_id=int(getattr(request, "protected_skill_id", 0)),
+                update_cloned_skills=bool(getattr(request, "update_cloned_skills", False)),
+                cloned_skill_ids=getattr(request, "cloned_skill_ids", ()),
             )
             if err:
                 return self._error(response, err)
@@ -4046,9 +4428,11 @@ class BattleNode:
                 seal_id = int(actor.equipment_effects.season_seal.seal_id)
             elif snap.HasField("equipment_effects") and snap.equipment_effects.HasField("season_seal"):
                 seal_id = int(snap.equipment_effects.season_seal.seal_id)
-            fid = int(getattr(snap, "formation_id", 0))
+            fid = 0 if engine.is_skill_clone_battle else int(getattr(snap, "formation_id", 0))
             if not is_valid_formation_id(fid):
                 fid = 0
+            if engine.is_skill_clone_battle:
+                seal_id = 0
             summary = pb_replay.actor_builds.add(
                 player_id=snap.player_id,
                 name=snap.player_name,

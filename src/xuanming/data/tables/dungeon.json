@@ -484,6 +484,36 @@
    "round_limit": 6,
    "scene_id": 17,
    "time_limit": 600
+  },
+  {
+   "allow_pet_capture": 0,
+   "boss_trial_kind": 15,
+   "difficulty": 0,
+   "id": 116,
+   "max_team_size": 5,
+   "round_limit": 16,
+   "scene_id": 17,
+   "time_limit": 720
+  },
+  {
+   "allow_pet_capture": 0,
+   "boss_trial_kind": 16,
+   "difficulty": 0,
+   "id": 117,
+   "max_team_size": 5,
+   "round_limit": 16,
+   "scene_id": 17,
+   "time_limit": 720
+  },
+  {
+   "allow_pet_capture": 0,
+   "boss_trial_kind": 17,
+   "difficulty": 0,
+   "id": 118,
+   "max_team_size": 5,
+   "round_limit": 12,
+   "scene_id": 17,
+   "time_limit": 720
   }
  ]
 }

@@ -1,9 +1,9 @@
 {
   "schema_version": 2,
   "schema_digest": "6b59c958e9c95b9f",
-  "version": 158,
-  "content_digest": "ea1805893fa9a4a511e79c27cdc0218ace6e701c3bc20e6692d1f65e4522a02a",
-  "generated_at": "2026-12-07T06:22:33Z",
+  "version": 159,
+  "content_digest": "f29134d0a42cb97cb2d900cfea13d10f819216949d88c7fb39aa3bea5ba799aa",
+  "generated_at": "2026-12-07T07:43:48Z",
   "source_rev": {
     "commit": "921f7e89ce37e5382bf6974b1b87fd76a054f088",
     "data_dirty": true
@@ -564,7 +564,7 @@
       "name": "Dungeon",
       "hot_reload": false,
       "ids_permanent": false,
-      "rows": 35,
+      "rows": 38,
       "source": {
         "file": "Dungeon.xlsx",
         "size": 6822,
@@ -574,14 +574,14 @@
         {
           "kind": "json",
           "file": "dungeon.json",
-          "size": 7591,
-          "sha256": "90140c75b20f180819c54df0c217d55ebca7ed7f65129a62a64e3f5736ee870e"
+          "size": 8134,
+          "sha256": "14bc2dcd65b5ffa110ff1379461350c41998c93ec437015f69e1f32af615aea3"
         },
         {
           "kind": "binary",
           "file": "dungeon.pb",
-          "size": 737,
-          "sha256": "9abda54f7bebbd3b0829f64130d2d2c28574bfcc7bd567b606ae10401fb47dc7"
+          "size": 782,
+          "sha256": "e217347a136aabad60041a4db25f4fd43cba7f5f0474f457245f0db0bc37d559"
         }
       ]
     },
@@ -742,8 +742,8 @@
       "rows": 27,
       "source": {
         "file": "EquipEnhance.xlsx",
-        "size": 6390,
-        "sha256": "04c5102ff10d0f5d658aaa899982707df9a7cd1701c5da47db47cbffe9fd88b3"
+        "size": 6389,
+        "sha256": "5c0e455810e30f8f2b3ce215606fbbab04ab71d1430e1a252e15833f97b49fd9"
       },
       "artifacts": [
         {
@@ -1118,7 +1118,7 @@
       "source": {
         "file": "Item.xlsx",
         "size": 17241,
-        "sha256": "1bcbeb5aedaebeb7ff3660a0f95c860fdb7c83ce6959cba7f495a04978d50669"
+        "sha256": "0e8409802694b4c2073e4342249618704c037d29874c54bae17f69b5fc638a03"
       },
       "artifacts": [
         {
@@ -1464,7 +1464,7 @@
       "name": "PlayMode",
       "hot_reload": false,
       "ids_permanent": false,
-      "rows": 50,
+      "rows": 53,
       "source": {
         "file": "PlayMode.xlsx",
         "size": 6751,
@@ -1474,14 +1474,14 @@
         {
           "kind": "json",
           "file": "playmode.json",
-          "size": 5683,
-          "sha256": "ae57b17111e3cb08193dd8003e6e6665da1c661233c07b058ab5541f9fa0c334"
+          "size": 6163,
+          "sha256": "5cd810440617164d0808d6a56671b14a2ee49875e4d0469879715089820edf72"
         },
         {
           "kind": "binary",
           "file": "playmode.pb",
-          "size": 635,
-          "sha256": "f2165210db137127cf47465fef9452e1bae8457f6ad782ed2168e65367991ad3"
+          "size": 686,
+          "sha256": "9a3dab3d9ae393922b4f17504189c679fd9468acb9b2d7b3d9b38593040a00f2"
         }
       ]
     },
@@ -1699,14 +1699,14 @@
         {
           "kind": "json",
           "file": "skill.json",
-          "size": 181630,
-          "sha256": "ff1c5415a2b4bad399232be35b88ff221dbc28e09923be05b5064bd3c2ce79bd"
+          "size": 183880,
+          "sha256": "3b142c3fef4b8831e4092286e2d06bb37c0850c2bc6c4680992ab8f8492755c5"
         },
         {
           "kind": "binary",
           "file": "skill.pb",
-          "size": 40700,
-          "sha256": "ae84aa42b4819ce24e0539b3d3002e5c11eb76614db3b1dcd655106efaff8070"
+          "size": 40970,
+          "sha256": "f4407a19cc9d39a99a91b3cc518e51c4b49dd97dd05ad8943c34dd2d97fc368e"
         }
       ]
     },
@@ -1792,8 +1792,8 @@
       "rows": 22,
       "source": {
         "file": "SpiritShopGoods.xlsx",
-        "size": 11269,
-        "sha256": "d4e85934bf3f16c29278565dc8ee8a0f1e9ae13d5888d526110f8b797fada3db"
+        "size": 11268,
+        "sha256": "a29b27846fb197aa362a216a4d024b09d7b7ed5376198cec4a0f93fa1dbe70d0"
       },
       "artifacts": [
         {

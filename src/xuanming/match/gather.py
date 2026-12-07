@@ -45,12 +45,15 @@ from .model import (
     MODE_PVE_TEAM,
     MODE_PVP_TEAM,
     MODE_SEASON_TOURNAMENT,
+    MODE_SKILL_CLONE,
     BattleNodeEntry,
     PlayerPresence,
     preferred_region,
     record_replay_for,
+    skill_clone_rule_from_boss_trial_kind,
     spectate_visibility_for,
 )
+from .ranked import _default_config_tables
 from .spectate_chat import spectate_chat_enabled_for_battle
 from .store import MatchStore
 from .tactical_puzzle import deterministic_puzzle_seed
@@ -344,6 +347,22 @@ class GatherPipeline:
         except Exception:
             logger.error("match gather invalid frozen context battle_id=%d", battle_id, exc_info=True)
             return await fail_pre_persist("invalid_frozen_context", 0)
+
+        if int(formation.mode) == MODE_SKILL_CLONE and ranked_ctx is None:
+            tables = _default_config_tables()
+            row = tables["Dungeon"].get(int(formation.config_id)) if (tables is not None and "Dungeon" in tables.tables) else None
+            clone_rule = skill_clone_rule_from_boss_trial_kind(int(getattr(row, "boss_trial_kind", 0)) if row is not None else 0)
+            if clone_rule == 0:
+                return await fail_pre_persist("invalid_skill_clone_config", 0)
+            side_a = sum(1 for m in formation.members if int(m.team_index) == 0)
+            ranked_ctx = self.protocol.message(
+                "RankedMatchContext",
+                season_id=0,
+                rule_version=0,
+                team_size=max(1, side_a),
+                use_free_preset=True,
+                skill_clone_rule=clone_rule,
+            )
 
         tournament_captains: set[int] = set()
         if tournament_ctx is not None and self.on_tournament_captains is not None:
@@ -662,7 +681,7 @@ class Matchmaker:
             return 1, 2
         if mode == MODE_5V5:
             return MAX_TEAM_SIZE, MAX_TEAM_SIZE * 2
-        if mode == MODE_PVP_TEAM:
+        if mode in (MODE_PVP_TEAM, MODE_SKILL_CLONE):
             n = max(1, min(team_size or 1, MAX_TEAM_SIZE))
             return n, n * 2
         return 0, 0
@@ -719,6 +738,24 @@ class Matchmaker:
                 for pos, tk in enumerate(batch):
                     side = 0 if mode in (MODE_PVE_SOLO, MODE_PVE_TEAM) else (0 if pos < per_side else 1)
                     members.append((int(tk.player_id), tk.ticket, side, False))
+                ranked_ctx_bytes = b""
+                if mode == MODE_SKILL_CLONE:
+                    tables = _default_config_tables()
+                    row = tables["Dungeon"].get(config_id) if (tables is not None and "Dungeon" in tables.tables) else None
+                    clone_rule = skill_clone_rule_from_boss_trial_kind(
+                        int(getattr(row, "boss_trial_kind", 0)) if row is not None else 0
+                    )
+                    if clone_rule == 0:
+                        continue
+                    rctx = self.protocol.message(
+                        "RankedMatchContext",
+                        season_id=0,
+                        rule_version=0,
+                        team_size=per_side,
+                        use_free_preset=True,
+                        skill_clone_rule=clone_rule,
+                    )
+                    ranked_ctx_bytes = rctx.SerializeToString(deterministic=True)
                 try:
                     formation = await self.store.claim_formation(
                         mode=mode,
@@ -731,6 +768,7 @@ class Matchmaker:
                         release_track=node.release_track or "stable",
                         battle_deadline_ms=self.config.battle_deadline_sec * 1000,
                         requeue_on_failure=True,
+                        ranked_context=ranked_ctx_bytes,
                     )
                 except StoreUnavailableError:
                     continue

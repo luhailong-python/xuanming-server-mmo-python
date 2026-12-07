@@ -67,9 +67,29 @@ TACTICAL_PREP_TIMEOUT_MS = 15_000
 TACTICAL_PREP_DURATION_SECONDS = 15
 TACTICAL_PREP_WITH_BAN_TIMEOUT_MS = 25_000
 TACTICAL_PREP_WITH_BAN_DURATION_SECONDS = 25
+TACTICAL_PREP_CLONE_SINGLE_TIMEOUT_MS = 20_000
+TACTICAL_PREP_CLONE_SINGLE_DURATION_SECONDS = 20
 PREP_SKILL_BAN_SLOTS_PER_TEAM = 3
 PREP_SKILL_PROTECT_SLOTS_PER_TEAM = 1
 PREP_PROTECT_HASH_SALT = 0x50524F54454354
+SKILL_CLONE_NONE = 0
+SKILL_CLONE_GLOBAL_SET = 1
+SKILL_CLONE_TEAM_SPLIT = 2
+SKILL_CLONE_SINGLE_SKILL = 3
+PREP_CLONE_GLOBAL_SLOTS = 4
+PREP_CLONE_TEAM_SPLIT_SLOTS = 2
+PREP_CLONE_SINGLE_SLOTS = 1
+PREP_CLONE_GLOBAL_HASH_SALT = 0x434C4F4E45474C42
+PREP_CLONE_TEAM_HASH_SALT = 0x434C4F4E45544541
+PREP_CLONE_SINGLE_HASH_SALT = 0x434C4F4E4553494E
+PREP_CLONE_FALLBACK_HASH_SALT = 0x434C4F4E4546414C
+CLONE_POOL_MASK_GENERAL = 1
+CLONE_POOL_MASK_SINGLE = 2
+SKILL_CLONE_BASE_MANA_RESTORE_SKILL_ID = 10015
+SKILL_CLONE_FALLBACK_DAMAGE_SKILL_ID = 10002
+SKILL_CLONE_DEFAULT_MAX_ROUNDS = 16
+SKILL_CLONE_SINGLE_MAX_ROUNDS = 12
+SKILL_CLONE_SINGLE_MAX_COOLDOWN_STORE = 2
 MAX_BATTLE_PINGS_PER_ROUND = 2
 PVP_SUMMON_PET_UNLOCK_ROUND = 2
 MIN_WIN_STREAK_HIGHLIGHT = 3
@@ -88,6 +108,7 @@ MATCH_MODE_GUILD_WAR_PVP = 9
 MATCH_MODE_GUILD_WAR_SIEGE = 10
 MATCH_MODE_SEASON_TOURNAMENT = 11
 MATCH_MODE_JIANGHU_DUEL = 12
+MATCH_MODE_SKILL_CLONE = 13
 JIANGHU_DUEL_DEFAULT_MAX_ROUNDS = 30
 
 # 锦标赛 V2 & 五行幻境共享五行灵脉枚举（与 TournamentLeylineElement 逐项一致）
@@ -132,6 +153,48 @@ BOSS_TRIAL_KIND_CHARACTER_TALE = 11
 BOSS_TRIAL_KIND_WILD_WIND = 12
 BOSS_TRIAL_KIND_WILD_BELL = 13
 BOSS_TRIAL_KIND_WILD_TIDE = 14
+BOSS_TRIAL_KIND_SKILL_CLONE_GLOBAL = 15
+BOSS_TRIAL_KIND_SKILL_CLONE_TEAM_SPLIT = 16
+BOSS_TRIAL_KIND_SKILL_CLONE_SINGLE = 17
+
+
+def is_valid_skill_clone_rule(rule: int) -> bool:
+    return int(rule) in (
+        SKILL_CLONE_NONE,
+        SKILL_CLONE_GLOBAL_SET,
+        SKILL_CLONE_TEAM_SPLIT,
+        SKILL_CLONE_SINGLE_SKILL,
+    )
+
+
+def is_skill_clone_boss_trial_kind(kind: int) -> bool:
+    return int(kind) in (
+        BOSS_TRIAL_KIND_SKILL_CLONE_GLOBAL,
+        BOSS_TRIAL_KIND_SKILL_CLONE_TEAM_SPLIT,
+        BOSS_TRIAL_KIND_SKILL_CLONE_SINGLE,
+    )
+
+
+def skill_clone_rule_from_boss_trial_kind(kind: int) -> int:
+    k = int(kind)
+    if k == BOSS_TRIAL_KIND_SKILL_CLONE_GLOBAL:
+        return SKILL_CLONE_GLOBAL_SET
+    if k == BOSS_TRIAL_KIND_SKILL_CLONE_TEAM_SPLIT:
+        return SKILL_CLONE_TEAM_SPLIT
+    if k == BOSS_TRIAL_KIND_SKILL_CLONE_SINGLE:
+        return SKILL_CLONE_SINGLE_SKILL
+    return SKILL_CLONE_NONE
+
+
+def skill_clone_vote_slots(rule: int) -> int:
+    r = int(rule)
+    if r == SKILL_CLONE_GLOBAL_SET:
+        return PREP_CLONE_GLOBAL_SLOTS
+    if r == SKILL_CLONE_TEAM_SPLIT:
+        return PREP_CLONE_TEAM_SPLIT_SLOTS
+    if r == SKILL_CLONE_SINGLE_SKILL:
+        return PREP_CLONE_SINGLE_SLOTS
+    return 0
 
 BOSS_STANCE_NONE = 0
 BOSS_STANCE_PHYSICAL = 1
@@ -4725,6 +4788,8 @@ class ConfiguredAbilitiesController:
         free_cast_fn = getattr(self.engine, "is_wuxing_free_first_cast", None)
         if callable(free_cast_fn) and free_cast_fn(actor):
             cost = 0
+        if getattr(self.engine, "is_skill_clone_single_skill_rapid_rhythm", False):
+            cost //= 2
         if cost > actor.attributes.mana:
             return 7004
         if action.target_id != 0:
@@ -5239,7 +5304,10 @@ class ConfiguredAbilitiesController:
         rank = max(1, rank_override if rank_override > 0 else actor.skill_ranks.get(skill_id, 1))
         if not is_mirror:
             if rule.cooldown_rounds > 0:
-                actor.skill_cooldown_rounds[skill_id] = rule.cooldown_rounds + 1
+                stored_cd = rule.cooldown_rounds + 1
+                if getattr(self.engine, "is_skill_clone_single_skill_rapid_rhythm", False):
+                    stored_cd = min(stored_cd, SKILL_CLONE_SINGLE_MAX_COOLDOWN_STORE)
+                actor.skill_cooldown_rounds[skill_id] = stored_cd
             if rule.max_battle_uses > 0:
                 actor.ability_use_counts[skill_id] = actor.ability_use_counts.get(skill_id, 0) + 1
         self.engine._event(
@@ -5273,6 +5341,8 @@ class ConfiguredAbilitiesController:
             mark_free_cast = getattr(self.engine, "mark_wuxing_free_first_cast_used", None)
             if callable(mark_free_cast):
                 mark_free_cast(actor)
+            if getattr(self.engine, "is_skill_clone_single_skill_rapid_rhythm", False):
+                cost //= 2
             paid_mana = cost
             if cost > 0:
                 cost = min(cost, actor.attributes.mana)

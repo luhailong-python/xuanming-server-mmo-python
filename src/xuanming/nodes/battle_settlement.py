@@ -38,6 +38,7 @@ ASSET_BLOCKED = 27005
 BAG_SPACE_DEFERRED = 6006  # Native kBagItemNotStacked executor defer reason.
 _PVE_MODES = frozenset({1, 2})
 _PVP_MODES = frozenset({3, 4, 5})
+_MATCH_MODE_SKILL_CLONE = 13
 
 
 def _has_trial_facts(settlement) -> bool:
@@ -424,10 +425,19 @@ class BattleSettlement:
                     )
 
         equip_craft = getattr(self.scene, "equip_craft", None)
+        skill_clone_eligible = int(settlement.match_mode) == _MATCH_MODE_SKILL_CLONE and (
+            player_won
+            or (
+                int(settlement.total_rounds) >= 3
+                and int(getattr(settlement, "manual_action_rounds", 0)) >= 2
+                and bool(getattr(settlement, "effective_combat_contribution", False))
+            )
+        )
         material_eligible = (
             player_won if is_festival_beast else (
                 (settlement.match_mode in _PVE_MODES and player_won)
                 or settlement.match_mode in _PVP_MODES
+                or skill_clone_eligible
             )
         )
         if equip_craft is not None and material_eligible:

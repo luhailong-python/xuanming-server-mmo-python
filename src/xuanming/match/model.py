@@ -55,12 +55,19 @@ MODE_GUILD_WAR_PVP = 9
 MODE_GUILD_WAR_SIEGE = 10
 MODE_SEASON_TOURNAMENT = 11
 MODE_JIANGHU_DUEL = 12
+MODE_SKILL_CLONE = 13
+SKILL_CLONE_NONE = 0
+SKILL_CLONE_GLOBAL_SET = 1
+SKILL_CLONE_TEAM_SPLIT = 2
+SKILL_CLONE_SINGLE_SKILL = 3
+VALID_SKILL_CLONE_RULES = frozenset((0, 1, 2, 3))
 BATTLE_ACTIVITY_KIND_GUILD_WAR = 3
 GUILD_WAR_MODES = frozenset((MODE_GUILD_WAR_PVP, MODE_GUILD_WAR_SIEGE))
 PVE_MODES = frozenset((MODE_PVE_SOLO, MODE_PVE_TEAM))
 PVP_MODES = frozenset((
     MODE_1V1, MODE_3V3, MODE_5V5, MODE_PVP_CHALLENGE, MODE_PVP_TEAM,
     MODE_POLARITY_5V5, MODE_GUILD_WAR_PVP, MODE_SEASON_TOURNAMENT, MODE_JIANGHU_DUEL,
+    MODE_SKILL_CLONE,
 ))
 
 # 五行试炼志 V3 全部四项自选誓约合法位掩码（bit0 禁控 / bit1 单宝 / bit2 无宠 / bit3 紧缩回合）
@@ -505,6 +512,18 @@ DEFAULT_CUSTOM_DUEL_CHARACTER_PRESET_ID = 101
 DEFAULT_CUSTOM_DUEL_PET_PRESET_ID = 203
 
 
+def skill_clone_rule_from_boss_trial_kind(kind: int) -> int:
+    """由 Dungeon.boss_trial_kind 解析技能克隆子模式（15=镜像百法 / 16=暗弈共池 / 17=万法归一）。"""
+    k = int(kind)
+    if k == 15:
+        return SKILL_CLONE_GLOBAL_SET
+    if k == 16:
+        return SKILL_CLONE_TEAM_SPLIT
+    if k == 17:
+        return SKILL_CLONE_SINGLE_SKILL
+    return SKILL_CLONE_NONE
+
+
 def has_custom_duel_rules(rules: Message | None) -> bool:
     """判定 CustomDuelRules 是否勾选了任意非默认自定义规则。"""
     if rules is None:
@@ -518,11 +537,12 @@ def has_custom_duel_rules(rules: Message | None) -> bool:
         or int(getattr(rules, "challenger_character_preset_id", 0))
         or int(getattr(rules, "challenger_pet_preset_id", 0))
         or int(getattr(rules, "skill_ban_slots_per_team", 0))
+        or int(getattr(rules, "skill_clone_rule", 0))
     )
 
 
 def validate_custom_duel_rules(rules: Message | None) -> bool:
-    """校验道友切磋坊自定义规则白名单（回合上限 0/8/12/20；禁招槽位仅 0 或 3 且与免费预设互斥）。"""
+    """校验道友切磋坊自定义规则白名单（回合上限 0/8/12/20；禁招槽位 0/3 与免费预设互斥；技能克隆须公平预设且禁禁招/再战）。"""
     if rules is None:
         return True
     if int(getattr(rules, "round_limit_override", 0)) not in VALID_CUSTOM_DUEL_ROUND_LIMITS:
@@ -532,6 +552,16 @@ def validate_custom_duel_rules(rules: Message | None) -> bool:
         return False
     if ban_slots > 0 and bool(getattr(rules, "use_free_preset", False)):
         return False
+    clone_rule = int(getattr(rules, "skill_clone_rule", 0))
+    if clone_rule not in VALID_SKILL_CLONE_RULES:
+        return False
+    if clone_rule != SKILL_CLONE_NONE:
+        if (
+            not bool(getattr(rules, "use_free_preset", False))
+            or ban_slots != 0
+            or int(getattr(rules, "rematch_source_battle_id", 0)) != 0
+        ):
+            return False
     return True
 
 
@@ -554,7 +584,7 @@ def spectate_visibility_for(
         return SPECTATE_VISIBILITY_PUBLIC if ranked_public_spectate else SPECTATE_VISIBILITY_PRIVATE
     if mode == MODE_PVP_CHALLENGE:
         return SPECTATE_VISIBILITY_PUBLIC if allow_public_spectate else SPECTATE_VISIBILITY_PRIVATE
-    if mode == MODE_PVE_SOLO:
+    if mode in (MODE_PVE_SOLO, MODE_SKILL_CLONE):
         return SPECTATE_VISIBILITY_PRIVATE
     return SPECTATE_VISIBILITY_PUBLIC
 

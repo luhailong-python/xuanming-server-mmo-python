@@ -17,8 +17,10 @@ from .battle_dropin_effects import (
     BOSS_TRIAL_KIND_FESTIVAL_BEAST,
     BOSS_TRIAL_KIND_GUARDIAN_RESCUE,
     MATCH_MODE_PVP_CHALLENGE,
+    MATCH_MODE_SKILL_CLONE,
     WUXING_TOWER_MAX_FLOORS,
     is_boss_trial_kind,
+    is_skill_clone_boss_trial_kind,
     is_valid_custom_duel_round_limit,
     is_valid_formation_id,
     tower_floor_dungeon_id,
@@ -840,6 +842,18 @@ class SceneBattle:
         is_jianghu_duel = bool(
             request is not None and int(getattr(request, "match_mode", 0)) == MATCH_MODE_JIANGHU_DUEL
         )
+        is_skill_clone = bool(
+            (request is not None and int(getattr(request, "match_mode", 0)) == MATCH_MODE_SKILL_CLONE)
+            or is_skill_clone_boss_trial_kind(boss_trial_kind)
+            or (
+                request is not None
+                and request.HasField("ranked_context")
+                and int(getattr(request.ranked_context, "skill_clone_rule", 0)) != 0
+            )
+            or (has_custom_duel and int(getattr(request.custom_duel_rules, "skill_clone_rule", 0)) != 0)
+        )
+        if is_skill_clone:
+            use_free_preset = True
         if has_custom_duel:
             if not is_valid_custom_duel_round_limit(request.custom_duel_rules.round_limit_override):
                 return 1005
@@ -978,8 +992,8 @@ class SceneBattle:
             setattr(snapshot, key, getattr(stats, key))
         snapshot.combat.CopyFrom(stats.combat)
         snapshot.table_fingerprint = battle_table_fingerprint(self.tables)
-        # 注入玩家当前已装配五行阵法与权威五行幻境上下文（客户端不可伪造）。
-        if data.HasField("season_component"):
+        # 注入玩家当前已装配五行阵法与权威五行幻境上下文（技能克隆禁用阵法，防面板偏移）。
+        if not is_skill_clone and data.HasField("season_component"):
             fid = int(data.season_component.equipped_formation_id)
             if is_valid_formation_id(fid):
                 snapshot.formation_id = fid
@@ -1027,7 +1041,7 @@ class SceneBattle:
                 available = min(amount, self._inventory.removable_count(data, config))
                 if available:
                     snapshot.items.add(item_table_id=config, count=min((1 << 32) - 1, available))
-        if data.pet_component.active_pet_id:
+        if not is_skill_clone and data.pet_component.active_pet_id:
             pet = next((item for item in data.pet_component.pets if item.pet_id == data.pet_component.active_pet_id), None)
             if pet is not None:
                 wire = self.protocol.message("BattlePetSnapshot")

@@ -33,6 +33,7 @@ from .model import (
     MAX_TEAM_SIZE,
     MODE_PVE_TEAM,
     MODE_PVP_TEAM,
+    MODE_SKILL_CLONE,
     MODE_UNSPECIFIED,
     TEAM_LAUNCH_QUEUED,
     CallerIdentity,
@@ -40,12 +41,14 @@ from .model import (
     authenticate_gate_caller,
     has_session_metadata,
     sign_internal_reply,
+    skill_clone_rule_from_boss_trial_kind,
     unique_ints,
     valid_trial_vow_mask,
     verify_internal_hmac,
 )
-from .ranked import RankedManager
+from .ranked import RankedManager, _default_config_tables
 from .store import MatchStore, TeamMutationOutcome, TeamSnapshotResult
+from .team_voice import TeamVoiceIssuer
 from .trial_cards import supports_trial_vows
 
 logger = logging.getLogger(__name__)
@@ -144,6 +147,7 @@ class TeamGrpcService:
         ranked: RankedManager | None = None,
         inline_gather: bool = False,
         clock_ms: Callable[[], int] | None = None,
+        voice: TeamVoiceIssuer | None = None,
     ) -> None:
         self.protocol = protocol
         self.store = store
@@ -156,6 +160,7 @@ class TeamGrpcService:
         self._inline_gather = inline_gather
         self._clock_ms = clock_ms or (lambda: time.time_ns() // 1_000_000)
         self.ranked = ranked if ranked is not None else RankedManager(protocol, store, clock_ms=self._clock_ms)
+        self.voice = voice if voice is not None else TeamVoiceIssuer()
         self._bg_tasks: set[asyncio.Task] = set()
 
     def services(self) -> dict[str, dict[str, Callable]]:
@@ -179,6 +184,7 @@ class TeamGrpcService:
                 "ConfirmRankedPreset": self.confirm_ranked_preset,
                 "SetTeamFormation": self.set_team_formation,
                 "RecallTeamMembers": self.recall_team_members,
+                "RequestTeamVoiceToken": self.request_team_voice_token,
             },
             SERVICE_TEAM_AUTHORITY: {
                 "ReadMembership": self.read_membership,
@@ -264,6 +270,7 @@ class TeamGrpcService:
         view.match_fill_supported = True
         view.pvp_match_supported = True
         view.follow_formation = int(record.follow_formation)
+        view.voice_supported = bool(self.voice.supported)
         if record.match_lock_token:
             view.match_state = 1  # STARTING
         elif snap is not None and snap.launch_state == TEAM_LAUNCH_QUEUED:
@@ -635,16 +642,83 @@ class TeamGrpcService:
         except TeamBusinessError as exc:
             return await self._error_team_response(caller, exc.code, *exc.params)
 
+    async def request_team_voice_token(self, request: Message, context, path: str) -> Message:
+        """604：按端分流签发组队实时语音短期凭证（LiveKit / 微信 wx.joinVoIPChat / 抖音火山 RTC）。"""
+        caller = await self._admit_client(context, path)
+        resp = self.protocol.message("teampb.RequestTeamVoiceTokenResponse")
+        platform = int(request.platform)
+        expected_team_id = int(request.expected_team_id)
+        if platform == 0:
+            set_tip(resp.error_message, 1005)
+            return resp
+        if expected_team_id == 0:
+            set_tip(resp.error_message, 4013)
+            return resp
+        if not self.voice.supported:
+            set_tip(resp.error_message, 1006)
+            return resp
+        snap = await self.store.get_my_team(caller.player_id)
+        if (
+            snap is None
+            or snap.record is None
+            or int(snap.team_id) == 0
+            or int(snap.team_id) != expected_team_id
+            or not any(int(m.player_id) == caller.player_id for m in snap.record.members)
+        ):
+            set_tip(resp.error_message, 4013)
+            return resp
+        pres = await self.presence.get_presence(caller.player_id)
+        issued, code = self.voice.issue(
+            platform=platform,
+            player_id=caller.player_id,
+            team_id=int(snap.team_id),
+            display_name=pres.name,
+            minigame_login_code=str(request.minigame_login_code or ""),
+        )
+        if code != 0 or issued is None:
+            set_tip(resp.error_message, code or ERR_TEAM_INTERNAL)
+            return resp
+        resp.platform = platform
+        resp.team_id = int(snap.team_id)
+        resp.membership_epoch = int(snap.epoch)
+        resp.expire_at_ms = int(issued["expire_at_ms"])
+        if "livekit" in issued:
+            lk = issued["livekit"]
+            resp.livekit.server_url = str(lk["server_url"])
+            resp.livekit.room_name = str(lk["room_name"])
+            resp.livekit.participant_identity = str(lk["participant_identity"])
+            resp.livekit.access_token = str(lk["access_token"])
+        elif "wechat" in issued:
+            wx = issued["wechat"]
+            resp.wechat.group_id = str(wx["group_id"])
+            resp.wechat.nonce_str = str(wx["nonce_str"])
+            resp.wechat.time_stamp = int(wx["time_stamp"])
+            resp.wechat.signature = str(wx["signature"])
+        elif "douyin" in issued:
+            dy = issued["douyin"]
+            resp.douyin.app_id = str(dy["app_id"])
+            resp.douyin.channel_id = str(dy["channel_id"])
+            resp.douyin.user_id = str(dy["user_id"])
+            resp.douyin.token = str(dy["token"])
+        return resp
+
     async def start_team_match(self, request: Message, context, path: str) -> Message:
         caller = await self._admit_client(context, path)
         mode = int(request.match_mode) or MODE_PVE_TEAM
-        if mode not in (MODE_PVE_TEAM, MODE_PVP_TEAM):
+        if mode not in (MODE_PVE_TEAM, MODE_PVP_TEAM, MODE_SKILL_CLONE):
             return await self._error_team_response(caller, ERR_TEAM_DUNGEON_NOT_OPEN)
         config_id = int(request.battle_config_id)
         if mode == MODE_PVE_TEAM:
             max_size = self.config.pve_team_sizes.get(config_id, 0)
             if max_size <= 0:
                 return await self._error_team_response(caller, ERR_TEAM_DUNGEON_NOT_OPEN)
+        elif mode == MODE_SKILL_CLONE:
+            tables = _default_config_tables()
+            row = tables["Dungeon"].get(config_id) if (tables is not None and "Dungeon" in tables.tables) else None
+            kind = int(getattr(row, "boss_trial_kind", 0)) if row is not None else 0
+            if skill_clone_rule_from_boss_trial_kind(kind) == 0:
+                return await self._error_team_response(caller, ERR_TEAM_DUNGEON_NOT_OPEN)
+            max_size = MAX_TEAM_SIZE
         else:
             max_size = MAX_TEAM_SIZE
 

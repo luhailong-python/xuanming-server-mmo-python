@@ -153,6 +153,7 @@ class BattleSkill:
     secondary_target_policy: int = 0
     exclusive_group: int = 0
     ban_pool_category: int = 0
+    clone_pool_mask: int = 0
 
     @property
     def castable(self) -> bool:
@@ -331,8 +332,27 @@ class BattleTables:
                 secondary_target_policy=int(getattr(row, "secondary_target_policy", 0)),
                 exclusive_group=int(getattr(row, "exclusive_group", 0)),
                 ban_pool_category=int(getattr(row, "ban_pool_category", 0)),
+                clone_pool_mask=int(getattr(row, "clone_pool_mask", 0)),
             )
         return result
+
+    def skill_clone_candidate_ids(self, rule_kind: int, active_season_id: int = 0) -> list[int]:
+        """返回技能克隆候选池白名单主动战法 ID 列表（升序；1/2 读 bit0，3 读 bit1；对齐 C++/Java 按赛季过滤）。"""
+        required_mask = 2 if rule_kind == 3 else (1 if rule_kind in (1, 2) else 0)
+        if required_mask == 0:
+            return []
+        ids = [
+            skill_id
+            for skill_id, rule in self.skills.items()
+            if (
+                rule.battle_model == 1
+                and rule.ability_kind == 1
+                and (rule.clone_pool_mask & required_mask) == required_mask
+                and (rule.season_id == 0 or (active_season_id != 0 and rule.season_id == active_season_id))
+            )
+        ]
+        ids.sort()
+        return ids
 
     def ban_eligible_skill_ids(self, active_season_id: int = 0) -> list[int]:
         """返回可被战前 3-Ban 禁用的配置化主动战法 ID 列表（升序）。"""

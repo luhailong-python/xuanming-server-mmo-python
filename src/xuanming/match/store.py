@@ -2570,6 +2570,7 @@ class MemoryMatchStore:
                         season_id=0,
                         rule_version=0,
                         use_free_preset=True,
+                        skill_clone_rule=int(getattr(rules, "skill_clone_rule", 0)),
                     )
                     m_challenger = rctx.members.add(player_id=challenger_id)
                     m_challenger.presets.character_preset_id = (

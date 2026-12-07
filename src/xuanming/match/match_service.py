@@ -60,6 +60,7 @@ from .model import (
     MODE_PVE_SOLO,
     MODE_PVE_TEAM,
     MODE_PVP_TEAM,
+    MODE_SKILL_CLONE,
     OUTCOME_DECISION_ABORT,
     OUTCOME_DECISION_COMPLETE,
     OUTCOME_DECISION_UNKNOWN,
@@ -82,6 +83,7 @@ from .model import (
     session_binding,
     sign_internal_reply,
     sign_probe_message,
+    skill_clone_rule_from_boss_trial_kind,
     uuid_to_pair,
     valid_operator_text,
     valid_trial_vow_mask,
@@ -435,7 +437,7 @@ class MatchGrpcService:
             return set_tip(resp, code)
 
         mode = int(request.mode)
-        if mode not in (MODE_PVE_SOLO, MODE_PVE_TEAM, MODE_1V1, MODE_5V5, MODE_PVP_TEAM):
+        if mode not in (MODE_PVE_SOLO, MODE_PVE_TEAM, MODE_1V1, MODE_5V5, MODE_PVP_TEAM, MODE_SKILL_CLONE):
             return fail(ERR_MATCH_MODE_NOT_OPEN)
         config_id = int(request.battle_config_id)
         if config_id != 0 and self._dungeon_boss_trial_kind(config_id) == 7:
@@ -450,6 +452,13 @@ class MatchGrpcService:
             elif team_size > min(max_sz, MAX_TEAM_SIZE):
                 return fail(ERR_MATCH_MODE_NOT_OPEN)
         elif mode == MODE_PVP_TEAM:
+            if team_size == 0:
+                team_size = 1
+            elif team_size > MAX_TEAM_SIZE:
+                return fail(ERR_MATCH_MODE_NOT_OPEN)
+        elif mode == MODE_SKILL_CLONE:
+            if skill_clone_rule_from_boss_trial_kind(self._dungeon_boss_trial_kind(config_id)) == 0:
+                return fail(ERR_MATCH_MODE_NOT_OPEN)
             if team_size == 0:
                 team_size = 1
             elif team_size > MAX_TEAM_SIZE:

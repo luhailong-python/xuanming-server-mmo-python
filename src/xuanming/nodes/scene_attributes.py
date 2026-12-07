@@ -57,7 +57,9 @@ OUTCOME_TIER_QUALIFIED_NON_WIN = 2
 PVP_MIN_ROUNDS_FOR_LOSS = 3
 PVP_MIN_MANUAL_ROUNDS_FOR_LOSS = 2
 PERMYRIAD_BASE = 10_000
-_PVP_PROGRESSION_MODES = frozenset({1, 3, 7, 8, 9, 11})
+_PVP_PROGRESSION_MODES = frozenset({1, 3, 7, 8, 9, 11, 13})
+_MATCH_MODE_POLARITY_5V5 = 8
+_MATCH_MODE_SKILL_CLONE = 13
 _GUILD_WAR_MODES = frozenset({9, 10})
 _MATCH_MODE_PVP_CHALLENGE = 6
 
@@ -247,14 +249,15 @@ def resolve_battle_lookup_key(settlement) -> tuple[bool, int, int, int]:
             return False, 0, 0, 0
         return True, WUXING_TOWER_LOOKUP_MODE, 0, OUTCOME_TIER_WIN
     if is_pvp_progression_mode(mode):
+        lookup_mode = _MATCH_MODE_POLARITY_5V5 if mode == _MATCH_MODE_SKILL_CLONE else mode
         if won:
-            return True, mode, 0, OUTCOME_TIER_WIN
+            return True, lookup_mode, 0, OUTCOME_TIER_WIN
         if (
             settlement.total_rounds >= PVP_MIN_ROUNDS_FOR_LOSS
             and int(getattr(settlement, "manual_action_rounds", 0)) >= PVP_MIN_MANUAL_ROUNDS_FOR_LOSS
             and bool(getattr(settlement, "effective_combat_contribution", False))
         ):
-            return True, mode, 0, OUTCOME_TIER_QUALIFIED_NON_WIN
+            return True, lookup_mode, 0, OUTCOME_TIER_QUALIFIED_NON_WIN
         return False, 0, 0, 0
     if not won:
         return False, 0, 0, 0

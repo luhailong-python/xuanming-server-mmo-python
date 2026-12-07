@@ -139,7 +139,10 @@ class BattleSkills:
                     return 1002
                 if self.permissions[bit] != 1000:
                     return self.permissions[bit]
-        return 7004 if mana_cost(actor, rule) > actor.attributes.mana else 0
+        cost = mana_cost(actor, rule)
+        if getattr(self.engine, "is_skill_clone_single_skill_rapid_rhythm", False):
+            cost //= 2
+        return 7004 if cost > actor.attributes.mana else 0
 
     def _validate_target(self, actor: Message, rule: BattleSkill, target_id: int) -> int:
         target = self.engine.actors.get(target_id)
@@ -197,9 +200,14 @@ class BattleSkills:
             return
         rank = actor.skill_ranks.get(skill_id, 0)
         if rule.cooldown_rounds:
-            actor.skill_cooldown_rounds[skill_id] = rule.cooldown_rounds + bool(rule.class_id)
+            stored_cd = rule.cooldown_rounds + bool(rule.class_id)
+            if getattr(self.engine, "is_skill_clone_single_skill_rapid_rhythm", False):
+                stored_cd = min(stored_cd, 2)
+            actor.skill_cooldown_rounds[skill_id] = stored_cd
         self.engine._event(turn, group, 2, actor, targets[0], skill_table_id=skill_id)
         cost = mana_cost(actor, rule)
+        if getattr(self.engine, "is_skill_clone_single_skill_rapid_rhythm", False):
+            cost //= 2
         if cost:
             cost = min(cost, actor.attributes.mana)
             actor.attributes.mana -= cost

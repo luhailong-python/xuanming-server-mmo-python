@@ -602,6 +602,7 @@
 601=ScenePetClientPlayerSavePetSquadPreset
 602=ScenePetClientPlayerUnlockPetSquadPresetSlot
 603=SceneSeasonClientPlayerExpandSavedBuildSlots
+604=ClientPlayerTeamRequestTeamVoiceToken
 10000=MonopolyClientPlayerGetBoard
 10001=MonopolyClientPlayerRollDice
 10002=MonopolyClientPlayerUpgradeLandmark
