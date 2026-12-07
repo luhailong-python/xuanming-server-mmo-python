@@ -1,6 +1,4 @@
 syntax = "proto3";
-
-import "proto/monopoly/board_state.proto";
 option go_package = "common/component";
 
 // 客户端请求幂等键账本(scene 侧玩家实体组件,**落库**)。设计文档:docs/design/client-request-idempotency.md。
@@ -82,6 +80,7 @@ message ClientRequestRecord {
   uint64 pet_squad_spent_diamond = 54;          // 灵宠编队预设扩容：首次扣除的真实充值灵石数。
   uint32 build_bookmark_new_capacity = 55;      // 战报配装收藏夹扩容：首次扩容后的最新容量（24..48）。
   uint64 build_bookmark_spent_diamond = 56;     // 战报配装收藏夹扩容：首次扣除的真实充值灵石数。
+  uint32 refine_talisman_count = 57;            // 材料自选：阶段二首次实际领取的绑定天工淬灵符（3421）份数。
 }
 
 // 与战斗结算、物品和请求回执同属完整玩家存档。未领取余额不随周期重置。
@@ -141,11 +140,4 @@ message ClientRequestLedgerComp {
   EquipmentMaterialRewardLedger material_reward = 4;
   BattleEconomyLedger battle_economy = 5;
   RewardedAdLedger rewarded_ad = 6;
-
-  // Python 玩法扩展保留最近回执，随 WALLET 行与奖励一起提交。
-  monopoly.RollResult monopoly_last_roll = 10000;
-  // 地标进度和扣款回执使用独立序号，同一 WALLET 行保存。
-  monopoly.LandmarkProgress monopoly_landmarks = 10001;
-  // 当前骰子余额独立保存，掷骰重放不改写历史回执。
-  monopoly.DiceRecovery monopoly_dice = 10002;
 }

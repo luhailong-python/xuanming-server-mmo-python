@@ -271,14 +271,14 @@ class TrialChallengeCardManager:
         resp = self.protocol.message("match.CreateTrialChallengeCardResponse")
         battle_id = int(request.battle_id)
         if battle_id <= 0:
-            return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND, "该试炼战报不可用于签发约战帖")
+            return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND)
 
         now_ms = self._now()
 
         # 1. 核验本人参战列表包含该局
         summaries = await self.store.list_battle_reports(caller.player_id)
         if not any(int(s.battle_id) == battle_id for s in summaries):
-            return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND, "仅本人近期有效通关的试炼志战报可签发约战帖")
+            return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND)
 
         # 2. 幂等复用未过期约战帖
         async with self._lock:
@@ -290,13 +290,13 @@ class TrialChallengeCardManager:
         # 3. 核验终局原件与建房原件为本人有效通关的试炼志 PVE 战报
         decision, raw_completion = await self.store.get_battle_completion(battle_id)
         if decision != OUTCOME_DECISION_COMPLETE or not raw_completion:
-            return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND, "仅本人近期有效通关的试炼志战报可签发约战帖")
+            return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND)
         try:
             event = self.protocol.parse("contracts.kafka.BattleResultEvent", raw_completion)
         except DecodeError:
-            return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND, "试炼战报数据异常")
+            return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND)
         if int(event.match_mode) not in (MODE_PVE_SOLO, MODE_PVE_TEAM):
-            return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND, "仅试炼志 PVE 战报可签发约战帖")
+            return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND)
         my_settlement = next((s for s in event.settlements if int(s.player_id) == caller.player_id), None)
         if (
             my_settlement is None
@@ -304,15 +304,15 @@ class TrialChallengeCardManager:
             or not my_settlement.HasField("trial_facts")
             or int(my_settlement.trial_facts.journal_entry_id) == 0
         ):
-            return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND, "仅本人近期有效通关的试炼志战报可签发约战帖")
+            return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND)
 
         formation = await self.store.get_formation(battle_id)
         if formation is None or not formation.create_request:
-            return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND, "建房原件缺失")
+            return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND)
         try:
             create_req = self.protocol.parse("CreateBattleRequest", bytes(formation.create_request))
         except DecodeError:
-            return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND, "建房原件损坏")
+            return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND)
         owner_name = ""
         for p in create_req.players:
             if int(p.player_id) == caller.player_id:
@@ -390,12 +390,12 @@ class TrialChallengeCardManager:
         resp = self.protocol.message("match.GetTrialChallengeCardResponse")
         card_id = int(request.card_id)
         if card_id <= 0:
-            return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND, "约战帖不存在或已过期")
+            return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND)
         now_ms = self._now()
         async with self._lock:
             card = self._cards.get(card_id)
             if card is None or card.expires_ms <= now_ms:
-                return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND, "约战帖不存在或已过期")
+                return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND)
             view_bytes = card.view_bytes
         resp.card.CopyFrom(self.protocol.parse("match.TrialChallengeCardView", view_bytes))
         return resp
@@ -405,16 +405,16 @@ class TrialChallengeCardManager:
         resp = self.protocol.message("match.GetSharedTrialReplayResponse")
         card_id = int(request.card_id)
         if card_id <= 0:
-            return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND, "约战帖回放不存在或已过期")
+            return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND)
         now_ms = self._now()
         async with self._lock:
             card = self._cards.get(card_id)
             if card is None or card.expires_ms <= now_ms:
-                return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND, "约战帖回放不存在或已过期")
+                return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND)
             battle_id = card.battle_id
         try:
             env = await self.store.get_battle_report(caller.player_id, battle_id, allow_public=True)
         except MatchBusinessError:
-            return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND, "约战帖回放不存在或已过期")
+            return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND)
         resp.replay.CopyFrom(env)
         return resp

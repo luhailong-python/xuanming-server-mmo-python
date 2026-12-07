@@ -510,32 +510,32 @@ class JianghuManager:
         """548 发起天墉生死状战书（1V1 直接推送目标；2V2–5V5 先发起本队 30s 确认）。"""
         resp = self.protocol.message("match.CreateJianghuDuelInviteResponse")
         if not self.rule.enabled:
-            return set_tip(resp, ERR_JIANGHU_DUEL_DISABLED, "天墉生死状暂未开放")
+            return set_tip(resp, ERR_JIANGHU_DUEL_DISABLED)
         target_id = int(request.target_player_id)
         if target_id <= 0 or target_id == caller.player_id:
-            return set_tip(resp, ERR_MATCH_CHALLENGE_SELF, "不能向自己下达战书")
+            return set_tip(resp, ERR_MATCH_CHALLENGE_SELF)
         writ_tier = int(request.writ_tier)
         if writ_tier not in (WRIT_TIER_SILVER, WRIT_TIER_GOLD_ITEM):
-            return set_tip(resp, ERR_JIANGHU_INSUFFICIENT_WRIT_OR_SILVER, "战书档位无效")
+            return set_tip(resp, ERR_JIANGHU_INSUFFICIENT_WRIT_OR_SILVER)
 
         # 1. 按权威队伍核验双侧成员
-        side_a, err_code, err_msg = await self._resolve_authoritative_side(
+        side_a, err_code, _ = await self._resolve_authoritative_side(
             caller.player_id, request.challenger_member_ids
         )
         if err_code != 0:
-            return set_tip(resp, err_code, err_msg)
-        side_b, err_code, err_msg = await self._resolve_authoritative_side(target_id, request.target_member_ids)
+            return set_tip(resp, err_code)
+        side_b, err_code, _ = await self._resolve_authoritative_side(target_id, request.target_member_ids)
         if err_code != 0:
-            return set_tip(resp, err_code, err_msg)
+            return set_tip(resp, err_code)
         if not 1 <= len(side_a) <= MAX_TEAM_SIZE or len(side_a) != len(side_b):
-            return set_tip(resp, ERR_JIANGHU_TEAM_SIZE_MISMATCH, "双方出战人数须一致且在1至5人内")
+            return set_tip(resp, ERR_JIANGHU_TEAM_SIZE_MISMATCH)
         if set(side_a) & set(side_b):
-            return set_tip(resp, ERR_JIANGHU_TEAM_SIZE_MISMATCH, "双方队员存在重复，无法立生死状")
+            return set_tip(resp, ERR_JIANGHU_TEAM_SIZE_MISMATCH)
 
         # 2. 全员在线与空闲核验
-        code, msg = await self._check_players_available(side_a, side_b)
+        code, _ = await self._check_players_available(side_a, side_b)
         if code != 0:
-            return set_tip(resp, code, msg)
+            return set_tip(resp, code)
 
         # 3. 批量拉黑与好友关系核验
         all_are_friends = False
@@ -544,17 +544,17 @@ class JianghuManager:
                 has_block, all_are_friends = await self.social_checker(side_a, side_b)
             except Exception as exc:
                 logger.error("jianghu social check failed caller=%d target=%d err=%s", caller.player_id, target_id, exc)
-                return set_tip(resp, ERR_JIANGHU_SERVICE_BUSY, "社交关系校验暂不可用")
+                return set_tip(resp, ERR_JIANGHU_SERVICE_BUSY)
             if has_block:
-                return set_tip(resp, ERR_JIANGHU_BLOCKED_BY_PEER, "双方队伍存在拉黑关系，无法下达战书")
+                return set_tip(resp, ERR_JIANGHU_BLOCKED_BY_PEER)
 
-        # 4. 闭关免战开关与资费预检（只读不扣费）
+        # 4. 闭关免战开关与资费预检（只读不扣费；中文 msg 仅作内部说明，绝不下发客户端）
         if self.eligibility_checker is not None:
-            code, msg = await self.eligibility_checker(
+            code, _ = await self.eligibility_checker(
                 side_a, side_b, caller.player_id, writ_tier, self.rule, all_are_friends
             )
             if code != 0:
-                return set_tip(resp, code, msg)
+                return set_tip(resp, code)
 
         # 5. 解析展示名与纯同帮小队归属
         names = await self._resolve_names((*side_a, *side_b))
@@ -566,12 +566,12 @@ class JianghuManager:
         async with self._lock:
             cd_until = self._same_target_cooldown.get((caller.player_id, target_id), 0)
             if cd_until > now_ms:
-                return set_tip(resp, ERR_JIANGHU_SAME_TARGET_COOLDOWN, "对同一道友下达战书间隔不足5分钟")
+                return set_tip(resp, ERR_JIANGHU_SAME_TARGET_COOLDOWN)
             stored_day, daily_cnt = self._daily_unmatched.get(caller.player_id, (0, 0))
             if stored_day == day_key and self.rule.daily_unmatched_limit > 0 and daily_cnt >= self.rule.daily_unmatched_limit:
-                return set_tip(resp, ERR_JIANGHU_DAILY_INVITE_LIMIT_REACHED, "今日未成局战书邀请已达上限")
+                return set_tip(resp, ERR_JIANGHU_DAILY_INVITE_LIMIT_REACHED)
             if self._target_has_pending_locked(target_id, now_ms):
-                return set_tip(resp, ERR_JIANGHU_INVITE_PENDING_OR_EXPIRED, "对方已有待处理战书")
+                return set_tip(resp, ERR_JIANGHU_INVITE_PENDING_OR_EXPIRED)
 
             self._next_invite_id += 1
             invite_id = self._next_invite_id
@@ -630,7 +630,7 @@ class JianghuManager:
         """549 小队队员确认或退出天墉生死状；全员同意后流转至目标应战或直接成局。"""
         resp = self.protocol.message("match.ConfirmJianghuDuelMemberResponse")
         if not self.rule.enabled:
-            return set_tip(resp, ERR_JIANGHU_DUEL_DISABLED, "天墉生死状暂未开放")
+            return set_tip(resp, ERR_JIANGHU_DUEL_DISABLED)
         invite_id = int(request.duel_invite_id)
         agree = bool(request.agree)
         now_ms = self._now()
@@ -639,10 +639,10 @@ class JianghuManager:
         async with self._lock:
             inv = self._invites.get(invite_id)
             if inv is None:
-                return set_tip(resp, ERR_JIANGHU_INVITE_PENDING_OR_EXPIRED, "战书不存在或已失效")
+                return set_tip(resp, ERR_JIANGHU_INVITE_PENDING_OR_EXPIRED)
             if inv.state not in (INVITE_STATE_AWAITING_CHALLENGER_TEAM, INVITE_STATE_AWAITING_TARGET_TEAM):
                 resp.invite.CopyFrom(self._build_view(inv, now_ms))
-                return set_tip(resp, ERR_JIANGHU_INVITE_PENDING_OR_EXPIRED, "该战书已不在小队确认阶段")
+                return set_tip(resp, ERR_JIANGHU_INVITE_PENDING_OR_EXPIRED)
             active_side = (
                 inv.challenger_members
                 if inv.state == INVITE_STATE_AWAITING_CHALLENGER_TEAM
@@ -678,10 +678,10 @@ class JianghuManager:
         async with self._lock:
             inv = self._invites.get(invite_id)
             if inv is None:
-                return set_tip(resp, ERR_JIANGHU_INVITE_PENDING_OR_EXPIRED, "战书不存在或已失效")
+                return set_tip(resp, ERR_JIANGHU_INVITE_PENDING_OR_EXPIRED)
             if inv.state not in (INVITE_STATE_AWAITING_CHALLENGER_TEAM, INVITE_STATE_AWAITING_TARGET_TEAM):
                 resp.invite.CopyFrom(self._build_view(inv, now_ms))
-                return set_tip(resp, ERR_JIANGHU_INVITE_PENDING_OR_EXPIRED, "该战书已不在小队确认阶段")
+                return set_tip(resp, ERR_JIANGHU_INVITE_PENDING_OR_EXPIRED)
             challengers_snap = list(inv.challenger_members)
             targets_snap = list(inv.target_members)
             if inv.confirm_deadline_ms > 0 and now_ms > inv.confirm_deadline_ms:
@@ -740,7 +740,7 @@ class JianghuManager:
 
         if tip_code != 0:
             resp.invite.CopyFrom(view)
-            return set_tip(resp, tip_code, tip_msg)
+            return set_tip(resp, tip_code)
         if ready_to_finalize:
             return await self._finalize_match_from_invite(
                 invite_id, expected_state, now_ms, "match.ConfirmJianghuDuelMemberResponse"
@@ -754,7 +754,7 @@ class JianghuManager:
         """550 目标队长应战或拒战（1V1 直接成局；2V2–5V5 触发目标队 30s 全员确认）。"""
         resp = self.protocol.message("match.RespondJianghuDuelInviteResponse")
         if not self.rule.enabled:
-            return set_tip(resp, ERR_JIANGHU_DUEL_DISABLED, "天墉生死状暂未开放")
+            return set_tip(resp, ERR_JIANGHU_DUEL_DISABLED)
         invite_id = int(request.duel_invite_id)
         accept = bool(request.accept)
         now_ms = self._now()
@@ -762,10 +762,10 @@ class JianghuManager:
         async with self._lock:
             inv = self._invites.get(invite_id)
             if inv is None:
-                return set_tip(resp, ERR_JIANGHU_INVITE_PENDING_OR_EXPIRED, "战书不存在或已失效")
+                return set_tip(resp, ERR_JIANGHU_INVITE_PENDING_OR_EXPIRED)
             if inv.target_captain_id != caller.player_id:
                 resp.invite.CopyFrom(self._build_view(inv, now_ms))
-                return set_tip(resp, ERR_JIANGHU_NOT_INVITE_PARTICIPANT, "该战书不是发给您的")
+                return set_tip(resp, ERR_JIANGHU_NOT_INVITE_PARTICIPANT)
             ch_cap = inv.challenger_captain_id
             tg_cap = inv.target_captain_id
             ch_ids = [m.player_id for m in inv.challenger_members]
@@ -787,7 +787,7 @@ class JianghuManager:
         async with self._lock:
             inv = self._invites.get(invite_id)
             if inv is None:
-                return set_tip(resp, ERR_JIANGHU_INVITE_PENDING_OR_EXPIRED, "战书不存在或已失效")
+                return set_tip(resp, ERR_JIANGHU_INVITE_PENDING_OR_EXPIRED)
             challengers_snap = list(inv.challenger_members)
             targets_snap = list(inv.target_members)
             if inv.target_captain_id != caller.player_id:
@@ -830,7 +830,7 @@ class JianghuManager:
 
         if tip_code != 0:
             resp.invite.CopyFrom(view)
-            return set_tip(resp, tip_code, tip_msg)
+            return set_tip(resp, tip_code)
         if ready_to_finalize:
             return await self._finalize_match_from_invite(
                 invite_id, INVITE_STATE_PENDING_TARGET, now_ms, "match.RespondJianghuDuelInviteResponse"
@@ -845,21 +845,21 @@ class JianghuManager:
         async with self._lock:
             inv = self._invites.get(invite_id)
             if inv is None:
-                return set_tip(resp, ERR_JIANGHU_INVITE_PENDING_OR_EXPIRED, "战书状态已变更")
+                return set_tip(resp, ERR_JIANGHU_INVITE_PENDING_OR_EXPIRED)
             side_a = [m.player_id for m in inv.challenger_members]
             side_b = [m.player_id for m in inv.target_members]
 
-        code, msg = await self._check_players_available(side_a, side_b)
+        code, _ = await self._check_players_available(side_a, side_b)
         if code != 0:
-            return set_tip(resp, code, msg)
+            return set_tip(resp, code)
 
         if self.social_checker is not None:
             try:
                 has_block, _ = await self.social_checker(side_a, side_b)
             except Exception:
-                return set_tip(resp, ERR_JIANGHU_SERVICE_BUSY, "社交关系校验暂不可用")
+                return set_tip(resp, ERR_JIANGHU_SERVICE_BUSY)
             if has_block:
-                return set_tip(resp, ERR_JIANGHU_BLOCKED_BY_PEER, "双方存在拉黑关系，无法成局")
+                return set_tip(resp, ERR_JIANGHU_BLOCKED_BY_PEER)
 
         # 原子抢占 MATCHED 终态
         async with self._lock:
@@ -870,7 +870,7 @@ class JianghuManager:
                 or (inv.confirm_deadline_ms > 0 and now_ms > inv.confirm_deadline_ms)
                 or (inv.expires_ms > 0 and now_ms > inv.expires_ms)
             ):
-                return set_tip(resp, ERR_JIANGHU_INVITE_PENDING_OR_EXPIRED, "战书状态已变更")
+                return set_tip(resp, ERR_JIANGHU_INVITE_PENDING_OR_EXPIRED)
             inv.state = INVITE_STATE_MATCHED
             inv.confirm_deadline_ms = 0
             challengers_snap = list(inv.challenger_members)
@@ -908,7 +908,7 @@ class JianghuManager:
                 view_abort = self._build_view(inv, now_ms) if inv is not None else inv_view_pre
             await self.push_status_to_all(challengers_snap, targets_snap, view_abort, "aborted")
             resp.invite.CopyFrom(view_abort)
-            return set_tip(resp, ERR_JIANGHU_SERVICE_BUSY, "成局启动失败，请稍后重试")
+            return set_tip(resp, ERR_JIANGHU_SERVICE_BUSY)
 
         day_key = jianghu_game_day_key(now_ms)
         async with self._lock:
@@ -986,11 +986,11 @@ class JianghuManager:
         resp = self.protocol.message("match.DismissJianghuGrudgeResponse")
         peer_id = int(request.peer_player_id)
         if peer_id <= 0:
-            return set_tip(resp, ERR_JIANGHU_GRUDGE_NOT_FOUND, "未找到该宿敌记录")
+            return set_tip(resp, ERR_JIANGHU_GRUDGE_NOT_FOUND)
         async with self._lock:
             rel = self._grudges.get((caller.player_id, caller.owner_revision, peer_id))
             if rel is None or rel.dismissed:
-                return set_tip(resp, ERR_JIANGHU_GRUDGE_NOT_FOUND, "未找到该宿敌记录")
+                return set_tip(resp, ERR_JIANGHU_GRUDGE_NOT_FOUND)
             rel.dismissed = True
         return resp
 

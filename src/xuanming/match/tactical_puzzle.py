@@ -448,11 +448,11 @@ class TacticalPuzzleManager:
         resp = self.protocol.message("match.GetTacticalPuzzleResponse")
         puzzle_id = int(request.puzzle_id)
         if puzzle_id <= 0:
-            return set_tip(resp, ERR_MATCH_PUZZLE_NOT_FOUND, "残局不存在或暂不可查看")
+            return set_tip(resp, ERR_MATCH_PUZZLE_NOT_FOUND)
         async with self._lock:
             rec = self._puzzles.get(puzzle_id)
             if rec is None or (rec.state != STATE_PUBLISHED and rec.author_player_id != caller.player_id):
-                return set_tip(resp, ERR_MATCH_PUZZLE_NOT_FOUND, "残局不存在或暂不可查看")
+                return set_tip(resp, ERR_MATCH_PUZZLE_NOT_FOUND)
             clear_row = self._clears.get((puzzle_id, caller.player_id))
             resp.puzzle.CopyFrom(self._build_summary_view(rec, clear_row))
         return resp
@@ -464,20 +464,20 @@ class TacticalPuzzleManager:
         resp = self.protocol.message("match.SaveTacticalPuzzleDraftResponse")
         text_pair = normalize_and_validate_text(request.title, request.hint_text)
         if text_pair is None:
-            return set_tip(resp, ERR_MATCH_PUZZLE_TEXT_REJECTED, "标题需为 4～20 个合法字符，思路提示不超过 40 字")
+            return set_tip(resp, ERR_MATCH_PUZZLE_TEXT_REJECTED)
         title, hint = text_pair
         tag_mask = int(request.tag_mask)
         if not validate_tag_mask(tag_mask):
-            return set_tip(resp, ERR_MATCH_PUZZLE_SPEC_INVALID, "标签数量超出限制")
+            return set_tip(resp, ERR_MATCH_PUZZLE_SPEC_INVALID)
         if not request.HasField("spec") or not validate_tactical_puzzle_spec(request.spec):
-            return set_tip(resp, ERR_MATCH_PUZZLE_SPEC_INVALID, "残局配置超出允许范围")
+            return set_tip(resp, ERR_MATCH_PUZZLE_SPEC_INVALID)
 
         guard_err = self._check_text_guard(caller.player_id, title)
         if guard_err:
-            return set_tip(resp, guard_err, "标题未通过内容安全审核")
+            return set_tip(resp, guard_err)
         guard_err = self._check_text_guard(caller.player_id, hint)
         if guard_err:
-            return set_tip(resp, guard_err, "思路提示未通过内容安全审核")
+            return set_tip(resp, guard_err)
 
         author_name = ""
         if self.author_name_lookup is not None:
@@ -496,7 +496,7 @@ class TacticalPuzzleManager:
             if puzzle_id == 0:
                 owned_count = sum(1 for r in self._puzzles.values() if r.author_player_id == caller.player_id)
                 if owned_count >= MAX_PUZZLES_PER_PLAYER:
-                    return set_tip(resp, ERR_MATCH_PUZZLE_LIMIT_REACHED, "每人最多保留 10 道残局")
+                    return set_tip(resp, ERR_MATCH_PUZZLE_LIMIT_REACHED)
                 new_id = await self.store.next_id()
                 rec = _PuzzleRow(
                     puzzle_id=new_id,
@@ -515,9 +515,9 @@ class TacticalPuzzleManager:
             else:
                 rec = self._puzzles.get(puzzle_id)
                 if rec is None:
-                    return set_tip(resp, ERR_MATCH_PUZZLE_NOT_FOUND, "残局不存在")
+                    return set_tip(resp, ERR_MATCH_PUZZLE_NOT_FOUND)
                 if rec.author_player_id != caller.player_id:
-                    return set_tip(resp, ERR_MATCH_PUZZLE_NOT_OWNER, "仅作者本人可修改该残局")
+                    return set_tip(resp, ERR_MATCH_PUZZLE_NOT_OWNER)
                 old_verified = rec.verified_battle_id
                 rec.author_name = author_name
                 rec.state = STATE_DRAFT
@@ -541,13 +541,13 @@ class TacticalPuzzleManager:
         resp = self.protocol.message("match.DeleteTacticalPuzzleResponse")
         puzzle_id = int(request.puzzle_id)
         if puzzle_id <= 0:
-            return set_tip(resp, ERR_MATCH_PUZZLE_NOT_FOUND, "残局不存在")
+            return set_tip(resp, ERR_MATCH_PUZZLE_NOT_FOUND)
         async with self._lock:
             rec = self._puzzles.get(puzzle_id)
             if rec is None:
-                return set_tip(resp, ERR_MATCH_PUZZLE_NOT_FOUND, "残局不存在")
+                return set_tip(resp, ERR_MATCH_PUZZLE_NOT_FOUND)
             if rec.author_player_id != caller.player_id:
-                return set_tip(resp, ERR_MATCH_PUZZLE_NOT_OWNER, "仅作者本人可删除该残局")
+                return set_tip(resp, ERR_MATCH_PUZZLE_NOT_OWNER)
             old_verified = rec.verified_battle_id
             self._puzzles.pop(puzzle_id, None)
             for key in [k for k in self._clears if k[0] == puzzle_id]:
@@ -564,27 +564,27 @@ class TacticalPuzzleManager:
         puzzle_id = int(request.puzzle_id)
         is_author_verify = bool(request.is_author_verify)
         if puzzle_id <= 0:
-            return set_tip(resp, ERR_MATCH_PUZZLE_NOT_FOUND, "残局不存在")
+            return set_tip(resp, ERR_MATCH_PUZZLE_NOT_FOUND)
         if self.battle_launcher is None:
-            return set_tip(resp, ERR_MATCH_INTERNAL, "残局开战暂不可用")
+            return set_tip(resp, ERR_MATCH_INTERNAL)
 
         async with self._lock:
             rec = self._puzzles.get(puzzle_id)
             if rec is None:
-                return set_tip(resp, ERR_MATCH_PUZZLE_NOT_FOUND, "残局不存在")
+                return set_tip(resp, ERR_MATCH_PUZZLE_NOT_FOUND)
             if is_author_verify:
                 if rec.author_player_id != caller.player_id:
-                    return set_tip(resp, ERR_MATCH_PUZZLE_NOT_OWNER, "仅作者本人可发起自证验题")
+                    return set_tip(resp, ERR_MATCH_PUZZLE_NOT_OWNER)
             else:
                 if rec.state != STATE_PUBLISHED:
-                    return set_tip(resp, ERR_MATCH_PUZZLE_NOT_PUBLISHED, "该残局尚未发布")
+                    return set_tip(resp, ERR_MATCH_PUZZLE_NOT_PUBLISHED)
             spec = self.protocol.message("TacticalPuzzleSpec")
             try:
                 spec.ParseFromString(rec.spec_payload)
             except DecodeError:
-                return set_tip(resp, ERR_MATCH_INTERNAL, "残局配置损坏")
+                return set_tip(resp, ERR_MATCH_INTERNAL)
             if not validate_tactical_puzzle_spec(spec):
-                return set_tip(resp, ERR_MATCH_PUZZLE_SPEC_INVALID, "残局配置超出允许范围")
+                return set_tip(resp, ERR_MATCH_PUZZLE_SPEC_INVALID)
 
             pctx = self.protocol.message(
                 "TacticalPuzzleBattleContext",
@@ -607,7 +607,7 @@ class TacticalPuzzleManager:
                 "tactical puzzle launch failed player_id=%d puzzle_id=%d",
                 caller.player_id, puzzle_id, exc_info=True,
             )
-            return set_tip(resp, ERR_MATCH_INTERNAL, "残局开战暂不可用")
+            return set_tip(resp, ERR_MATCH_INTERNAL)
 
         resp.battle_id = int(battle_id)
         resp.spec_revision = int(pctx.spec_revision)
@@ -620,19 +620,19 @@ class TacticalPuzzleManager:
         resp = self.protocol.message("match.LikeTacticalPuzzleResponse")
         puzzle_id = int(request.puzzle_id)
         if puzzle_id <= 0:
-            return set_tip(resp, ERR_MATCH_PUZZLE_NOT_FOUND, "残局不存在")
+            return set_tip(resp, ERR_MATCH_PUZZLE_NOT_FOUND)
         now_ms = self._now()
         async with self._lock:
             rec = self._puzzles.get(puzzle_id)
             if rec is None:
-                return set_tip(resp, ERR_MATCH_PUZZLE_NOT_FOUND, "残局不存在")
+                return set_tip(resp, ERR_MATCH_PUZZLE_NOT_FOUND)
             if rec.state != STATE_PUBLISHED:
-                return set_tip(resp, ERR_MATCH_PUZZLE_NOT_PUBLISHED, "该残局尚未发布")
+                return set_tip(resp, ERR_MATCH_PUZZLE_NOT_PUBLISHED)
             if rec.author_player_id == caller.player_id:
-                return set_tip(resp, ERR_MATCH_PUZZLE_CANNOT_LIKE_OWN, "不能给自己的残局点赞")
+                return set_tip(resp, ERR_MATCH_PUZZLE_CANNOT_LIKE_OWN)
             clear_row = self._clears.get((puzzle_id, caller.player_id))
             if clear_row is None or not clear_row.cleared:
-                return set_tip(resp, ERR_MATCH_PUZZLE_CLEAR_REQUIRED_TO_LIKE, "通关该残局后方可点赞")
+                return set_tip(resp, ERR_MATCH_PUZZLE_CLEAR_REQUIRED_TO_LIKE)
             if not clear_row.liked:
                 clear_row.liked = True
                 clear_row.updated_ms = now_ms
@@ -649,20 +649,20 @@ class TacticalPuzzleManager:
         resp = self.protocol.message("match.GetTacticalPuzzleSolutionReplayResponse")
         puzzle_id = int(request.puzzle_id)
         if puzzle_id <= 0:
-            return set_tip(resp, ERR_MATCH_PUZZLE_NOT_FOUND, "残局不存在")
+            return set_tip(resp, ERR_MATCH_PUZZLE_NOT_FOUND)
         async with self._lock:
             rec = self._puzzles.get(puzzle_id)
             if rec is None:
-                return set_tip(resp, ERR_MATCH_PUZZLE_NOT_FOUND, "残局不存在")
+                return set_tip(resp, ERR_MATCH_PUZZLE_NOT_FOUND)
             if rec.state != STATE_PUBLISHED and rec.author_player_id != caller.player_id:
-                return set_tip(resp, ERR_MATCH_PUZZLE_NOT_PUBLISHED, "该残局尚未发布")
+                return set_tip(resp, ERR_MATCH_PUZZLE_NOT_PUBLISHED)
             verified_battle_id = rec.verified_battle_id
         if verified_battle_id <= 0:
-            return set_tip(resp, ERR_MATCH_PUZZLE_SOLUTION_REPLAY_NOT_FOUND, "标准解录像暂不可用")
+            return set_tip(resp, ERR_MATCH_PUZZLE_SOLUTION_REPLAY_NOT_FOUND)
         try:
             env = await self.store.get_battle_report(caller.player_id, verified_battle_id, allow_public=True)
         except MatchBusinessError:
-            return set_tip(resp, ERR_MATCH_PUZZLE_SOLUTION_REPLAY_NOT_FOUND, "标准解录像暂不可用")
+            return set_tip(resp, ERR_MATCH_PUZZLE_SOLUTION_REPLAY_NOT_FOUND)
         resp.replay.CopyFrom(env)
         return resp
 

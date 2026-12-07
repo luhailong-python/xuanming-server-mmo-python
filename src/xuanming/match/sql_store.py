@@ -96,6 +96,7 @@ from .model import (
     MAX_BATTLE_REPORTS,
     MAX_INVITES_PER_PLAYER,
     MAX_TEAM_SIZE,
+    MODE_PVE_SOLO,
     MODE_PVE_TEAM,
     MODE_PVP_CHALLENGE,
     OCCUPANCY_KIND_GUILD_TRIAL,
@@ -174,6 +175,11 @@ from .store import (
     StrandedFormationEntry,
     TeamMutationOutcome,
     TeamSnapshotResult,
+    apply_confirm_ranked_preset_rule,
+    apply_invite_to_team_rule,
+    apply_kick_member_rule,
+    is_team_locked,
+    resolve_formation_flags,
 )
 
 logger = logging.getLogger(__name__)
@@ -315,8 +321,10 @@ class SqlMatchStore:
         self._seq = 0
         self._last_ms = 0
         self._id_lock = asyncio.Lock()
-        # 运营赛事标记内存镜像（轻量非事务索引，与 SQL 活跃对局联动）
+        # 运营赛事标记与单人试炼/五行灵塔排队标记内存镜像（轻量非事务索引，与 SQL 活跃对局联动）
         self._featured: set[int] = set()
+        self._tower_tickets: set[int] = set()
+        self._trial_vow_tickets: dict[int, int] = {}
 
     async def now_ms(self) -> int:
         async with portal_sql.connection(self.pool) as conn:
@@ -702,10 +710,7 @@ class SqlMatchStore:
         return (int(row[0]), int(row[1])) if row else (0, 0)
 
     def _team_locked(self, rec: Message, now: int) -> bool:
-        if not rec.match_lock_token:
-            return False
-        exp = int(rec.match_lock_expire_at_ms)
-        return exp == 0 or exp > now
+        return is_team_locked(rec, now)
 
     async def _cancel_queued_team_launch_tx(self, cur, team_id: int) -> None:
         await cur.execute(
@@ -960,32 +965,31 @@ class SqlMatchStore:
             version, data, _ = loaded
             rec = data.record
             now = await self._db_now(cur)
-            if int(rec.leader_id) != caller.player_id:
-                raise TeamBusinessError(ERR_TEAM_NOT_LEADER)
-            if len(rec.members) >= MAX_TEAM_SIZE:
-                raise TeamBusinessError(ERR_TEAM_MEMBERS_FULL)
             target_tid, _ = await self._get_membership_tx(cur, target_player_id)
-            if target_tid != 0:
-                raise TeamBusinessError(ERR_TEAM_MEMBER_IN_TEAM)
-            if not allow_cross_zone and rec.zone_id and target_zone_id and int(rec.zone_id) != target_zone_id:
-                raise TeamBusinessError(ERR_TEAM_CROSS_ZONE_DENIED)
             await cur.execute(
-                "SELECT COUNT(*) FROM `team_invite_index` WHERE `invitee_id`=%s AND `expires_ms`>%s",
-                (target_player_id, now),
+                "SELECT COUNT(*) FROM `team_invite_index` WHERE `invitee_id`=%s AND `expires_ms`>%s AND `team_id`<>%s",
+                (target_player_id, now, my_tid),
             )
-            cnt = int((await cur.fetchone())[0])
-            if cnt >= MAX_INVITES_PER_PLAYER:
-                raise TeamBusinessError(ERR_TEAM_INVITE_LIMIT)
-            expire_at = now + INVITE_TTL_MS
-            existing = next((i for i in rec.invites if int(i.invitee_id) == target_player_id), None)
-            if existing is not None:
-                existing.inviter_id = caller.player_id
-                existing.invited_at_ms = now
-                existing.expire_at_ms = expire_at
-            else:
-                rec.invites.add(
-                    invitee_id=target_player_id, inviter_id=caller.player_id,
-                    zone_id=target_zone_id, invited_at_ms=now, expire_at_ms=expire_at,
+            other_active_invites = int((await cur.fetchone())[0])
+            expire_at, expired_apps, expired_invs = apply_invite_to_team_rule(
+                rec,
+                caller_id=caller.player_id,
+                target_player_id=target_player_id,
+                target_zone_id=target_zone_id,
+                target_in_team=target_tid != 0,
+                allow_cross_zone=allow_cross_zone,
+                other_team_active_invite_count=other_active_invites,
+                now=now,
+            )
+            for pid in expired_apps:
+                await cur.execute(
+                    "DELETE FROM `team_application_index` WHERE `applicant_id`=%s AND `team_id`=%s",
+                    (pid, my_tid),
+                )
+            for pid in expired_invs:
+                await cur.execute(
+                    "DELETE FROM `team_invite_index` WHERE `invitee_id`=%s AND `team_id`=%s",
+                    (pid, my_tid),
                 )
             await cur.execute(
                 "INSERT INTO `team_invite_index`(`invitee_id`,`team_id`,`expires_ms`) VALUES (%s,%s,%s) "
@@ -1151,8 +1155,6 @@ class SqlMatchStore:
     ) -> TeamMutationOutcome:
         if target_player_id == 0:
             raise TeamBusinessError(ERR_TEAM_PLAYER_ID)
-        if target_player_id == caller.player_id:
-            raise TeamBusinessError(ERR_TEAM_KICK_SELF)
 
         async def work(cur) -> TeamMutationOutcome:
             await self._check_fence_tx(cur, caller.player_id, caller.account, caller.owner_revision)
@@ -1165,22 +1167,16 @@ class SqlMatchStore:
             version, data, _ = loaded
             rec = data.record
             now = await self._db_now(cur)
-            if int(rec.leader_id) != caller.player_id:
-                raise TeamBusinessError(ERR_TEAM_KICK_NOT_LEADER)
-            if self._team_locked(rec, now):
-                raise TeamBusinessError(ERR_TEAM_IN_MATCH)
-            if not any(int(m.player_id) == target_player_id for m in rec.members):
-                raise TeamBusinessError(ERR_TEAM_MEMBER_NOT_IN_TEAM)
+            kept = apply_kick_member_rule(
+                rec,
+                caller_id=caller.player_id,
+                target_player_id=target_player_id,
+                now=now,
+            )
             await self._cancel_queued_team_launch_tx(cur, my_tid)
-            remaining = [m for m in rec.members if int(m.player_id) != target_player_id]
-            for m in remaining:
-                m.ranked_preset_confirmed = False
-            del rec.members[:]
-            rec.members.extend(remaining)
             await self._bump_membership_tx(cur, target_player_id, 0)
             version += 1
             await self._save_team_tx(cur, my_tid, version, data, TEAM_STATE_ACTIVE, now + TEAM_IDLE_TTL_MS)
-            kept = [int(m.player_id) for m in rec.members]
             return TeamMutationOutcome(
                 team_id=my_tid, version=version, record=rec,
                 epochs=await self._epochs_tx(cur, kept + [target_player_id]),
@@ -1280,17 +1276,17 @@ class SqlMatchStore:
             version, data, _ = loaded
             rec = data.record
             now = await self._db_now(cur)
-            if self._team_locked(rec, now):
-                raise TeamBusinessError(ERR_TEAM_IN_MATCH)
-            found = next((m for m in rec.members if int(m.player_id) == caller.player_id), None)
-            if found is None:
-                raise TeamBusinessError(ERR_TEAM_NO_TEAM)
-            found.ranked_character_preset_id = char_preset
-            found.ranked_pet_preset_id = pet_preset
-            found.ranked_rule_version = rule_version
-            found.ranked_preset_confirmed = True
-            version += 1
-            await self._save_team_tx(cur, my_tid, version, data, TEAM_STATE_ACTIVE, now + TEAM_IDLE_TTL_MS)
+            changed = apply_confirm_ranked_preset_rule(
+                rec,
+                caller_id=caller.player_id,
+                char_preset=char_preset,
+                pet_preset=pet_preset,
+                rule_version=rule_version,
+                now=now,
+            )
+            if changed:
+                version += 1
+                await self._save_team_tx(cur, my_tid, version, data, TEAM_STATE_ACTIVE, now + TEAM_IDLE_TTL_MS)
             mids = [int(m.player_id) for m in rec.members]
             return TeamMutationOutcome(
                 team_id=my_tid, version=version, record=rec, epochs=await self._epochs_tx(cur, mids),
@@ -1647,6 +1643,14 @@ class SqlMatchStore:
                     caller.account, caller.owner_revision, _hex(request_payload),
                 ),
             )
+            if is_wuxing_tower and mode == MODE_PVE_SOLO:
+                self._tower_tickets.add(caller.player_id)
+            else:
+                self._tower_tickets.discard(caller.player_id)
+            if trial_vow_mask and mode in (MODE_PVE_SOLO, MODE_PVE_TEAM):
+                self._trial_vow_tickets[caller.player_id] = int(trial_vow_mask)
+            else:
+                self._trial_vow_tickets.pop(caller.player_id, None)
             return tk
 
         return await self._run_tx(work)
@@ -1684,6 +1688,8 @@ class SqlMatchStore:
             if int(tk.team_id) != 0:
                 await self._cancel_queued_team_launch_tx(cur, int(tk.team_id))
             await cur.execute("UPDATE `match_authority_ticket` SET `state`=%s WHERE `player_id`=%s", (TICKET_STATE_DONE, caller.player_id))
+            self._tower_tickets.discard(caller.player_id)
+            self._trial_vow_tickets.pop(caller.player_id, None)
 
         await self._run_tx(work)
 
@@ -1896,6 +1902,15 @@ class SqlMatchStore:
                     row = await cur.fetchone()
                     if not row or _to_str(row[0]) != tk_id or int(row[1]) != TICKET_STATE_QUEUED:
                         raise StoreUnavailableError(f"ticket not claimable player={pid}")
+            tower_flag, vow_mask = resolve_formation_flags(
+                mode=mode,
+                is_wuxing_tower=is_wuxing_tower,
+                trial_vow_mask=trial_vow_mask,
+                member_ids=[pid for pid, _, _, _ in members],
+                skip_ticket_check=skip_ticket_check,
+                tower_tickets=self._tower_tickets,
+                trial_vow_tickets=self._trial_vow_tickets,
+            )
             op_id = str(uuid.uuid4())
             formation = self.protocol.message(
                 "match.MatchFormationRecord",
@@ -1906,9 +1921,9 @@ class SqlMatchStore:
                 activity_context=activity_context, requeue_on_failure=requeue_on_failure, release_track=release_track,
                 ranked_context=ranked_context, ranked_season_id=ranked_season_id,
                 tournament_context=tournament_context, custom_duel_rules=custom_duel_rules,
-                is_wuxing_tower=is_wuxing_tower,
+                is_wuxing_tower=tower_flag,
                 jianghu_duel_context=jianghu_duel_context,
-                trial_vow_mask=int(trial_vow_mask),
+                trial_vow_mask=vow_mask,
                 tactical_puzzle_context=tactical_puzzle_context,
             )
             for pid, tk_id, side, captain in members:
@@ -1919,6 +1934,8 @@ class SqlMatchStore:
                         "WHERE `player_id`=%s AND `ticket`=%s",
                         (TICKET_STATE_FORMING, battle_id, physical_region, pid, tk_id),
                     )
+                    self._tower_tickets.discard(pid)
+                    self._trial_vow_tickets.pop(pid, None)
             for a, h, l in team_launch_keys or ():
                 await cur.execute(
                     "UPDATE `team_launch` SET `state`=%s,`battle_id`=%s WHERE `actor_id`=%s AND `request_high`=%s AND `request_low`=%s",

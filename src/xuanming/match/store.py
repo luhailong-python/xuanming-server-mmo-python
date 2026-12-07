@@ -269,6 +269,157 @@ class StrandedFormationEntry:
     tickets: tuple[Message, ...] = ()
 
 
+# -- 组队与成局共享规则纯函数（MemoryMatchStore 与 SqlMatchStore 共用，防止语义分叉）----------------
+
+
+def is_team_locked(rec: Message, now: int) -> bool:
+    """判断队伍是否处于有效匹配锁内（对齐 Go team/rules.go locked）。"""
+    if not rec.match_lock_token:
+        return False
+    exp = int(rec.match_lock_expire_at_ms)
+    return exp == 0 or exp > now
+
+
+def prune_team_pending_records(rec: Message, now: int) -> tuple[set[int], set[int]]:
+    """清理队伍记录里已过期的入队申请与邀请，返回被清理的 (applicant_ids, invitee_ids)。"""
+    expired_apps: set[int] = set()
+    keep_apps = [a for a in rec.applications if int(a.expire_at_ms) > now]
+    if len(keep_apps) != len(rec.applications):
+        expired_apps = {int(a.player_id) for a in rec.applications if int(a.expire_at_ms) <= now}
+        del rec.applications[:]
+        rec.applications.extend(keep_apps)
+    expired_invs: set[int] = set()
+    keep_invs = [inv for inv in rec.invites if int(inv.expire_at_ms) > now]
+    if len(keep_invs) != len(rec.invites):
+        expired_invs = {int(inv.invitee_id) for inv in rec.invites if int(inv.expire_at_ms) <= now}
+        del rec.invites[:]
+        rec.invites.extend(keep_invs)
+    return expired_apps, expired_invs
+
+
+def apply_invite_to_team_rule(
+    rec: Message,
+    *,
+    caller_id: int,
+    target_player_id: int,
+    target_zone_id: int,
+    target_in_team: bool,
+    allow_cross_zone: bool,
+    other_team_active_invite_count: int,
+    now: int,
+) -> tuple[int, set[int], set[int]]:
+    """执行邀请入队规则校验并就地更新 rec.invites（对齐 Go rules.go invite + sql_mutate.go）。
+
+    被邀请人的有效邀请上限仅按其他队伍（team_id != 本队）计数，同队重复邀请只刷新不占上限。
+    返回 (expire_at_ms, expired_app_ids, expired_inv_ids)。
+    """
+    if int(rec.leader_id) != caller_id:
+        raise TeamBusinessError(ERR_TEAM_NOT_LEADER)
+    expired_apps, expired_invs = prune_team_pending_records(rec, now)
+    if len(rec.members) >= MAX_TEAM_SIZE:
+        raise TeamBusinessError(ERR_TEAM_MEMBERS_FULL)
+    if target_in_team or any(int(m.player_id) == target_player_id for m in rec.members):
+        raise TeamBusinessError(ERR_TEAM_MEMBER_IN_TEAM)
+    if not allow_cross_zone and rec.zone_id and target_zone_id and int(rec.zone_id) != target_zone_id:
+        raise TeamBusinessError(ERR_TEAM_CROSS_ZONE_DENIED)
+    if other_team_active_invite_count >= MAX_INVITES_PER_PLAYER:
+        raise TeamBusinessError(ERR_TEAM_INVITE_LIMIT)
+    expire_at = now + INVITE_TTL_MS
+    existing = next((inv for inv in rec.invites if int(inv.invitee_id) == target_player_id), None)
+    if existing is not None:
+        existing.inviter_id = caller_id
+        existing.zone_id = target_zone_id
+        existing.invited_at_ms = now
+        existing.expire_at_ms = expire_at
+    else:
+        rec.invites.add(
+            invitee_id=target_player_id,
+            inviter_id=caller_id,
+            zone_id=target_zone_id,
+            invited_at_ms=now,
+            expire_at_ms=expire_at,
+        )
+    return expire_at, expired_apps, expired_invs
+
+
+def apply_kick_member_rule(
+    rec: Message,
+    *,
+    caller_id: int,
+    target_player_id: int,
+    now: int,
+) -> list[int]:
+    """执行踢出队员规则校验并就地移除成员与重置排位预设确认（对齐 Go rules.go kick）。"""
+    if int(rec.leader_id) != caller_id:
+        raise TeamBusinessError(ERR_TEAM_KICK_NOT_LEADER)
+    if target_player_id == caller_id:
+        raise TeamBusinessError(ERR_TEAM_KICK_SELF)
+    if not any(int(m.player_id) == target_player_id for m in rec.members):
+        raise TeamBusinessError(ERR_TEAM_MEMBER_NOT_IN_TEAM)
+    if is_team_locked(rec, now):
+        raise TeamBusinessError(ERR_TEAM_IN_MATCH)
+    remaining = [m for m in rec.members if int(m.player_id) != target_player_id]
+    for m in remaining:
+        m.ranked_preset_confirmed = False
+    del rec.members[:]
+    rec.members.extend(remaining)
+    return [int(m.player_id) for m in rec.members]
+
+
+def apply_confirm_ranked_preset_rule(
+    rec: Message,
+    *,
+    caller_id: int,
+    char_preset: int,
+    pet_preset: int,
+    rule_version: int,
+    now: int,
+) -> bool:
+    """执行论剑排位预设确认规则（对齐 Go rules.go confirmRankedPreset）。
+
+    相同选择与版本幂等返回 False（不递增 version），有变更则就地更新并返回 True。
+    """
+    found = next((m for m in rec.members if int(m.player_id) == caller_id), None)
+    if found is None:
+        raise TeamBusinessError(ERR_TEAM_NO_TEAM)
+    if is_team_locked(rec, now):
+        raise TeamBusinessError(ERR_TEAM_IN_MATCH)
+    if (
+        int(found.ranked_character_preset_id) == char_preset
+        and int(found.ranked_pet_preset_id) == pet_preset
+        and int(found.ranked_rule_version) == rule_version
+        and bool(found.ranked_preset_confirmed)
+    ):
+        return False
+    found.ranked_character_preset_id = char_preset
+    found.ranked_pet_preset_id = pet_preset
+    found.ranked_rule_version = rule_version
+    found.ranked_preset_confirmed = True
+    return True
+
+
+def resolve_formation_flags(
+    *,
+    mode: int,
+    is_wuxing_tower: bool,
+    trial_vow_mask: int,
+    member_ids: Sequence[int],
+    skip_ticket_check: bool,
+    tower_tickets: set[int],
+    trial_vow_tickets: dict[int, int],
+) -> tuple[bool, int]:
+    """合并成局时的五行灵塔标记与试炼誓约掩码（MemoryMatchStore 与 SqlMatchStore 共用）。"""
+    tower_flag = bool(is_wuxing_tower)
+    vow_mask = int(trial_vow_mask)
+    if not skip_ticket_check:
+        for pid in member_ids:
+            if mode == MODE_PVE_SOLO and pid in tower_tickets:
+                tower_flag = True
+            if not vow_mask and pid in trial_vow_tickets:
+                vow_mask = int(trial_vow_tickets[pid])
+    return tower_flag, vow_mask
+
+
 # -- 抽象存储协议 ------------------------------------------------------------------------------------
 
 
@@ -1023,21 +1174,11 @@ class MemoryMatchStore:
         return epoch
 
     def _prune_team_pending(self, s: _MemState, team_row: _MemTeamRow, now: int) -> None:
-        rec = team_row.data.record
-        keep_apps = [a for a in rec.applications if int(a.expire_at_ms) > now]
-        if len(keep_apps) != len(rec.applications):
-            expired_ids = {int(a.player_id) for a in rec.applications if int(a.expire_at_ms) <= now}
-            del rec.applications[:]
-            rec.applications.extend(keep_apps)
-            for pid in expired_ids:
-                s.app_index.pop((pid, team_row.team_id), None)
-        keep_invs = [inv for inv in rec.invites if int(inv.expire_at_ms) > now]
-        if len(keep_invs) != len(rec.invites):
-            expired_ids = {int(inv.invitee_id) for inv in rec.invites if int(inv.expire_at_ms) <= now}
-            del rec.invites[:]
-            rec.invites.extend(keep_invs)
-            for pid in expired_ids:
-                s.invite_index.pop((pid, team_row.team_id), None)
+        expired_apps, expired_invs = prune_team_pending_records(team_row.data.record, now)
+        for pid in expired_apps:
+            s.app_index.pop((pid, team_row.team_id), None)
+        for pid in expired_invs:
+            s.invite_index.pop((pid, team_row.team_id), None)
 
     def _epochs_for(self, s: _MemState, player_ids: list[int]) -> dict[int, int]:
         out: dict[int, int] = {}
@@ -1047,10 +1188,7 @@ class MemoryMatchStore:
         return out
 
     def _team_locked(self, rec: Message, now: int) -> bool:
-        if not rec.match_lock_token:
-            return False
-        exp = int(rec.match_lock_expire_at_ms)
-        return exp == 0 or exp > now
+        return is_team_locked(rec, now)
 
     def _clone_msg(self, msg: Message | None) -> Message | None:
         if msg is None:
@@ -1394,38 +1532,27 @@ class MemoryMatchStore:
             if row is None or row.state != TEAM_STATE_ACTIVE:
                 raise TeamBusinessError(ERR_TEAM_NO_TEAM)
             rec = row.data.record
-            if int(rec.leader_id) != caller.player_id:
-                raise TeamBusinessError(ERR_TEAM_NOT_LEADER)
-            self._prune_team_pending(s, row, now)
-            if len(rec.members) >= MAX_TEAM_SIZE:
-                raise TeamBusinessError(ERR_TEAM_MEMBERS_FULL)
             target_mem = s.memberships.get(target_player_id)
-            if target_mem is not None and target_mem.team_id != 0:
-                raise TeamBusinessError(ERR_TEAM_MEMBER_IN_TEAM)
-            if not allow_cross_zone and rec.zone_id and target_zone_id and int(rec.zone_id) != target_zone_id:
-                raise TeamBusinessError(ERR_TEAM_CROSS_ZONE_DENIED)
-            active_invites = [
-                tid for (pid, tid), exp in s.invite_index.items() if pid == target_player_id and exp > now
-            ]
-            if len(active_invites) >= MAX_INVITES_PER_PLAYER and row.team_id not in active_invites:
-                raise TeamBusinessError(ERR_TEAM_INVITE_LIMIT)
-            expire_at = now + INVITE_TTL_MS
-            updated = False
-            for inv in rec.invites:
-                if int(inv.invitee_id) == target_player_id:
-                    inv.inviter_id = caller.player_id
-                    inv.invited_at_ms = now
-                    inv.expire_at_ms = expire_at
-                    updated = True
-                    break
-            if not updated:
-                rec.invites.add(
-                    invitee_id=target_player_id,
-                    inviter_id=caller.player_id,
-                    zone_id=target_zone_id,
-                    invited_at_ms=now,
-                    expire_at_ms=expire_at,
-                )
+            target_in_team = target_mem is not None and target_mem.team_id != 0
+            other_active_invites = sum(
+                1
+                for (pid, tid), exp in s.invite_index.items()
+                if pid == target_player_id and tid != row.team_id and exp > now
+            )
+            expire_at, expired_apps, expired_invs = apply_invite_to_team_rule(
+                rec,
+                caller_id=caller.player_id,
+                target_player_id=target_player_id,
+                target_zone_id=target_zone_id,
+                target_in_team=target_in_team,
+                allow_cross_zone=allow_cross_zone,
+                other_team_active_invite_count=other_active_invites,
+                now=now,
+            )
+            for pid in expired_apps:
+                s.app_index.pop((pid, row.team_id), None)
+            for pid in expired_invs:
+                s.invite_index.pop((pid, row.team_id), None)
             s.invite_index[(target_player_id, row.team_id)] = expire_at
             row.version += 1
             row.idle_expires_ms = now + TEAM_IDLE_TTL_MS
@@ -1658,8 +1785,6 @@ class MemoryMatchStore:
     ) -> TeamMutationOutcome:
         if target_player_id == 0:
             raise TeamBusinessError(ERR_TEAM_PLAYER_ID)
-        if target_player_id == caller.player_id:
-            raise TeamBusinessError(ERR_TEAM_KICK_SELF)
         now = await self.now_ms()
         payload = f"kick:{target_player_id}:{expected_team_id}".encode()
 
@@ -1675,21 +1800,16 @@ class MemoryMatchStore:
             if row is None or row.state != TEAM_STATE_ACTIVE:
                 raise TeamBusinessError(ERR_TEAM_NO_TEAM)
             rec = row.data.record
-            if int(rec.leader_id) != caller.player_id:
-                raise TeamBusinessError(ERR_TEAM_KICK_NOT_LEADER)
-            if self._team_locked(rec, now):
-                raise TeamBusinessError(ERR_TEAM_IN_MATCH)
-            if not any(int(m.player_id) == target_player_id for m in rec.members):
-                raise TeamBusinessError(ERR_TEAM_MEMBER_NOT_IN_TEAM)
+            kept_ids = apply_kick_member_rule(
+                rec,
+                caller_id=caller.player_id,
+                target_player_id=target_player_id,
+                now=now,
+            )
             self._cancel_queued_team_launch(s, row.team_id)
-            remaining = [m for m in rec.members if int(m.player_id) != target_player_id]
-            for m in remaining:
-                m.ranked_preset_confirmed = False
-            del rec.members[:]
-            rec.members.extend(remaining)
             self._bump_membership(s, target_player_id, 0)
             row.version += 1
-            kept_ids = [int(m.player_id) for m in rec.members]
+            row.idle_expires_ms = now + TEAM_IDLE_TTL_MS
             outcome = TeamMutationOutcome(
                 team_id=row.team_id,
                 version=row.version,
@@ -1827,16 +1947,17 @@ class MemoryMatchStore:
             if row is None or row.state != TEAM_STATE_ACTIVE:
                 raise TeamBusinessError(ERR_TEAM_NO_TEAM)
             rec = row.data.record
-            if self._team_locked(rec, now):
-                raise TeamBusinessError(ERR_TEAM_IN_MATCH)
-            found = next((m for m in rec.members if int(m.player_id) == caller.player_id), None)
-            if found is None:
-                raise TeamBusinessError(ERR_TEAM_NO_TEAM)
-            found.ranked_character_preset_id = char_preset
-            found.ranked_pet_preset_id = pet_preset
-            found.ranked_rule_version = rule_version
-            found.ranked_preset_confirmed = True
-            row.version += 1
+            changed = apply_confirm_ranked_preset_rule(
+                rec,
+                caller_id=caller.player_id,
+                char_preset=char_preset,
+                pet_preset=pet_preset,
+                rule_version=rule_version,
+                now=now,
+            )
+            if changed:
+                row.version += 1
+                row.idle_expires_ms = now + TEAM_IDLE_TTL_MS
             member_ids = [int(m.player_id) for m in rec.members]
             outcome = TeamMutationOutcome(
                 team_id=row.team_id,
@@ -2543,17 +2664,20 @@ class MemoryMatchStore:
         now = await self.now_ms()
 
         def work(s: _MemState) -> Message:
-            tower_flag = bool(is_wuxing_tower)
-            vow_mask = int(trial_vow_mask)
             if not skip_ticket_check:
                 for pid, ticket_str, _, _ in members:
                     tk = s.tickets.get(pid)
                     if tk is None or tk.ticket != ticket_str or int(tk.state) != TICKET_STATE_QUEUED:
                         raise StoreUnavailableError(f"ticket not claimable player={pid}")
-                    if mode == MODE_PVE_SOLO and pid in s.tower_tickets:
-                        tower_flag = True
-                    if not vow_mask and pid in s.trial_vow_tickets:
-                        vow_mask = s.trial_vow_tickets[pid]
+            tower_flag, vow_mask = resolve_formation_flags(
+                mode=mode,
+                is_wuxing_tower=is_wuxing_tower,
+                trial_vow_mask=trial_vow_mask,
+                member_ids=[pid for pid, _, _, _ in members],
+                skip_ticket_check=skip_ticket_check,
+                tower_tickets=s.tower_tickets,
+                trial_vow_tickets=s.trial_vow_tickets,
+            )
             battle_id = self._alloc_id_locked()
             op_id = str(uuid.uuid4())
             formation = self.protocol.message(

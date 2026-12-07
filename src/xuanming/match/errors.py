@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from google.protobuf.message import Message
 
 # -- 通用错误码 -------------------------------------------------------------------------------------
@@ -154,12 +156,21 @@ ERR_JIANGHU_SERVICE_BUSY = 40013
 ERR_JIANGHU_DUEL_SILVER_FEE_PENDING = 40014
 
 
+_CJK_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+
+
 def set_tip(resp: Message, code: int, *params: object) -> Message:
-    """在带 ``error_message`` 字段的响应上写入业务提示码与可选参数。"""
+    """在带 ``error_message`` 字段的响应上写入业务提示码与可选参数。
+
+    Parameters 只能放 tip 模板占位符实际需要的参数（数字、ID 等），禁止把中文说明文案当作参数下发。
+    """
     if code:
         resp.error_message.id = int(code)
         for param in params:
-            resp.error_message.parameters.append(str(param))
+            text = str(param)
+            if _CJK_CHAR_RE.search(text):
+                raise ValueError(f"tip parameter must not contain CJK text: code={code}")
+            resp.error_message.parameters.append(text)
     return resp
 
 
