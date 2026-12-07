@@ -963,14 +963,14 @@ def test_support_control_fair_enhance_benefit_and_speed_never_scaled(tmp_path):
             player = scene.locations[1].players[1]
             equip_craft = scene.equip_craft
 
-            # 1. 校验 V1 鞋子（3104，含防御 attr=8 与速度 attr=11）在 +11 (+24%) 时：防御放大，速度永不随强化放大。
+            # 1. 校验 V1 鞋子（3104，含防御 attr=8 与速度 attr=11）在 +15 (+25%) 时：防御放大，速度永不随强化放大。
             shoe_item = protocol.message("ItemComp", item_id=70001, config_id=3104, size=1, acquire_seq=1)
-            shoe_item.equip.enhance_level = 11
+            shoe_item.equip.enhance_level = 15
             shoe_info = protocol.message("BagItemInfo", item_id=70001, config_id=3104, count=1)
             _fill_item(tables, shoe_info, shoe_item.equip)
-            assert shoe_info.enhance_level == 11 and shoe_info.enhance_bonus_permyriad == 2400
+            assert shoe_info.enhance_level == 15 and shoe_info.enhance_bonus_permyriad == 2500
             by_attr = {a.attr_id: a for a in shoe_info.base_attrs}
-            assert by_attr[8].value == 14 and by_attr[8].enhance_bonus == 2  # floor(12 * 12400 / 10000) = 14
+            assert by_attr[8].value == 15 and by_attr[8].enhance_bonus == 3  # floor(12 * 12500 / 10000) = 15
             assert by_attr[11].value == 12 and by_attr[11].enhance_bonus == 0  # 速度严禁放大
 
             # 2. 把 4 件 V1 满品相基础装穿在装备栏（bag_type=2）：
@@ -1008,34 +1008,34 @@ def test_support_control_fair_enhance_benefit_and_speed_never_scaled(tmp_path):
             equip_craft.collect_effects(d10_ctrl, eff10_ctrl)
             assert eff10_ctrl.ailment_hit_bps[1] == 1680
 
-            # +11 (+24%)：奶盾 +12% => 单件 896 bps，4 件 3584 bps；控场 +6% => 单件 424 bps，4 件 1696 bps；物攻 101 不二次放大仍为 3200 bps。
-            d11_heal = _build_equipped_data(11, 103)
-            eff11_heal = protocol.message("EquipmentEffects")
-            equip_craft.collect_effects(d11_heal, eff11_heal)
-            assert eff11_heal.outgoing_heal_bps == 3584
-            assert eff11_heal.support_sources[0].source_cap_bps == 3584
-            assert eff11_heal.support_sources[0].effective_bonus_bps == 896
+            # +15 (+25%)：奶盾 +12.5% => 单件 900 bps，4 件 3600 bps；控场 +6.25% => 单件 425 bps，4 件 1700 bps；物攻 101 不二次放大仍为 3200 bps。
+            d15_heal = _build_equipped_data(15, 103)
+            eff15_heal = protocol.message("EquipmentEffects")
+            equip_craft.collect_effects(d15_heal, eff15_heal)
+            assert eff15_heal.outgoing_heal_bps == 3600
+            assert eff15_heal.support_sources[0].source_cap_bps == 3600
+            assert eff15_heal.support_sources[0].effective_bonus_bps == 900
 
-            d11_ctrl = _build_equipped_data(11, 105)
-            eff11_ctrl = protocol.message("EquipmentEffects")
-            equip_craft.collect_effects(d11_ctrl, eff11_ctrl)
-            assert eff11_ctrl.ailment_hit_bps[1] == 1696
+            d15_ctrl = _build_equipped_data(15, 105)
+            eff15_ctrl = protocol.message("EquipmentEffects")
+            equip_craft.collect_effects(d15_ctrl, eff15_ctrl)
+            assert eff15_ctrl.ailment_hit_bps[1] == 1700
 
-            d11_atk = _build_equipped_data(11, 101)
-            eff11_atk = protocol.message("EquipmentEffects")
-            equip_craft.collect_effects(d11_atk, eff11_atk)
-            assert eff11_atk.physical_attack_bps == 3200
+            d15_atk = _build_equipped_data(15, 101)
+            eff15_atk = protocol.message("EquipmentEffects")
+            equip_craft.collect_effects(d15_atk, eff15_atk)
+            assert eff15_atk.physical_attack_bps == 3200
 
-            # 3. 写入 +11 穿戴鞋到存档并调用 GetBag(bag_type=2)，验证满级预览下速度增强加值依然为 0。
-            await scene.commit_player_data(player, d11_heal)
+            # 3. 写入 +15 穿戴鞋到存档并调用 GetBag(bag_type=2)，验证满级预览下速度增强加值依然为 0。
+            await scene.commit_player_data(player, d15_heal)
             bag_res = await rpc(1, "SceneBagClientPlayer", "GetBag", bag_type=2)
             assert not bag_res.error_message.id
             shoe_bag = next(it for it in bag_res.bag.items if it.config_id == 3104)
             shoe_bag_attrs = {a.attr_id: a for a in shoe_bag.base_attrs}
-            assert shoe_bag_attrs[8].value == 14 and shoe_bag_attrs[8].enhance_bonus == 2
+            assert shoe_bag_attrs[8].value == 15 and shoe_bag_attrs[8].enhance_bonus == 3
             assert shoe_bag_attrs[11].value == 12 and shoe_bag_attrs[11].enhance_bonus == 0
 
-            # 4. 战斗入口上限护栏：接受 +11 满配 3584 / 1696，拒绝越界 3585 / 1697 / 速度 201。
+            # 4. 战斗入口上限护栏：接受 +15 满配 3600 / 1700，拒绝越界 3601 / 1701 / 速度 201。
             def _make_battle_req(eq_msg):
                 req = protocol.message(
                     "CreateBattleRequest",
@@ -1074,22 +1074,22 @@ def test_support_control_fair_enhance_benefit_and_speed_never_scaled(tmp_path):
 
             ok_eq = protocol.message(
                 "EquipmentEffects",
-                outgoing_heal_bps=3584,
-                shield_capacity_bps=3584,
+                outgoing_heal_bps=3600,
+                shield_capacity_bps=3600,
                 speed_bps=200,
             )
-            ok_eq.ailment_hit_bps[1] = 1696
+            ok_eq.ailment_hit_bps[1] = 1700
             TurnEngine(protocol, _make_battle_req(ok_eq), skills={}, items={}, max_rounds=10)
 
             for bad_eq in (
-                protocol.message("EquipmentEffects", outgoing_heal_bps=3585),
-                protocol.message("EquipmentEffects", shield_capacity_bps=3585),
+                protocol.message("EquipmentEffects", outgoing_heal_bps=3601),
+                protocol.message("EquipmentEffects", shield_capacity_bps=3601),
                 protocol.message("EquipmentEffects", speed_bps=201),
             ):
                 with pytest.raises(BattleError):
                     TurnEngine(protocol, _make_battle_req(bad_eq), skills={}, items={}, max_rounds=10)
             bad_ctrl = protocol.message("EquipmentEffects")
-            bad_ctrl.ailment_hit_bps[1] = 1697
+            bad_ctrl.ailment_hit_bps[1] = 1701
             with pytest.raises(BattleError):
                 TurnEngine(protocol, _make_battle_req(bad_ctrl), skills={}, items={}, max_rounds=10)
         finally:

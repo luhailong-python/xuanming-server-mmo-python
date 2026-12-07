@@ -387,7 +387,7 @@ def test_skill_book_seal_unseal_and_light_card_6_schemes(tmp_path):
         gm_pass = await env.rpc("SceneAfkPassClientPlayer", "GmSetAfkPass", remaining_seconds=86400)
         assert not gm_pass.error_message.id
         assert gm_pass.info.unlocked_loadout_slots == LIGHT_CARD_LOADOUT_SLOTS
-        assert gm_pass.info.stage2_tradable_enabled is True
+        assert gm_pass.info.stage2_tradable_enabled is False
         skills1 = await env.rpc("SceneSkillClientPlayer", "ListSkills")
         assert skills1.loadout.unlocked_schemes == 4
         ok4 = await env.rpc(
@@ -747,8 +747,9 @@ def test_equip_craft_polish_reforge_upgrade_tier_and_split_gold(tmp_path):
         )
         assert up_fail.error_message.id == EQUIP_CRAFT_GOLD_NOT_ENOUGH
 
-        # 6) 永久绑定道具集合防洗白（AssetCredit 3405 即使请求未标 bound 也必须强制 bound=True）
+        # 6) 永久绑定道具集合防洗白（AssetCredit 3405 / 3421 即使请求未标 bound 也必须强制 bound=True）
         assert GUARANTEE_CHARM_ID in ALWAYS_BOUND_ITEM_IDS
+        assert 3421 in ALWAYS_BOUND_ITEM_IDS
         data2 = env.scene.rows.assemble(player.snapshot)
         err = await env.assets.add_bound_items(data2, {3404: 2})
         assert err == 0
@@ -769,7 +770,7 @@ def test_spirit_shop_v2_season_honors_trial_journal_and_pet_bind_gold(tmp_path):
         player = env.scene.locations[1].players[1]
 
         info_out = await env.rpc("SceneSpiritShopClientPlayer", "GetSpiritShopInfo")
-        assert len(info_out.info.goods) == 17
+        assert len(info_out.info.goods) == 20
         buy_out = await env.rpc(
             "SceneSpiritShopClientPlayer", "BuySpiritShopGoods",
             client_request_id=6101, goods_id=401, count=1,

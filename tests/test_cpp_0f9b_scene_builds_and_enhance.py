@@ -13,6 +13,7 @@ from xuanming.nodes.scene_equip_craft import (
     EQUIP_BIND_CONFIRM_REQUIRED,
     EQUIP_LEVEL_CHANGED,
     INHERIT_TALISMAN_ID,
+    REFINE_TALISMAN_ID,
     UNSEAL_TALISMAN_ID,
     SceneEquipCraft,
 )
@@ -477,10 +478,15 @@ def test_equip_enhance_tb_isolation_unseal_inherit_and_stage1_confirm(tmp_path):
                     it.equip.crafter_player_id = 99
                     assets.write_entry(entry, it)
             _add_bag_item(protocol, assets, data, item_id=80013, config_id=ENHANCEMENT_STONE_ID, size=100, bound=True)
+            _add_bag_item(protocol, assets, data, item_id=80014, config_id=REFINE_TALISMAN_ID, size=29, bound=True)
             await scene.commit_player_data(player, data)
 
             bag_pity = await rpc("SceneBagClientPlayer", "GetBag", bag_type=0)
             w1_pity = next(it for it in bag_pity.bag.items if it.item_id == 80001)
+            assert w1_pity.enhance_max_level == 15
+            assert w1_pity.enhance_next.material_count == 1
+            assert w1_pity.enhance_next.extra_material_config_id == REFINE_TALISMAN_ID
+            assert w1_pity.enhance_next.extra_material_count == 29
             assert w1_pity.enhance_next.pity_limit == 20 and w1_pity.enhance_next.pity_guaranteed_next
 
             stale_pity = await rpc(
@@ -531,47 +537,41 @@ def test_equip_enhance_tb_isolation_unseal_inherit_and_stage1_confirm(tmp_path):
             assert w1_unsealed.crafter_name == "" and w1_unsealed.crafter_player_id == 0
             assert all(not slot.HasField("selected") for slot in w1_unsealed.fixed_affix_slots)
 
-            # 6. 账号级阶段一 60 可交易配额（stage1_tradable_confirmed）fail-closed 拦截与确认后分堆发放。
+            # 6. 2026-12-07 95:5 升级：阶段一 660 份全绑定自用（0 可交易），无需账号目录同步即可直接领取全绑定材料。
             sync_calls = []
             craft.set_account_quota_sync_transport(lambda pid, desired, ts: sync_calls.append((pid, desired)))
             data = scene.rows.assemble(player.snapshot)
             added_total, added_tradable = craft.credit_battle_material_reward_v2(
                 1, is_win=True, now_ms_val=day_ms, data=data,
             )
-            assert (added_total, added_tradable) == (10, 1)
+            assert (added_total, added_tradable) == (10, 0)
             await scene.commit_player_data(player, data)
 
-            # 未确认 stage1_tradable_confirmed 前，含可交易批次拒绝发放（fail-closed）并触发异步同步。
-            unconfirmed = await rpc(
+            # 阶段一禁止领取 3421 天工淬灵符
+            bad_s1_talisman = await rpc(
                 "SceneBagClientPlayer", "ClaimEquipmentMaterialReward",
-                client_request_id=6020, expected_revision=0,
-                crafting_material_count=10, enhancement_stone_count=0,
+                client_request_id=6019, expected_revision=0,
+                crafting_material_count=0, enhancement_stone_count=3, refine_talisman_count=7,
             )
-            assert unconfirmed.error_message.id == 1003 and unconfirmed.outcome == 0
-            assert sync_calls == [(1, 1)]
+            assert bad_s1_talisman.error_message.id == 1005 and bad_s1_talisman.outcome == 1
 
-            # 账号目录回执确认 stage1_tradable_confirmed=1 后，成功分堆发放：1 可交易 + 9 绑定，绝不混堆。
-            data = scene.rows.assemble(player.snapshot)
-            assert craft.apply_account_quota_sync_reply(
-                1, data, desired_char_total=1, found=True, account_used_total=1, confirmed_char_total=1,
-            )
-            await scene.commit_player_data(player, data)
-
+            # 阶段一 100% 绑定直领，不触发账号可交易目录同步。
             claimed = await rpc(
                 "SceneBagClientPlayer", "ClaimEquipmentMaterialReward",
                 client_request_id=6021, expected_revision=0,
                 crafting_material_count=10, enhancement_stone_count=0,
             )
             assert not claimed.error_message.id and claimed.outcome == 2
+            assert sync_calls == []
             saved_data = scene.rows.assemble(player.snapshot)
             mat_stacks = [
                 (it.size, it.bound) for _, it in assets.entries(saved_data.bag_component, 0)
                 if it.config_id == CRAFTING_MATERIAL_ID
             ]
-            assert sorted(mat_stacks) == [(1, False), (9, True)]
-            assert saved_data.client_request_ledger.material_reward.stage1_tradable_confirmed == 1
+            assert sorted(mat_stacks) == [(10, True)]
+            assert saved_data.client_request_ledger.material_reward.tradable_earned_total == 0
 
-            # 7. 阶段二（lifetime_earned=660）：每周 150 份池，无轻享卡全绑定，有轻享卡（afk_pass_expires_at）胜局解锁 1 份可交易。
+            # 7. 阶段二（lifetime_earned=660）：每周 150 份池，无论是否开通轻享卡均全绑定自用（0 可交易）。
             data = scene.rows.assemble(player.snapshot)
             data.client_request_ledger.material_reward.lifetime_earned = 660
             data.uint64_pb_component.afk_pass_expires_at = 0
@@ -583,10 +583,25 @@ def test_equip_enhance_tb_isolation_unseal_inherit_and_stage1_confirm(tmp_path):
             t_card, tr_card = craft.credit_battle_material_reward_v2(
                 1, is_win=True, now_ms_val=day_ms, data=data, light_card_active=True,
             )
-            assert (t_card, tr_card) == (10, 1)
+            assert (t_card, tr_card) == (10, 0)
             await scene.commit_player_data(player, data)
             mr_s2 = (await rpc("SceneBagClientPlayer", "GetEquipmentMaterialReward")).snapshot
             assert mr_s2.weekly_phase_active and mr_s2.weekly_limit == 150 and mr_s2.earned_this_week == 20
+            assert mr_s2.tradable_lifetime_limit == 0 and mr_s2.available_tradable_units == 0
+            assert mr_s2.refine_talisman.config_id == REFINE_TALISMAN_ID
+            # 阶段二按 1:19（5%:95%）领取 1 颗百炼石 + 19 张天工淬灵符（均全绑定）
+            s2_claim = await rpc(
+                "SceneBagClientPlayer", "ClaimEquipmentMaterialReward",
+                client_request_id=6022, expected_revision=mr_s2.revision,
+                crafting_material_count=0, enhancement_stone_count=1, refine_talisman_count=19,
+            )
+            assert not s2_claim.error_message.id and s2_claim.outcome == 2
+            s2_data = scene.rows.assemble(player.snapshot)
+            talisman_stacks = [
+                (it.size, it.bound) for _, it in assets.entries(s2_data.bag_component, 0)
+                if it.config_id == REFINE_TALISMAN_ID
+            ]
+            assert talisman_stacks == [(19, True)]
         finally:
             await scene.close()
 
@@ -615,7 +630,7 @@ def test_prepare_battle_v3_standby_pets_available_seals_and_active_loadout(tmp_p
             for idx in range(7):
                 pet = data.pet_component.pets.add(
                     pet_id=5001 + idx,
-                    pet_table_id=6 if idx % 2 == 0 else 2,
+                    pet_table_id=6 if idx % 2 == 0 else 8,
                     level=30,
                     health=0 if idx == 2 else 300,
                     mana=100,

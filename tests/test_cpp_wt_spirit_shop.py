@@ -231,9 +231,9 @@ def test_spirit_shop_shelf_shared_group_cap_bound_isolation_and_audit(tmp_path):
             assert info.bind_diamond_balance == 500
             assert len(info.limit_groups) == 1
             assert (info.limit_groups[0].group_id, info.limit_groups[0].max_weight, info.limit_groups[0].used_weight) == (1, 300, 0)
-            assert len(info.goods) == 17
+            assert len(info.goods) == 20
             prices = {g.goods_id: g.unit_price for g in info.goods}
-            assert prices == {101: 60, 102: 180, 103: 300, 201: 60, 202: 180, 203: 60, 204: 120, 301: 100, 302: 100, 303: 120, 304: 180, 305: 20, 306: 10, 307: 80, 308: 20, 309: 50, 310: 60}
+            assert prices == {101: 60, 102: 180, 103: 300, 201: 60, 202: 180, 203: 60, 204: 120, 205: 60, 206: 300, 207: 60, 301: 100, 302: 100, 303: 120, 304: 180, 305: 20, 306: 10, 307: 80, 308: 20, 309: 50, 310: 60}
 
             # 预先放入 10 份可交易打造材料（3001, bound=False），验证购买绑定提速包绝不与之合堆洗白
             data = scene.rows.assemble(player.snapshot)
@@ -560,8 +560,9 @@ def test_runtime_wires_equip_craft_cluster_account_quota_sync_transport(tmp_path
             await scene.enter(enter_req, "gate-cluster")
             player = scene.locations[2001].players[2001]
             data = scene.rows.assemble(player.snapshot)
-            assert craft.credit_battle_material_reward_v2(2001, is_win=True, now_ms_val=day_ms, data=data) == (10, 1)
-            assert craft.credit_battle_material_reward_v2(2001, is_win=True, now_ms_val=day_ms, data=data) == (10, 1)
+            # 2026-12-07 95:5 升级：阶段一与阶段二战斗材料均 100% 绑定自用（0 可交易），无需触发账号可交易目录同步即可直接领取全绑定材料。
+            assert craft.credit_battle_material_reward_v2(2001, is_win=True, now_ms_val=day_ms, data=data) == (10, 0)
+            assert craft.credit_battle_material_reward_v2(2001, is_win=True, now_ms_val=day_ms, data=data) == (10, 0)
             await scene.commit_player_data(player, data)
 
             claim_route = next(
@@ -569,8 +570,7 @@ def test_runtime_wires_equip_craft_cluster_account_quota_sync_transport(tmp_path
                 if r.service == "SceneBagClientPlayer" and r.method == "ClaimEquipmentMaterialReward"
             )
             world = scene.locations[2001]
-            # 第一次领取：未确认配额 -> fail-closed 1003 并触发已签名的异步 SyncAccountStage1Tradable
-            blocked = await craft.claim_material_reward(
+            claimed = await craft.claim_material_reward(
                 world,
                 player,
                 claim_route,
@@ -582,43 +582,18 @@ def test_runtime_wires_equip_craft_cluster_account_quota_sync_transport(tmp_path
                     enhancement_stone_count=0,
                 ),
             )
-            assert blocked.error_message.id == UNAVAILABLE and blocked.outcome == 0
-            await asyncio.sleep(0)
-            assert captured == [(_SYNC_STAGE1_TRADABLE_PATH, 2001, 2)]
-
-            # 放行 data_service 回包并等待后台任务落盘
-            reply_gate.set()
-            for _ in range(50):
-                snap = scene.rows.assemble(player.snapshot)
-                if snap.client_request_ledger.material_reward.stage1_tradable_confirmed == 1:
-                    break
-                await asyncio.sleep(0.01)
-            snap = scene.rows.assemble(player.snapshot)
-            assert snap.client_request_ledger.material_reward.stage1_tradable_confirmed == 1
-            assert snap.client_request_ledger.material_reward.tradable_earned_total == 1
-            assert snap.client_request_ledger.material_reward.available_tradable_units == 1
-
-            # 确认后再次领取：成功分堆发放（1 可交易 + 19 绑定）
-            claimed = await craft.claim_material_reward(
-                world,
-                player,
-                claim_route,
-                protocol.message(
-                    "ClaimEquipmentMaterialRewardRequest",
-                    client_request_id=9102,
-                    expected_revision=0,
-                    crafting_material_count=20,
-                    enhancement_stone_count=0,
-                ),
-            )
             assert not claimed.error_message.id and claimed.outcome == 2
+            await asyncio.sleep(0)
+            assert captured == []
             final_data = scene.rows.assemble(player.snapshot)
+            assert final_data.client_request_ledger.material_reward.tradable_earned_total == 0
+            assert final_data.client_request_ledger.material_reward.available_tradable_units == 0
             stacks = sorted(
                 (it.size, it.bound)
                 for _, it in assets.entries(final_data.bag_component, 0)
                 if it.config_id == CRAFTING_MATERIAL_ID
             )
-            assert stacks == [(1, False), (19, True)]
+            assert stacks == [(20, True)]
 
         await assets.close()
         await scene.close()

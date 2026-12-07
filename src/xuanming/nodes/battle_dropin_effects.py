@@ -540,11 +540,11 @@ def maximum_source_bps(effect: int) -> int:
 
 
 def maximum_effective_source_bps(effect: int) -> int:
-    """返回装备单项属性含 +11 控辅克制强化受益后的有效上限（速度恒定 200）。"""
+    """返回装备单项属性含 +15 控辅克制强化受益后的有效上限（速度恒定 200）。"""
     if effect in (5, 6):
-        return 3584  # 3200 * (1 + 2400 * 5000 / 10000 / 10000)
+        return 3600  # 3200 * (1 + 2500 * 5000 / 10000 / 10000)
     if effect == 11:
-        return 1696  # 1600 * (1 + 2400 * 2500 / 10000 / 10000)
+        return 1700  # 1600 * (1 + 2500 * 2500 / 10000 / 10000)
     return maximum_source_bps(effect)
 
 

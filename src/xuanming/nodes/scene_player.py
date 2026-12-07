@@ -226,6 +226,15 @@ def _fill_enhance_preview(tables: ConfigTables, target, row) -> None:
         if material is not None:
             target.material_name = material.name
             target.material_icon_key = material.icon_key
+    extra_id = int(getattr(row, "extra_material_id", 0))
+    extra_count = int(getattr(row, "extra_material_count", 0))
+    if extra_id and extra_count:
+        target.extra_material_config_id = extra_id
+        target.extra_material_count = extra_count
+        extra_mat = tables["Item"].get(extra_id)
+        if extra_mat is not None:
+            target.extra_material_name = extra_mat.name
+            target.extra_material_icon_key = extra_mat.icon_key
 
 
 def _fill_sockets(tables: ConfigTables, info, equip, equip_kind: int) -> None:

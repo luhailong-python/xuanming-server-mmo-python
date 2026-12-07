@@ -227,9 +227,9 @@ def test_equip_loadout_plan_a_7_slots_linked_pet_and_formation(tmp_path):
         assert snap0.max_scheme_count == 7
         assert snap0.free_schemes == 2
         assert snap0.light_card_bonus_schemes == 0
-        assert snap0.rent_unit_price_diamond == 30
-        assert snap0.rent_period_days == 30
-        assert snap0.rent_max_remaining_days == 180
+        assert snap0.rent_unit_price_diamond == 60
+        assert snap0.rent_period_days == 0
+        assert snap0.rent_max_remaining_days == 0
         assert snap0.next_unlock_cost_diamond == 0
         assert len(snap0.schemes) == 7
         assert [p.pet_id for p in snap0.pets] == [701, 702]

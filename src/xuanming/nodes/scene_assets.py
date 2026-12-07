@@ -47,9 +47,10 @@ _ENHANCE_GOLD = 28014
 _ENHANCE_LEVEL_CHANGED = 28022
 _EQUIP_BIND_CONFIRM_REQUIRED = 28027
 _V1_GUARANTEED_MAX_ENHANCE_LEVEL = 10
-_V1_MAX_ENHANCE_LEVEL = 11
+_V1_MAX_ENHANCE_LEVEL = 15
 _V1_ENHANCE_BONUS_PER_LEVEL = 200
-_V1_TOP_ENHANCE_BONUS_PERMYRIAD = 2400
+_V1_HIGH_ENHANCE_BONUS_PER_LEVEL = 100
+_V1_TOP_ENHANCE_BONUS_PERMYRIAD = 2500
 _PERMYRIAD_BASE = 10_000
 _GEM_INVALID = 28015
 _GEM_NOT_OWNED = 28016
@@ -74,7 +75,7 @@ CURRENCY_DIAMOND = 1
 CURRENCY_BIND_DIAMOND = 2
 CURRENCY_BIND_GOLD = 3
 # 策划口径永久仅自用绑定道具（商店 / 邮件 / 系统入包均强制 bound = True，禁止经任何发奖通道洗成可交易）。
-ALWAYS_BOUND_ITEM_IDS = frozenset({3404, 3405, 3408, 3409, 3410})
+ALWAYS_BOUND_ITEM_IDS = frozenset({3404, 3405, 3408, 3409, 3410, 3421})
 SEALED_SKILL_BOOK_CONFIG_ID = 3414
 _RULES = {
     1: ("debit", (24, 41, 62)),
@@ -1201,6 +1202,17 @@ class SceneAssets(AssetInventory):
             level += 1
         return level
 
+    @staticmethod
+    def _v1_expected_enhance_bonus_permyriad(level: int) -> int:
+        if not 1 <= level <= _V1_MAX_ENHANCE_LEVEL:
+            return 0
+        if level <= _V1_GUARANTEED_MAX_ENHANCE_LEVEL:
+            return _V1_ENHANCE_BONUS_PER_LEVEL * level
+        return (
+            _V1_ENHANCE_BONUS_PER_LEVEL * _V1_GUARANTEED_MAX_ENHANCE_LEVEL
+            + _V1_HIGH_ENHANCE_BONUS_PER_LEVEL * (level - _V1_GUARANTEED_MAX_ENHANCE_LEVEL)
+        )
+
     def _enhance_row_available(self, row) -> bool:
         profile = int(getattr(row, "profile_id", 0))
         if profile == 0:
@@ -1221,15 +1233,29 @@ class SceneAssets(AssetInventory):
         if not base_ok or not 1 <= level <= _V1_MAX_ENHANCE_LEVEL:
             return False
         pity_limit = int(getattr(row, "pity_limit", 0))
+        extra_id = int(getattr(row, "extra_material_id", 0))
+        extra_count = int(getattr(row, "extra_material_count", 0))
+        expected_bonus = self._v1_expected_enhance_bonus_permyriad(level)
         if level <= _V1_GUARANTEED_MAX_ENHANCE_LEVEL:
             return (
-                row.bonus_permyriad == _V1_ENHANCE_BONUS_PER_LEVEL * level
+                row.bonus_permyriad == expected_bonus
                 and row.success_rate == _PERMYRIAD_BASE
                 and pity_limit == 0
+                and extra_id == 0
+                and extra_count == 0
             )
+        extra_material = self.tables["Item"].get(extra_id) if extra_id else None
+        extra_ok = (
+            extra_id != 0
+            and extra_count > 0
+            and extra_id != row.material_id
+            and extra_material is not None
+            and not extra_material.equip_kind
+            and not extra_material.battle_usable
+        )
         return (
-            level == _V1_MAX_ENHANCE_LEVEL
-            and row.bonus_permyriad == _V1_TOP_ENHANCE_BONUS_PERMYRIAD
+            extra_ok
+            and row.bonus_permyriad == expected_bonus
             and 0 < row.success_rate < _PERMYRIAD_BASE
             and pity_limit > 0
         )
@@ -1294,6 +1320,15 @@ class SceneAssets(AssetInventory):
                             if mat is not None:
                                 preview.material_name = mat.name
                                 preview.material_icon_key = mat.icon_key
+                        extra_id = int(getattr(next_row, "extra_material_id", 0))
+                        extra_count = int(getattr(next_row, "extra_material_count", 0))
+                        if extra_id and extra_count:
+                            preview.extra_material_config_id = extra_id
+                            preview.extra_material_count = extra_count
+                            extra_mat = self.tables["Item"].get(extra_id)
+                            if extra_mat is not None:
+                                preview.extra_material_name = extra_mat.name
+                                preview.extra_material_icon_key = extra_mat.icon_key
                         pity_limit = int(getattr(next_row, "pity_limit", 0))
                         cur_pity = int(stored.equip.enhance_pity_count) if pity_limit else 0
                         preview.pity_limit = pity_limit
@@ -1324,15 +1359,35 @@ class SceneAssets(AssetInventory):
                     info.enhance_next.pity_limit = pity_limit
                     info.enhance_next.current_pity_count = cur_pity
                     info.enhance_next.pity_guaranteed_next = bool(pity_limit and cur_pity + 1 >= pity_limit)
-            if info.HasField("enhance_next") and info.enhance_next.material_config_id and info.enhance_next.material_count:
-                mat_id = info.enhance_next.material_config_id
-                mat_count = info.enhance_next.material_count
-                tradable_avail = self.removable_tradable_count(data, mat_id)
-                total_avail = self.removable_count(data, mat_id)
-                info.enhance_next.tradable_material_available = tradable_avail
-                info.enhance_next.will_bind_on_enhance = (
-                    not stored.bound and tradable_avail < mat_count and total_avail >= mat_count
-                )
+            if info.HasField("enhance_next"):
+                has_primary = bool(info.enhance_next.material_config_id and info.enhance_next.material_count)
+                has_extra = bool(info.enhance_next.extra_material_config_id and info.enhance_next.extra_material_count)
+                if has_primary or has_extra:
+                    has_enough_total = True
+                    needs_bound = False
+                    if has_primary:
+                        mat_id = info.enhance_next.material_config_id
+                        mat_count = info.enhance_next.material_count
+                        tradable_avail = self.removable_tradable_count(data, mat_id)
+                        total_avail = self.removable_count(data, mat_id)
+                        info.enhance_next.tradable_material_available = tradable_avail
+                        if total_avail < mat_count:
+                            has_enough_total = False
+                        if tradable_avail < mat_count:
+                            needs_bound = True
+                    if has_extra:
+                        extra_id = info.enhance_next.extra_material_config_id
+                        extra_count = info.enhance_next.extra_material_count
+                        tradable_extra = self.removable_tradable_count(data, extra_id)
+                        total_extra = self.removable_count(data, extra_id)
+                        info.enhance_next.tradable_extra_material_available = tradable_extra
+                        if total_extra < extra_count:
+                            has_enough_total = False
+                        if tradable_extra < extra_count:
+                            needs_bound = True
+                    info.enhance_next.will_bind_on_enhance = (
+                        not stored.bound and has_enough_total and needs_bound
+                    )
 
     def _enhance(self, data, request) -> tuple[int, bool, int]:
         error, _, item, item_row = self._equipment_entry(data, request.item_id)
@@ -1361,33 +1416,60 @@ class SceneAssets(AssetInventory):
         material_id = int(rule.material_id)
         material_count = int(rule.material_count)
         needs_material = material_id != 0 and material_count > 0
-        equip_currently_bound = bool(item.bound)
-        tradable_only = False
-        if needs_material:
-            material = self.tables["Item"].get(material_id)
-            if material is None or material.equip_kind or (profile != 0 and material.battle_usable):
-                return _EQUIP_INTERNAL, False, 0
-            # 检查背包总量与预留。
-            total_avail = self.removable_count(data, material_id)
-            if total_avail < material_count:
+        extra_material_id = int(getattr(rule, "extra_material_id", 0))
+        extra_material_count = int(getattr(rule, "extra_material_count", 0))
+        if bool(extra_material_id) != bool(extra_material_count):
+            return _EQUIP_INTERNAL, False, 0
+        needs_extra = extra_material_id != 0 and extra_material_count > 0
+        if needs_extra and extra_material_id == material_id:
+            return _EQUIP_INTERNAL, False, 0
+
+        def _check_material_stock(cfg_id: int, req_count: int) -> int:
+            mat = self.tables["Item"].get(cfg_id)
+            if mat is None or mat.equip_kind or (profile != 0 and mat.battle_usable):
+                return _EQUIP_INTERNAL
+            total_avail = self.removable_count(data, cfg_id)
+            if total_avail < req_count:
                 raw_total = sum(
                     it.size for _, it in self.entries(data.bag_component, 0)
-                    if it.config_id == material_id
+                    if it.config_id == cfg_id
                 )
-                held = held_item_count(data, material_id)
-                if raw_total >= material_count and held:
-                    return FEATURE_UNAVAILABLE, False, 0
-                if raw_total >= material_count:
-                    return FEATURE_UNAVAILABLE, False, 0
-                return _ENHANCE_MATERIAL, False, 0
-            # 可交易装备强化 T/B 隔离：可交易石充足时始终严格仅扣可交易石；
-            # 可交易石不足时默认拒回 28027，须玩家显式传 allow_bound_materials=true 才放行并按实际扣除绑定堆传染。
-            if not equip_currently_bound:
-                tradable_avail = self.removable_tradable_count(data, material_id)
-                if tradable_avail >= material_count:
-                    tradable_only = True
-                elif not request.allow_bound_materials:
-                    return _EQUIP_BIND_CONFIRM_REQUIRED, False, 0
+                held = held_item_count(data, cfg_id)
+                if raw_total >= req_count and held:
+                    return FEATURE_UNAVAILABLE
+                if raw_total >= req_count:
+                    return FEATURE_UNAVAILABLE
+                return _ENHANCE_MATERIAL
+            return 0
+
+        if needs_material:
+            stock_err = _check_material_stock(material_id, material_count)
+            if stock_err:
+                return stock_err, False, 0
+        if needs_extra:
+            stock_err = _check_material_stock(extra_material_id, extra_material_count)
+            if stock_err:
+                return stock_err, False, 0
+
+        equip_currently_bound = bool(item.bound)
+        primary_tradable_only = False
+        extra_tradable_only = False
+        needs_any_bound = False
+        # 可交易装备强化 T/B 隔离：任一所需材料可交易充足时该项严格仅扣可交易堆；
+        # 任一项可交易不足时默认拒回 28027，须玩家显式传 allow_bound_materials=true 才放行并按实际扣除绑定堆传染。
+        if not equip_currently_bound:
+            if needs_material:
+                if self.removable_tradable_count(data, material_id) >= material_count:
+                    primary_tradable_only = True
+                else:
+                    needs_any_bound = True
+            if needs_extra:
+                if self.removable_tradable_count(data, extra_material_id) >= extra_material_count:
+                    extra_tradable_only = True
+                else:
+                    needs_any_bound = True
+            if needs_any_bound and not request.allow_bound_materials:
+                return _EQUIP_BIND_CONFIRM_REQUIRED, False, 0
 
         cost_gold = int(rule.cost_gold)
         if cost_gold > 0:
@@ -1415,13 +1497,23 @@ class SceneAssets(AssetInventory):
 
         consumed_bound = False
         if needs_material:
-            error, consumed_bound = self.consume_items_tb(
-                data, {material_id: material_count}, tradable_only=tradable_only,
+            error, primary_bound = self.consume_items_tb(
+                data, {material_id: material_count}, tradable_only=primary_tradable_only,
             )
             if error == BAG_INSUFFICIENT:
                 return _ENHANCE_MATERIAL, False, 0
             if error:
                 return error, False, 0
+            consumed_bound = consumed_bound or primary_bound
+        if needs_extra:
+            error, extra_bound = self.consume_items_tb(
+                data, {extra_material_id: extra_material_count}, tradable_only=extra_tradable_only,
+            )
+            if error == BAG_INSUFFICIENT:
+                return _ENHANCE_MATERIAL, False, 0
+            if error:
+                return error, False, 0
+            consumed_bound = consumed_bound or extra_bound
 
         error, entry, item, _ = self._equipment_entry(data, request.item_id)
         if error:

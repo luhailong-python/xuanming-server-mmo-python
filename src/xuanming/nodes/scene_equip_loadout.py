@@ -433,7 +433,7 @@ class SceneEquipLoadout:
             stored_rented = int(getattr(data.skill_list, "rented_extra_slots", 0))
             stored_expires = int(getattr(data.skill_list, "rent_expires_at_sec", 0))
         rented = active_rented_loadout_slots(stored_rented, stored_expires, now_sec)
-        expires_out = stored_expires if rented > 0 else 0
+        expires_out = 0  # 永久买断席位永不过期
         unlocked = unlocked_skill_schemes(
             light_card_active, stored_rented, stored_expires, now_sec, free_schemes=free_schemes,
         )

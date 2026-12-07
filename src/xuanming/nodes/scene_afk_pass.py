@@ -281,7 +281,8 @@ class SceneAfkPass:
         info.expires_at = expires_at
         info.server_now = int(now_sec)
         info.unlocked_loadout_slots = unlocked_loadout_slots(active)
-        info.stage2_tradable_enabled = active
+        # 2026-12-07 95:5 与时间保值升级：轻享卡纯便利，不再解锁战斗可交易材料产出。
+        info.stage2_tradable_enabled = False
         info.auto_return_city_on_team_end = bool(profile.afk_auto_return_city_on_team_end)
         info.market_listing_limit = LIGHT_CARD_MARKET_LISTING_LIMIT if active else BASE_MARKET_LISTING_LIMIT
         info.stall_duration_hours = LIGHT_CARD_STALL_DURATION_HOURS if active else BASE_STALL_DURATION_HOURS

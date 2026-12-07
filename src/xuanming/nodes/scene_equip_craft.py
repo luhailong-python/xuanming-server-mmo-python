@@ -64,7 +64,8 @@ MATERIAL_REWARD_MIN_STEP_UNITS = 5
 MATERIAL_REWARD_BATTLE_UNITS = 10
 MATERIAL_REWARD_BONUS_UNITS = 5
 MATERIAL_REWARD_LIFETIME_LIMIT = 660
-MATERIAL_REWARD_TRADABLE_LIFETIME_LIMIT = 60
+# 2026-12-07 95:5 与时间保值升级：战斗材料两阶段 100% 绑定自用，不再产出可交易材料。
+MATERIAL_REWARD_TRADABLE_LIFETIME_LIMIT = 0
 MATERIAL_REWARD_WEEKLY_LIMIT = 150
 MATERIAL_REWARD_WEEKLY_ROLLOVER_MAX_WEEKS = 4
 MATERIAL_REWARD_WEEKLY_ROLLOVER_MAX_POOL = (
@@ -78,6 +79,7 @@ BOUND_ARTIFACT_VOUCHER_ID = 3404
 GUARANTEE_CHARM_ID = 3405
 UNSEAL_TALISMAN_ID = 3409
 INHERIT_TALISMAN_ID = 3410
+REFINE_TALISMAN_ID = 3421
 DEFAULT_FORGE_MATERIAL_COUNT = 10
 
 POLISH_GOLD_COST = 20
@@ -178,7 +180,7 @@ def maximum_source_bps(effect: int) -> int:
 # 控辅 V1 基础装固定词条强化克制份额（与 C++ equip_attribute_rules.h / Java EquipmentRules 逐比特一致）。
 V1_SUPPORT_ENHANCE_SHARE_PERMYRIAD = 5000  # 50%：施放治疗(5)、护盾容量(6)
 V1_CONTROL_ENHANCE_SHARE_PERMYRIAD = 2500  # 25%：控场命中(11)
-V1_TOP_ENHANCE_BONUS_PERMYRIAD = 2400      # +11 顶级强化增幅 24%
+V1_TOP_ENHANCE_BONUS_PERMYRIAD = 2500      # +15 顶级强化增幅 25%
 
 
 def v1_fixed_affix_enhance_share_permyriad(equip_profile: int, effect: int) -> int:
@@ -971,35 +973,22 @@ class SceneEquipCraft:
 
         add_total = 0
         add_tradable = 0
+        del is_win, light_card_active, account_stage1_tradable_used
         if prev_lifetime < MATERIAL_REWARD_LIFETIME_LIMIT:
             stage1_remain = MATERIAL_REWARD_LIFETIME_LIMIT - prev_lifetime
             add_total = min(gross_units, stage1_remain)
-            known_used = (
-                self.known_account_stage1_tradable_used(player_id, data)
-                if account_stage1_tradable_used is None
-                else min(int(account_stage1_tradable_used), MATERIAL_REWARD_TRADABLE_LIFETIME_LIMIT)
-            )
-            effective_account_used = max(prev_tradable_total, known_used)
-            if is_win and add_total >= MATERIAL_REWARD_BATTLE_UNITS and effective_account_used < MATERIAL_REWARD_TRADABLE_LIFETIME_LIMIT:
-                add_tradable = 1
             if state.available_units > _MAX_UINT64 - add_total:
                 return 0, 0
             state.migrated_to_v2 = True
             state.lifetime_earned = prev_lifetime + add_total
-            state.tradable_earned_total = prev_tradable_total + add_tradable
+            state.tradable_earned_total = prev_tradable_total
             state.available_units += add_total
-            state.available_tradable_units = prev_avail_tradable + add_tradable
-            if add_tradable > 0:
-                self._account_stage1_used[player_id] = min(
-                    MATERIAL_REWARD_TRADABLE_LIFETIME_LIMIT,
-                    max(self._account_stage1_used.get(player_id, 0) + 1, state.tradable_earned_total),
-                )
+            state.available_tradable_units = prev_avail_tradable
         else:
             earned_week, pool_cap, clock_rollback = resolve_stage2_week_state(state, week_start)
             if clock_rollback or earned_week >= pool_cap:
                 return 0, 0
             add_total = min(gross_units, pool_cap - earned_week)
-            add_tradable = 1 if (light_card_active and is_win and add_total >= MATERIAL_REWARD_BATTLE_UNITS) else 0
             if state.available_units > _MAX_UINT64 - add_total:
                 return 0, 0
             state.migrated_to_v2 = True
@@ -1007,8 +996,6 @@ class SceneEquipCraft:
             state.stage2_pool_cap = pool_cap
             state.earned_this_week = earned_week + add_total
             state.available_units += add_total
-            if add_tradable > 0:
-                state.available_tradable_units = prev_avail_tradable + add_tradable
 
         if data is not None:
             self._save_reward_state(player_id, data, state)
@@ -2259,19 +2246,18 @@ class SceneEquipCraft:
 
         self._fill_material_display(data, CRAFTING_MATERIAL_ID, 0, out.crafting_material)
         self._fill_material_display(data, self._enhancement_stone_id(), 0, out.enhancement_stone)
+        if weekly_phase:
+            talisman_row = self.tables["Item"].get(REFINE_TALISMAN_ID)
+            if talisman_row is not None and not talisman_row.equip_kind and not talisman_row.battle_usable:
+                self._fill_material_display(data, REFINE_TALISMAN_ID, 0, out.refine_talisman)
         writable = self._writable_error(player)
         out.can_claim = out.batch_units > 0 and writable == 0 and state.revision < _MAX_UINT64
         if out.batch_units == 0:
             if state.migrated_to_v2:
-                light_card = self._light_card_active(data, stamp)
                 out.unavailable_reason = (
-                    (
-                        "完成主要战斗可获得材料自选份数（每周一 05:00 +150 滚存蓄水，最多存 4 周至 600 份；仙途轻享卡生效中：胜局含 1 份可交易）。"
-                        if light_card else
-                        "完成主要战斗可获得材料自选份数（每周一 05:00 +150 滚存蓄水，最多存 4 周至 600 份，全绑定；开通仙途轻享卡可解锁胜局可交易产出）。"
-                    )
+                    "完成主要战斗可获得材料自选份数（每周一 05:00 +150 滚存蓄水，最多存 4 周至 600 份，全绑定自用；支持百炼石/天工淬灵符自选）。"
                     if weekly_phase else
-                    "完成主要战斗可获得首套材料自选份数（首套总池660份，无每日限制）。"
+                    "完成主要战斗可获得首套材料自选份数（首套总池660份，全绑定自用，无每日限制）。"
                 )
             else:
                 out.unavailable_reason = "完成主要战斗可获得材料自选份数，每日最多20份。"
@@ -2353,9 +2339,16 @@ class SceneEquipCraft:
         snap_err = self._fill_material_reward_snapshot(player, data, stamp, response.snapshot)
         if snap_err:
             return reject(snap_err)
-        total = request.crafting_material_count + request.enhancement_stone_count
+        talisman_count = int(getattr(request, "refine_talisman_count", 0))
+        total = request.crafting_material_count + request.enhancement_stone_count + talisman_count
         if total == 0 or total != response.snapshot.batch_units:
             return reject(INVALID)
+        if talisman_count > 0:
+            if not response.snapshot.weekly_phase_active:
+                return reject(INVALID)
+            talisman_row = self.tables["Item"].get(REFINE_TALISMAN_ID)
+            if talisman_row is None or talisman_row.equip_kind or talisman_row.battle_usable:
+                return reject(INVALID_DATA)
         if writable_err := self._writable_error(player):
             return reject(writable_err)
         if state.revision == _MAX_UINT64:
@@ -2364,27 +2357,29 @@ class SceneEquipCraft:
         staged = clone(data)
         gains = []
         stone_id = self._enhancement_stone_id()
-        batch_tradable = 0
+        used_tradable = 0
+        avail_tradable = 0
         if state.migrated_to_v2:
             avail_tradable = min(state.available_tradable_units, state.available_units)
             batch_tradable = min(total, avail_tradable)
+            # 按本批可交易份数拆分：天工淬灵符（3421）永远全绑定；可交易优先分配给打造材料（3001），余量给百炼石（3002）。
+            crafting_tradable = min(request.crafting_material_count, batch_tradable)
+            crafting_bound = request.crafting_material_count - crafting_tradable
+            stone_tradable = min(request.enhancement_stone_count, batch_tradable - crafting_tradable)
+            stone_bound = request.enhancement_stone_count - stone_tradable
+            used_tradable = crafting_tradable + stone_tradable
             enforce_account_quota = (
                 self._account_quota_transport is not None
                 or getattr(player, "role_identity", None) is not None
             )
             if (
                 enforce_account_quota
-                and batch_tradable > 0
+                and used_tradable > 0
                 and state.tradable_earned_total > state.stage1_tradable_confirmed
             ):
                 if self._account_quota_transport is not None:
                     self._account_quota_transport(player.player_id, state.tradable_earned_total, stamp)
                 return reject(UNAVAILABLE, known=False)
-            # 按本批可交易份数拆分：可交易优先分配给打造材料（3001），余量给强化石（3002）；其余全绑定，分堆发放永不混堆。
-            crafting_tradable = min(request.crafting_material_count, batch_tradable)
-            crafting_bound = request.crafting_material_count - crafting_tradable
-            stone_tradable = min(request.enhancement_stone_count, batch_tradable - crafting_tradable)
-            stone_bound = request.enhancement_stone_count - stone_tradable
             tradable_grants = {}
             if crafting_tradable:
                 tradable_grants[CRAFTING_MATERIAL_ID] = crafting_tradable
@@ -2395,6 +2390,8 @@ class SceneEquipCraft:
                 bound_grants[CRAFTING_MATERIAL_ID] = crafting_bound
             if stone_bound:
                 bound_grants[stone_id] = bound_grants.get(stone_id, 0) + stone_bound
+            if talisman_count:
+                bound_grants[REFINE_TALISMAN_ID] = talisman_count
             if tradable_grants:
                 grant_err = await self._grant_materials(staged, tradable_grants, gains=gains, bound=False)
                 if grant_err:
@@ -2413,14 +2410,16 @@ class SceneEquipCraft:
             if grant_err:
                 return reject(grant_err)
 
+        next_available = state.available_units - total
+        next_tradable = min(max(0, avail_tradable - used_tradable), next_available) if state.migrated_to_v2 else 0
         next_state = _MaterialRewardState(
             day_starts_at_ms=state.day_starts_at_ms,
             earned_today=state.earned_today,
-            available_units=state.available_units - total,
+            available_units=next_available,
             revision=state.revision + 1,
             lifetime_earned=state.lifetime_earned,
             tradable_earned_total=state.tradable_earned_total,
-            available_tradable_units=max(0, state.available_tradable_units - batch_tradable),
+            available_tradable_units=next_tradable,
             week_starts_at_ms=state.week_starts_at_ms,
             earned_this_week=state.earned_this_week,
             migrated_to_v2=state.migrated_to_v2,
@@ -2437,6 +2436,7 @@ class SceneEquipCraft:
             material_reward_revision=next_state.revision,
             crafting_material_count=request.crafting_material_count,
             enhancement_stone_count=request.enhancement_stone_count,
+            refine_talisman_count=talisman_count,
         )
         saved = await self.assets._save(
             player, staged, 8, correlation=request.client_request_id, gains=gains,

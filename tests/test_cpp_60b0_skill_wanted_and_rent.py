@@ -532,15 +532,23 @@ def test_565_rent_skill_loadout_slots_and_unified_attribute_schemes(tmp_path):
         assert not validate_loadout_scheme_name("一二三四五六七八九十甲乙丙")
 
         now_sec = 1_800_000_000
-        # 剩余半个周期（15 天）加租 1 套 -> 15 灵石；剩 1 秒加租 1 套 -> 向上取整至少 1 灵石防拆单套利
-        half_plan = plan_skill_loadout_rent(
-            False, 1, now_sec + LOADOUT_RENT_PERIOD_SECONDS // 2, now_sec, target_rented_slots=2, add_periods=0,
+        # 2026-12-07 95:5 与时间保值升级：单套 60 真实灵石永久买断（永不过期），按新增差额一次性扣费。
+        first_plan = plan_skill_loadout_rent(
+            False, 0, 0, now_sec, target_rented_slots=2, add_periods=0,
         )
-        assert half_plan.error == LoadoutRentError.NONE and half_plan.total_cost_diamond == 15
-        one_sec_plan = plan_skill_loadout_rent(
-            False, 1, now_sec + 1, now_sec, target_rented_slots=2, add_periods=0,
+        assert (
+            first_plan.error == LoadoutRentError.NONE
+            and first_plan.total_cost_diamond == 120
+            and first_plan.new_expires_at_sec == 0
         )
-        assert one_sec_plan.error == LoadoutRentError.NONE and one_sec_plan.total_cost_diamond == 1
+        delta_plan = plan_skill_loadout_rent(
+            False, 1, 0, now_sec, target_rented_slots=3, add_periods=1,
+        )
+        assert (
+            delta_plan.error == LoadoutRentError.NONE
+            and delta_plan.total_cost_diamond == 120
+            and delta_plan.new_expires_at_sec == 0
+        )
 
         now_ref = [now_sec]
         # 严格校验只扣真实灵石：给 200 真实灵石 + 1000 绑定灵石，避免混扣
@@ -552,12 +560,15 @@ def test_565_rent_skill_loadout_slots_and_unified_attribute_schemes(tmp_path):
             d1.skill_list.skill_list.add(skill_table_id=12001, rank=1)
             await env.scene.commit_player_data(env.p1, d1)
 
-            # 1) 84 级无轻享卡：免费 2 套，max_schemes=7，方案 3 被拒
+            # 1) 84 级无轻享卡：免费 2 套，max_schemes=7，方案 3 被拒；买断价 60 真实灵石/套、period=0
             book0 = await env.rpc(1, "SceneSkillClientPlayer", "ListSkills")
             assert book0.loadout.free_schemes == 2
             assert book0.loadout.light_card_bonus_schemes == 0
             assert book0.loadout.unlocked_schemes == 2
             assert book0.loadout.max_schemes == 7
+            assert book0.loadout.rent_unit_price_diamond == 60
+            assert book0.loadout.rent_period_days == 0
+            assert book0.loadout.rent_max_remaining_days == 0
             assert book0.loadout.diamond_balance == 200
             assert book0.loadout.schemes[0].name == "方案一"
 
@@ -569,60 +580,64 @@ def test_565_rent_skill_loadout_slots_and_unified_attribute_schemes(tmp_path):
             )
             assert bad_name.error_message.id == 7029
 
-            # 3) 565 RentSkillLoadoutSlots 错误边界：报价不符(7030)、超买(7033)、叠超 180 天(7032)、灵石不足不混扣绑灵石(7031)
+            # 3) 565 RentSkillLoadoutSlots 错误边界：报价不符(7030)、超买(7033)、add_periods>1(7032)、灵石不足不混扣绑灵石(7031)
             assert (await env.rpc(
                 1, "SceneSkillClientPlayer", "RentSkillLoadoutSlots",
-                client_request_id=6501, target_rented_slots=2, add_periods=1, expected_cost_diamond=59,
+                client_request_id=6501, target_rented_slots=2, add_periods=0, expected_cost_diamond=119,
             )).error_message.id == 7030
             assert (await env.rpc(
                 1, "SceneSkillClientPlayer", "RentSkillLoadoutSlots",
-                client_request_id=6502, target_rented_slots=6, add_periods=1, expected_cost_diamond=180,
+                client_request_id=6502, target_rented_slots=6, add_periods=0, expected_cost_diamond=360,
             )).error_message.id == 7033
             assert (await env.rpc(
                 1, "SceneSkillClientPlayer", "RentSkillLoadoutSlots",
-                client_request_id=6503, target_rented_slots=1, add_periods=7, expected_cost_diamond=210,
+                client_request_id=6503, target_rented_slots=1, add_periods=2, expected_cost_diamond=60,
             )).error_message.id == 7032
             assert (await env.rpc(
                 1, "SceneSkillClientPlayer", "RentSkillLoadoutSlots",
-                client_request_id=6504, target_rented_slots=5, add_periods=2, expected_cost_diamond=300,
-            )).error_message.id == 7031  # 200 真实灵石 < 300，绝不混扣 1000 绑定灵石
+                client_request_id=6504, target_rented_slots=4, add_periods=0, expected_cost_diamond=240,
+            )).error_message.id == 7031  # 200 真实灵石 < 240，绝不混扣 1000 绑定灵石
 
-            # 4) 正常首租 2 套 × 1 期（60 真实灵石）-> 解锁至 4 套，写 TX_SKILL_LOADOUT_RENT=48 审计日志
+            # 4) 首次永久买断 2 套（120 真实灵石）-> 解锁至 4 套、expires=0，写 TX_SKILL_LOADOUT_RENT=48 审计日志
             rent1 = await env.rpc(
                 1, "SceneSkillClientPlayer", "RentSkillLoadoutSlots",
-                client_request_id=6510, target_rented_slots=2, add_periods=1, expected_cost_diamond=60,
+                client_request_id=6510, target_rented_slots=2, add_periods=0, expected_cost_diamond=120,
             )
             assert not rent1.error_message.id and not rent1.replayed
             assert rent1.rented_extra_slots == 2
-            assert rent1.spent_diamond == 60
-            assert rent1.rent_expires_at_sec == now_sec + LOADOUT_RENT_PERIOD_SECONDS
+            assert rent1.spent_diamond == 120
+            assert rent1.rent_expires_at_sec == 0
             assert rent1.state.loadout.unlocked_schemes == 4
-            assert rent1.state.loadout.diamond_balance == 140
+            assert rent1.state.loadout.diamond_balance == 80
             await asyncio.sleep(0)
             rent_audits = [e for e in env.audit_entries if e.tx_type == 48]
             assert len(rent_audits) == 1
             assert rent_audits[0].correlation_id == 6510
-            assert rent_audits[0].currency_type == 1 and rent_audits[0].currency_delta == -60
+            assert rent_audits[0].currency_type == 1 and rent_audits[0].currency_delta == -120
 
             # 幂等重放（即使状态已变仍返回首次回执，不二次扣灵石）
             rent1_rep = await env.rpc(
                 1, "SceneSkillClientPlayer", "RentSkillLoadoutSlots",
-                client_request_id=6510, target_rented_slots=2, add_periods=1, expected_cost_diamond=60,
+                client_request_id=6510, target_rented_slots=2, add_periods=0, expected_cost_diamond=120,
             )
             assert not rent1_rep.error_message.id and rent1_rep.replayed
-            assert rent1_rep.spent_diamond == 60 and rent1_rep.state.loadout.diamond_balance == 140
+            assert rent1_rep.spent_diamond == 120 and rent1_rep.state.loadout.diamond_balance == 80
 
-            # 5) 租期内 15 天后加租至 3 套（add_periods=0，补差价 15 真实灵石，到期日不变）
-            now_ref[0] = now_sec + LOADOUT_RENT_PERIOD_SECONDS // 2
+            # 5) 增购至 3 套（补差额 60 真实灵石，永不过期）；禁止缩减或重复买已有席位（7033）
+            assert (await env.rpc(
+                1, "SceneSkillClientPlayer", "RentSkillLoadoutSlots",
+                client_request_id=6519, target_rented_slots=2, add_periods=0, expected_cost_diamond=0,
+            )).error_message.id == 7033
+            now_ref[0] = now_sec + 15 * 86_400
             expand = await env.rpc(
                 1, "SceneSkillClientPlayer", "RentSkillLoadoutSlots",
-                client_request_id=6511, target_rented_slots=3, add_periods=0, expected_cost_diamond=15,
+                client_request_id=6511, target_rented_slots=3, add_periods=0, expected_cost_diamond=60,
             )
             assert not expand.error_message.id
-            assert expand.rented_extra_slots == 3 and expand.spent_diamond == 15
-            assert expand.rent_expires_at_sec == now_sec + LOADOUT_RENT_PERIOD_SECONDS
+            assert expand.rented_extra_slots == 3 and expand.spent_diamond == 60
+            assert expand.rent_expires_at_sec == 0
             assert expand.state.loadout.unlocked_schemes == 5
-            assert expand.state.loadout.diamond_balance == 125
+            assert expand.state.loadout.diamond_balance == 20
 
             # 6) 保存方案 4（含自定义名、role_tag=4 生存、一体化四维加点）
             ver = expand.state.loadout.state_version
@@ -673,29 +688,30 @@ def test_565_rent_skill_loadout_slots_and_unified_attribute_schemes(tmp_path):
             assert sw1.attribute_sync_notice
             assert sw1.state.loadout.active_attribute_scheme_id == 4
 
-            # 7) 到期只锁不删：时间推进过期后 unlocked_schemes 回落 2，切方案 4 被拒 7026，但方案 4 数据仍在快照中保留
-            now_ref[0] = now_sec + LOADOUT_RENT_PERIOD_SECONDS + 10
-            expired_book = await env.rpc(1, "SceneSkillClientPlayer", "ListSkills")
-            assert expired_book.loadout.rented_extra_slots == 0
-            assert expired_book.loadout.rent_expires_at_sec == 0
-            assert expired_book.loadout.unlocked_schemes == 2
-            assert any(s.scheme_id == 4 and s.name == "龟速生存流" for s in expired_book.loadout.schemes)
-            locked_sw = await env.rpc(
+            # 7) 永久买断永不过期：时间推进 10 年后仍保留 3 个已买断席位（unlocked_schemes=5），方案 4 依然可正常切入
+            now_ref[0] = now_sec + 10 * 365 * 86_400
+            later_book = await env.rpc(1, "SceneSkillClientPlayer", "ListSkills")
+            assert later_book.loadout.rented_extra_slots == 3
+            assert later_book.loadout.rent_expires_at_sec == 0
+            assert later_book.loadout.unlocked_schemes == 5
+            assert any(s.scheme_id == 4 and s.name == "龟速生存流" for s in later_book.loadout.schemes)
+            still_ok_sw = await env.rpc(
                 1, "SceneSkillClientPlayer", "SwitchSkillLoadout",
-                scheme_id=4, state_version=expired_book.loadout.state_version, request_id="loadout-locked-s4-001",
+                scheme_id=4, state_version=later_book.loadout.state_version, request_id="loadout-perm-s4-0001",
             )
-            assert locked_sw.error_message.id == 7026
+            assert not still_ok_sw.error_message.id
+            assert still_ok_sw.state.loadout.active_scheme_id == 4
 
-            # 8) 升至 85 级满级自动永久再赠第 3 套免费槽（free_schemes=3），且防溢买上限收紧（无轻享卡最多租 4 套）
+            # 8) 升至 85 级满级自动永久再赠第 3 套免费槽（free_schemes=3），unlocked=6，且防溢买上限收紧（无轻享卡最多买 4 套）
             d1 = env.scene.rows.assemble(env.p1.snapshot)
             d1.level_component.level = 85
             await env.scene.commit_player_data(env.p1, d1)
             lv85_book = await env.rpc(1, "SceneSkillClientPlayer", "ListSkills")
             assert lv85_book.loadout.free_schemes == 3
-            assert lv85_book.loadout.unlocked_schemes == 3
+            assert lv85_book.loadout.unlocked_schemes == 6
             overbuy_85 = await env.rpc(
                 1, "SceneSkillClientPlayer", "RentSkillLoadoutSlots",
-                client_request_id=6520, target_rented_slots=5, add_periods=1, expected_cost_diamond=150,
+                client_request_id=6520, target_rented_slots=5, add_periods=0, expected_cost_diamond=120,
             )
             assert overbuy_85.error_message.id == 7033
         finally:
@@ -758,12 +774,17 @@ def test_real_tcp_local_runtime_all_active_new_skill_rpcs(tmp_path):
                 )
                 assert not r559.error_message.id and r559.dismantled_count == 1
 
-                # 565 RentSkillLoadoutSlots
+                # 565 RentSkillLoadoutSlots（永久买断：2 套 × 60 = 120 真实灵石，永不过期）
                 r565 = await _tcp_call(
                     client_a, 4, "SceneSkillClientPlayerRentSkillLoadoutSlots",
-                    client_request_id=8565, target_rented_slots=2, add_periods=1, expected_cost_diamond=60,
+                    client_request_id=8565, target_rented_slots=2, add_periods=0, expected_cost_diamond=120,
                 )
-                assert not r565.error_message.id and r565.rented_extra_slots == 2 and r565.spent_diamond == 60
+                assert (
+                    not r565.error_message.id
+                    and r565.rented_extra_slots == 2
+                    and r565.spent_diamond == 120
+                    and r565.rent_expires_at_sec == 0
+                )
                 assert r565.state.loadout.unlocked_schemes == 4
 
                 # 573 AckCraftProxyDigest

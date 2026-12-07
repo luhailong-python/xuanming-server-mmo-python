@@ -318,7 +318,7 @@ class SceneSkills:
         out.free_schemes = free_schemes
         out.light_card_bonus_schemes = LOADOUT_LIGHT_CARD_BONUS_SCHEMES if light_active else 0
         out.rented_extra_slots = active_rented
-        out.rent_expires_at_sec = stored_expires if active_rented > 0 else 0
+        out.rent_expires_at_sec = 0  # 永久买断席位永不过期
         out.server_now_sec = now_unix_sec
         out.rent_unit_price_diamond = LOADOUT_RENT_UNIT_PRICE_DIAMOND
         out.rent_period_days = LOADOUT_RENT_PERIOD_DAYS

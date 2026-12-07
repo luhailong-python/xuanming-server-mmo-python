@@ -16,8 +16,8 @@ PASSIVE_NAMES = {
 UINT64_MAX = (1 << 64) - 1
 UINT32_MAX = (1 << 32) - 1
 
-# 人物「战法·加点」一体化流派方案纯规则常量（与 C++ skill_loadout_rules.h 严格对齐）：
-# 永久免费 2 套 + 85 级满级永久赠 1 套（共 3 套）+ 仙途轻享卡 +2 套 + 按套按月租用 0..5 套，总计 7 套封顶。
+# 人物「战法·加点」一体化流派方案纯规则（与 C++ skill_loadout_rules.h 严格对齐）：
+# 永久免费 2 套 + 85 级满级永久赠 1 套（共 3 套）+ 仙途轻享卡 +2 套 + 单套 60 真实灵石永久买断 0..5 套，总计 7 套封顶。
 LOADOUT_BASE_FREE_SCHEMES = 2
 LOADOUT_MAX_LEVEL_FREE_SCHEME_UNLOCK_LEVEL = 85
 LOADOUT_MAX_LEVEL_BONUS_FREE_SCHEMES = 1
@@ -31,13 +31,14 @@ LOADOUT_MAX_PURSUIT_SLOTS = 1
 LOADOUT_MAX_OPENING_SLOTS = 1
 LOADOUT_MAX_NAME_CODE_POINTS = 12
 
-LOADOUT_RENT_UNIT_PRICE_DIAMOND = 30
-LOADOUT_RENT_PERIOD_DAYS = 30
+# 2026-12-07 95:5 与时间保值升级：单套 60 真实灵石永久买断（period=0、expires=0 表示永久不过期）。
+LOADOUT_RENT_UNIT_PRICE_DIAMOND = 60
+LOADOUT_RENT_PERIOD_DAYS = 0
 LOADOUT_SECONDS_PER_DAY = 86_400
-LOADOUT_RENT_PERIOD_SECONDS = LOADOUT_RENT_PERIOD_DAYS * LOADOUT_SECONDS_PER_DAY
-LOADOUT_RENT_MAX_REMAINING_DAYS = 180
-LOADOUT_RENT_MAX_REMAINING_SECONDS = LOADOUT_RENT_MAX_REMAINING_DAYS * LOADOUT_SECONDS_PER_DAY
-LOADOUT_RENT_MAX_PERIODS_PER_CALL = 6
+LOADOUT_RENT_PERIOD_SECONDS = 0
+LOADOUT_RENT_MAX_REMAINING_DAYS = 0
+LOADOUT_RENT_MAX_REMAINING_SECONDS = 0
+LOADOUT_RENT_MAX_PERIODS_PER_CALL = 1
 
 _LOADOUT_DEFAULT_NAMES = ("方案一", "方案二", "方案三", "方案四", "方案五", "方案六", "方案七")
 _LOADOUT_BLOCKED_TERMS = ("官方", "客服", "管理员", "系统消息", "外挂", "代充", "私服", "gm", "admin")
@@ -64,9 +65,8 @@ class LoadoutRentPlan:
 
 
 def active_rented_loadout_slots(stored_rented_slots: int, rent_expires_at_sec: int, now_unix_sec: int) -> int:
-    """计算当前时刻仍在有效期内的付费租用额外槽位数（过期即锁不删）。"""
-    if rent_expires_at_sec <= now_unix_sec:
-        return 0
+    """计算当前永久买断的额外槽位数（永久买断永不过期，忽略历史到期时间戳）。"""
+    del rent_expires_at_sec, now_unix_sec
     return min(max(0, int(stored_rented_slots)), LOADOUT_MAX_RENTED_EXTRA_SLOTS)
 
 
@@ -135,53 +135,25 @@ def plan_skill_loadout_rent(
     add_periods: int,
     free_schemes: int = LOADOUT_BASE_FREE_SCHEMES,
 ) -> LoadoutRentPlan:
-    """按套按月租用 / 扩容补差价 / 续期纯规划（向上取整防拆单套利、防溢买、180 天封顶）。"""
-    max_rentable = max_rentable_extra_loadout_slots(free_schemes, light_card_active)
-    active_rented = active_rented_loadout_slots(stored_rented_slots, current_expires_at_sec, now_unix_sec)
-    rent_active = active_rented > 0 and current_expires_at_sec > now_unix_sec
-    remaining_sec = (current_expires_at_sec - now_unix_sec) if rent_active else 0
+    """单套永久买断纯规划（时间保值：60 真实灵石/套永久拥有，永不过期、永不锁槽，仅按新增席位差额一次性扣费）。"""
+    del current_expires_at_sec, now_unix_sec
+    max_buyable = max_rentable_extra_loadout_slots(free_schemes, light_card_active)
+    current_owned = min(max(0, int(stored_rented_slots)), LOADOUT_MAX_RENTED_EXTRA_SLOTS)
 
-    if target_rented_slots < 1 or target_rented_slots > max_rentable:
-        return LoadoutRentPlan(error=LoadoutRentError.SLOTS_INVALID)
-    min_allowed_in_term = min(active_rented, max_rentable)
-    if rent_active and target_rented_slots < min_allowed_in_term:
-        return LoadoutRentPlan(error=LoadoutRentError.SLOTS_INVALID)
     if add_periods > LOADOUT_RENT_MAX_PERIODS_PER_CALL:
         return LoadoutRentPlan(error=LoadoutRentError.STACK_LIMIT)
-    if not rent_active and add_periods == 0:
-        return LoadoutRentPlan(error=LoadoutRentError.INVALID_PARAM)
-    if rent_active and add_periods == 0 and target_rented_slots <= active_rented:
-        return LoadoutRentPlan(error=LoadoutRentError.INVALID_PARAM)
+    if target_rented_slots < 1 or target_rented_slots > max_buyable or target_rented_slots <= current_owned:
+        return LoadoutRentPlan(error=LoadoutRentError.SLOTS_INVALID)
 
-    add_sec = add_periods * LOADOUT_RENT_PERIOD_SECONDS
-    if add_periods > 0:
-        if remaining_sec > LOADOUT_RENT_MAX_REMAINING_SECONDS or (
-            LOADOUT_RENT_MAX_REMAINING_SECONDS - remaining_sec < add_sec
-        ):
-            return LoadoutRentPlan(error=LoadoutRentError.STACK_LIMIT)
-        if now_unix_sec > UINT64_MAX - remaining_sec - add_sec:
-            return LoadoutRentPlan(error=LoadoutRentError.STACK_LIMIT)
-
-    added_slots = (target_rented_slots - active_rented) if (rent_active and target_rented_slots > active_rented) else 0
-    prorate_cost = 0
-    if added_slots > 0 and remaining_sec > 0:
-        per_period = added_slots * LOADOUT_RENT_UNIT_PRICE_DIAMOND
-        full_periods = remaining_sec // LOADOUT_RENT_PERIOD_SECONDS
-        rem_sec = remaining_sec % LOADOUT_RENT_PERIOD_SECONDS
-        prorate_cost = full_periods * per_period + (
-            0 if rem_sec == 0 else (per_period * rem_sec + LOADOUT_RENT_PERIOD_SECONDS - 1) // LOADOUT_RENT_PERIOD_SECONDS
-        )
-        if prorate_cost == 0:
-            prorate_cost = 1
-    renew_cost = target_rented_slots * LOADOUT_RENT_UNIT_PRICE_DIAMOND * add_periods
-    new_expires = (now_unix_sec + remaining_sec + add_sec) if add_periods > 0 else current_expires_at_sec
+    added_slots = target_rented_slots - current_owned
+    total_cost = added_slots * LOADOUT_RENT_UNIT_PRICE_DIAMOND
     return LoadoutRentPlan(
         error=LoadoutRentError.NONE,
         new_rented_slots=target_rented_slots,
-        new_expires_at_sec=new_expires,
-        prorate_cost_diamond=prorate_cost,
-        renew_cost_diamond=renew_cost,
-        total_cost_diamond=prorate_cost + renew_cost,
+        new_expires_at_sec=0,
+        prorate_cost_diamond=0,
+        renew_cost_diamond=total_cost,
+        total_cost_diamond=total_cost,
     )
 
 
