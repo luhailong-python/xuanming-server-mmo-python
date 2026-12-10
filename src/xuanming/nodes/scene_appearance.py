@@ -63,10 +63,30 @@ TX_COSMETIC_GIFT_REVOKE = 58
 
 SAFE_CITY_SCENE_CONFIG_IDS = frozenset({1, 4})
 MAX_CONCURRENT_CELEBRATIONS_PER_SCENE = 5
-CELEBRATION_DURATION_SECONDS = 120
-CELEBRATION_MIN_LEVEL = 10
-CELEBRATION_WEEKLY_BIND_GOLD_CAP = 3000
-CELEBRATION_ITEM_REWARDS = {3418: 150, 3419: 350, 3420: 450}
+CELEBRATION_MAX_BLESSING_TEMPLATE_ID = 8
+CELEBRATION_KIND_FIREWORK = 1
+CELEBRATION_KIND_LANTERN = 2
+CELEBRATION_KIND_LION_DANCE = 3
+CELEBRATION_KIND_TEA_TABLE = 4
+CELEBRATION_KIND_GRAND_FIREWORKS = 5
+CELEBRATION_VISUAL_BUFF_FORTUNE_GLYPH = 1
+CELEBRATION_VISUAL_BUFF_RED_LANTERN = 2
+CELEBRATION_VISUAL_BUFF_LION_HEADGEAR = 3
+CELEBRATION_VISUAL_BUFF_STARLIGHT_HALO = 4
+# item_id -> (kind, duration_sec, fortune_points, default_blessing_tpl, visual_buff_id, visual_buff_duration_sec)
+CELEBRATION_ITEM_SPECS: dict[int, tuple[int, int, int, int, int, int]] = {
+    3422: (CELEBRATION_KIND_FIREWORK, 45, 10, 1, CELEBRATION_VISUAL_BUFF_FORTUNE_GLYPH, 900),
+    3423: (CELEBRATION_KIND_LION_DANCE, 150, 60, 2, CELEBRATION_VISUAL_BUFF_LION_HEADGEAR, 900),
+    3424: (CELEBRATION_KIND_GRAND_FIREWORKS, 240, 300, 3, CELEBRATION_VISUAL_BUFF_STARLIGHT_HALO, 1200),
+    3418: (CELEBRATION_KIND_LANTERN, 90, 20, 4, CELEBRATION_VISUAL_BUFF_RED_LANTERN, 900),
+    3419: (CELEBRATION_KIND_FIREWORK, 120, 50, 5, CELEBRATION_VISUAL_BUFF_FORTUNE_GLYPH, 900),
+    3420: (CELEBRATION_KIND_TEA_TABLE, 150, 60, 6, CELEBRATION_VISUAL_BUFF_RED_LANTERN, 900),
+}
+CELEBRATION_FORTUNE_MILESTONES: tuple[tuple[int, int], ...] = (
+    (10, 14),
+    (100, 15),
+    (300, 16),
+)
 COSMETIC_GIFT_WEEKLY_LIMIT = 5
 COSMETIC_GIFT_MIN_FRIEND_DAYS_MS = 7 * 86_400 * 1000
 SHOWCASE_SLOT_FORMATION = 1
@@ -595,7 +615,7 @@ class SceneAppearance:
         data.bag_component.CopyFrom(bag)
         return 0
 
-    def fill_info(self, data, now_sec: int, info) -> None:
+    def fill_info(self, data, now_sec: int, info, *, world=None, player_id: int = 0) -> None:
         """按权威存档与当前配置表填充 ``PlayerAppearanceInfo``（只读，不产生脏写）。"""
         info.Clear()
         info.server_now = int(now_sec)
@@ -839,16 +859,21 @@ class SceneAppearance:
                     info.equipped_showcase_cosmetics[int(slot_kind)] = int(cosmetic_id)
 
         week_start_ms = utc8_monday_05_week_start_ms(int(now_sec) * 1000)
-        cel_week = int(getattr(profile, "celebration_week_start_ms", 0))
-        info.celebration_bind_gold_claimed = (
-            int(getattr(profile, "celebration_bind_gold_claimed", 0)) if cel_week >= week_start_ms else 0
-        )
-        info.celebration_bind_gold_weekly_cap = CELEBRATION_WEEKLY_BIND_GOLD_CAP
+        info.celebration_bind_gold_claimed = 0
+        info.celebration_bind_gold_weekly_cap = 0
+        info.celebration_fortune_points = int(getattr(profile, "celebration_fortune_points", 0))
+        info.celebration_cheer_received = int(getattr(profile, "celebration_cheer_received", 0))
         gift_week = int(getattr(profile, "cosmetic_gift_week_start_ms", 0))
         info.cosmetic_gift_sent_this_week = (
             int(getattr(profile, "cosmetic_gift_sent_count", 0)) if gift_week >= week_start_ms else 0
         )
         info.cosmetic_gift_weekly_limit = COSMETIC_GIFT_WEEKLY_LIMIT
+        if world is not None:
+            scene_cfg_id = int(getattr(world, "scene_config_id", getattr(world, "config_id", 0)))
+            scene_id = int(getattr(world, "scene_id", getattr(world, "id", 1)))
+            if scene_cfg_id in SAFE_CITY_SCENE_CONFIG_IDS:
+                for cel in self._prune_celebrations(scene_id, int(now_sec)):
+                    info.active_city_celebrations.add().CopyFrom(self._celebration_view(cel, player_id))
 
     def _broadcast_appearance_changed(
         self,
@@ -876,10 +901,10 @@ class SceneAppearance:
         self.fill_info(data, now_sec, notify.info)
         self.scene._push(player, _NOTIFY_APPEARANCE_STATE, notify)
 
-    def get_info(self, _world, player, route, _request):
+    def get_info(self, world, player, route, _request):
         data = self.scene.rows.assemble(player.snapshot)
         response = self.protocol.message(route.response_type)
-        self.fill_info(data, self.now_s(), response.info)
+        self.fill_info(data, self.now_s(), response.info, world=world, player_id=player.player_id)
         return response
 
     async def switch_appearance(self, world, player, route, request):
@@ -1614,11 +1639,15 @@ class SceneAppearance:
             caster_player_id=cel["caster_player_id"],
             caster_name=cel["caster_name"],
             item_config_id=cel["item_config_id"],
-            bind_gold_reward=cel["bind_gold_reward"],
+            bind_gold_reward=0,
             started_at_sec=cel["started_at_sec"],
             expires_at_sec=cel["expires_at_sec"],
             scene_config_id=cel["scene_config_id"],
             claimed_by_me=viewer_id in cel["claimers"],
+            blessing_template_id=cel["blessing_template_id"],
+            celebration_kind=cel["celebration_kind"],
+            cheer_count=len(cel["claimers"]),
+            fortune_points_awarded=cel["fortune_points"],
         )
 
     async def cast_city_celebration(self, world, player, route, request):
@@ -1626,16 +1655,24 @@ class SceneAppearance:
         if not request.client_request_id:
             return self._reject(route, INVALID)
         item_id = int(request.item_config_id)
-        reward = CELEBRATION_ITEM_REWARDS.get(item_id)
-        if reward is None:
+        spec = CELEBRATION_ITEM_SPECS.get(item_id)
+        requested_tpl = int(getattr(request, "blessing_template_id", 0))
+        if spec is None or requested_tpl < 0 or requested_tpl > CELEBRATION_MAX_BLESSING_TEMPLATE_ID:
             return self._reject(route, INVALID)
+        cel_kind, duration_sec, fortune_points, default_tpl, visual_buff_id, visual_duration_sec = spec
+        blessing_tpl = requested_tpl if requested_tpl != 0 else default_tpl
+
         data = self.scene.rows.assemble(player.snapshot)
         ledger = data.client_request_ledger
         error, fingerprint, prior = client_request.check(ledger, request, _CAST_CITY_CELEBRATION_KIND)
         if error:
             return self._reject(route, error)
         if prior is not None:
-            return self.protocol.message(route.response_type, replayed=True)
+            return self.protocol.message(
+                route.response_type,
+                total_fortune_points=int(getattr(data.profile_component, "celebration_fortune_points", 0)),
+                replayed=True,
+            )
         if mut_tip := self._check_mutability(player):
             return self._reject(route, mut_tip)
 
@@ -1656,6 +1693,26 @@ class SceneAppearance:
         if consume_err:
             return self._reject(route, APPEARANCE_UNAVAILABLE)
 
+        profile = data.profile_component
+        next_fortune = int(getattr(profile, "celebration_fortune_points", 0)) + fortune_points
+        profile.celebration_fortune_points = next_fortune
+        newly_unlocked: list[int] = []
+        sc_table = self._table("CosmeticShowcase")
+        sc_bits = bytes(getattr(profile, "showcase_cosmetic_owned_bits", b""))
+        for req_points, showcase_id in CELEBRATION_FORTUNE_MILESTONES:
+            if next_fortune < req_points:
+                continue
+            row = sc_table.get(showcase_id) if sc_table is not None else None
+            if row is None or not getattr(row, "enabled", 0):
+                continue
+            bit_idx = _cosmetic_bit_index(self.tables, "CosmeticShowcase", showcase_id)
+            if bit_idx is None or test_packed_bit(sc_bits, bit_idx):
+                continue
+            sc_bits = set_packed_bit(sc_bits, bit_idx)
+            newly_unlocked.append(showcase_id)
+        if newly_unlocked:
+            profile.showcase_cosmetic_owned_bits = sc_bits
+
         client_request.remember(ledger, request.client_request_id, _CAST_CITY_CELEBRATION_KIND, fingerprint)
         audit = self.assets.make_audit_callback(
             player, before_data, data, TX_SOCIAL_CELEBRATION_CAST, correlation=request.client_request_id,
@@ -1670,21 +1727,37 @@ class SceneAppearance:
         cel = {
             "celebration_id": cel_id,
             "caster_player_id": player.player_id,
-            "caster_name": str(getattr(data.profile_component, "name", "") or f"道友 {player.player_id}"),
+            "caster_name": str(getattr(profile, "name", "") or f"道友 {player.player_id}"),
             "item_config_id": item_id,
-            "bind_gold_reward": reward,
+            "blessing_template_id": blessing_tpl,
+            "celebration_kind": cel_kind,
+            "fortune_points": fortune_points,
+            "visual_buff_id": visual_buff_id,
+            "visual_buff_duration_sec": visual_duration_sec,
             "started_at_sec": now_sec,
-            "expires_at_sec": now_sec + CELEBRATION_DURATION_SECONDS,
+            "expires_at_sec": now_sec + duration_sec,
             "scene_config_id": scene_cfg_id,
             "claimers": set(),
         }
         active.append(cel)
         view = self._celebration_view(cel, player.player_id)
-        notify = self.protocol.message("CityCelebrationNotify", celebration=view, active_count_in_scene=len(active))
+        notify = self.protocol.message(
+            "CityCelebrationNotify",
+            celebration=self._celebration_view(cel, 0),
+            active_count_in_scene=len(active),
+        )
         if world is not None:
             for member in list(world.players.values()):
                 self.scene._push(member, _NOTIFY_CITY_CELEBRATION, notify)
-        return self.protocol.message(route.response_type, celebration=view, replayed=False)
+        if newly_unlocked:
+            self._push_state_notify(player, data, now_sec, trial_expired=False)
+        return self.protocol.message(
+            route.response_type,
+            celebration=view,
+            total_fortune_points=next_fortune,
+            newly_unlocked_showcase_ids=newly_unlocked,
+            replayed=False,
+        )
 
     async def claim_city_celebration_gift(self, world, player, route, request):
         now_sec = self.now_s()
@@ -1695,21 +1768,29 @@ class SceneAppearance:
         error, fingerprint, prior = client_request.check(ledger, request, _CLAIM_CITY_CELEBRATION_GIFT_KIND)
         if error:
             return self._reject(route, error)
+        scene_cfg_id = int(getattr(world, "scene_config_id", getattr(world, "config_id", 0))) if world is not None else 0
+        scene_id = int(getattr(world, "scene_id", getattr(world, "id", 1))) if world is not None else 1
         if prior is not None:
+            active = self._prune_celebrations(scene_id, now_sec)
+            cel = next((c for c in active if c["celebration_id"] == int(request.celebration_id)), None)
+            visual_buff_id = cel["visual_buff_id"] if cel is not None else CELEBRATION_VISUAL_BUFF_FORTUNE_GLYPH
+            visual_dur = cel["visual_buff_duration_sec"] if cel is not None else 900
+            cheer_count = len(cel["claimers"]) if cel is not None else 1
             return self.protocol.message(
-                route.response_type, celebration_id=request.celebration_id,
-                weekly_cap=CELEBRATION_WEEKLY_BIND_GOLD_CAP, replayed=True,
+                route.response_type,
+                celebration_id=request.celebration_id,
+                granted_bind_gold=0,
+                weekly_claimed_total=0,
+                weekly_cap=0,
+                visual_buff_id=visual_buff_id,
+                visual_buff_expires_at_sec=now_sec + visual_dur,
+                cheer_count=cheer_count,
+                replayed=True,
             )
         if mut_tip := self._check_mutability(player):
             return self._reject(route, mut_tip)
-
-        scene_cfg_id = int(getattr(world, "scene_config_id", getattr(world, "config_id", 0))) if world is not None else 0
-        scene_id = int(getattr(world, "scene_id", getattr(world, "id", 1))) if world is not None else 1
         if scene_cfg_id not in SAFE_CITY_SCENE_CONFIG_IDS:
             return self._reject(route, CITY_CELEBRATION_NOT_SAFE_CITY)
-        level = int(getattr(data.level_component, "level", 0)) if data.HasField("level_component") else 0
-        if level < CELEBRATION_MIN_LEVEL:
-            return self._reject(route, CITY_CELEBRATION_LEVEL_TOO_LOW)
 
         active = self._prune_celebrations(scene_id, now_sec)
         cel = next((c for c in active if c["celebration_id"] == int(request.celebration_id)), None)
@@ -1718,34 +1799,46 @@ class SceneAppearance:
         if player.player_id in cel["claimers"]:
             return self._reject(route, CITY_CELEBRATION_ALREADY_CLAIMED)
 
-        profile = data.profile_component
-        week_start_ms = utc8_monday_05_week_start_ms(int(now_sec) * 1000)
-        if int(profile.celebration_week_start_ms) < week_start_ms:
-            profile.celebration_week_start_ms = week_start_ms
-            profile.celebration_bind_gold_claimed = 0
-        remaining = CELEBRATION_WEEKLY_BIND_GOLD_CAP - int(profile.celebration_bind_gold_claimed)
-        if remaining <= 0:
-            return self._reject(route, CITY_CELEBRATION_WEEKLY_CAP_REACHED)
-        grant = min(cel["bind_gold_reward"], remaining)
-        before_data = clone(data) if self.assets.audit_enabled else None
-        if self.assets.add_currency(data, CURRENCY_BIND_GOLD, grant) != 0:
-            return self._reject(route, APPEARANCE_UNAVAILABLE)
-        profile.celebration_bind_gold_claimed = int(profile.celebration_bind_gold_claimed) + grant
+        # 双零红线：0 经济/绑银掉落、0 概率，仅登记本场贺岁并返回纯视觉趣味装扮。
         client_request.remember(ledger, request.client_request_id, _CLAIM_CITY_CELEBRATION_GIFT_KIND, fingerprint)
-        audit = self.assets.make_audit_callback(
-            player, before_data, data, TX_SOCIAL_CELEBRATION_CLAIM, correlation=request.client_request_id,
-        )
         try:
-            await self.scene.commit_player_data(player, data, on_committed=audit)
+            await self.scene.commit_player_data(player, data)
         except (StoreRejected, StoreUnavailable, OSError):
             return self._reject(route, UNAVAILABLE)
+
         cel["claimers"].add(player.player_id)
+        cheer_count = len(cel["claimers"])
+        if world is not None:
+            caster = world.players.get(cel["caster_player_id"])
+            if caster is not None and not self._check_mutability(caster):
+                caster_data = self.scene.rows.assemble(caster.snapshot)
+                caster_data.profile_component.celebration_cheer_received = (
+                    int(getattr(caster_data.profile_component, "celebration_cheer_received", 0)) + 1
+                )
+                try:
+                    await self.scene.commit_player_data(caster, caster_data)
+                except (StoreRejected, StoreUnavailable, OSError):
+                    pass
+            if cheer_count <= 5 or cheer_count % 5 == 0:
+                cheerer_name = str(getattr(data.profile_component, "name", "") or f"道友 {player.player_id}")
+                cheer_notify = self.protocol.message(
+                    "CityCelebrationNotify",
+                    celebration=self._celebration_view(cel, 0),
+                    active_count_in_scene=len(active),
+                    latest_cheerer_name=cheerer_name,
+                )
+                for member in list(world.players.values()):
+                    self.scene._push(member, _NOTIFY_CITY_CELEBRATION, cheer_notify)
+
         return self.protocol.message(
             route.response_type,
             celebration_id=cel["celebration_id"],
-            granted_bind_gold=grant,
-            weekly_claimed_total=int(profile.celebration_bind_gold_claimed),
-            weekly_cap=CELEBRATION_WEEKLY_BIND_GOLD_CAP,
+            granted_bind_gold=0,
+            weekly_claimed_total=0,
+            weekly_cap=0,
+            visual_buff_id=cel["visual_buff_id"],
+            visual_buff_expires_at_sec=now_sec + cel["visual_buff_duration_sec"],
+            cheer_count=cheer_count,
             replayed=False,
         )
 

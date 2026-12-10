@@ -1,4 +1,4 @@
-"""组队实时语音多端签发器（LiveKit / 微信小游戏 wx.joinVoIPChat / 抖音火山 RTC 001）。
+"""组队实时语音多端签发与撤权器（LiveKit / 微信小游戏 wx.joinVoIPChat / 抖音火山 RTC 001）。
 
 与权威 C++/Go 仓 go/match/internal/team/voice*.go 保持逐字节协议与签名算法一致，纯标准库实现，默认关闭（fail-closed）。
 """
@@ -9,12 +9,18 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import secrets
 import struct
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Callable, Mapping
+
+logger = logging.getLogger(__name__)
 
 PLATFORM_UNSPECIFIED = 0
 PLATFORM_LIVEKIT = 1
@@ -27,14 +33,29 @@ VOLC_PRIV_PUBLISH_STREAM = 0
 VOLC_PRIV_PUBLISH_AUDIO = 1
 VOLC_PRIV_SUBSCRIBE_STREAM = 4
 
+DEFAULT_TOKEN_TTL_SECONDS = 600
+MIN_TOKEN_TTL_SECONDS = 60
+MAX_TOKEN_TTL_SECONDS = 3600
+HTTP_TIMEOUT_SECONDS = 2.0
+
+
+def derive_livekit_http_base(ws_url: str) -> str:
+    raw = (ws_url or "").strip().rstrip("/")
+    if raw.startswith("wss://"):
+        return "https://" + raw[len("wss://") :]
+    if raw.startswith("ws://"):
+        return "http://" + raw[len("ws://") :]
+    return raw
+
 
 @dataclass(frozen=True)
 class TeamVoiceConfig:
     enabled: bool = False
-    token_ttl_seconds: int = 600
+    token_ttl_seconds: int = DEFAULT_TOKEN_TTL_SECONDS
     room_prefix: str = "tv"
     room_salt: str = ""
     livekit_server_url: str = ""
+    livekit_http_url: str = ""
     livekit_api_key: str = ""
     livekit_api_secret: str = ""
     wechat_app_id: str = ""
@@ -43,9 +64,43 @@ class TeamVoiceConfig:
     douyin_app_id: str = ""
     douyin_app_key: str = ""
 
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> TeamVoiceConfig:
+        source = os.environ if env is None else env
+        enabled_raw = (source.get("TEAM_VOICE_ENABLED") or "").strip().lower()
+        if enabled_raw not in ("1", "true", "yes", "on"):
+            return cls()
+        ttl_raw = (source.get("TEAM_VOICE_TOKEN_TTL_SECONDS") or "").strip()
+        ttl = int(ttl_raw) if ttl_raw else DEFAULT_TOKEN_TTL_SECONDS
+        if ttl < MIN_TOKEN_TTL_SECONDS or ttl > MAX_TOKEN_TTL_SECONDS:
+            raise ValueError(
+                f"TEAM_VOICE_TOKEN_TTL_SECONDS must be in [{MIN_TOKEN_TTL_SECONDS}, {MAX_TOKEN_TTL_SECONDS}], got {ttl}"
+            )
+        return cls(
+            enabled=True,
+            token_ttl_seconds=ttl,
+            room_prefix=(source.get("TEAM_VOICE_ROOM_PREFIX") or "tv").strip() or "tv",
+            room_salt=(source.get("TEAM_VOICE_ROOM_SALT") or "").strip(),
+            livekit_server_url=(source.get("TEAM_VOICE_LIVEKIT_SERVER_URL") or "").strip(),
+            livekit_http_url=(source.get("TEAM_VOICE_LIVEKIT_HTTP_URL") or "").strip(),
+            livekit_api_key=(source.get("TEAM_VOICE_LIVEKIT_API_KEY") or "").strip(),
+            livekit_api_secret=(source.get("TEAM_VOICE_LIVEKIT_API_SECRET") or "").strip(),
+            wechat_app_id=(source.get("TEAM_VOICE_WECHAT_APP_ID") or "").strip(),
+            wechat_app_secret=(source.get("TEAM_VOICE_WECHAT_APP_SECRET") or "").strip(),
+            wechat_api_base=(source.get("TEAM_VOICE_WECHAT_API_BASE") or "https://api.weixin.qq.com").strip()
+            or "https://api.weixin.qq.com",
+            douyin_app_id=(source.get("TEAM_VOICE_DOUYIN_RTC_APP_ID") or "").strip(),
+            douyin_app_key=(source.get("TEAM_VOICE_DOUYIN_RTC_APP_KEY") or "").strip(),
+        )
+
     @property
     def livekit_usable(self) -> bool:
         return bool(self.livekit_server_url.strip() and self.livekit_api_key.strip() and self.livekit_api_secret.strip())
+
+    @property
+    def effective_livekit_http_url(self) -> str:
+        raw = self.livekit_http_url.strip().rstrip("/")
+        return raw if raw else derive_livekit_http_base(self.livekit_server_url)
 
     @property
     def wechat_usable(self) -> bool:
@@ -74,6 +129,15 @@ def derive_voice_room_name(prefix: str, salt: str, team_id: int) -> str:
     return f"{base}_{digest}"
 
 
+def _sign_hs256_claims(claims: dict[str, object], api_secret: str) -> str:
+    header = json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode("utf-8")
+    payload = json.dumps(claims, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    b64 = lambda raw: base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+    signing_input = f"{b64(header)}.{b64(payload)}"
+    sig = hmac.new(api_secret.encode("utf-8"), signing_input.encode("ascii"), hashlib.sha256).digest()
+    return f"{signing_input}.{b64(sig)}"
+
+
 def sign_livekit_hs256_jwt(
     *,
     api_key: str,
@@ -84,8 +148,7 @@ def sign_livekit_hs256_jwt(
     now_sec: int,
     ttl_sec: int,
 ) -> str:
-    header = json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode("utf-8")
-    payload = json.dumps(
+    return _sign_hs256_claims(
         {
             "iss": api_key,
             "sub": identity,
@@ -102,13 +165,33 @@ def sign_livekit_hs256_jwt(
                 "canPublishSources": ["microphone"],
             },
         },
-        separators=(",", ":"),
-        ensure_ascii=False,
-    ).encode("utf-8")
-    b64 = lambda raw: base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
-    signing_input = f"{b64(header)}.{b64(payload)}"
-    sig = hmac.new(api_secret.encode("utf-8"), signing_input.encode("ascii"), hashlib.sha256).digest()
-    return f"{signing_input}.{b64(sig)}"
+        api_secret,
+    )
+
+
+def sign_livekit_admin_jwt(
+    *,
+    api_key: str,
+    api_secret: str,
+    room_name: str,
+    room_admin: bool,
+    now_sec: int,
+) -> str:
+    grant: dict[str, object] = {"room": room_name}
+    if room_admin:
+        grant["roomAdmin"] = True
+    else:
+        grant["roomCreate"] = True
+    return _sign_hs256_claims(
+        {
+            "iss": api_key,
+            "jti": secrets.token_hex(8),
+            "nbf": now_sec - 5,
+            "exp": now_sec + 60,
+            "video": grant,
+        },
+        api_secret,
+    )
 
 
 def sign_wechat_voip_chat(app_id: str, group_id: str, nonce_str: str, time_stamp: int, session_key: str) -> str:
@@ -118,6 +201,32 @@ def sign_wechat_voip_chat(app_id: str, group_id: str, nonce_str: str, time_stamp
         "".join(parts).encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()
+
+
+def _default_exchange_wechat_session_key(api_base: str, app_id: str, app_secret: str, code: str) -> str:
+    base = (api_base or "https://api.weixin.qq.com").strip().rstrip("/")
+    query = urllib.parse.urlencode(
+        {
+            "appid": app_id,
+            "secret": app_secret,
+            "js_code": code,
+            "grant_type": "authorization_code",
+        }
+    )
+    req = urllib.request.Request(f"{base}/sns/jscode2session?{query}", method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
+            if resp.status != 200:
+                logger.warning("wechat jscode2session failed status=%s", resp.status)
+                return ""
+            data = json.loads(resp.read(8192).decode("utf-8"))
+            if int(data.get("errcode") or 0) != 0:
+                logger.warning("wechat jscode2session rejected errcode=%s", data.get("errcode"))
+                return ""
+            return str(data.get("session_key") or "").strip()
+    except Exception as exc:
+        logger.warning("wechat jscode2session error=%s", type(exc).__name__)
+        return ""
 
 
 def _pack_volc_bytes(data: bytes) -> bytes:
@@ -165,6 +274,10 @@ class TeamVoiceIssuer:
     def supported(self) -> bool:
         return self.config.any_provider_usable
 
+    @property
+    def can_revoke_livekit(self) -> bool:
+        return self.config.enabled and self.config.livekit_usable and bool(self.config.effective_livekit_http_url)
+
     def room_name(self, team_id: int) -> str:
         return derive_voice_room_name(self.config.room_prefix, self.config.room_salt, team_id)
 
@@ -180,7 +293,7 @@ class TeamVoiceIssuer:
         if not self.supported:
             return None, 1006  # kFeatureUnavailable
         now_sec = int(self.clock())
-        ttl_sec = self.config.token_ttl_seconds if self.config.token_ttl_seconds > 0 else 600
+        ttl_sec = self.config.token_ttl_seconds if self.config.token_ttl_seconds > 0 else DEFAULT_TOKEN_TTL_SECONDS
         expire_at_ms = (now_sec + ttl_sec) * 1000
         room = self.room_name(team_id)
         identity = f"p_{player_id}"
@@ -214,9 +327,7 @@ class TeamVoiceIssuer:
             code = (minigame_login_code or "").strip()
             if not code or len(code) > 256:
                 return None, 1005  # kInvalidParameter
-            resolver = self.wechat_session_resolver
-            if resolver is None:
-                return None, 4030  # kTeamInternal
+            resolver = self.wechat_session_resolver or _default_exchange_wechat_session_key
             session_key = resolver(
                 self.config.wechat_api_base,
                 self.config.wechat_app_id.strip(),
@@ -261,3 +372,54 @@ class TeamVoiceIssuer:
             }, 0
 
         return None, 1005
+
+    def revoke_livekit_participant(self, team_id: int, player_id: int) -> bool:
+        if not self.can_revoke_livekit or not team_id or not player_id:
+            return False
+        room = self.room_name(team_id)
+        return self._call_livekit_twirp(
+            "/twirp/livekit.RoomService/RemoveParticipant",
+            room,
+            {"room": room, "identity": f"p_{player_id}"},
+            room_admin=True,
+        )
+
+    def delete_livekit_room(self, team_id: int) -> bool:
+        if not self.can_revoke_livekit or not team_id:
+            return False
+        room = self.room_name(team_id)
+        return self._call_livekit_twirp(
+            "/twirp/livekit.RoomService/DeleteRoom",
+            room,
+            {"room": room},
+            room_admin=False,
+        )
+
+    def _call_livekit_twirp(self, path: str, room_name: str, payload: dict[str, str], *, room_admin: bool) -> bool:
+        admin_token = sign_livekit_admin_jwt(
+            api_key=self.config.livekit_api_key.strip(),
+            api_secret=self.config.livekit_api_secret.strip(),
+            room_name=room_name,
+            room_admin=room_admin,
+            now_sec=int(self.clock()),
+        )
+        req = urllib.request.Request(
+            f"{self.config.effective_livekit_http_url}{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {admin_token}",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
+                return resp.status in (200, 404)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return True
+            logger.warning("livekit twirp revocation failed path=%s room=%s status=%s", path, room_name, exc.code)
+            return False
+        except Exception as exc:
+            logger.warning("livekit twirp revocation error path=%s room=%s err=%s", path, room_name, type(exc).__name__)
+            return False

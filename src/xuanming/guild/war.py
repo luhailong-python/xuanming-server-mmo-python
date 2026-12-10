@@ -141,7 +141,7 @@ BOUNTY_TAG_BANNER_BREAK = 5
 
 LEYLINES: tuple[tuple[int, str, int], ...] = (
     (1, "八仙岛", 2),
-    (2, "碧渊水宫", 5),
+    (2, "青岚镇", 4),
     (3, "月汐湾", 3),
 )
 LEYLINE_BY_ID: dict[int, tuple[str, int]] = {lid: (name, scene_cfg) for lid, name, scene_cfg in LEYLINES}

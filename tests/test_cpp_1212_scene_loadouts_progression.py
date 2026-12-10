@@ -592,10 +592,12 @@ def test_battle_progression_level_up_weekly_silver_cap_and_npc_isolation(tmp_pat
         assert panel_resp.panel.next_level_exp == 550     # 1950 - 1400
         assert panel_resp.panel.is_max_level is False
 
-        # 野外灵潮窗口纯规则验证（[2,3,5], 3600s/2400s）
+        # 野外灵潮窗口纯规则验证（[2,3,4], 3600s/2400s）
         assert is_world_tide_active_on_scene(0, 2) is True
         assert is_world_tide_active_on_scene(2400, 2) is False
         assert is_world_tide_active_on_scene(3600, 3) is True
+        assert is_world_tide_active_on_scene(7200, 4) is True
+        assert is_world_tide_active_on_scene(7200, 5) is False
 
     asyncio.run(run())
 

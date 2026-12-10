@@ -14,7 +14,7 @@ def test_missing_required_navigation_fences_movement_and_team_follow(tmp_path):
                           SqlitePlayerStore(tmp_path / "nav.sqlite"), PlayerRowCodec(p),
                           lambda player, content: sent.append((player.player_id, content)))
         scene.tables = {"BaseScene": {
-            1: SimpleNamespace(nav_bin_file="data/scene_nav_bin/current_maps/biyuan-water-palace/biyuan-body-20261127-v2/scene.bin",
+            1: SimpleNamespace(nav_bin_file="data/scene_nav_bin/current_maps/qinglan-town/qinglan-20261127-v002/scene.bin",
                                spawn_x=180., spawn_y=200., spawn_z=0.),
             2: SimpleNamespace(nav_bin_file="data/scene_nav_bin/legacy.bin",
                                spawn_x=180., spawn_y=200., spawn_z=0.),

@@ -48,7 +48,7 @@ from .model import (
 )
 from .ranked import RankedManager, _default_config_tables
 from .store import MatchStore, TeamMutationOutcome, TeamSnapshotResult
-from .team_voice import TeamVoiceIssuer
+from .team_voice import TeamVoiceConfig, TeamVoiceIssuer
 from .trial_cards import supports_trial_vows
 
 logger = logging.getLogger(__name__)
@@ -160,7 +160,7 @@ class TeamGrpcService:
         self._inline_gather = inline_gather
         self._clock_ms = clock_ms or (lambda: time.time_ns() // 1_000_000)
         self.ranked = ranked if ranked is not None else RankedManager(protocol, store, clock_ms=self._clock_ms)
-        self.voice = voice if voice is not None else TeamVoiceIssuer()
+        self.voice = voice if voice is not None else TeamVoiceIssuer(TeamVoiceConfig.from_env())
         self._bg_tasks: set[asyncio.Task] = set()
 
     def services(self) -> dict[str, dict[str, Callable]]:
@@ -398,8 +398,31 @@ class TeamGrpcService:
                 refresh_ids.extend(outcome.kept)
             for pid in unique_ints(refresh_ids):
                 await self.notifier.refresh_scene(pid)
+            self._schedule_voice_revocation(outcome)
         except Exception:
             logger.warning("team post-commit notification failed team_id=%d", outcome.team_id, exc_info=True)
+
+    def _schedule_voice_revocation(self, outcome: TeamMutationOutcome) -> None:
+        if not self.voice.can_revoke_livekit or not outcome.team_id:
+            return
+        team_id = int(outcome.team_id)
+        if outcome.record is None:
+            coro = asyncio.to_thread(self.voice.delete_livekit_room, team_id)
+        elif outcome.left:
+            left_ids = tuple(int(pid) for pid in outcome.left if pid)
+            if not left_ids:
+                return
+
+            def _revoke_left() -> None:
+                for pid in left_ids:
+                    self.voice.revoke_livekit_participant(team_id, pid)
+
+            coro = asyncio.to_thread(_revoke_left)
+        else:
+            return
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
 
     async def _outcome_response(self, caller: CallerIdentity, outcome: TeamMutationOutcome) -> Message:
         is_left = caller.player_id in outcome.left
@@ -668,7 +691,8 @@ class TeamGrpcService:
             set_tip(resp.error_message, 4013)
             return resp
         pres = await self.presence.get_presence(caller.player_id)
-        issued, code = self.voice.issue(
+        issued, code = await asyncio.to_thread(
+            self.voice.issue,
             platform=platform,
             player_id=caller.player_id,
             team_id=int(snap.team_id),

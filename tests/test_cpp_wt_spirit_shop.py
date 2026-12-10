@@ -231,9 +231,9 @@ def test_spirit_shop_shelf_shared_group_cap_bound_isolation_and_audit(tmp_path):
             assert info.bind_diamond_balance == 500
             assert len(info.limit_groups) == 1
             assert (info.limit_groups[0].group_id, info.limit_groups[0].max_weight, info.limit_groups[0].used_weight) == (1, 300, 0)
-            assert len(info.goods) == 20
+            assert len(info.goods) == 23
             prices = {g.goods_id: g.unit_price for g in info.goods}
-            assert prices == {101: 60, 102: 180, 103: 300, 201: 60, 202: 180, 203: 60, 204: 120, 205: 60, 206: 300, 207: 60, 301: 100, 302: 100, 303: 120, 304: 180, 305: 20, 306: 10, 307: 80, 308: 20, 309: 50, 310: 60}
+            assert prices == {101: 60, 102: 180, 103: 300, 201: 60, 202: 180, 203: 60, 204: 120, 205: 60, 206: 300, 207: 60, 301: 100, 302: 100, 303: 120, 304: 180, 305: 20, 306: 10, 307: 80, 308: 20, 309: 50, 310: 60, 311: 10, 312: 60, 313: 300}
 
             # 预先放入 10 份可交易打造材料（3001, bound=False），验证购买绑定提速包绝不与之合堆洗白
             data = scene.rows.assemble(player.snapshot)

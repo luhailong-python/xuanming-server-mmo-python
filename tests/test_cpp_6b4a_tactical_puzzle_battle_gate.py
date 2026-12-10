@@ -1254,3 +1254,54 @@ def test_tactical_puzzle_v15_leyline_and_banned_skill():
     assert eng_earth.active_leyline == TOURNAMENT_LEYLINE_EARTH
     assert eng_earth.is_skill_banned(13005) is True
     assert eng_earth.tournament_earth_shield_of(601) > 0
+
+
+def test_tactical_puzzle_author_name_fallback_uses_empty_string_when_lookup_missing_or_failing():
+    """对齐 Go/Java 口径：公开名查不到或异常时不写 中文'道友' 兜底而落空串。"""
+    async def exercise():
+        protocol = Protocol()
+        store = MemoryMatchStore(protocol)
+
+        async def _broken_lookup(_pid: int) -> str:
+            raise RuntimeError("boom")
+
+        pm_missing = TacticalPuzzleManager(protocol, store, author_name_lookup=None)
+        pm_error = TacticalPuzzleManager(protocol, store, author_name_lookup=_broken_lookup)
+        req = protocol.message(
+            "match.SaveTacticalPuzzleDraftRequest",
+            puzzle_id=0,
+            title="空名作者校验一",
+            hint_text="",
+            tag_mask=1,
+        )
+        req.spec.CopyFrom(_valid_spec(protocol, round_limit=2, enemy_hp_pct=40, monster_id=311))
+        resp_missing = await pm_missing.save_draft(
+            CallerIdentity(
+                player_id=4041,
+                account="acc4041",
+                owner_revision=1,
+                session_id=1,
+                gate_node_id=1,
+                gate_instance_id="gate-1",
+                session_incarnation=1,
+            ),
+            req,
+        )
+        resp_error = await pm_error.save_draft(
+            CallerIdentity(
+                player_id=4042,
+                account="acc4042",
+                owner_revision=1,
+                session_id=2,
+                gate_node_id=1,
+                gate_instance_id="gate-1",
+                session_incarnation=1,
+            ),
+            req,
+        )
+        assert resp_missing.error_message.id == 0
+        assert resp_error.error_message.id == 0
+        assert resp_missing.puzzle.author_name == ""
+        assert resp_error.puzzle.author_name == ""
+
+    asyncio.run(exercise())

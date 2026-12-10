@@ -129,6 +129,18 @@ message PlayerProfileComp
 	uint64 cosmetic_gift_week_start_ms = 22;
 	// 本周已送出的外观/手记赠礼笔数（每周至多 5 笔）。
 	uint32 cosmetic_gift_sent_count = 23;
+	// 好友赠礼发件箱（docs/design/fair-monetization-v2-asset-seams.md §2.3）：送礼方灵石已扣、还没被受赠方收件箱确认收下的赠礼。
+	// 只由 PlayerAppearanceSystem 写，条目和扣款在同一帧里改、随同一次存盘提交；提交之后 scene 才向对方的收件箱投递，
+	// 对方确认收下后删掉条目。
+	repeated CosmeticGiftPendingDelivery cosmetic_gift_pending_deliveries = 24;
+	// 25 cosmetic_gift_pending_refunds（受赠方待退回）已退役（2026-12-07）：受赠方入账做不成时的退款改由收件箱在确认那一条的
+	// 同一个事务里记进退款发件表、投回送礼方（player_inbox_gift_refund），删角时不再被受赠方存档里的欠款卡住；字段号永不复用。
+	reserved 25;
+	reserved "cosmetic_gift_pending_refunds";
+	// 主城庆典（烟花/醒狮/灵灯/仙茶）永久累计福气值（只增不减、永不清零，达 10/100/300 自动解锁纯外观）。
+	uint64 celebration_fortune_points = 26;
+	// 主城庆典累计收获的全城路人「抱拳贺岁/摸狮头」点赞次数（纯荣誉统计）。
+	uint32 celebration_cheer_received = 27;
 }
 
 // 一次进行中的改名(scene 写,随存档落库)。落库之后 scene 才向 data_service 发 RenameRole,所以任何一步断掉都能从存档接着做:
@@ -144,6 +156,26 @@ message PlayerRenameOp
 	uint32 card_item_id = 4;
 	uint32 card_count = 5;
 	uint64 started_ms = 6;
+}
+
+// 送礼方发件箱里的一笔赠礼(scene 写,随存档落库)。它和扣灵石、周计数加一在同一帧里写下、同一次存盘提交;
+// 提交之后 scene 才向受赠方的收件箱投入账消息。收件箱确认收下 -> 删掉条目;收件箱明确的终局拒绝(受赠方角色不存在,
+// 或这一次签发已过收件箱的签发时间窗而它从没收过) -> 原数退回灵石并删掉条目,两件事同一次存盘;其余结局一律留着重投。
+// 入账消息由下面的字段逐字段确定性重建,所以每次重投的内容完全相同(收件箱把签发时刻和载荷一起算进内容摘要)。
+message CosmeticGiftPendingDelivery
+{
+	// 礼单号:发号器永久 ID(txlog 种类)。收件箱、退回、撤回都按它认单。不是 SnowFlake,不能按大小判断先后。
+	uint64 gift_order_id = 1;
+	uint64 target_player_id = 2; // 受赠方
+	uint32 target_kind = 3;      // CosmeticGiftTargetKind 的数值
+	uint32 target_id_u32 = 4;
+	string target_id_str = 5;
+	// 已经扣掉的真实灵石;终局拒绝时原数退回。
+	uint64 paid_diamond = 6;
+	// 送礼那一刻的送礼方名字。之后改了名,重投仍用这一份。
+	string sender_name = 7;
+	// 签发时刻 Unix 毫秒。只在送礼那一刻生成一次,重投原样带回。
+	uint64 issued_at_ms = 8;
 }
 
 // Stress-test instrumentation for player-data persistence.

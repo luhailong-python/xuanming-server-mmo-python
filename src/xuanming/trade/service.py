@@ -506,6 +506,8 @@ class TradeService:
             currency_type=int(rec.currency_type),
             state=stage,
             created_ms=int(rec.created_ms),
+            # 与 Go marketView 对齐：done 时客户端靠合同 status 区分全部成交与撤单退回。
+            order_state=int(rec.status),
         )
 
     def _lot_view(self, rec: Message | None) -> Message | None:
@@ -528,6 +530,8 @@ class TradeService:
             state=w.stage,
             version=int(rec.version),
             order_id=str(rec.commerce_id),
+            # 与 Go lotView 对齐：done 时靠合同 status 区分售出与退回，不看 highest_bidder（作废拍卖后出价人还在）。
+            order_state=int(rec.status),
         )
 
     # -- P1 Catalog (4 RPCs) ------------------------------------------------------------------------

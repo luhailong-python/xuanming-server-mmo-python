@@ -482,11 +482,10 @@ class TacticalPuzzleManager:
         author_name = ""
         if self.author_name_lookup is not None:
             try:
-                author_name = await self.author_name_lookup(caller.player_id)
+                author_name = (await self.author_name_lookup(caller.player_id)) or ""
             except Exception:
                 logger.warning("tactical puzzle author name lookup failed player_id=%d", caller.player_id, exc_info=True)
-        if not author_name:
-            author_name = f"道友{caller.player_id}"
+                author_name = ""
 
         spec_bytes = request.spec.SerializeToString(deterministic=True)
         puzzle_id = int(request.puzzle_id)

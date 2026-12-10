@@ -716,9 +716,9 @@ def test_appearance_bitset_trial_cancel_expiry_purchase_and_free_switch(tmp_path
             lantern_entry = data.bag_component.items.add(bag_type=0, pos=6)
             env.scene.assets.write_entry(
                 lantern_entry,
-                env.protocol.message("ItemComp", item_id=990011, config_id=3418, size=1, acquire_seq=11),
+                env.protocol.message("ItemComp", item_id=990011, config_id=3423, size=1, acquire_seq=11),
             )
-            data.level_component.level = 15
+            data.level_component.level = 1
             await env.scene.commit_player_data(player, data)
 
             eq_sc = await _invoke_client_rpc(
@@ -733,19 +733,24 @@ def test_appearance_bitset_trial_cancel_expiry_purchase_and_free_switch(tmp_path
             fill_battle_skill_vfx(env.tables, env.scene.rows.assemble(player.snapshot), snap)
             assert snap.formation_skin_id == 1
 
-            # 主城安全区（scene_config_id=1）放天墉灵灯并领绑银
+            # 主城安全区（scene_config_id=1）放祥狮献瑞（0 概率、0 经济绑银、+60 永久福气自动解锁 #14）并 1 级抱拳贺岁
             world_obj = env.scene.locations[player.player_id]
             world_obj.scene_config_id = 1
             cast_res = await _invoke_client_rpc(
                 env, player, "SceneAppearanceClientPlayer", "CastCityCelebration",
-                client_request_id=711, item_config_id=3418,
+                client_request_id=711, item_config_id=3423, blessing_template_id=2,
             )
             assert not cast_res.error_message.id and cast_res.celebration.celebration_id > 0
+            assert cast_res.celebration.bind_gold_reward == 0
+            assert cast_res.celebration.celebration_kind == 3
+            assert cast_res.total_fortune_points == 60
+            assert list(cast_res.newly_unlocked_showcase_ids) == [14]
             claim_res = await _invoke_client_rpc(
                 env, player, "SceneAppearanceClientPlayer", "ClaimCityCelebrationGift",
                 client_request_id=712, celebration_id=cast_res.celebration.celebration_id,
             )
-            assert not claim_res.error_message.id and claim_res.granted_bind_gold == 150
+            assert not claim_res.error_message.id and claim_res.granted_bind_gold == 0
+            assert claim_res.visual_buff_id == 3 and claim_res.cheer_count == 1
             dup_claim = await _invoke_client_rpc(
                 env, player, "SceneAppearanceClientPlayer", "ClaimCityCelebrationGift",
                 client_request_id=713, celebration_id=cast_res.celebration.celebration_id,

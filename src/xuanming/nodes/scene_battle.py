@@ -50,7 +50,7 @@ _OVERDUE_LOG_INTERVAL_MS = 10 * 60_000
 _LOCK_EXTRA_SECONDS = 60
 _REAPER_INTERVAL_MS = 30_000
 _UINT64_MAX = (1 << 64) - 1
-_TIDE_CANDIDATES = (2, 3, 5)
+_TIDE_CANDIDATES = (2, 3, 4)
 _TIDE_INTERVAL_SEC = 3600
 _TIDE_DURATION_SEC = 2400
 _GUILD_WAR_MODES = frozenset({9, 10})
@@ -107,8 +107,8 @@ assert len(RECENT_RESULT_EVENT_NAMES) == len(RecentResultEvent)
 
 
 def is_world_tide_active_on_scene(now_unix_sec: int, scene_config_id: int) -> bool:
-    """判定指定野外地图当前是否处于灵潮珍兽潮激活窗口（默认轮换 [2,3,5]/3600s/2400s）。"""
-    # shortcut: uses default tide schedule [2,3,5]/3600s/2400s, read WorldMapOverview snapshot if ops customizes tide schedule
+    """判定指定野外地图当前是否处于灵潮珍兽潮激活窗口（默认轮换 [2,3,4]/3600s/2400s）。"""
+    # shortcut: uses default tide schedule [2,3,4]/3600s/2400s, read WorldMapOverview snapshot if ops customizes tide schedule
     if not scene_config_id or (now_unix_sec % _TIDE_INTERVAL_SEC) >= _TIDE_DURATION_SEC:
         return False
     round_index = now_unix_sec // _TIDE_INTERVAL_SEC

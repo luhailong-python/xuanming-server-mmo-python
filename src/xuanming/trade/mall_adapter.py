@@ -105,7 +105,8 @@ _MALL_ORDER_STATE_RANKS: dict[str, int] = {
 }
 
 _RMB_ASSET_KINDS = frozenset(("ITEMS", "PET", "CURRENCY", "CHARACTER"))
-_RMB_LISTING_STATES = frozenset(("LISTED", "LOCKED", "SOLD", "RETURNING", "RETURNED", "MANUAL"))
+# 与商城 commerce_consignment.state 全集一致；FORFEITED 是人工处理没收收入后的终态（MANUAL -> FORFEITED），卖家仍要能查到。
+_RMB_LISTING_STATES = frozenset(("LISTED", "LOCKED", "SOLD", "RETURNING", "RETURNED", "MANUAL", "FORFEITED"))
 _RMB_WITHDRAWAL_STATES = frozenset(("REQUESTED", "PAID", "FAILED"))
 
 
