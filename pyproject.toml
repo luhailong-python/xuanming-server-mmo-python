@@ -21,9 +21,9 @@ xuanming-server = "xuanming.__main__:main"
 xuanming = ["contracts/*", "mall_admin/*", "content_guard/t2s.txt"]
 "xuanming.data" = [
   "_table_descriptors.pb", "tables/*.json", "tables/*.pb", "nav/*.bin",
-  "nav/current_maps/village/yuexi-bay-20261115/scene.bin",
-  "nav/current_maps/village/yuexi-bay-20261115/scene.bin.mask",
-  "nav/current_maps/village/yuexi-bay-20261115/scene.bin.sha256",
+  "nav/current_maps/*/*/scene.bin",
+  "nav/current_maps/*/*/scene.bin.mask",
+  "nav/current_maps/*/*/scene.bin.sha256",
   "nav/authored_maps/*/scene.bin", "nav/authored_maps/*/scene.bin.authored",
   "nav/authored_maps/*/scene.bin.sha256",
 ]
