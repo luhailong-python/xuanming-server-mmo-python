@@ -36,13 +36,6 @@
    "spawn_z": 0.0
   },
   {
-   "id": 7,
-   "nav_bin_file": "data/scene_nav_bin/current_maps/linghe-ferry/linghe-ferry-20261128-v001/scene.bin",
-   "spawn_x": 134.8682403564453,
-   "spawn_y": 56.66732788085938,
-   "spawn_z": 0.0
-  },
-  {
    "id": 10,
    "nav_bin_file": "data/scene_nav_bin/current_maps/xuanyuan-tomb-f1/xuanyuan-tomb-f1-hd4x-20261202-v001/scene.bin",
    "spawn_x": 55.0,

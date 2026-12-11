@@ -147,7 +147,9 @@ from .battle_dropin_effects import (
     DungeonMonsterAiProfile,
     EncounterV2Controller,
     EquipmentBattleEffects,
+    MonsterAiDirectorDirective,
     MonsterAiRuntime,
+    MonsterAiTacticalSummary,
     PetAndSupportEffects,
     SeasonBattleRules,
     TrialContext,
@@ -199,6 +201,7 @@ from .battle_script import BattleScriptRuntime
 from .battle_skills import BattleSkills, active as _active, base_stat, mana_cost
 from .battle_spectate import END, STATE, TURN, SpectateChannels, SpectateSink
 from .battle_tables import BattleBuff, BattleItem, BattleSkill, BattleTables, _Mt19937_64
+from .pve_llm_director import PveLlmConfig, PveLlmDirector
 
 if TYPE_CHECKING:
     from xuanming.data import ConfigTables
@@ -321,6 +324,7 @@ class TurnEngine:
         buffs: Mapping[int, BattleBuff] | None = None, silence_permissions: tuple[int, ...] | None = None,
         monster_ids: set[int] | None = None,
         monster_ai_profiles: Mapping[int, DungeonMonsterAiProfile] | None = None,
+        auto_human_like_monster_ai: bool = False,
         trial_context: Message | TrialContext | None = None,
         boss_trial_kind: int = BOSS_TRIAL_KIND_NONE,
         battle_difficulty: int = 0,
@@ -577,7 +581,9 @@ class TurnEngine:
         self.pet_support = PetAndSupportEffects(self)
         self.season_rules = SeasonBattleRules
         self.trial_tracker = TrialFactTracker(self, effective_trial_ctx)
-        self.monster_ai = MonsterAiRuntime(self, monster_ai_profiles)
+        self.monster_ai = MonsterAiRuntime(
+            self, monster_ai_profiles, auto_human_like=auto_human_like_monster_ai,
+        )
         self.encounter = EncounterV2Controller(
             self, request, boss_trial_kind=boss_trial_kind, battle_difficulty=battle_difficulty,
         )
@@ -789,13 +795,13 @@ class TurnEngine:
             raise BattleError("both sides need a unit")
         self.effects.sanitize()
         self.scripts = BattleScriptRuntime(self, request, monster_ids)
-        self.monster_ai.bind_actors()
         # 战前明牌变阵期间延迟到 finalize_prep_phase 锁阵后再初始化开场光环/被动与中局唤灵池，防止替换首发宠残留旧光环。
         if not self.prep_active:
             self.rebuild_mid_battle_standby_pools()
             self.configured.initialize_abilities()
         self.trial_tracker.initialize(request)
         self.encounter.init_special_encounter_state()
+        self.monster_ai.bind_actors()
         if self.tactical_puzzle_context is not None:
             self._apply_tactical_puzzle_setup()
         self._init_opening_shields()
@@ -2331,6 +2337,30 @@ class TurnEngine:
         """为本场战斗动态挂载副本怪物战术 AI 档案。"""
         self.monster_ai.set_profiles(profiles)
 
+    def set_auto_human_like_monster_ai(self, enabled: bool) -> None:
+        """开启或关闭普通 PvE 怪物自动类玩家性格绑定。"""
+        self.monster_ai.set_auto_human_like(enabled)
+
+    @property
+    def has_monster_ai_controllers(self) -> bool:
+        return self.monster_ai.active
+
+    @property
+    def active_monster_ai_directive(self) -> MonsterAiDirectorDirective | None:
+        return self.monster_ai.active_directive
+
+    @property
+    def last_monster_ai_callout(self) -> str:
+        return self.monster_ai.last_callout
+
+    def apply_monster_ai_director_directive(self, directive: MonsterAiDirectorDirective) -> bool:
+        """注入节点层异步慢脑导演产出的纯值策略指令（epoch/阶段校验 + 硬限幅 + 喊话清洗）。"""
+        return self.monster_ai.apply_director_directive(directive)
+
+    def build_monster_ai_tactical_summary(self) -> MonsterAiTacticalSummary | None:
+        """构造脱敏公开局势摘要供节点层慢脑导演异步读取。"""
+        return self.monster_ai.build_tactical_summary()
+
     def support_summary(self, actor_id: int) -> Message | None:
         """生成指定单位当前回合的辅助效果只读投影（治疗/护盾）。"""
         actor = self.actors.get(actor_id)
@@ -2642,6 +2672,7 @@ class TurnEngine:
             self.encounter.process_boss_trial_round_end(turn, self._group)
             self._update_outcome()
         self._accumulate_round_mvp_metrics(turn)
+        self.monster_ai.update_memory_after_round(turn)
         self.trial_tracker.on_round_complete(self.round_index)
         for actor in self.actors.values():
             if actor.actor_type != _PLAYER:
@@ -3663,6 +3694,8 @@ class BattleNode:
         on_rooms_changed: Callable[[int], None] | None = None,
         monster_ai_profiles: Mapping[int, DungeonMonsterAiProfile] | None = None,
         trial_context_resolver: Callable[[Message], TrialContext | Message | None] | None = None,
+        auto_human_like_pve_ai: bool | None = None,
+        pve_llm_director: PveLlmDirector | None = None,
     ):
         if not 0 < node_id < 1 << 32 or not instance_id or not host or not 0 <= port <= 65535:
             raise ValueError("invalid battle node endpoint or identity")
@@ -3690,6 +3723,16 @@ class BattleNode:
         self.on_rooms_changed = on_rooms_changed
         self.monster_ai_profiles = dict(monster_ai_profiles) if monster_ai_profiles else None
         self.trial_context_resolver = trial_context_resolver
+        if auto_human_like_pve_ai is None:
+            raw_pve_ai = (os.environ.get("MMORPG_PVE_MONSTER_AI_ENABLED") or "1").strip().lower()
+            self.auto_human_like_pve_ai: bool = raw_pve_ai not in ("0", "false", "no", "off")
+        else:
+            self.auto_human_like_pve_ai = bool(auto_human_like_pve_ai)
+        if pve_llm_director is not None:
+            self.pve_llm_director: PveLlmDirector | None = pve_llm_director
+        else:
+            llm_cfg = PveLlmConfig.from_env()
+            self.pve_llm_director = PveLlmDirector(llm_cfg) if llm_cfg.enabled else None
         self.tables = BattleTables(protocol, tables, rewards_path=os.environ.get("BATTLE_REWARD_CONFIG_PATH")) if tables is not None else None
         self.monster_factory = monster_factory or (self.tables.monsters if self.tables else None)
         self.skills = (self.tables.skills if self.tables else {}) | dict(skills or {})
@@ -3787,11 +3830,13 @@ class BattleNode:
             if resolved_trial_ctx is None and self.trial_context_resolver is not None:
                 resolved_trial_ctx = self.trial_context_resolver(request)
             resolved_ai_profiles = monster_ai_profiles if monster_ai_profiles is not None else self.monster_ai_profiles
+            auto_pve_ai = self.auto_human_like_pve_ai and request.match_mode in _PVE_MODES
             engine = TurnEngine(self.protocol, request, monsters=monsters, skills=self.skills, items=self.items,
                                 max_rounds=max_rounds, buffs=self.buffs,
                                 silence_permissions=self.tables.silence_permissions if self.tables else None,
                                 monster_ids={row.id for row in self.tables.tables["Monster"].rows()} if self.tables else None,
                                 monster_ai_profiles=resolved_ai_profiles,
+                                auto_human_like_monster_ai=auto_pve_ai,
                                 trial_context=resolved_trial_ctx,
                                 boss_trial_kind=boss_trial_kind,
                                 battle_difficulty=battle_difficulty,
@@ -3846,6 +3891,8 @@ class BattleNode:
             room.action_due_steady_ms = armed_at + manual_window_ms
         room.battle_due_steady_ms = armed_at + deadline - now
         self.rooms[request.battle_id] = room
+        if not in_prep_phase:
+            self._maybe_request_pve_llm_advice(room)
         if self.on_rooms_changed:
             self._publish(self.on_rooms_changed, len(self.rooms))
         self.receipts[request.battle_id] = _Receipt(
@@ -4473,6 +4520,27 @@ class BattleNode:
         room.action_deadline_ms = self.now_ms() + interval
         room.action_due_steady_ms = self._steady_ms() + interval
         self._broadcast_turn(room, turn)
+        self._maybe_request_pve_llm_advice(room)
+
+    def _maybe_request_pve_llm_advice(self, room: _Room) -> None:
+        director = self.pve_llm_director
+        if director is None or not director.enabled:
+            return
+        if room.proposed_outcome or room.engine.outcome or not room.engine.pve:
+            return
+        if not director.should_trigger_on_round(room.engine.round_index):
+            return
+        summary = room.engine.build_monster_ai_tactical_summary()
+        if summary is None:
+            return
+
+        def _apply(battle_id: int, directive: MonsterAiDirectorDirective) -> bool:
+            target_room = self.rooms.get(battle_id)
+            if target_room is None or target_room.proposed_outcome or target_room.engine.outcome:
+                return False
+            return target_room.engine.apply_monster_ai_director_directive(directive)
+
+        director.request_advice(summary, _apply)
 
     @staticmethod
     def _terminal_visibility(room: _Room) -> dict[int, Message]:
@@ -4799,6 +4867,8 @@ class BattleNode:
             return
         self._draining = True
         self.admitting = False
+        if self.pve_llm_director is not None:
+            self.pve_llm_director.stop()
         for room in self.rooms.values():
             end = self.protocol.message("SpectateEndS2C", battle_id=room.engine.battle_id, reason=4)
             if not room.proposed_outcome:
@@ -4846,6 +4916,8 @@ class BattleNode:
             "# TYPE battle_spectate_frames_not_sent_total counter",
             f"battle_spectate_frames_not_sent_total {c.spectate_frames_not_sent}",
         ]
+        if self.pve_llm_director is not None:
+            lines.extend(self.pve_llm_director.collect_metrics_lines())
         return "\n".join(lines) + "\n"
 
     def _emit(self, room: _Room, player: int, message_id: int, message: Message) -> None:

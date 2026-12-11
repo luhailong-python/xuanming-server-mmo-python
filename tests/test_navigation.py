@@ -18,8 +18,8 @@ def nav_context():
 def test_original_maps_snap_spawns_and_share_identical_config_paths(nav_context):
     tables, meshes = nav_context
     rows = [row for row in tables["BaseScene"].rows() if row.nav_bin_file]
-    assert set(meshes) == {row.id for row in rows} == (set(range(1, 36)) - {5, 8, 9, 26, 32}) | {1000, 1007, 2000, 3000, 4000, 6000, 7000, 7001, 8000, 8100, 8200, 9000, 10100, 11000, 15000, 18000, 19000, 19002, 20000, 23000, 23007, 24000, 33009, 40140, 41081, 50001, 60000}
-    for removed_id in (5, 8, 9, 26, 32, 8001, 11005, 19003):
+    assert set(meshes) == {row.id for row in rows} == (set(range(1, 36)) - {5, 7, 8, 9, 26, 32}) | {1000, 1007, 2000, 3000, 4000, 6000, 7000, 7001, 8000, 8100, 8200, 9000, 10100, 11000, 15000, 18000, 19000, 19002, 20000, 23000, 23007, 24000, 33009, 40140, 41081, 50001, 60000}
+    for removed_id in (5, 7, 8, 9, 26, 32, 8001, 11005, 19003):
         assert removed_id not in meshes and tables["BaseScene"].get(removed_id) is None and tables["World"].get(removed_id) is None
     assert meshes[1] is not meshes[4] and meshes[17] is meshes[19]
     assert meshes[1] is not meshes[2] and meshes[1] is not meshes[16]
@@ -161,40 +161,6 @@ def test_summit_snow_18000_routes_and_blocks_obstacles(nav_context):
     ):
         assert mesh.snap(blocked) is None
         assert mesh.find_path(spawn, blocked) is None
-
-
-def test_linghe_ferry_scene_7_strict_nav_and_approach_pathfinding(nav_context):
-    tables, meshes = nav_context
-    row7 = tables["BaseScene"].get(7)
-    assert row7 is not None and "linghe-ferry" in row7.nav_bin_file
-    spawn = (row7.spawn_x, row7.spawn_y, row7.spawn_z)
-    assert spawn[0] == pytest.approx(134.86824, abs=1e-4)
-    assert spawn[1] == pytest.approx(56.66733, abs=1e-4)
-
-    mesh = meshes[7]
-    assert mesh.versioned_mask and mesh.mask is not None
-    assert mesh.snap(spawn) == spawn
-
-    walkable_far = (343.5360107421875, 219.75, 0.0)
-    direct = mesh.find_path(spawn, walkable_far)
-    assert direct is not None and direct[0] == spawn and direct[-1] == walkable_far
-    assert all(mesh.validate_move(a, b)[0] for a, b in zip(direct, direct[1:]))
-
-    blocked = (407.6453857421875, 0.75, 0.0)
-    assert mesh.snap(blocked) is None
-    assert mesh.find_path(spawn, blocked) is None
-    approach_blocked = mesh.find_approach_path(spawn, blocked)
-    assert approach_blocked is not None and len(approach_blocked) >= 2
-    assert mesh.snap(approach_blocked[-1]) is not None
-    assert all(mesh.validate_move(a, b)[0] for a, b in zip(approach_blocked, approach_blocked[1:]))
-
-    far_outside = (spawn[0], mesh.mask.effective_x + mesh.mask.effective_width + 500.0, 0.0)
-    assert mesh.find_path(spawn, far_outside) is None
-    approach_outside = mesh.find_approach_path(spawn, far_outside)
-    assert approach_outside is not None and len(approach_outside) >= 2
-    assert mesh.snap(approach_outside[-1]) is not None
-    assert all(mesh.validate_move(a, b)[0] for a, b in zip(approach_outside, approach_outside[1:]))
-    assert mesh.find_approach_path(approach_outside[-1], far_outside) == (approach_outside[-1],)
 
 
 def test_xuanyuan_tomb_f1_scene_10_strict_nav_and_approach_pathfinding(nav_context):

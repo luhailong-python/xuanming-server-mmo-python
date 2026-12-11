@@ -2415,9 +2415,236 @@ def train_pairwise_linear_model(
     return LinearUtilityModel(weights=quantized)
 
 
+MAX_DIRECTOR_WEIGHT_DELTA = 4000
+MIN_DIRECTOR_TTL_ROUNDS = 1
+MAX_DIRECTOR_TTL_ROUNDS = 5
+MAX_DIRECTOR_CALLOUT_BYTES = 96
+
+_CONTROL_OVERLAP_PENALTY_WEIGHT = 3500
+_PREFERRED_TARGET_BONUS_WEIGHT = 3000
+_OVER_FOCUS_PENALTY_WEIGHT = 1800
+_HUMAN_IMPERFECTION_HASH_SALT = 0x48554D414E414931
+_U64_MASK = 0xFFFFFFFFFFFFFFFF
+
+
+class MonsterAiArchetype(IntEnum):
+    """5 种差异化类玩家性格画像（与 C++ `MonsterAiArchetype` / Java `Archetype` 逐项对齐）。"""
+
+    BALANCED = 0
+    ASSASSIN = 1
+    DISRUPTOR = 2
+    TACTICIAN = 3
+    BERSERKER = 4
+
+
+_ARCHETYPE_WIRE_NAMES: dict[MonsterAiArchetype, str] = {
+    MonsterAiArchetype.BALANCED: "balanced",
+    MonsterAiArchetype.ASSASSIN: "assassin",
+    MonsterAiArchetype.DISRUPTOR: "disruptor",
+    MonsterAiArchetype.TACTICIAN: "tactician",
+    MonsterAiArchetype.BERSERKER: "berserker",
+}
+
+
+def monster_ai_archetype_name(archetype: MonsterAiArchetype) -> str:
+    return _ARCHETYPE_WIRE_NAMES.get(archetype, "balanced")
+
+
+class MonsterAiStance(IntEnum):
+    """慢脑导演下发的宏观战术姿态（与 C++ `MonsterAiStance` 逐项对齐）。"""
+
+    NONE = 0
+    HUNT_HEALER = 1
+    BURST_LOW_HP = 2
+    DISRUPT_CARRY = 3
+    FORTIFY = 4
+    PRESSURE_ALL = 5
+
+
+_STANCE_WIRE_NAMES: dict[MonsterAiStance, str] = {
+    MonsterAiStance.NONE: "none",
+    MonsterAiStance.HUNT_HEALER: "hunt_healer",
+    MonsterAiStance.BURST_LOW_HP: "burst_low_hp",
+    MonsterAiStance.DISRUPT_CARRY: "disrupt_carry",
+    MonsterAiStance.FORTIFY: "fortify",
+    MonsterAiStance.PRESSURE_ALL: "pressure_all",
+}
+_STANCE_BY_NAME: dict[str, MonsterAiStance] = {v: k for k, v in _STANCE_WIRE_NAMES.items()}
+
+
+def monster_ai_stance_name(stance: MonsterAiStance) -> str:
+    return _STANCE_WIRE_NAMES.get(stance, "none")
+
+
+def parse_monster_ai_stance(text: str | None) -> MonsterAiStance | None:
+    if not text:
+        return None
+    return _STANCE_BY_NAME.get(text.strip().lower())
+
+
+def boss_phase_name(phase: BossPhaseId) -> str:
+    return {
+        BossPhaseId.ROOT: "root",
+        BossPhaseId.COMBAT: "combat",
+        BossPhaseId.OPENING: "opening",
+        BossPhaseId.ENRAGE: "enrage",
+        BossPhaseId.DESPERATE: "desperate",
+        BossPhaseId.DEAD: "dead",
+    }.get(phase, "opening")
+
+
+@dataclass(frozen=True, slots=True)
+class MonsterAiDirectorDirective:
+    """慢脑导演下发的纯值策略指令（不可变、可回放、零网络）。"""
+
+    issued_round: int = 0
+    expected_phase: int = 0
+    ttl_rounds: int = 2
+    stance: MonsterAiStance = MonsterAiStance.NONE
+    preferred_target_id: int = 0
+    focus_low_hp_delta: int = 0
+    focus_healer_delta: int = 0
+    focus_threat_delta: int = 0
+    skill_bias_delta: int = 0
+    defend_bias_delta: int = 0
+    callout: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class EnemyTargetTacticalDigest:
+    """发给慢脑导演的脱敏敌方目标态势摘要。"""
+
+    actor_id: int
+    is_player: bool
+    hp_permyriad: int
+    controlled: bool
+    defend_streak: int
+    healer_score: int
+    damage_score: int
+
+
+@dataclass(frozen=True, slots=True)
+class MonsterAiTacticalSummary:
+    """发给慢脑导演的脱敏公开局势摘要（绝不泄露玩家装备概率或秘密冷却）。"""
+
+    battle_id: int
+    round_index: int
+    boss_actor_id: int
+    boss_table_id: int
+    boss_phase: BossPhaseId
+    boss_hp_permyriad: int
+    boss_archetype: MonsterAiArchetype
+    alive_monster_count: int
+    alive_enemy_count: int
+    active_stance: MonsterAiStance
+    boss_skill_ids: tuple[int, ...] = ()
+    enemies: tuple[EnemyTargetTacticalDigest, ...] = ()
+
+
+def sanitize_director_callout(raw: str | None, max_bytes: int = MAX_DIRECTOR_CALLOUT_BYTES) -> str:
+    """清洗并按 UTF-8 码点边界安全截断战术喊话文本（与 C++ `SanitizeDirectorCallout` 同口径）。"""
+    if not raw or max_bytes <= 0:
+        return ""
+    out: list[str] = []
+    last_space = True
+    for ch in raw:
+        if ch in ("\r", "\n", "\t", " "):
+            if not last_space:
+                out.append(" ")
+                last_space = True
+            continue
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F:
+            continue
+        out.append(ch)
+        last_space = False
+    trimmed = "".join(out).rstrip(" ")
+    encoded = trimmed.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return trimmed
+    cut = max_bytes
+    while cut > 0 and (encoded[cut] & 0xC0) == 0x80:
+        cut -= 1
+    return encoded[:cut].decode("utf-8").rstrip(" ")
+
+
+def _clamp_int(val: int, lo: int, hi: int) -> int:
+    return lo if val < lo else (hi if val > hi else val)
+
+
+def sanitize_and_clamp_directive(raw: MonsterAiDirectorDirective) -> MonsterAiDirectorDirective:
+    """对慢脑传入指令执行严格清洗与硬限幅（幂等纯函数）。"""
+    ttl = _clamp_int(int(raw.ttl_rounds), MIN_DIRECTOR_TTL_ROUNDS, MAX_DIRECTOR_TTL_ROUNDS)
+    try:
+        stance = MonsterAiStance(int(raw.stance))
+    except (ValueError, TypeError):
+        stance = MonsterAiStance.NONE
+    return MonsterAiDirectorDirective(
+        issued_round=max(0, int(raw.issued_round)),
+        expected_phase=max(0, int(raw.expected_phase)),
+        ttl_rounds=ttl,
+        stance=stance,
+        preferred_target_id=max(0, int(raw.preferred_target_id)),
+        focus_low_hp_delta=_clamp_int(int(raw.focus_low_hp_delta), -MAX_DIRECTOR_WEIGHT_DELTA, MAX_DIRECTOR_WEIGHT_DELTA),
+        focus_healer_delta=_clamp_int(int(raw.focus_healer_delta), -MAX_DIRECTOR_WEIGHT_DELTA, MAX_DIRECTOR_WEIGHT_DELTA),
+        focus_threat_delta=_clamp_int(int(raw.focus_threat_delta), -MAX_DIRECTOR_WEIGHT_DELTA, MAX_DIRECTOR_WEIGHT_DELTA),
+        skill_bias_delta=_clamp_int(int(raw.skill_bias_delta), -MAX_DIRECTOR_WEIGHT_DELTA, MAX_DIRECTOR_WEIGHT_DELTA),
+        defend_bias_delta=_clamp_int(int(raw.defend_bias_delta), -MAX_DIRECTOR_WEIGHT_DELTA, MAX_DIRECTOR_WEIGHT_DELTA),
+        callout=sanitize_director_callout(raw.callout, MAX_DIRECTOR_CALLOUT_BYTES),
+    )
+
+
+def _splitmix64(x: int) -> int:
+    x = (x + 0x9E3779B97F4A7C15) & _U64_MASK
+    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & _U64_MASK
+    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & _U64_MASK
+    return (x ^ (x >> 31)) & _U64_MASK
+
+
+@dataclass(frozen=True, slots=True)
+class _ArchetypeSpec:
+    enrage_hp_permyriad: int
+    desperate_hp_permyriad: int
+    emergency_defend_hp_permyriad: int
+    defend_cooldown_rounds: int
+    feature_weight_boosts: tuple[int, ...]
+    human_imperfection_permyriad: int
+    healer_hate_weight: int
+    damage_threat_weight: int
+    defend_counter_penalty: int
+    focus_stickiness_bonus: int
+    squad_assist_bonus: int
+    repeat_skill_penalty: int
+    lethal_bonus: int
+
+
+_ARCHETYPE_SPECS: dict[MonsterAiArchetype, _ArchetypeSpec] = {
+    MonsterAiArchetype.BALANCED: _ArchetypeSpec(
+        6000, 3000, 2500, 3, (0, 0, 0, 0, 0, 0),
+        1200, 2200, 1800, 1600, 1400, 1600, 1400, 3200,
+    ),
+    MonsterAiArchetype.ASSASSIN: _ArchetypeSpec(
+        6500, 2800, 1800, 4, (2600, 400, 800, 600, 500, 1200),
+        1000, 3000, 1600, 2000, 1800, 1400, 1200, 4500,
+    ),
+    MonsterAiArchetype.DISRUPTOR: _ArchetypeSpec(
+        6200, 3200, 2600, 3, (-400, 2800, 2600, 1400, 400, 1000),
+        1400, 2600, 2400, 1800, 1200, 1500, 1800, 2800,
+    ),
+    MonsterAiArchetype.TACTICIAN: _ArchetypeSpec(
+        6500, 3500, 3000, 3, (800, 1200, 1400, 800, 800, 1000),
+        1500, 3200, 2600, 2800, 2000, 2400, 2200, 3600,
+    ),
+    MonsterAiArchetype.BERSERKER: _ArchetypeSpec(
+        7000, 3500, 1200, 5, (1400, 0, 1200, 2200, 2000, 800),
+        1800, 1400, 2200, 1000, 1200, 1200, 900, 3800,
+    ),
+}
+
+
 @dataclass(frozen=True, slots=True)
 class DungeonMonsterAiProfile:
-    """副本怪物战术配置（HFSM 血线阈值、自保冷却、技能表与定点效用权重）。"""
+    """副本怪物战术配置（兼容既有字段与类玩家性格/反套路/协同参数）。"""
 
     enrage_hp_permyriad: int = 6000
     desperate_hp_permyriad: int = 3000
@@ -2426,6 +2653,15 @@ class DungeonMonsterAiProfile:
     emergency_heal_hp_permyriad: int = 0
     monster_skill_ids: tuple[int, ...] = ()
     utility_model: LinearUtilityModel = field(default_factory=LinearUtilityModel)
+    archetype: MonsterAiArchetype = MonsterAiArchetype.BALANCED
+    human_imperfection_permyriad: int = 0
+    healer_hate_weight: int = 0
+    damage_threat_weight: int = 0
+    defend_counter_penalty: int = 0
+    focus_stickiness_bonus: int = 0
+    squad_assist_bonus: int = 0
+    repeat_skill_penalty: int = 0
+    lethal_bonus: int = 0
 
 
 _DEFAULT_TRAINING_SAMPLES: tuple[PairwiseTrainingSample, ...] = (
@@ -2462,8 +2698,141 @@ def build_trained_default_monster_ai_profile(
     )
 
 
+def select_archetype_for_monster(monster_table_id: int, is_boss: bool) -> MonsterAiArchetype:
+    """按怪物表 ID 与是否首领确定性分派性格画像（与 C++ / Java 逐项一致）。"""
+    uid = int(monster_table_id) & 0xFFFFFFFF
+    if is_boss:
+        pool = (
+            MonsterAiArchetype.TACTICIAN,
+            MonsterAiArchetype.ASSASSIN,
+            MonsterAiArchetype.DISRUPTOR,
+            MonsterAiArchetype.BERSERKER,
+        )
+        return pool[uid % len(pool)]
+    pool = (
+        MonsterAiArchetype.BALANCED,
+        MonsterAiArchetype.ASSASSIN,
+        MonsterAiArchetype.DISRUPTOR,
+        MonsterAiArchetype.TACTICIAN,
+        MonsterAiArchetype.BERSERKER,
+    )
+    return pool[uid % len(pool)]
+
+
+def build_archetype_monster_ai_profile(
+    archetype: MonsterAiArchetype,
+    *,
+    monster_skill_ids: Sequence[int] = (),
+    emergency_heal_hp_permyriad: int = 0,
+) -> DungeonMonsterAiProfile:
+    """按性格画像构造类玩家副本 AI 配置（与 C++ `BuildArchetypeMonsterAiProfile` 同权重）。"""
+    spec = _ARCHETYPE_SPECS.get(archetype, _ARCHETYPE_SPECS[MonsterAiArchetype.BALANCED])
+    base = build_trained_default_monster_ai_profile()
+    boosted_weights = tuple(w + b for w, b in zip(base.utility_model.weights, spec.feature_weight_boosts))
+    return DungeonMonsterAiProfile(
+        enrage_hp_permyriad=spec.enrage_hp_permyriad,
+        desperate_hp_permyriad=spec.desperate_hp_permyriad,
+        emergency_defend_hp_permyriad=spec.emergency_defend_hp_permyriad,
+        defend_cooldown_rounds=spec.defend_cooldown_rounds,
+        emergency_heal_hp_permyriad=emergency_heal_hp_permyriad,
+        monster_skill_ids=tuple(monster_skill_ids),
+        utility_model=LinearUtilityModel(weights=boosted_weights, bias=base.utility_model.bias),
+        archetype=archetype,
+        human_imperfection_permyriad=spec.human_imperfection_permyriad,
+        healer_hate_weight=spec.healer_hate_weight,
+        damage_threat_weight=spec.damage_threat_weight,
+        defend_counter_penalty=spec.defend_counter_penalty,
+        focus_stickiness_bonus=spec.focus_stickiness_bonus,
+        squad_assist_bonus=spec.squad_assist_bonus,
+        repeat_skill_penalty=spec.repeat_skill_penalty,
+        lethal_bonus=spec.lethal_bonus,
+    )
+
+
+def build_default_human_like_monster_ai_profile(
+    monster_table_id: int,
+    is_boss: bool,
+    *,
+    monster_skill_ids: Sequence[int] = (),
+) -> DungeonMonsterAiProfile:
+    return build_archetype_monster_ai_profile(
+        select_archetype_for_monster(monster_table_id, is_boss),
+        monster_skill_ids=monster_skill_ids,
+    )
+
+
+@dataclass(slots=True)
+class _MonsterTargetMemory:
+    recent_healing_done: int = 0
+    recent_damage_done: int = 0
+    defend_streak: int = 0
+
+
+@dataclass(slots=True)
+class _SquadBlackboard:
+    squad_focus_target_id: int = 0
+    planned_attackers_by_target: dict[int, int] = field(default_factory=dict)
+    planned_control_targets: set[int] = field(default_factory=set)
+
+
+@dataclass(frozen=True, slots=True)
+class _DirectiveModifiers:
+    low_hp_delta: int = 0
+    healer_delta: int = 0
+    threat_delta: int = 0
+    uncontrolled_delta: int = 0
+    skill_delta: int = 0
+    defend_bias_delta: int = 0
+    preferred_target_id: int = 0
+
+
+def _build_directive_modifiers(directive: MonsterAiDirectorDirective | None) -> _DirectiveModifiers:
+    if directive is None:
+        return _DirectiveModifiers()
+    stance_low_hp = 0
+    stance_healer = 0
+    stance_threat = 0
+    stance_uncontrolled = 0
+    stance_skill = 0
+    stance_defend = 0
+    if directive.stance == MonsterAiStance.HUNT_HEALER:
+        stance_healer = 2500
+    elif directive.stance == MonsterAiStance.BURST_LOW_HP:
+        stance_low_hp = 2500
+    elif directive.stance == MonsterAiStance.DISRUPT_CARRY:
+        stance_threat = 2000
+        stance_uncontrolled = 2000
+    elif directive.stance == MonsterAiStance.FORTIFY:
+        stance_defend = 1500
+    elif directive.stance == MonsterAiStance.PRESSURE_ALL:
+        stance_skill = 2000
+    cap = MAX_DIRECTOR_WEIGHT_DELTA + 2500
+    return _DirectiveModifiers(
+        low_hp_delta=_clamp_int(stance_low_hp + directive.focus_low_hp_delta, -cap, cap),
+        healer_delta=_clamp_int(stance_healer + directive.focus_healer_delta, -cap, cap),
+        threat_delta=_clamp_int(stance_threat + directive.focus_threat_delta, -cap, cap),
+        uncontrolled_delta=_clamp_int(stance_uncontrolled, -cap, cap),
+        skill_delta=_clamp_int(stance_skill + directive.skill_bias_delta, -cap, cap),
+        defend_bias_delta=_clamp_int(stance_defend + directive.defend_bias_delta, -cap, cap),
+        preferred_target_id=directive.preferred_target_id,
+    )
+
+
+def _is_control_skill_rule(engine: TurnEngine, skill_id: int) -> bool:
+    rule = engine.skills.rules.get(skill_id)
+    if rule is None:
+        return False
+    for bid in rule.effects:
+        buff_rule = engine.effects.rules.get(bid)
+        if buff_rule is not None and buff_rule.buff_type in (STUN, SILENCE, FREEZE):
+            return True
+        if hasattr(engine, "_is_hard_control_buff") and engine._is_hard_control_buff(bid):
+            return True
+    return False
+
+
 class DungeonMonsterAiController:
-    """单只副本怪物的运行期 HFSM + 行为树 + 效用 AI 控制器（纯确定性，零随机数）。"""
+    """单只副本怪物的运行期 HFSM + 行为树 + 类玩家效用 AI 控制器（纯确定性，零主 RNG 消耗）。"""
 
     def __init__(self, profile: DungeonMonsterAiProfile):
         self.profile = profile
@@ -2471,6 +2840,10 @@ class DungeonMonsterAiController:
         self.combat_enter_count: int = 1
         self.combat_exit_count: int = 0
         self._defend_cooldown_ready_round: int = 0
+        self.last_focus_target_id: int = 0
+        self._focus_sticky_rounds: int = 0
+        self.last_skill_id: int = 0
+        self._repeat_skill_streak: int = 0
 
     @property
     def current_phase(self) -> BossPhaseId:
@@ -2499,7 +2872,32 @@ class DungeonMonsterAiController:
             if self_hp_permyriad <= self.profile.desperate_hp_permyriad:
                 self._phase = BossPhaseId.DESPERATE
 
-    def decide_action(self, engine: TurnEngine, actor: Message) -> Message | None:
+    def _record_chosen_action(self, chosen: Message) -> None:
+        if chosen.target_id != 0:
+            if chosen.target_id == self.last_focus_target_id:
+                self._focus_sticky_rounds += 1
+            else:
+                self.last_focus_target_id = chosen.target_id
+                self._focus_sticky_rounds = 1
+        if chosen.action_type == _ACTION_SKILL and chosen.skill_table_id != 0:
+            if chosen.skill_table_id == self.last_skill_id:
+                self._repeat_skill_streak += 1
+            else:
+                self.last_skill_id = chosen.skill_table_id
+                self._repeat_skill_streak = 1
+        else:
+            self.last_skill_id = 0
+            self._repeat_skill_streak = 0
+
+    def decide_action(
+        self,
+        engine: TurnEngine,
+        actor: Message,
+        *,
+        memory_by_target: Mapping[int, _MonsterTargetMemory] | None = None,
+        squad_blackboard: _SquadBlackboard | None = None,
+        active_directive: MonsterAiDirectorDirective | None = None,
+    ) -> Message | None:
         """推进 HFSM 阶段并执行反应式行为树，返回选定的合法行动（无候选返回 `None`）。"""
         if not _active(actor):
             self.notify_dead()
@@ -2507,58 +2905,105 @@ class DungeonMonsterAiController:
 
         if actor.max_health > 0:
             clamped_hp = min(actor.attributes.health, actor.max_health)
-            self_hp_permyriad = (clamped_hp * UTILITY_SCALE) // actor.max_health
+            self_hp_permyriad = (
+                UTILITY_SCALE if clamped_hp == actor.max_health
+                else (clamped_hp * UTILITY_SCALE) // actor.max_health
+            )
         else:
             self_hp_permyriad = 0
 
         self._update_phase(self_hp_permyriad)
+        mods = _build_directive_modifiers(active_directive)
 
         # 行为树分支 0（可选战术自愈）：低于急救血线且持有合法治疗技能时优先治疗最残血友方/自身
         if self.profile.emergency_heal_hp_permyriad > 0 and self_hp_permyriad <= self.profile.emergency_heal_hp_permyriad:
             heal_action = self._choose_heal_action(engine, actor)
             if heal_action is not None:
+                self._record_chosen_action(heal_action)
                 return heal_action
 
-        # 行为树分支 1：绝境防御自保（Desperate 阶段 && HP <= 阈值 && 防御冷却就绪）
+        # 行为树分支 1：绝境防御自保（Desperate 阶段 && HP <= 修正后阈值 && 防御冷却就绪）
+        adjusted_defend_hp = _clamp_int(
+            self.profile.emergency_defend_hp_permyriad + (mods.defend_bias_delta // 2),
+            0,
+            5000,
+        )
         if (
             self._phase == BossPhaseId.DESPERATE
-            and self_hp_permyriad <= self.profile.emergency_defend_hp_permyriad
+            and self_hp_permyriad <= adjusted_defend_hp
             and engine.round_index >= self._defend_cooldown_ready_round
         ):
-            self._defend_cooldown_ready_round = engine.round_index + self.profile.defend_cooldown_rounds
-            return engine.protocol.message("BattleAction", action_type=_ACTION_DEFEND, target_id=0)
+            cooldown = self.profile.defend_cooldown_rounds
+            if mods.defend_bias_delta >= 1500 and cooldown > 1:
+                cooldown -= 1
+            self._defend_cooldown_ready_round = engine.round_index + cooldown
+            defend_action = engine.protocol.message("BattleAction", action_type=_ACTION_DEFEND, target_id=0)
+            self._record_chosen_action(defend_action)
+            return defend_action
 
-        # 行为树分支 2：定点效用打分（枚举全部合法攻击/技能候选并按确定性决胜键选优）
+        # 行为树分支 2：类玩家定点效用打分（枚举全部合法攻击/技能候选 + 反套路/小队协同/Top-2 微扰动）
         enemies = [other for other in engine.actors.values() if engine._enemy(actor, other)]
         if not enemies:
             return None
 
         max_enemy_speed = max(1, max((engine._effective_stat(enemy, 13) for enemy in enemies), default=1))
+        mem_map = memory_by_target or {}
+        max_recent_heal = 1
+        max_recent_damage = 1
+        for enemy in enemies:
+            mem = mem_map.get(enemy.actor_id)
+            if mem is not None:
+                if mem.recent_healing_done > max_recent_heal:
+                    max_recent_heal = mem.recent_healing_done
+                if mem.recent_damage_done > max_recent_damage:
+                    max_recent_damage = mem.recent_damage_done
+
         phase_urgency = (
             UTILITY_SCALE
             if self._phase == BossPhaseId.DESPERATE
             else (UTILITY_SCALE // 2 if self._phase == BossPhaseId.ENRAGE else 0)
         )
 
-        best_key: tuple[int, int, int, int] | None = None
-        best_action: Message | None = None
+        squad_focus = squad_blackboard.squad_focus_target_id if squad_blackboard is not None else 0
+        planned_attackers = squad_blackboard.planned_attackers_by_target if squad_blackboard is not None else {}
+        planned_controls = squad_blackboard.planned_control_targets if squad_blackboard is not None else set()
 
+        best_entry: tuple[tuple[int, int, int, int], int, Message, bool] | None = None
+        second_entry: tuple[tuple[int, int, int, int], int, Message, bool] | None = None
+
+        prof = self.profile
         for target in enemies:
             if target.max_health > 0:
                 clamped_target_hp = min(target.attributes.health, target.max_health)
                 missing_hp = ((target.max_health - clamped_target_hp) * UTILITY_SCALE) // target.max_health
+                likely_lethal = (clamped_target_hp * 100) <= (target.max_health * 18)
             else:
                 missing_hp = 0
+                likely_lethal = False
             controlled = engine.effects.has(target, STUN, SILENCE, FREEZE)
             uncontrolled = 0 if controlled else UTILITY_SCALE
             threat = min(UTILITY_SCALE, (engine._effective_stat(target, 13) * UTILITY_SCALE) // max_enemy_speed)
             target_is_player = UTILITY_SCALE if target.actor_type == _ACTOR_PLAYER else 3000
 
-            candidates: list[tuple[Message, int, int]] = [
+            mem = mem_map.get(target.actor_id)
+            defend_streak = mem.defend_streak if mem is not None else 0
+            healer_score = (
+                min(UTILITY_SCALE, (mem.recent_healing_done * UTILITY_SCALE) // max_recent_heal)
+                if (mem is not None and mem.recent_healing_done > 0)
+                else 0
+            )
+            damage_score = (
+                min(UTILITY_SCALE, (mem.recent_damage_done * UTILITY_SCALE) // max_recent_damage)
+                if (mem is not None and mem.recent_damage_done > 0)
+                else 0
+            )
+
+            candidates: list[tuple[Message, int, int, bool]] = [
                 (
                     engine.protocol.message("BattleAction", action_type=_ACTION_ATTACK, target_id=target.actor_id),
                     0,
                     _ACTION_ATTACK,
+                    False,
                 )
             ]
             for skill_id in actor.skill_table_ids:
@@ -2575,21 +3020,116 @@ class DungeonMonsterAiController:
                         ),
                         UTILITY_SCALE,
                         skill_id,
+                        _is_control_skill_rule(engine, skill_id),
                     )
                 )
 
-            for action, is_skill_flag, action_id in candidates:
+            for action, is_skill_flag, action_id, is_control_skill in candidates:
                 if engine.validate(actor, action) != 0:
                     continue
                 features = (missing_hp, uncontrolled, threat, is_skill_flag, phase_urgency, target_is_player)
-                score = self.profile.utility_model.score(features)
+                score = prof.utility_model.score(features)
+
+                is_skill = action.action_type == _ACTION_SKILL
+                target_id = action.target_id
+                skill_id = action.skill_table_id if is_skill else 0
+
+                # 1. 慢脑姿态与权重补丁
+                score += mods.low_hp_delta * missing_hp
+                score += mods.uncontrolled_delta * uncontrolled
+                score += mods.threat_delta * threat
+                score += mods.skill_delta * is_skill_flag
+
+                # 2. 短期记忆反套路：持续奶妈与近期高输出主核
+                eff_healer_weight = prof.healer_hate_weight + mods.healer_delta
+                if eff_healer_weight != 0 and healer_score > 0:
+                    score += eff_healer_weight * healer_score
+                eff_damage_weight = prof.damage_threat_weight + mods.threat_delta
+                if eff_damage_weight != 0 and damage_score > 0:
+                    score += eff_damage_weight * damage_score
+
+                # 3. 反制连续龟缩防御
+                if prof.defend_counter_penalty > 0 and defend_streak > 0 and not likely_lethal:
+                    streak = min(defend_streak, 3)
+                    action_factor = 5000 if is_skill else 2500
+                    score -= prof.defend_counter_penalty * streak * action_factor
+
+                # 4. 集火目标黏性（最多连续维持 2 回合）
+                if (
+                    prof.focus_stickiness_bonus > 0
+                    and target_id != 0
+                    and target_id == self.last_focus_target_id
+                    and self._focus_sticky_rounds < 2
+                ):
+                    score += prof.focus_stickiness_bonus * UTILITY_SCALE
+
+                # 5. 小队协同黑板
+                if prof.squad_assist_bonus > 0 and target_id != 0:
+                    already_planned = planned_attackers.get(target_id, 0)
+                    if squad_focus != 0 and target_id == squad_focus and already_planned < 2:
+                        score += prof.squad_assist_bonus * UTILITY_SCALE
+                    elif already_planned >= 2 and not likely_lethal:
+                        score -= _OVER_FOCUS_PENALTY_WEIGHT * UTILITY_SCALE
+                if is_control_skill and target_id != 0 and target_id in planned_controls:
+                    score -= _CONTROL_OVERLAP_PENALTY_WEIGHT * UTILITY_SCALE
+
+                # 6. 防技能机械复读
+                if (
+                    prof.repeat_skill_penalty > 0
+                    and is_skill
+                    and skill_id != 0
+                    and skill_id == self.last_skill_id
+                    and self._repeat_skill_streak > 0
+                    and not likely_lethal
+                ):
+                    streak = min(self._repeat_skill_streak, 3)
+                    score -= prof.repeat_skill_penalty * streak * 5000
+
+                # 7. 极残血斩杀收割
+                if prof.lethal_bonus > 0 and likely_lethal:
+                    score += prof.lethal_bonus * UTILITY_SCALE
+
+                # 8. 慢脑显式点名集火建议
+                if mods.preferred_target_id != 0 and target_id == mods.preferred_target_id:
+                    score += _PREFERRED_TARGET_BONUS_WEIGHT * UTILITY_SCALE
+
                 # 确定性排序键：分数降序 -> 阵位升序 -> target_id 升序 -> action_id 升序
                 rank_key = (-score, target.formation_slot, target.actor_id, action_id)
-                if best_key is None or rank_key < best_key:
-                    best_key = rank_key
-                    best_action = action
+                entry = (rank_key, score, action, likely_lethal)
+                if best_entry is None or rank_key < best_entry[0]:
+                    second_entry = best_entry
+                    best_entry = entry
+                elif second_entry is None or rank_key < second_entry[0]:
+                    second_entry = entry
 
-        return best_action
+        if best_entry is None:
+            return None
+
+        chosen_action = best_entry[2]
+        if (
+            second_entry is not None
+            and prof.human_imperfection_permyriad > 0
+            and not best_entry[3]
+            and best_entry[1] > 0
+            and second_entry[1] > 0
+        ):
+            gap = best_entry[1] - second_entry[1]
+            margin = min(prof.human_imperfection_permyriad, 3500)
+            allowed_gap = (best_entry[1] // UTILITY_SCALE) * margin
+            if 0 <= gap <= allowed_gap:
+                req_seed = int(getattr(engine.create_request, "seed", 0)) & _U64_MASK
+                decision_seed = (req_seed ^ (int(actor.actor_id) & _U64_MASK)) & _U64_MASK
+                seed = (
+                    decision_seed
+                    ^ ((int(engine.round_index) & 0xFFFFFFFF) << 32)
+                    ^ _HUMAN_IMPERFECTION_HASH_SALT
+                ) & _U64_MASK
+                roll = _splitmix64(seed) % UTILITY_SCALE
+                if roll < margin:
+                    chosen_action = second_entry[2]
+
+        self._record_chosen_action(chosen_action)
+        return chosen_action
 
     @staticmethod
     def _choose_heal_action(engine: TurnEngine, actor: Message) -> Message | None:
@@ -2639,16 +3179,23 @@ def choose_monster_action(
 
 
 class MonsterAiRuntime:
-    """管理单场战斗内全部副本怪物 AI 控制器的绑定与回合选招。"""
+    """管理单场战斗内全部副本怪物 AI 控制器的绑定、短期记忆、小队协同与慢脑指令接驳。"""
 
     def __init__(
         self,
         engine: TurnEngine,
         profiles: Mapping[int, DungeonMonsterAiProfile] | None = None,
+        *,
+        auto_human_like: bool = False,
     ):
         self.engine = engine
         self.profiles: dict[int, DungeonMonsterAiProfile] = dict(profiles or {})
+        self.auto_human_like: bool = bool(auto_human_like)
         self.controllers: dict[int, DungeonMonsterAiController] = {}
+        self.memory_by_target: dict[int, _MonsterTargetMemory] = {}
+        self.active_directive: MonsterAiDirectorDirective | None = None
+        self.directive_expires_round: int = 0
+        self.last_callout: str = ""
 
     @property
     def active(self) -> bool:
@@ -2660,16 +3207,45 @@ class MonsterAiRuntime:
         self.profiles = dict(profiles)
         self.bind_actors()
 
+    def set_auto_human_like(self, enabled: bool) -> None:
+        """开启/关闭普通 PvE 怪物自动类玩家性格绑定并立即重绑。"""
+        self.auto_human_like = bool(enabled)
+        self.bind_actors()
+
+    def _is_auto_eligible(self, actor: Message) -> bool:
+        if not self.auto_human_like:
+            return False
+        enc = self.engine.encounter
+        if enc.is_festival_beast:
+            return False
+        if enc.protected_guard_actor_id != 0 and actor.actor_id == enc.protected_guard_actor_id:
+            return False
+        if BOSS_TRIAL_KIND_PRACTICE_DUMMY <= enc.boss_trial_kind <= BOSS_TRIAL_KIND_CHARACTER_TALE:
+            return False
+        if self.engine.tactical_puzzle_context is not None:
+            return False
+        if actor.team_index in self.engine.scripts.scripts:
+            return False
+        return True
+
     def bind_actors(self) -> None:
-        """按 monster_table_id（回退到 0 号默认档）为怪物绑定控制器并挂载合法技能。"""
+        """按 monster_table_id（回退到 0 号默认档，或自动类玩家性格）为怪物绑定控制器并挂载合法技能。"""
         self.controllers.clear()
-        if not self.profiles:
+        self.memory_by_target.clear()
+        self.active_directive = None
+        self.directive_expires_round = 0
+        self.last_callout = ""
+        if not self.profiles and not self.auto_human_like:
             return
         fallback = self.profiles.get(0)
         for actor in self.engine.actors.values():
             if actor.actor_type != _ACTOR_MONSTER:
                 continue
             profile = self.profiles.get(actor.monster_table_id, fallback)
+            if profile is None and self._is_auto_eligible(actor):
+                profile = build_default_human_like_monster_ai_profile(
+                    int(actor.monster_table_id), bool(actor.is_boss),
+                )
             if profile is None:
                 continue
             valid_skills: list[int] = []
@@ -2698,31 +3274,244 @@ class MonsterAiRuntime:
         if controller is not None:
             controller.notify_dead()
 
+    def _current_active_directive(self) -> MonsterAiDirectorDirective | None:
+        if self.active_directive is None:
+            return None
+        if self.engine.round_index > self.directive_expires_round:
+            self.active_directive = None
+            return None
+        return self.active_directive
+
     def decide_for_actor(self, actor: Message) -> Message | None:
         """为单个怪物执行控制器决策。"""
         controller = self.controllers.get(actor.actor_id)
         if controller is None:
             return None
-        return controller.decide_action(self.engine, actor)
+        return controller.decide_action(
+            self.engine,
+            actor,
+            memory_by_target=self.memory_by_target,
+            active_directive=self._current_active_directive(),
+        )
 
     def fill_actions(self) -> None:
-        """为本回合尚未决定行动的绑定怪物填入战术指令。"""
+        """为本回合尚未决定行动的绑定怪物按 Boss 优先顺序填入协同战术指令。"""
         if not self.controllers:
             return
-        for actor in self.engine.actors.values():
-            if actor.actor_type != _ACTOR_MONSTER:
-                continue
-            controller = self.controllers.get(actor.actor_id)
-            if controller is None:
-                continue
+        directive = self._current_active_directive()
+        monsters = [
+            actor
+            for actor in self.engine.actors.values()
+            if actor.actor_type == _ACTOR_MONSTER and actor.actor_id in self.controllers
+        ]
+        monsters.sort(key=lambda a: (not bool(a.is_boss), a.formation_slot, a.actor_id))
+        blackboard = _SquadBlackboard()
+        for actor in monsters:
+            controller = self.controllers[actor.actor_id]
             if not _active(actor):
                 controller.notify_dead()
                 continue
             if actor.actor_id in self.engine.pending:
                 continue
-            decided = controller.decide_action(self.engine, actor)
+            decided = controller.decide_action(
+                self.engine,
+                actor,
+                memory_by_target=self.memory_by_target,
+                squad_blackboard=blackboard,
+                active_directive=directive,
+            )
             if decided is not None:
+                target_id = decided.target_id
+                if target_id != 0:
+                    blackboard.planned_attackers_by_target[target_id] = (
+                        blackboard.planned_attackers_by_target.get(target_id, 0) + 1
+                    )
+                    if actor.is_boss or blackboard.squad_focus_target_id == 0:
+                        blackboard.squad_focus_target_id = target_id
+                    if decided.action_type == _ACTION_SKILL and decided.skill_table_id != 0:
+                        if _is_control_skill_rule(self.engine, decided.skill_table_id):
+                            blackboard.planned_control_targets.add(target_id)
                 self.engine.pending[actor.actor_id] = decided
+
+    def update_memory_after_round(self, turn: Message) -> None:
+        """回合结束后按战报事件衰减并刷新对玩家/宠物目标的短期记忆（治疗/伤害/连防）。"""
+        if not self.controllers:
+            return
+        for mem in self.memory_by_target.values():
+            mem.recent_healing_done //= 2
+            mem.recent_damage_done //= 2
+        defended_this_round: set[int] = set()
+        for ev in turn.events:
+            src_id = int(ev.source_id)
+            if src_id == 0:
+                continue
+            et = int(ev.event_type)
+            if et in (_EVENT_HEAL, _EVENT_SHIELD):
+                mem = self.memory_by_target.setdefault(src_id, _MonsterTargetMemory())
+                mem.recent_healing_done = min(U64_MAX, mem.recent_healing_done + max(0, int(ev.value)))
+            elif et == 3:
+                mem = self.memory_by_target.setdefault(src_id, _MonsterTargetMemory())
+                mem.recent_damage_done = min(U64_MAX, mem.recent_damage_done + max(0, int(ev.value)))
+            elif et == 9:
+                defended_this_round.add(src_id)
+        for actor in self.engine.actors.values():
+            if actor.actor_type == _ACTOR_MONSTER:
+                continue
+            mem = self.memory_by_target.setdefault(actor.actor_id, _MonsterTargetMemory())
+            if actor.actor_id in defended_this_round:
+                mem.defend_streak += 1
+            else:
+                mem.defend_streak = 0
+
+    def apply_director_directive(self, directive: MonsterAiDirectorDirective) -> bool:
+        """注入节点层慢脑导演产出的纯值策略指令（epoch/阶段校验 + 硬限幅 + 喊话清洗）。"""
+        if self.engine.outcome or not self.controllers:
+            return False
+        current_round = self.engine.round_index
+        if directive.issued_round != 0 and current_round > directive.issued_round + 2:
+            return False
+        if directive.expected_phase != 0:
+            primary_phase: BossPhaseId | None = None
+            for actor in self.engine.actors.values():
+                if actor.actor_type != _ACTOR_MONSTER or not _active(actor):
+                    continue
+                ctrl = self.controllers.get(actor.actor_id)
+                if ctrl is None:
+                    continue
+                if actor.is_boss or primary_phase is None:
+                    primary_phase = ctrl.current_phase
+                    if actor.is_boss:
+                        break
+            if primary_phase is None or int(primary_phase) != int(directive.expected_phase):
+                return False
+
+        sanitized = sanitize_and_clamp_directive(directive)
+        if sanitized.preferred_target_id != 0:
+            alive_enemy = any(
+                actor.actor_id == sanitized.preferred_target_id
+                and actor.actor_type != _ACTOR_MONSTER
+                and _active(actor)
+                for actor in self.engine.actors.values()
+            )
+            if not alive_enemy:
+                sanitized = MonsterAiDirectorDirective(
+                    issued_round=sanitized.issued_round,
+                    expected_phase=sanitized.expected_phase,
+                    ttl_rounds=sanitized.ttl_rounds,
+                    stance=sanitized.stance,
+                    preferred_target_id=0,
+                    focus_low_hp_delta=sanitized.focus_low_hp_delta,
+                    focus_healer_delta=sanitized.focus_healer_delta,
+                    focus_threat_delta=sanitized.focus_threat_delta,
+                    skill_bias_delta=sanitized.skill_bias_delta,
+                    defend_bias_delta=sanitized.defend_bias_delta,
+                    callout=sanitized.callout,
+                )
+
+        self.directive_expires_round = current_round + sanitized.ttl_rounds - 1
+        if sanitized.callout:
+            self.last_callout = sanitized.callout
+        self.active_directive = sanitized
+        return True
+
+    def build_tactical_summary(self) -> MonsterAiTacticalSummary | None:
+        """构造脱敏的公开战术摘要供节点层慢脑导演异步读取（纯只读、零隐藏属性）。"""
+        if self.engine.outcome or not self.controllers:
+            return None
+        primary_boss: Message | None = None
+        primary_ctrl: DungeonMonsterAiController | None = None
+        alive_monsters = 0
+        guard_id = self.engine.encounter.protected_guard_actor_id
+        for actor in self.engine.actors.values():
+            if actor.actor_type != _ACTOR_MONSTER or not _active(actor):
+                continue
+            if guard_id != 0 and actor.actor_id == guard_id:
+                continue
+            alive_monsters += 1
+            ctrl = self.controllers.get(actor.actor_id)
+            if ctrl is None:
+                continue
+            if primary_boss is None or (not primary_boss.is_boss and actor.is_boss):
+                primary_boss = actor
+                primary_ctrl = ctrl
+        if primary_boss is None or primary_ctrl is None:
+            return None
+
+        if primary_boss.max_health > 0:
+            clamped_hp = min(primary_boss.attributes.health, primary_boss.max_health)
+            boss_hp_permyriad = (
+                UTILITY_SCALE if clamped_hp == primary_boss.max_health
+                else (clamped_hp * UTILITY_SCALE) // primary_boss.max_health
+            )
+        else:
+            boss_hp_permyriad = 0
+
+        active_dir = self._current_active_directive()
+        active_stance = active_dir.stance if active_dir is not None else MonsterAiStance.NONE
+
+        max_recent_heal = 1
+        max_recent_damage = 1
+        enemies_raw = [
+            actor for actor in self.engine.actors.values()
+            if actor.team_index != primary_boss.team_index and _active(actor)
+        ]
+        for enemy in enemies_raw:
+            mem = self.memory_by_target.get(enemy.actor_id)
+            if mem is not None:
+                if mem.recent_healing_done > max_recent_heal:
+                    max_recent_heal = mem.recent_healing_done
+                if mem.recent_damage_done > max_recent_damage:
+                    max_recent_damage = mem.recent_damage_done
+
+        digests: list[EnemyTargetTacticalDigest] = []
+        for enemy in enemies_raw:
+            if enemy.max_health > 0:
+                clamped = min(enemy.attributes.health, enemy.max_health)
+                hp_permyriad = (
+                    UTILITY_SCALE if clamped == enemy.max_health
+                    else (clamped * UTILITY_SCALE) // enemy.max_health
+                )
+            else:
+                hp_permyriad = 0
+            controlled = self.engine.effects.has(enemy, STUN, SILENCE, FREEZE)
+            mem = self.memory_by_target.get(enemy.actor_id)
+            defend_streak = mem.defend_streak if mem is not None else 0
+            healer_score = (
+                min(UTILITY_SCALE, (mem.recent_healing_done * UTILITY_SCALE) // max_recent_heal)
+                if (mem is not None and mem.recent_healing_done > 0)
+                else 0
+            )
+            damage_score = (
+                min(UTILITY_SCALE, (mem.recent_damage_done * UTILITY_SCALE) // max_recent_damage)
+                if (mem is not None and mem.recent_damage_done > 0)
+                else 0
+            )
+            digests.append(
+                EnemyTargetTacticalDigest(
+                    actor_id=int(enemy.actor_id),
+                    is_player=(enemy.actor_type == _ACTOR_PLAYER),
+                    hp_permyriad=hp_permyriad,
+                    controlled=controlled,
+                    defend_streak=defend_streak,
+                    healer_score=healer_score,
+                    damage_score=damage_score,
+                )
+            )
+
+        return MonsterAiTacticalSummary(
+            battle_id=int(self.engine.battle_id),
+            round_index=int(self.engine.round_index),
+            boss_actor_id=int(primary_boss.actor_id),
+            boss_table_id=int(primary_boss.monster_table_id),
+            boss_phase=primary_ctrl.current_phase,
+            boss_hp_permyriad=boss_hp_permyriad,
+            boss_archetype=primary_ctrl.profile.archetype,
+            alive_monster_count=alive_monsters,
+            alive_enemy_count=len(digests),
+            active_stance=active_stance,
+            boss_skill_ids=tuple(int(sid) for sid in primary_boss.skill_table_ids),
+            enemies=tuple(digests),
+        )
 
 
 # ---------------------------------------------------------------------------

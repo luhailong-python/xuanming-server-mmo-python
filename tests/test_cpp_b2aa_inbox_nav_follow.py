@@ -472,22 +472,22 @@ def test_battle_terminal_query_unknown_and_team_follow_metrics():
     asyncio.run(exercise())
 
 
-def test_linghe_ferry_and_mesh_approach_pathfinding_parity():
+def test_strict_mask_and_mesh_approach_pathfinding_parity():
     tables = ConfigTables()
     meshes = load_navigation(tables)
-    ferry = meshes[7]
-    row7 = tables["BaseScene"].get(7)
-    spawn = (row7.spawn_x, row7.spawn_y, row7.spawn_z)
-    assert ferry.snap(spawn) == spawn
+    tomb = meshes[10]
+    row10 = tables["BaseScene"].get(10)
+    spawn = (row10.spawn_x, row10.spawn_y, row10.spawn_z)
+    assert tomb.snap(spawn) == spawn
 
-    # 严格寻路拒绝阻挡点与越界点；贴近寻路返回起点连通域最近合法岸边且逐段合法。
-    blocked = (407.6453857421875, 0.75, 0.0)
-    assert ferry.find_path(spawn, blocked) is None
-    path = ferry.find_approach_path(spawn, blocked)
+    # 严格寻路拒绝阻挡点与越界点；贴近寻路返回起点连通域最近合法点且逐段合法。
+    blocked = (67.65625, 96.875, 0.0)
+    assert tomb.find_path(spawn, blocked) is None
+    path = tomb.find_approach_path(spawn, blocked)
     assert path is not None and len(path) >= 2
-    assert all(ferry.validate_move(a, b)[0] for a, b in zip(path, path[1:]))
-    assert ferry.find_approach_path(path[-1], blocked) == (path[-1],)
-    assert ferry.find_approach_path(spawn, (float("inf"), 0.0, 0.0)) is None
+    assert all(tomb.validate_move(a, b)[0] for a, b in zip(path, path[1:]))
+    assert tomb.find_approach_path(path[-1], blocked) == (path[-1],)
+    assert tomb.find_approach_path(spawn, (float("inf"), 0.0, 0.0)) is None
 
     # 纯 Detour 网格贴近寻路（含拐点擦墙修复与逐段验真）。
     main = NavigationMesh.from_bytes(files("xuanming.data").joinpath("nav", "main_scene.bin").read_bytes())
