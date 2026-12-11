@@ -1,9 +1,9 @@
 {
   "schema_version": 2,
-  "schema_digest": "6b59c958e9c95b9f",
-  "version": 160,
-  "content_digest": "dc9b786743d9bed718a045a165d8ed2d20eb63cdcf88e614d86db093940295c2",
-  "generated_at": "2026-12-11T00:44:03Z",
+  "schema_digest": "b3f285eddd4cc33c",
+  "version": 161,
+  "content_digest": "34a9cc8c5307ebefa80394606f875e52b958eac3d70e9ffde99d41d27e965a89",
+  "generated_at": "2026-12-11T09:49:10Z",
   "source_rev": {
     "commit": "2209dc302fd6a8a2159dafda65e721d8f2f441ef",
     "data_dirty": true
@@ -339,24 +339,24 @@
       "name": "BaseScene",
       "hot_reload": false,
       "ids_permanent": false,
-      "rows": 56,
+      "rows": 54,
       "source": {
         "file": "BaseScene.xlsx",
-        "size": 7428,
-        "sha256": "f5293593d377eb7a41bb2aaf8db13dbdd88414e4e38dd3af33669b17a0164cd2"
+        "size": 7354,
+        "sha256": "4fb8dfc7d8a175c64f999f1e56a0bb8ed1d689c4da300dc4fabd92a64dc4e0de"
       },
       "artifacts": [
         {
           "kind": "json",
           "file": "basescene.json",
-          "size": 10439,
-          "sha256": "0a5e4cdda2e210274f5ff9d25c71881ef0a44aed796e1f5434dab2aad5a46fd2"
+          "size": 10061,
+          "sha256": "91b015a79933e8c0e3e79e94439d44e31586d388fd3dde0c8d4c54b93374003f"
         },
         {
           "kind": "binary",
           "file": "basescene.pb",
-          "size": 5773,
-          "sha256": "86d8d922cb9d76a0276ac270f522c644f9710d0c16be389ac218eb8cae97416c"
+          "size": 5556,
+          "sha256": "fa32d430514b79cb9d2b67a442b294eb41095c9b64aac37449c67f7952df41ce"
         }
       ]
     },
@@ -1213,7 +1213,7 @@
     {
       "name": "Mission",
       "hot_reload": false,
-      "ids_permanent": false,
+      "ids_permanent": true,
       "rows": 17,
       "source": {
         "file": "Mission.xlsx",
@@ -1563,7 +1563,7 @@
     {
       "name": "Reward",
       "hot_reload": false,
-      "ids_permanent": false,
+      "ids_permanent": true,
       "rows": 7,
       "source": {
         "file": "Reward.xlsx",
@@ -1692,21 +1692,21 @@
       "rows": 192,
       "source": {
         "file": "Skill.xlsx",
-        "size": 39014,
-        "sha256": "6461ff7668dc1b1d4b3a81221ff12e2b0f471e68720d06dd5d7a9807a48ce2d7"
+        "size": 38473,
+        "sha256": "04c74bd43fdb8d8be9ce26d6931ab8fe347c04bf09fe709f738402ffd29c6ddc"
       },
       "artifacts": [
         {
           "kind": "json",
           "file": "skill.json",
-          "size": 183880,
-          "sha256": "3b142c3fef4b8831e4092286e2d06bb37c0850c2bc6c4680992ab8f8492755c5"
+          "size": 178549,
+          "sha256": "d4d0748e3d6f764c51d4dde1cfdc079e2f704e2b0efa975fa781f394eb4040fa"
         },
         {
           "kind": "binary",
           "file": "skill.pb",
-          "size": 40970,
-          "sha256": "f4407a19cc9d39a99a91b3cc518e51c4b49dd97dd05ad8943c34dd2d97fc368e"
+          "size": 38468,
+          "sha256": "7b79992b8cba2e5ac74882f774bf7debfa5cfd3639439a1dfe322ba3ab16b45d"
         }
       ]
     },
@@ -1938,7 +1938,7 @@
     {
       "name": "TravelPassSeason",
       "hot_reload": true,
-      "ids_permanent": false,
+      "ids_permanent": true,
       "rows": 6,
       "source": {
         "file": "TravelPassSeason.xlsx",
@@ -1963,7 +1963,7 @@
     {
       "name": "TravelPassTier",
       "hot_reload": true,
-      "ids_permanent": false,
+      "ids_permanent": true,
       "rows": 60,
       "source": {
         "file": "TravelPassTier.xlsx",
@@ -2064,24 +2064,24 @@
       "name": "World",
       "hot_reload": false,
       "ids_permanent": false,
-      "rows": 51,
+      "rows": 49,
       "source": {
         "file": "World.xlsx",
-        "size": 5504,
-        "sha256": "fa64aaec64aa1e7972288618c15c6a566257feba1691b63942ebb6782bf6460c"
+        "size": 5478,
+        "sha256": "13a14f6d6b5d105b3f7c54fd6f64940b72c74670859cef2d24cca487042e3e16"
       },
       "artifacts": [
         {
           "kind": "json",
           "file": "world.json",
-          "size": 2184,
-          "sha256": "21ca2811d92b400d070b2e6edb70bce28d17efe2caea0bf8711e86fbd2b6999c"
+          "size": 2098,
+          "sha256": "b30b492d2e46c305d5cca72ec8d025f4b4bb601da3beb76fc10798fb9f4dca40"
         },
         {
           "kind": "binary",
           "file": "world.pb",
-          "size": 384,
-          "sha256": "17d2dc620a084b099d0c30510a3a34cd8b0078b1e7968ae9c85cf3377fe77117"
+          "size": 368,
+          "sha256": "fe0f8e08efd79e808ca7aad7d2b2c4ac2979d2bcda48192d9b1f6e11aa40ab8f"
         }
       ]
     },

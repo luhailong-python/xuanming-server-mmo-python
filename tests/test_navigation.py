@@ -18,8 +18,8 @@ def nav_context():
 def test_original_maps_snap_spawns_and_share_identical_config_paths(nav_context):
     tables, meshes = nav_context
     rows = [row for row in tables["BaseScene"].rows() if row.nav_bin_file]
-    assert set(meshes) == {row.id for row in rows} == (set(range(1, 36)) - {5, 7, 8, 9, 26, 32}) | {1000, 1007, 2000, 3000, 4000, 6000, 7000, 7001, 8000, 8100, 8200, 9000, 10100, 11000, 15000, 18000, 19000, 19002, 20000, 23000, 23007, 24000, 33009, 40140, 41081, 50001, 60000}
-    for removed_id in (5, 7, 8, 9, 26, 32, 8001, 11005, 19003):
+    assert set(meshes) == {row.id for row in rows} == (set(range(1, 36)) - {5, 7, 8, 9, 13, 26, 32}) | {1000, 1007, 2000, 3000, 4000, 6000, 7000, 7001, 8000, 8100, 8200, 9000, 10100, 11000, 15000, 18000, 19000, 19002, 20000, 23000, 23007, 24000, 40140, 41081, 50001, 60000}
+    for removed_id in (5, 7, 8, 9, 13, 26, 32, 8001, 11005, 19003, 33009):
         assert removed_id not in meshes and tables["BaseScene"].get(removed_id) is None and tables["World"].get(removed_id) is None
     assert meshes[1] is not meshes[4] and meshes[17] is meshes[19]
     assert meshes[1] is not meshes[2] and meshes[1] is not meshes[16]
@@ -362,14 +362,6 @@ def test_map10100_scene_10100_strict_nav_and_approach_pathfinding(nav_context):
             (114.25, 179.75, 0.0),
         ),
         (
-            13,
-            "xuanchao-marsh/xuanchao-marsh-20261128-v001/scene.bin",
-            (174.5, 199.5, 0.0),
-            [(9.5, 20.5, 0.0), (127.5, 86.5, 0.0), (154.5, 172.5, 0.0), (184.5, 235.5, 0.0), (261.5, 186.5, 0.0)],
-            [(264.5, 64.5, 0.0), (238.5, 162.5, 0.0), (127.5, 108.5, 0.0), (94.5, 227.5, 0.0)],
-            (182.5, 102.5, 0.0),
-        ),
-        (
             14,
             "tingzhu-village/tingzhu-village-20261128-v001/scene.bin",
             (49.147705078125, 78.75, 0.0),
@@ -624,14 +616,6 @@ def test_map10100_scene_10100_strict_nav_and_approach_pathfinding(nav_context):
             [(148.75, 79.25, 0.0), (12.75, 15.25, 0.0), (42.75, 183.25, 0.0), (54.75, 95.25, 0.0), (128.75, 165.25, 0.0), (92.75, 27.25, 0.0)],
             [(158.75, 1.25, 0.0), (2.75, 189.25, 0.0), (158.75, 161.25, 0.0), (2.75, 29.25, 0.0), (68.75, 109.25, 0.0), (150.75, 81.25, 0.0)],
             (68.75, 109.25, 0.0),
-        ),
-        (
-            33009,
-            "map33009/pc33009-festivals-20261123-v001/scene.bin",
-            (81.0, 78.0, 0.0),
-            [(120.75, 71.25, 0.0), (40.75, 133.25, 0.0), (46.75, 19.25, 0.0), (106.75, 135.25, 0.0), (60.75, 77.25, 0.0), (104.75, 25.25, 0.0)],
-            [(126.75, 1.25, 0.0), (2.75, 157.25, 0.0), (126.75, 129.25, 0.0), (2.75, 29.25, 0.0), (52.75, 93.25, 0.0), (112.75, 65.25, 0.0)],
-            (52.75, 93.25, 0.0),
         ),
         (
             41081,
