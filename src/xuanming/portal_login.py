@@ -13,19 +13,9 @@ from aiohttp import web
 from .grpc_runtime import GrpcClient
 from .portal_observability import trace_metadata
 from .portal_sql import connection
+from .tip_axis import is_fault_tip
 
 _LOG = logging.getLogger(__name__)
-# 与 Tip.xlsx fault 列（TipFaults.java）保持一致的服务端内部故障码集合。
-_FAULTS = frozenset((1002, 1003, 1004, 1007, 1009, 1011, 1012, 1016, 1018, 2015, 2018, 2019,
-    2020, 2021, 2022, 2023, 2025, 2026, 2027, 2028, 2029, 2030, 2031, 2035, 2036, 2047, 2050,
-    3003, 3010, 3012, 3016, 3018, 3019, 3023, 3028, 4030, 5003, 6002, 9000, 14008, 14041,
-    14045, 16004, 18001, 20017, 26016, 27004, 27007, 27008, 28010, 29014, 30011, 32004,
-    33006, 34011))
-
-
-def is_fault_tip(tip_id: int) -> bool:
-    """判断上游 tip 码是否属于服务端内部故障。"""
-    return tip_id in _FAULTS
 
 
 def cooldown_key(value: str) -> str:
@@ -386,7 +376,7 @@ def _anti_addiction(response):
 def _tip(response):
     tip = response.error_message
     if tip.id or tip.parameters and tip.parameters[-1]:
-        return {"code": 500 if tip.id in _FAULTS else 401,
+        return {"code": 500 if is_fault_tip(tip.id) else 401,
                 "message": tip.parameters[-1] if tip.parameters else f"upstream_err={tip.id}"}
     return None
 

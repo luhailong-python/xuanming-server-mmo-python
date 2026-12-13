@@ -130,7 +130,7 @@ async def _create_locked(ctx, request, response, fail, account, lock):
     try:
         players, _pi, lifecycle = await ctx.data.read_account_with_lifecycle(account, False)
     except DirectoryError:
-        return fail(tips.DATA_SERIALIZE_FAILED)
+        return fail(tips.ACCOUNT_DATA_LOAD_FAILED)
     if int(lifecycle.deletion_state) != 0:
         return fail(tips.ACCOUNT_DELETION_PENDING)
     tables = _tables()
@@ -139,24 +139,24 @@ async def _create_locked(ctx, request, response, fail, account, lock):
         rows = tables["Class"].rows()
         class_id = rows[0].id if rows else 0
     elif tables["Class"].get(class_id) is None:
-        return fail(tips.UNKNOWN_ERROR)
+        return fail(tips.INVALID_PARAMETER)
     gender = request.gender or 1
     if gender > 2:
-        return fail(tips.UNKNOWN_ERROR)
+        return fail(tips.INVALID_PARAMETER)
     appearance = request.appearance_id
     retired = appearance in _RETIRED_APPEARANCES
     if appearance not in _VALID_APPEARANCES and not retired:
-        return fail(tips.UNKNOWN_ERROR)
+        return fail(tips.INVALID_PARAMETER)
     rule = tables["RoleNameRule"].get(1)
     if rule is None:
-        return fail(tips.DATA_SERIALIZE_FAILED)
+        return fail(tips.CREATE_PLAYER_BUSY)
     display, verdict = normalize_name(request.name, rule.min_chars, rule.max_chars)
     if retired:
         # Only a lost-response retry of an already committed role may name a retired appearance.
         if verdict == "ok" and any(p.player_id and p.name == display and p.class_id == class_id
                                    and p.gender == gender and p.appearance_id == appearance for p in players):
             return _with_roles(protocol, response, players)
-        return fail(tips.UNKNOWN_ERROR)
+        return fail(tips.INVALID_PARAMETER)
     if verdict == "sensitive":
         return fail(tips.ROLE_NAME_SENSITIVE)
     if verdict == "invalid":
@@ -169,7 +169,7 @@ async def _create_locked(ctx, request, response, fail, account, lock):
         player_id = await ctx.data.mint_player_id()
     except Exception:
         logger.exception("发号失败，拒绝建角 account=%s", account)
-        return fail(tips.DATA_SERIALIZE_FAILED)
+        return fail(tips.CREATE_PLAYER_BUSY)
 
     names = [display] if verdict == "ok" else None
     attempts = 1 if names else rule.max_generate_attempts
@@ -192,9 +192,9 @@ async def _create_locked(ctx, request, response, fail, account, lock):
             # An unknown result might mean "reserved": release this abandoned id's name once.
             await _release(ctx, account, player_id, candidate, uncertain=False)
         if outcome != RESERVE_TAKEN:
-            return fail(tips.DATA_SERIALIZE_FAILED)
+            return fail(tips.CREATE_PLAYER_BUSY)
     if not name:
-        return fail(tips.DATA_SERIALIZE_FAILED)
+        return fail(tips.CREATE_PLAYER_BUSY)
 
     target_zone = ctx.resolve_target_zone(config.zone_id)
     try:
@@ -202,7 +202,7 @@ async def _create_locked(ctx, request, response, fail, account, lock):
     except Exception:
         logger.exception("CreatePlayer register_player_zone failed player_id=%s zone=%d", player_id, target_zone)
         await _release(ctx, account, player_id, name, uncertain=False)
-        return fail(tips.DATA_SERIALIZE_FAILED)
+        return fail(tips.CREATE_PLAYER_BUSY)
     role = protocol.message("AccountSimplePlayer", player_id=player_id, class_id=class_id, gender=gender,
                             zone_id=target_zone, name=name, appearance_id=appearance)
     try:
@@ -216,7 +216,7 @@ async def _create_locked(ctx, request, response, fail, account, lock):
         players = await ctx.data.create_role(account, role)
     except (Full, Conflict, Invalid, NotCommitted) as error:
         await _release(ctx, account, player_id, name, uncertain=False)
-        return fail(tips.ACCOUNT_PLAYER_FULL if isinstance(error, Full) else tips.DATA_SERIALIZE_FAILED)
+        return fail(tips.ACCOUNT_PLAYER_FULL if isinstance(error, Full) else tips.CREATE_PLAYER_BUSY)
     except Exception as error:
         # The commit may have happened: only an exact read-back of this player id proves success.
         try:
@@ -228,7 +228,7 @@ async def _create_locked(ctx, request, response, fail, account, lock):
         except Exception as read_error:
             logger.error("[player-name] orphan reservation player_id=%d name=%r account=%s: write=%s read=%s",
                          player_id, name, account, error, read_error)
-            return fail(tips.DATA_SERIALIZE_FAILED)
+            return fail(tips.CREATE_PLAYER_BUSY)
     logger.info("角色创建成功 account=%s player_id=%d name=%r", account, player_id, name)
     return _with_roles(protocol, response, players)
 

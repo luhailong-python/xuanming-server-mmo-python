@@ -1,4 +1,4 @@
-"""scene_manager 服务配置、World.json 加载与启动期参数校验。"""
+"""scene_manager 服务配置、world.json 加载与启动期参数校验。"""
 
 from __future__ import annotations
 
@@ -48,7 +48,7 @@ WORLD_INIT_LOCK_TTL_SEC = 60
 ROLE_DIRECTORY_SECRET_ENV = "MMORPG_ACCOUNT_DIRECTORY_SECRET_SCENE_MANAGER"
 GATE_TOKEN_SECRET_ENV = "GATE_TOKEN_SECRET"
 
-DEFAULT_WORLD_JSON_PATH = Path(__file__).resolve().parent.parent / "data" / "tables" / "World.json"
+DEFAULT_WORLD_JSON_PATH = Path(__file__).resolve().parent.parent / "data" / "tables" / "world.json"
 
 
 def parse_release_track(raw: str) -> str | None:
@@ -61,7 +61,7 @@ def parse_release_track(raw: str) -> str | None:
 
 
 def load_world_conf_ids(path: Path | None = None) -> tuple[int, ...]:
-    """从 World.json 读取大世界地图 scene_id 列表（保持表序，去重且忽略非正数）。"""
+    """从 world.json 读取大世界地图 scene_id 列表（保持表序，去重且忽略非正数）。"""
     target = DEFAULT_WORLD_JSON_PATH if path is None else path
     if not target.exists():
         return ()

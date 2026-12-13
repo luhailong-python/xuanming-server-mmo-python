@@ -62,6 +62,7 @@ from xuanming.scene_manager import (
     keys,
     load_world_conf_ids,
 )
+from xuanming.scene_manager.config import DEFAULT_WORLD_JSON_PATH
 from tests.data_service_fakes import MemoryStore as DataMemoryStore
 
 
@@ -380,6 +381,8 @@ def test_two_domain_keys_and_world_table():
 
     world_ids = load_world_conf_ids()
     assert len(world_ids) >= 1 and world_ids[0] == 1
+    # 按目录里的原名比对：Windows 不分大小写，名字写错只有 Linux 上才读不到，结果是大世界一个都不建。
+    assert DEFAULT_WORLD_JSON_PATH.name in {path.name for path in DEFAULT_WORLD_JSON_PATH.parent.iterdir()}
 
 
 # ==============================================================================

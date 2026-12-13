@@ -18,11 +18,11 @@ def nav_context():
 def test_original_maps_snap_spawns_and_share_identical_config_paths(nav_context):
     tables, meshes = nav_context
     rows = [row for row in tables["BaseScene"].rows() if row.nav_bin_file]
-    assert set(meshes) == {row.id for row in rows} == (set(range(1, 36)) - {5, 7, 8, 9, 13, 26, 32}) | {1000, 1007, 2000, 3000, 4000, 6000, 7000, 7001, 8000, 8100, 8200, 9000, 10100, 11000, 15000, 18000, 19000, 19002, 20000, 23000, 23007, 24000, 40140, 41081, 50001, 60000}
-    for removed_id in (5, 7, 8, 9, 13, 26, 32, 8001, 11005, 19003, 33009):
+    assert set(meshes) == {row.id for row in rows} == (set(range(1, 36)) - {2, 5, 7, 8, 9, 13, 26, 32}) | {1000, 1007, 2000, 3000, 4000, 6000, 7000, 7001, 8000, 8100, 8200, 9000, 10100, 11000, 15000, 18000, 19000, 19002, 20000, 23000, 23007, 24000, 40140, 41081, 50001, 60000}
+    for removed_id in (2, 5, 7, 8, 9, 13, 26, 32, 8001, 11005, 19003, 33009):
         assert removed_id not in meshes and tables["BaseScene"].get(removed_id) is None and tables["World"].get(removed_id) is None
     assert meshes[1] is not meshes[4] and meshes[17] is meshes[19]
-    assert meshes[1] is not meshes[2] and meshes[1] is not meshes[16]
+    assert meshes[1] is not meshes[6] and meshes[1] is not meshes[16]
     for row in rows:
         spawn = row.spawn_x, row.spawn_y, row.spawn_z
         assert meshes[row.id].snap(spawn) == spawn
@@ -392,14 +392,6 @@ def test_map10100_scene_10100_strict_nav_and_approach_pathfinding(nav_context):
             [(117.75, 46.25, 0.0), (84.75, 32.25, 0.0), (96.75, 126.75, 0.0), (45.25, 133.75, 0.0)],
             [(135.75, 39.25, 0.0), (122.25, 76.75, 0.0), (127.75, 99.25, 0.0), (115.25, 124.25, 0.0), (34.75, 78.25, 0.0)],
             (34.75, 78.25, 0.0),
-        ),
-        (
-            2,
-            "island/bajing-continuous-20261127-v001/scene.bin",
-            (70.00000000000001, 205.0, 0.0),
-            [(200.41666666666666, 166.66666666666669, 0.0), (240.0, 209.58333333333331, 0.0), (272.50000000000006, 104.16666666666667, 0.0), (145.0, 289.1666666666667, 0.0)],
-            [(198.33333333333334, -12.5, 0.0), (200.0, 440.0, 0.0)],
-            (198.33333333333334, -12.5, 0.0),
         ),
         (
             16,

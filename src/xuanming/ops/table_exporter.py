@@ -5,7 +5,7 @@
    inlineStr、数值、布尔与 ``A..ZZ`` 列坐标），同时支持 ``.csv`` / ``.json`` 源表；
 2. 4 行表头解析（列名、类型、注释、选项标签）与全量数据校验：主键唯一非空、唯一键、
    跨表外键结构与取值、永久 ID 台账只增不删、单调不可复用 ``bit_index`` 映射以及
-   ``Tip.xlsx`` 单轴错误码校验与 ``tip_text.json`` 导出；
+   ``Tip.xlsx`` 单轴错误码校验与 ``tip_text.json`` / ``tip_axis.json`` 导出；
 3. 生成 ``*_table.proto``（wire 与 ``mmorpg.cfgtable.v1`` schema）、经 ``grpc_tools.protoc``
    编译 ``_table_descriptors.pb``、产出字节确定性的 ``<table>.json`` / ``<table>.pb``、
    ``manifest.json``（与 ``ConfigTables`` 同一内容指纹口径）及可选 ``table_constants.py``；
@@ -46,6 +46,7 @@ MANIFEST_FILENAME = "manifest.json"
 MANIFEST_SCHEMA_VERSION = 2
 DESCRIPTOR_SET_FILENAME = "_table_descriptors.pb"
 TIP_TEXT_FILENAME = "tip_text.json"
+TIP_AXIS_FILENAME = "tip_axis.json"
 TIP_STATE_FILENAME = "tip_enum_ids.json"
 TIP_STATE_SCHEMA_VERSION = 2
 CONSTANTS_FILENAME = "table_constants.py"
@@ -1310,6 +1311,7 @@ class TipAxisResult:
     id_by_name: dict[str, int]
     text_by_id: dict[str, str]
     fault_ids: tuple[int, ...]
+    segments: tuple[dict[str, Any], ...]  # 只有组头分段格式才有段
 
 
 def _parse_fault_flag(value: Any, ctx: str) -> bool:
@@ -1617,8 +1619,25 @@ def _evaluate_tips(
         id_by_name={e.enum_name: e.tip_id for e in entries_sorted},
         text_by_id={str(e.tip_id): e.text for e in entries_sorted},
         fault_ids=tuple(e.tip_id for e in entries_sorted if e.is_fault),
+        segments=_tip_segments(new_state["groups"]),
     )
     return result, state_path, new_state
+
+
+def _tip_segments(groups: dict[str, dict[str, Any]]) -> tuple[dict[str, Any], ...]:
+    """段表的行，与 C++ 仓 ``enum_gen._generate_tip_segments`` 同形；已分配的号含墓碑。"""
+    return tuple(
+        {
+            "domain": name.removesuffix("_error") or name,
+            "group": name,
+            "base": g["base"],
+            "width": g["width"],
+            "lo": min(g["ids"].values(), default=g["base"]),
+            "hi": max(g["ids"].values(), default=g["base"]),
+            "count": len(g["ids"]),
+        }
+        for name, g in sorted(groups.items(), key=lambda item: item[1]["base"])
+    )
 
 
 def validate_and_allocate_tips(
@@ -1930,7 +1949,7 @@ def discover_sources(input_dir: Path) -> tuple[list[Path], Path | None]:
             continue
         if path.stem.lower() == "tip":
             tip_file = path
-        elif path.stem.lower() in ("manifest", "tip_text", "tip_enum_ids"):
+        elif path.stem.lower() in ("manifest", "tip_text", "tip_axis", "tip_enum_ids"):
             continue
         else:
             table_files.append(path)
@@ -2159,6 +2178,12 @@ def export_tables(
             tip_out,
             json.dumps(tip_result.text_by_id, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
         )
+        if tip_result.segments:
+            faults = [{"code": e.tip_id, "group": e.group, "name": e.enum_name} for e in tip_result.entries if e.is_fault]
+            _write_text_lf(
+                out_path / TIP_AXIS_FILENAME,
+                json.dumps({"segments": tip_result.segments, "faults": faults}, indent=2, ensure_ascii=False) + "\n",
+            )
 
     constants_path: Path | None = None
     if emit_constants:

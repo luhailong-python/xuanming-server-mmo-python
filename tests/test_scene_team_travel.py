@@ -6,6 +6,12 @@ import pytest
 from xuanming.data import ConfigTables, PlayerSnapshot
 from xuanming.nodes.scene_travel import SceneTravel
 from xuanming.protocol import Protocol
+from xuanming.scene_manager import (
+    ERR_CHANNEL_FULL,
+    ERR_CHANNEL_SWITCH_COOLDOWN,
+    ERR_CHANNEL_UNAVAILABLE,
+    ERR_SCENE_REENTRY_BARRIER,
+)
 
 
 class _UnusedPeer:
@@ -131,6 +137,51 @@ def test_player_requested_scene_change_still_hands_off_after_manager_18():
             assert not response.error_message.id
             await asyncio.gather(*tuple(travel._tasks))
             assert len(handoffs) == 1 and 42 not in travel._trips
+        finally:
+            await travel.close()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("code,tip", [
+    (ERR_CHANNEL_UNAVAILABLE, 3029),
+    (ERR_CHANNEL_FULL, 3006),
+    (ERR_CHANNEL_SWITCH_COOLDOWN, 3030),
+    (ERR_SCENE_REENTRY_BARRIER, 3023),
+])
+def test_rejected_channel_pick_tells_the_player_why(code, tip):
+    async def exercise():
+        protocol = Protocol()
+        player = SimpleNamespace(
+            player_id=42, session_id=1 << 17 | 9, generation=12, owner_revision=7, gate_uuid="gate-a",
+            admission=object(), disconnect_at=None, motion=SimpleNamespace(velocity=(2., 0., 0.)),
+            snapshot=PlayerSnapshot(42, b"scene-a", 8, 3, {}),
+        )
+        world = SimpleNamespace(players={42: player}, info=protocol.message("SceneInfoComp", scene_id=23))
+        sent = []
+
+        class Manager(_UnusedPeer):
+            async def call(self, path, payload):
+                request = protocol.parse("scene_manager.EnterSceneRequest", payload)
+                return protocol.message(
+                    "scene_manager.EnterSceneResponse", player_id=42,
+                    correlation_id=request.correlation_id, error_code=code,
+                ).SerializeToString()
+
+        scene = SimpleNamespace(
+            protocol=protocol, info=protocol.message("NodeInfo", node_id=2, zone_id=1, node_uuid="scene-a"),
+            locations={42: world}, battle=None, register=lambda *_: None,
+            _push=lambda _, message, content: sent.append((message, content.id)),
+        )
+        travel = SceneTravel(scene, ConfigTables(), Manager(), _UnusedPeer(), _UnusedPeer(), b"x" * 32)
+        try:
+            response = travel.change_scene(world, player, None, protocol.message(
+                "EnterSceneC2SRequest", scene_info={"scene_id": 24},
+            ))
+            assert not response.error_message.id
+            await asyncio.gather(*tuple(travel._tasks))
+            assert sent == [("SceneClientPlayerCommonSendTipToClient", tip)]
+            assert not travel.frozen(42) and player.motion.velocity == (2., 0., 0.)
         finally:
             await travel.close()
 

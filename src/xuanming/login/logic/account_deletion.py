@@ -20,7 +20,7 @@ async def request_deletion(ctx, request, details):
     protocol = ctx.protocol
     deletion = ctx.account_deletion_service()
     if deletion is None:
-        return _deletion_tip(protocol, tips.DATA_SERIALIZE_FAILED)
+        return _deletion_tip(protocol, tips.ACCOUNT_DELETION_BUSY)
     auth_type = request.auth_type or "password"
     if auth_type == "access_token":
         return _deletion_tip(protocol, tips.ACCOUNT_NOT_FOUND)
@@ -51,7 +51,7 @@ async def cancel_deletion(ctx, request, details):
     protocol = ctx.protocol
     deletion = ctx.account_deletion_service()
     if deletion is None or ctx.tokens is None:
-        return _deletion_tip(protocol, tips.DATA_SERIALIZE_FAILED)
+        return _deletion_tip(protocol, tips.ACCOUNT_DELETION_BUSY)
     if not request.access_token:
         return _deletion_tip(protocol, tips.ACCOUNT_NOT_FOUND)
     try:

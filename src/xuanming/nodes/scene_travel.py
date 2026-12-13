@@ -27,6 +27,8 @@ _TEAM_MEMBERSHIP = "/teampb.TeamAuthority/ReadMembership"
 _ENTER_FAILED = 3023
 _ZONE_BUSY = 3027
 _HANDOFF_PENDING = 18
+# scene_manager 拒绝切线的三种原因各回各的码（同 C++ SceneChangeRejectionTip），其余拒绝回 _ENTER_FAILED。
+_CHANNEL_REJECTION_TIPS = {22: 3029, 23: 3006, 24: 3030}
 _LATE_DISPATCH = 35.0
 _REPLY_WATCHDOG = 30.0
 _FREEZE_CAP = 70.0
@@ -764,7 +766,7 @@ class SceneTravel:
                     return
                 if reply.error_code != _HANDOFF_PENDING:
                     if reply.error_code:
-                        self._tip(trip, failure)
+                        self._tip(trip, _CHANNEL_REJECTION_TIPS.get(reply.error_code, failure))
                     return
                 async with self.scene._lock(player.player_id):
                     if (self._world(trip) is None or not self._trip_ready(trip)

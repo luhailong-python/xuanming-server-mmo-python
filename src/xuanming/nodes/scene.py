@@ -747,7 +747,7 @@ class SceneNode:
         elif target is world:
             error = 3008
         elif target.info.creators and not target.info.creators.get(player.player_id, False):
-            error = 3022
+            error = 3007  # 别人的私有场景按「不存在」回，不透露它在
         else:
             self._relocate(world, target, player)
         response = self.protocol.message("EnterSceneC2SResponse")

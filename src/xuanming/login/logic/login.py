@@ -41,7 +41,7 @@ async def resolve_account(ctx, request) -> tuple[str, str]:
 
 
 def _directory_tip(error) -> int:
-    return tips.ACCOUNT_NOT_FOUND if isinstance(error, Missing) else tips.DATA_SERIALIZE_FAILED
+    return tips.ACCOUNT_NOT_FOUND if isinstance(error, Missing) else tips.ACCOUNT_DATA_LOAD_FAILED
 
 
 async def run(ctx, request, details):

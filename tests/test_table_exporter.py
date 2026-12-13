@@ -528,6 +528,18 @@ def test_tip_axis_validation_and_monotonic_allocation(tmp_path: Path) -> None:
     assert seg_res.id_by_name == {"ERR_PARAM": 1000, "ERR_INTERNAL": 1001, "ERR_BAG_FULL": 2000}
     assert seg_res.fault_ids == (1001,)
 
+    # 5) 分段格式导表时写出码轴：各段已分配的区间与故障码
+    _write_sample_tables(tmp_path / "input")
+    seg_tip.replace(tmp_path / "input" / "Tip.xlsx")
+    export_tables(tmp_path / "input", tmp_path / "output", mapping_dir=tmp_path / "m_axis")
+    assert json.loads((tmp_path / "output" / "tip_axis.json").read_text(encoding="utf-8")) == {
+        "segments": [
+            {"domain": "common", "group": "common_error", "base": 1000, "width": 100, "lo": 1000, "hi": 1001, "count": 2},
+            {"domain": "bag", "group": "bag_error", "base": 2000, "width": 100, "lo": 2000, "hi": 2000, "count": 1},
+        ],
+        "faults": [{"code": 1001, "group": "common_error", "name": "ERR_INTERNAL"}],
+    }
+
 
 def test_pb2json_roundtrip_and_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """验证 pb2json 回环转换、CLI 全部子命令与 standalone run.py 入口。"""

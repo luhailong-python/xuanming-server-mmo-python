@@ -8,9 +8,9 @@ from aiohttp import web
 from .portal_login import (
     client_ip,
     cooldown_key,
-    is_fault_tip,
     rpc_error_code_and_message,
 )
+from .tip_axis import is_fault_tip
 
 _LOG = logging.getLogger(__name__)
 

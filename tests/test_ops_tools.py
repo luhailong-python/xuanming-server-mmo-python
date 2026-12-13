@@ -327,9 +327,9 @@ def test_pack_verify_and_unpack_real_tables_deterministic(tmp_path: Path) -> Non
     assert is_lower_hex(res_a.manifest.content_digest, 64)
     assert res_a.manifest.version == "119"
 
-    # 170 个 tables/ 文件（84 json + 84 pb + manifest.json + tip_text.json）+ 1 个 _table_descriptors.pb = 171。
+    # 171 个 tables/ 文件（84 json + 84 pb + manifest / tip_text / tip_axis.json）+ 1 个 _table_descriptors.pb = 172。
     manifest_paths = {entry.path for entry in res_a.manifest.files}
-    assert len(manifest_paths) == 171
+    assert len(manifest_paths) == 172
     assert DESCRIPTOR_FILENAME in manifest_paths
     assert "manifest.json" in manifest_paths
     assert "item.json" in manifest_paths
@@ -342,7 +342,7 @@ def test_pack_verify_and_unpack_real_tables_deterministic(tmp_path: Path) -> Non
     sidecar_manifest = json.loads(res_a.manifest_path.read_text(encoding="utf-8"))
     assert sidecar_manifest["version"] == "119"
     assert sidecar_manifest["bundle_sha256"] == res_a.manifest.bundle_sha256
-    assert len(sidecar_manifest["files"]) == 171
+    assert len(sidecar_manifest["files"]) == 172
 
     # 只读校验通过。
     verified = verify_bundle(bundle_a, expected_sha256=res_a.manifest.bundle_sha256)

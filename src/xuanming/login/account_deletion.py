@@ -64,7 +64,7 @@ def build_reply(protocol, ds_response):
     if outcome == OUTCOME_TOO_LATE:
         response.error_message.id = tips.ACCOUNT_DELETION_IN_PROGRESS
         return response
-    response.error_message.id = tips.DATA_SERIALIZE_FAILED
+    response.error_message.id = tips.ACCOUNT_DELETION_BUSY
     return response
 
 
@@ -149,7 +149,7 @@ class AccountDeletionService:
             ds_reply = await self.data.request_account_deletion(account, source)
         except Exception as error:
             logger.error("RequestAccountDeletion failed account=%s err=%s", mask_account(account), error)
-            return _tip_response(self.protocol, tips.DATA_SERIALIZE_FAILED)
+            return _tip_response(self.protocol, tips.ACCOUNT_DELETION_BUSY)
 
         reply = build_reply(self.protocol, ds_reply)
         if int(ds_reply.outcome) != OUTCOME_OK or int(ds_reply.lifecycle.deletion_state) == STATE_NONE:
@@ -173,7 +173,7 @@ class AccountDeletionService:
             ds_reply = await self.data.cancel_account_deletion(account)
         except Exception as error:
             logger.error("CancelAccountDeletion failed account=%s err=%s", mask_account(account), error)
-            return _tip_response(self.protocol, tips.DATA_SERIALIZE_FAILED)
+            return _tip_response(self.protocol, tips.ACCOUNT_DELETION_BUSY)
         if int(ds_reply.outcome) == OUTCOME_OK:
             logger.info("Account deletion cancelled account=%s", mask_account(account))
         return build_reply(self.protocol, ds_reply)

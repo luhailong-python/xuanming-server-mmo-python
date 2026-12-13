@@ -90,7 +90,7 @@ async def run(ctx, request, details):
         try:
             owned = await ctx.data.lookup_role(request.player_id)
         except DirectoryError as error:
-            return fail(tips.ENTER_GAME_GUID if isinstance(error, Missing) else tips.DATA_SERIALIZE_FAILED)
+            return fail(tips.ENTER_GAME_GUID if isinstance(error, Missing) else tips.ACCOUNT_DATA_LOAD_FAILED)
         if owned.account != account or owned.role.appearance_id == REMOVED_APPEARANCE:
             return fail(tips.ENTER_GAME_GUID)
         if owned.trade_listing_id:

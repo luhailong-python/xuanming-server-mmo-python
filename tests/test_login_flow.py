@@ -11,13 +11,18 @@ from xuanming.login import keys, tips
 from xuanming.login.caller_auth import CallerVerifier
 from xuanming.login.config import LoginConfig
 from xuanming.login.directory import DataService
-from xuanming.login.logic import create_player, disconnect, enter_game, leave_game, login
+from xuanming.login.logic import account_deletion, create_player, disconnect, enter_game, leave_game, login
 from xuanming.login.service import LoginService, ServiceContext
 from xuanming.login.sessions import PlayerLocator
 from xuanming.login.tokens import TokenManager
 from xuanming.protocol import Protocol
 
 PASSWORD = "dev-shared-secret"
+
+
+class _Unavailable(Exception):
+    def code(self):
+        return grpc.StatusCode.UNAVAILABLE
 
 
 class Cluster:
@@ -29,10 +34,13 @@ class Cluster:
         self.sessions = {}
         self.calls = []
         self.enter_error = 0
+        self.unavailable = set()  # data_service methods that fail
 
     async def data_service(self, path, data, timeout=None):
         p, method = self.protocol, path.rsplit("/", 1)[1]
         self.calls.append(method)
+        if method in self.unavailable:
+            raise _Unavailable
         if method == "AllocateIdSegment":
             return p.message("data_service.AllocateIdSegmentResponse", lo=1, hi=101).SerializeToString()
         if method in ("ReadAccountDirectory", "CreateAccountRole", "LookupAccountRole"):
@@ -162,6 +170,47 @@ def test_enter_scene_rejection_pushes_failure_tip_to_the_bound_session():
 
         await disconnect.run(ctx, protocol.message("loginpb.LoginNodeDisconnectRequest"), session)
         assert cluster.calls[-1] == "SetDisconnecting"
+
+    asyncio.run(exercise())
+
+
+def test_failure_codes_name_the_step_that_failed():
+    async def exercise():
+        protocol = Protocol()
+        cluster = Cluster(protocol)
+        ctx = make_context(protocol, cluster, [])
+        session = details(protocol)
+        await ctx.login_redis.set(keys.login_session_key("gate-uuid:91"), "robot_1")
+
+        async def create(**fields):
+            request = protocol.message("loginpb.CreatePlayerRequest", name="小明", **fields)
+            return (await create_player.run(ctx, request, session)).error_message.id
+
+        # 参数是客户端传的，不能算服务端故障，否则谁都能刷告警
+        for fields in ({"class_id": 999}, {"gender": 3}, {"appearance_id": "no_such_look"}):
+            assert await create(**fields) == tips.INVALID_PARAMETER
+
+        for step in ({"AllocateIdSegment"}, {"RegisterPlayerZone"}, {"CreateAccountRole", "LookupAccountRole"}):
+            cluster.unavailable = step
+            assert await create() == tips.CREATE_PLAYER_BUSY
+
+        # 登录、建角、进场读的是同一个账号目录，读不到回同一个码
+        cluster.unavailable = {"ReadAccountDirectory", "LookupAccountRole"}
+        assert await create() == tips.ACCOUNT_DATA_LOAD_FAILED
+        logged_in = await login.run(ctx, protocol.message("loginpb.LoginRequest", account="robot_1",
+                                                          password=PASSWORD), None)
+        assert logged_in.error_message.id == tips.ACCOUNT_DATA_LOAD_FAILED
+        entered = await enter_game.run(ctx, protocol.message("loginpb.EnterGameRequest", player_id=42), session)
+        assert entered.error_message.id == tips.ACCOUNT_DATA_LOAD_FAILED
+
+        cluster.unavailable = {"RequestAccountDeletion", "CancelAccountDeletion"}
+        requested = await account_deletion.request_deletion(
+            ctx, protocol.message("loginpb.AccountDeletionRequest", account="robot_1", password=PASSWORD), None)
+        assert requested.error_message.id == tips.ACCOUNT_DELETION_BUSY
+        pair = await ctx.tokens.issue("robot_1", "password")
+        cancelled = await account_deletion.cancel_deletion(
+            ctx, protocol.message("loginpb.CancelAccountDeletionRequest", access_token=pair.access_token), None)
+        assert cancelled.error_message.id == tips.ACCOUNT_DELETION_BUSY
 
     asyncio.run(exercise())
 

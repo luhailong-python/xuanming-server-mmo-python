@@ -16,6 +16,7 @@ from google.protobuf.message import DecodeError, Message
 
 from ..grpc_runtime import GrpcClient, sign_service_call
 from ..protocol import Protocol
+from ..tip_axis import is_allocated_tip, is_fault_tip
 from .errors import ERR_MAIL_RECIPIENT_DELETED, ERR_OK, ERR_SUCCESS
 from .model import (
     MIN_REWARD_MAIL_CLAIM_WINDOW_MS,
@@ -61,66 +62,14 @@ DUE_SCAN_LIMIT = 100
 SEND_TIMEOUT_SEC = 1.5
 PROCESS_TIMEOUT_SEC = 2.5
 
-# 与 Go shared/generated/tip/segments.go 同步的已分配 Tip 码段 (base, width, lo, hi)
-_TIP_SEGMENTS: tuple[tuple[int, int, int, int], ...] = (
-    (1000, 1000, 1000, 1018),
-    (2000, 1000, 2000, 2056),
-    (3000, 1000, 3000, 3028),
-    (4000, 1000, 4000, 4034),
-    (5000, 1000, 5000, 5006),
-    (6000, 1000, 6000, 6017),
-    (7000, 1000, 7000, 7013),
-    (8000, 1000, 8000, 8001),
-    (9000, 1000, 9000, 9000),
-    (10000, 1000, 10000, 10000),
-    (11000, 1000, 11000, 11000),
-    (12000, 1000, 12000, 12001),
-    (13000, 1000, 13000, 13000),
-    (14000, 1000, 14000, 14047),
-    (15000, 1000, 15000, 15009),
-    (16000, 1000, 16000, 16036),
-    (17000, 1000, 17000, 17011),
-    (18000, 1000, 18000, 18006),
-    (20000, 1000, 20000, 20017),
-    (21000, 1000, 21000, 21003),
-    (25000, 1000, 25000, 25014),
-    (26000, 1000, 26000, 26017),
-    (27000, 1000, 27000, 27008),
-    (28000, 1000, 28000, 28022),
-    (29000, 1000, 29000, 29014),
-    (30000, 1000, 30000, 30011),
-    (31000, 1000, 31000, 31012),
-    (32000, 1000, 32000, 32004),
-    (33000, 1000, 33000, 33009),
-)
-
-# 与 Go shared/generated/tip/faults.go 同步的服务端内部故障 Tip 码集合
-_TIP_FAULT_CODES: frozenset[int] = frozenset((
-    1002, 1003, 1004, 1007, 1009, 1011, 1012, 1016, 1018,
-    2015, 2018, 2019, 2020, 2021, 2022, 2023, 2025, 2026, 2027, 2028, 2029, 2030, 2031, 2035, 2036, 2047, 2050,
-    3003, 3010, 3012, 3016, 3018, 3019, 3023, 3028,
-    4030, 5003, 6002, 9000,
-    14008, 14041, 14045,
-    16004, 18001, 20017, 26016,
-    27004, 27007, 27008,
-    28010, 29014, 30011, 32004, 33006,
-))
-
 
 def tip_verdict(code: int) -> str:
     """按 Tip 码表对错误码定性：ok / biz_reject / fault / unknown_code。"""
     if code in (ERR_OK, ERR_SUCCESS):
         return VERDICT_OK
-    in_allocated = False
-    for base, width, lo, hi in _TIP_SEGMENTS:
-        if base <= code < base + width:
-            in_allocated = lo <= code <= hi
-            break
-    if not in_allocated:
+    if not is_allocated_tip(code):
         return VERDICT_UNKNOWN
-    if code in _TIP_FAULT_CODES:
-        return VERDICT_FAULT
-    return VERDICT_BIZ_REJECT
+    return VERDICT_FAULT if is_fault_tip(code) else VERDICT_BIZ_REJECT
 
 
 def backoff_ms(attempts: int, base_ms: int, ceiling_ms: int) -> int:
