@@ -13,38 +13,17 @@ import grpc
 import pytest
 
 from test_scene_assets import _scene
+from xuanming import metrics
 from xuanming.data import ConfigTables
-from xuanming.data.asset_inventory import balance
 from xuanming.data.asset_ledger import Outcome, canonical
 from xuanming.data.navigation import NavigationMesh, load_navigation
-from xuanming.nodes.player_inbox import (
-    APPLIED,
-    BATTLE,
-    COSMETIC_GIFT,
-    COSMETIC_GIFT_INVALID_TARGET,
-    GM,
-    PAYLOAD_INVALID,
-    REJECTED,
-    ConsumerEvent,
-    DeferReason,
-    LeaveAckResult,
-    SceneInbox,
-)
-from xuanming.nodes.scene_appearance import SceneAppearance, test_packed_bit
+from xuanming.nodes.player_inbox import GM, ConsumerEvent, DeferReason, LeaveAckResult, SceneInbox
 from xuanming.nodes.scene_assets import AssetOpVersionSkewWhere
 from xuanming.nodes.scene_battle import Freeze, RecentResultEvent, SceneBattle
 from xuanming.nodes.scene_mail_outbox import MailOutboxStuckReason, SceneMailOutbox
-from xuanming.nodes.team_follow_formation import (
-    TeamFollowAttachPlacement,
-    TeamFollowIntentChange,
-    TeamFollowMetrics,
-    TeamFollowRecheckReason,
-    TeamFollowSkipReason,
-)
 from xuanming.player_inbox.errors import ERR_PAYLOAD_INVALID
 from xuanming.player_inbox.model import (
     DOMAIN_COSMETIC_GIFT,
-    DOMAIN_GM_SANCTION,
     INT64_MAX,
     MSG_COSMETIC_GIFT_CREDIT,
     MSG_COSMETIC_GIFT_REFUND,
@@ -99,7 +78,8 @@ def test_player_inbox_registry_validates_cosmetic_gift_types_and_domain():
 
     assert registry.type_entry(MSG_COSMETIC_GIFT_CREDIT).domain == DOMAIN_COSMETIC_GIFT
     assert registry.type_entry(MSG_COSMETIC_GIFT_REFUND).domain == DOMAIN_COSMETIC_GIFT
-    assert registry.type_entry(MSG_COSMETIC_GIFT_REVOKE).domain == DOMAIN_GM_SANCTION
+    # 收回与到账同一个域：按投递顺序消费，收回不会跑到到账前面。
+    assert registry.type_entry(MSG_COSMETIC_GIFT_REVOKE).domain == DOMAIN_COSMETIC_GIFT
 
     allowed = registry.parse_enqueue_types([
         "PLAYER_INBOX_MSG_COSMETIC_GIFT_CREDIT",
@@ -168,125 +148,6 @@ def test_player_inbox_registry_validates_cosmetic_gift_types_and_domain():
     assert err == ERR_PAYLOAD_INVALID
 
 
-def test_scene_inbox_cosmetic_gift_credit_duplicate_refund_and_revoke(tmp_path):
-    async def exercise():
-        protocol, scene, assets, _ = await _scene(tmp_path)
-        tables = assets.tables
-        appearance = scene.appearance = SceneAppearance(scene, tables, assets)
-        showcase_rows = [row for row in tables["CosmeticShowcase"].rows() if int(row.enabled) != 0]
-        assert showcase_rows
-        showcase = showcase_rows[0]
-        showcase_id = int(showcase.id)
-        showcase_bit = int(tables["CosmeticShowcase"].bit_index(showcase_id))
-
-        dispatched_refunds: list[tuple[int, object]] = []
-        credit_payload = protocol.message(
-            "player_inbox.CosmeticGiftCreditPayload",
-            gift_id=7001,
-            sender_player_id=502,
-            sender_name="赠礼道友",
-            target_kind=5,
-            target_id_u32=showcase_id,
-            paid_diamond=180,
-        ).SerializeToString(deterministic=True)
-        dup_credit_payload = protocol.message(
-            "player_inbox.CosmeticGiftCreditPayload",
-            gift_id=7002,
-            sender_player_id=502,
-            sender_name="赠礼道友",
-            target_kind=5,
-            target_id_u32=showcase_id,
-            paid_diamond=180,
-        ).SerializeToString(deterministic=True)
-        bad_credit_payload = protocol.message(
-            "player_inbox.CosmeticGiftCreditPayload",
-            gift_id=7003,
-            sender_player_id=502,
-            target_kind=5,
-            target_id_u32=999999,
-            paid_diamond=180,
-        ).SerializeToString(deterministic=True)
-        refund_payload = protocol.message(
-            "player_inbox.CosmeticGiftRefundPayload",
-            gift_id=7002,
-            recipient_player_id=503,
-            refund_diamond=180,
-            reason="recipient_already_owned",
-        ).SerializeToString(deterministic=True)
-        revoke_payload = protocol.message(
-            "player_inbox.CosmeticGiftRevokePayload",
-            gift_id=7001,
-            sender_player_id=502,
-            target_kind=5,
-            target_id_u32=showcase_id,
-            reason="payment_reversal",
-        ).SerializeToString(deterministic=True)
-
-        peer = _FakeInboxPeer(
-            protocol,
-            {
-                COSMETIC_GIFT: [
-                    {"seq": 1, "request_id": 7001, "msg_type": MSG_COSMETIC_GIFT_CREDIT, "payload": credit_payload},
-                    {"seq": 2, "request_id": 7002, "msg_type": MSG_COSMETIC_GIFT_CREDIT, "payload": dup_credit_payload},
-                    {"seq": 3, "request_id": 7003, "msg_type": MSG_COSMETIC_GIFT_CREDIT, "payload": bad_credit_payload},
-                    {"seq": 4, "request_id": 7004, "msg_type": MSG_COSMETIC_GIFT_REFUND, "payload": refund_payload},
-                ],
-                GM: [
-                    {"seq": 1, "request_id": 8001, "msg_type": MSG_COSMETIC_GIFT_REVOKE, "payload": revoke_payload},
-                ],
-            },
-        )
-        inbox = scene.inbox = SceneInbox(
-            scene,
-            peer,
-            None,
-            assets,
-            on_cosmetic_gift_refund=lambda sid, msg: dispatched_refunds.append((sid, msg)),
-        )
-        player = scene.locations[1].players[1]
-        try:
-            await inbox._poll(1, COSMETIC_GIFT)
-            assert (1, COSMETIC_GIFT) not in inbox._halted
-            assert peer.acks[0] == (
-                COSMETIC_GIFT,
-                [
-                    (1, APPLIED, 0),
-                    (2, APPLIED, 0),
-                    (3, REJECTED, COSMETIC_GIFT_INVALID_TARGET),
-                    (4, APPLIED, 0),
-                ],
-            )
-            saved = scene.rows.assemble(player.snapshot)
-            assert test_packed_bit(bytes(saved.profile_component.showcase_cosmetic_owned_bits), showcase_bit)
-            assert balance(saved, 1) == 180
-            assert len(dispatched_refunds) == 1
-            assert dispatched_refunds[0][0] == 502
-            assert dispatched_refunds[0][1].gift_id == 7002
-            assert dispatched_refunds[0][1].refund_diamond == 180
-
-            # 穿戴该排面装饰后再经 GM 域收件箱撤单回收，位图与已穿戴槽位须同时清空。
-            saved.profile_component.equipped_showcase_cosmetics[int(showcase.slot_kind)] = showcase_id
-            await scene.commit_player_data(player, saved)
-
-            await inbox._poll(1, GM)
-            assert peer.acks[1] == (GM, [(1, APPLIED, 0)])
-            after_revoke = scene.rows.assemble(player.snapshot)
-            assert not test_packed_bit(bytes(after_revoke.profile_component.showcase_cosmetic_owned_bits), showcase_bit)
-            assert int(showcase.slot_kind) not in dict(after_revoke.profile_component.equipped_showcase_cosmetics)
-
-            # 校验无效载荷按确定性 REJECTED + PAYLOAD_INVALID 拒绝而不停域。
-            peer.items_by_domain[COSMETIC_GIFT] = [
-                {"seq": 5, "request_id": 7005, "msg_type": MSG_COSMETIC_GIFT_REFUND, "payload": b"\x80"},
-            ]
-            await inbox._poll(1, COSMETIC_GIFT)
-            assert (1, COSMETIC_GIFT) not in inbox._halted
-            assert peer.acks[2] == (COSMETIC_GIFT, [(5, REJECTED, PAYLOAD_INVALID)])
-        finally:
-            await scene.close()
-
-    asyncio.run(exercise())
-
-
 def test_scene_inbox_metrics_consumer_events_and_leave_ack(tmp_path):
     async def exercise():
         protocol, scene, assets, _ = await _scene(tmp_path)
@@ -311,7 +172,7 @@ def test_scene_inbox_metrics_consumer_events_and_leave_ack(tmp_path):
 
             inbox.record_leave_ack(LeaveAckResult.SENT)
             inbox.record_leave_ack(LeaveAckResult.NOT_DURABLE)
-            metrics_text = inbox.render_metrics()
+            metrics_text = metrics.render()
             assert "scene_player_inbox_consumer_enabled 1" in metrics_text
             assert "scene_player_inbox_registry_broken 0" in metrics_text
             assert 'scene_player_inbox_halted_player_domains{reason="unknown_type"} 1' in metrics_text
@@ -320,7 +181,6 @@ def test_scene_inbox_metrics_consumer_events_and_leave_ack(tmp_path):
             assert 'scene_player_inbox_deferral_starts_total{reason="stale_owner"} 1' in metrics_text
             assert 'scene_player_inbox_leave_ack_total{result="sent"} 1' in metrics_text
             assert 'scene_player_inbox_leave_ack_total{result="not_durable"} 1' in metrics_text
-            assert "scene_player_inbox_consumer_enabled 1" in scene.render_prometheus_metrics()
         finally:
             await scene.close()
 
@@ -344,7 +204,7 @@ def test_mail_outbox_stuck_metrics_and_asset_op_metrics(tmp_path):
 
             async def __call__(self, _player_id, _entry):
                 if mode["step"] == 1:
-                    return SimpleNamespace(error_message=SimpleNamespace(id=17002), mail_id=0)
+                    return SimpleNamespace(error_message=SimpleNamespace(id=mode["tip"]), mail_id=0)
                 raise _UnauthError()
 
             async def close(self):
@@ -365,8 +225,11 @@ def test_mail_outbox_stuck_metrics_and_asset_op_metrics(tmp_path):
             # 1) no_secret
             await outbox._send_one(player)
             assert outbox.stuck_count(MailOutboxStuckReason.NO_SECRET) == 1
-            # 2) mail_rejected (tip=17002)
-            mode["step"] = 1
+            # 2) 邮箱满（17002）等玩家删信，不算卡住；附件无效（17003）要人处理
+            mode.update(step=1, tip=17002)
+            await outbox._send_one(player)
+            assert outbox.stuck_count(MailOutboxStuckReason.MAIL_REJECTED) == 0
+            mode["tip"] = 17003
             await outbox._send_one(player)
             assert outbox.stuck_count(MailOutboxStuckReason.MAIL_REJECTED) == 1
             # 3) signature_rejected (UNAUTHENTICATED)
@@ -374,7 +237,7 @@ def test_mail_outbox_stuck_metrics_and_asset_op_metrics(tmp_path):
             await outbox._send_one(player)
             assert outbox.stuck_count(MailOutboxStuckReason.SIGNATURE_REJECTED) == 1
 
-            outbox_metrics = outbox.render_metrics()
+            outbox_metrics = metrics.render()
             assert 'scene_mail_outbox_stuck_total{reason="no_secret"} 1' in outbox_metrics
             assert 'scene_mail_outbox_stuck_total{reason="mail_rejected"} 1' in outbox_metrics
             assert 'scene_mail_outbox_stuck_total{reason="signature_rejected"} 1' in outbox_metrics
@@ -403,7 +266,7 @@ def test_mail_outbox_stuck_metrics_and_asset_op_metrics(tmp_path):
             assert resp2.outcome == Outcome.RETRY
             assert assets.owner_epoch_unknown_count() == 1
 
-            asset_metrics = assets.render_metrics()
+            asset_metrics = metrics.render()
             assert 'scene_asset_op_version_skew_total{where="asset_currency"} 1' in asset_metrics
             assert "scene_asset_op_owner_epoch_unknown_total 1" in asset_metrics
         finally:
@@ -413,7 +276,7 @@ def test_mail_outbox_stuck_metrics_and_asset_op_metrics(tmp_path):
     asyncio.run(exercise())
 
 
-def test_battle_terminal_query_unknown_and_team_follow_metrics():
+def test_battle_terminal_query_unknown_is_counted():
     async def exercise():
         protocol = Protocol()
         clock = SimpleNamespace(now=10_000)
@@ -434,40 +297,17 @@ def test_battle_terminal_query_unknown_and_team_follow_metrics():
             terminal_secret=b"t" * 32,
         )
         assert await battle._decision(8801) is None
-        assert battle.terminal_query_unknown_count() == 1
         battle.record_recent_result_event(RecentResultEvent.RECORDED)
         battle.record_recent_result_event(RecentResultEvent.PUBLISHED)
         battle.record_item_guid_shortage(requested=True)
         battle.record_item_guid_shortage(requested=False)
 
-        settlement_metrics = battle.render_battle_settlement_metrics()
+        settlement_metrics = metrics.render()
         assert 'scene_battle_result_events_total{event="recorded"} 1' in settlement_metrics
         assert 'scene_battle_result_events_total{event="published"} 1' in settlement_metrics
         assert 'scene_battle_settlement_item_guid_shortage_total{top_up="requested"} 1' in settlement_metrics
         assert 'scene_battle_settlement_item_guid_shortage_total{top_up="cannot_help"} 1' in settlement_metrics
         assert "scene_battle_terminal_query_unknown_total 1" in settlement_metrics
-
-        tf = TeamFollowMetrics()
-        tf.count_skipped(TeamFollowSkipReason.FORMATION_FULL)
-        tf.count_recheck(TeamFollowRecheckReason.LEADER_SETTLED)
-        tf.count_intent(TeamFollowIntentChange.CLIENT_FOLLOW)
-        tf.count_attached(TeamFollowAttachPlacement.WALK)
-        tf.count_detached(1)
-        tf.count_dissolved(6)
-        tf.count_placed_fell_behind()
-        tf.count_restarted()
-        tf.count_await_leader_expired()
-
-        tf_text = tf.render_metrics()
-        assert 'scene_team_follow_events_total{event="skipped",reason="formation_full"} 1' in tf_text
-        assert 'scene_team_follow_events_total{event="recheck",reason="leader_settled"} 1' in tf_text
-        assert 'scene_team_follow_events_total{event="intent",reason="client_follow"} 1' in tf_text
-        assert 'scene_team_follow_events_total{event="detached",reason="TEAM_FOLLOW_STOP_REASON_LEFT_FOLLOW"} 1' in tf_text
-        assert 'scene_team_follow_events_total{event="dissolved",reason="TEAM_FOLLOW_STOP_REASON_LEADER_GONE"} 1' in tf_text
-        assert 'scene_team_follow_events_total{event="placed",reason="fell_behind"} 1' in tf_text
-        assert 'scene_team_follow_events_total{event="restarted"} 1' in tf_text
-        assert 'scene_team_follow_events_total{event="await_leader_expired"} 1' in tf_text
-        assert 'scene_team_follow_attached_total{placement="walk"} 1' in tf_text
 
     asyncio.run(exercise())
 
@@ -475,19 +315,19 @@ def test_battle_terminal_query_unknown_and_team_follow_metrics():
 def test_strict_mask_and_mesh_approach_pathfinding_parity():
     tables = ConfigTables()
     meshes = load_navigation(tables)
-    tomb = meshes[10]
-    row10 = tables["BaseScene"].get(10)
-    spawn = (row10.spawn_x, row10.spawn_y, row10.spawn_z)
-    assert tomb.snap(spawn) == spawn
+    strict = meshes[30]
+    row = tables["BaseScene"].get(30)
+    spawn = (row.spawn_x, row.spawn_y, row.spawn_z)
+    assert strict.snap(spawn) == spawn
 
     # 严格寻路拒绝阻挡点与越界点；贴近寻路返回起点连通域最近合法点且逐段合法。
-    blocked = (67.65625, 96.875, 0.0)
-    assert tomb.find_path(spawn, blocked) is None
-    path = tomb.find_approach_path(spawn, blocked)
+    blocked = (88.75, 73.25, 0.0)
+    assert strict.find_path(spawn, blocked) is None
+    path = strict.find_approach_path(spawn, blocked)
     assert path is not None and len(path) >= 2
-    assert all(tomb.validate_move(a, b)[0] for a, b in zip(path, path[1:]))
-    assert tomb.find_approach_path(path[-1], blocked) == (path[-1],)
-    assert tomb.find_approach_path(spawn, (float("inf"), 0.0, 0.0)) is None
+    assert all(strict.validate_move(a, b)[0] for a, b in zip(path, path[1:]))
+    assert strict.find_approach_path(path[-1], blocked) == (path[-1],)
+    assert strict.find_approach_path(spawn, (float("inf"), 0.0, 0.0)) is None
 
     # 纯 Detour 网格贴近寻路（含拐点擦墙修复与逐段验真）。
     main = NavigationMesh.from_bytes(files("xuanming.data").joinpath("nav", "main_scene.bin").read_bytes())

@@ -10,12 +10,14 @@ from enum import IntEnum
 import grpc
 from google.protobuf.message import DecodeError
 
+from .. import metrics
 from ..data import PlayerRowKind, StoreRejected, StoreUnavailable
 from ..data.asset_inventory import AssetInventory, release_item_hold
 from .battle_control import service_digest, sign_service_call, verify_service_call
 from .battle_dropin_effects import (
     BOSS_TRIAL_KIND_FESTIVAL_BEAST,
     BOSS_TRIAL_KIND_GUARDIAN_RESCUE,
+    BOSS_TRIAL_KIND_TACTICAL_PUZZLE,
     MATCH_MODE_PVP_CHALLENGE,
     MATCH_MODE_SKILL_CLONE,
     WUXING_TOWER_MAX_FLOORS,
@@ -28,6 +30,7 @@ from .battle_dropin_effects import (
     wuxing_week_key,
 )
 from .battle_tables import battle_table_fingerprint
+from .scene_appearance import effective_appearance_id, fill_battle_skill_vfx
 from .scene_festival_beast import FESTIVAL_BEAST_PET_CHANGED, FESTIVAL_BEAST_PET_DEAD, SceneFestivalBeast
 from .scene_jianghu import (
     MATCH_MODE_JIANGHU_DUEL,
@@ -37,6 +40,7 @@ from .scene_jianghu import (
 )
 from .scene_mission import effective_level
 from .scene_pets import build_single_pet_battle_snapshot, build_standby_battle_snapshots
+from .scene_ranked_presets import fill_competitive_snapshot, frozen_preset_ids
 from .scene_season import find_active_season_rule, valid_seal_row
 from .scene_stats import battle_skills, class_id, player_stats
 
@@ -50,10 +54,16 @@ _OVERDUE_LOG_INTERVAL_MS = 10 * 60_000
 _LOCK_EXTRA_SECONDS = 60
 _REAPER_INTERVAL_MS = 30_000
 _UINT64_MAX = (1 << 64) - 1
-_TIDE_CANDIDATES = (6, 3, 4)
+_TIDE_CANDIDATES = (9000, 30, 34)
 _TIDE_INTERVAL_SEC = 3600
 _TIDE_DURATION_SEC = 2400
 _GUILD_WAR_MODES = frozenset({9, 10})
+_MATCH_MODE_PVE_SOLO = 4
+_PVE_MODES = frozenset({_MATCH_MODE_PVE_SOLO, 5})
+_SEAL_EFFECT_FIELDS = (
+    "effect_id", "bonus_bps", "cap_bps", "per_round_limit", "battle_limit", "active_rounds", "health_threshold_bps",
+    "resonance_skill_id", "resonance_kind", "resonance_param",
+)
 
 
 class FreezeHoldEvent(IntEnum):
@@ -68,6 +78,7 @@ class FreezeHoldEvent(IntEnum):
     EXPIRED_RELEASED = 6
     ITEM_HOLD_OVERDUE = 7
     DUEL_FEE_OVERDUE = 8
+    DUEL_FEE_CONSUMED_AFTER_APPLIED = 9
 
 
 FREEZE_HOLD_EVENT_NAMES: tuple[str, ...] = (
@@ -80,6 +91,7 @@ FREEZE_HOLD_EVENT_NAMES: tuple[str, ...] = (
     "expired_released",
     "item_hold_overdue",
     "duel_fee_overdue",
+    "duel_fee_consumed_after_applied",
 )
 assert len(FREEZE_HOLD_EVENT_NAMES) == len(FreezeHoldEvent)
 
@@ -104,11 +116,22 @@ RECENT_RESULT_EVENT_NAMES: tuple[str, ...] = (
     "history_missing",
 )
 assert len(RECENT_RESULT_EVENT_NAMES) == len(RecentResultEvent)
+_FREEZE_EVENTS = metrics.Counter(
+    "scene_battle_freeze_events_total", "Battle freeze reaper events on this scene node since process start, by event.",
+    {"event": FREEZE_HOLD_EVENT_NAMES})
+_RESULT_EVENTS = metrics.Counter(
+    "scene_battle_result_events_total", "Recent battle result events on this scene node since process start, by event.",
+    {"event": RECENT_RESULT_EVENT_NAMES})
+_ITEM_GUID_SHORTAGE = metrics.Counter(
+    "scene_battle_settlement_item_guid_shortage_total",
+    "Battle settlements deferred because the item guid segment could not cover the drops.", {"top_up": ("requested", "cannot_help")})
+_TERMINAL_QUERY_UNKNOWN = metrics.Counter(
+    "scene_battle_terminal_query_unknown_total", "SQL terminal queries to match whose answer was unknown.")
 
 
 def is_world_tide_active_on_scene(now_unix_sec: int, scene_config_id: int) -> bool:
-    """判定指定野外地图当前是否处于灵潮珍兽潮激活窗口（默认轮换 [6,3,4]/3600s/2400s）。"""
-    # shortcut: uses default tide schedule [6,3,4]/3600s/2400s, read WorldMapOverview snapshot if ops customizes tide schedule
+    """判定指定野外地图当前是否处于灵潮珍兽潮激活窗口（默认轮换 [9000,30,34]/3600s/2400s）。"""
+    # shortcut: uses default tide schedule [9000,30,34]/3600s/2400s, read WorldMapOverview snapshot if ops customizes tide schedule
     if not scene_config_id or (now_unix_sec % _TIDE_INTERVAL_SEC) >= _TIDE_DURATION_SEC:
         return False
     round_index = now_unix_sec // _TIDE_INTERVAL_SEC
@@ -186,66 +209,26 @@ class SceneBattle:
         self._hold_review_at: dict[int, int] = {}
         self._hold_checked_seq: dict[int, int] = {}
         self._overdue_logged_at: dict[tuple[int, int], int] = {}
-        self._freeze_events: list[int] = [0] * len(FREEZE_HOLD_EVENT_NAMES)
-        self._recent_result_events: list[int] = [0] * len(RECENT_RESULT_EVENT_NAMES)
-        self._item_guid_shortage_requested: int = 0
-        self._item_guid_shortage_cannot_help: int = 0
-        self._terminal_query_unknown: int = 0
         self._inventory = AssetInventory(self.protocol, tables)
 
-    def _count_freeze_event(self, event: FreezeHoldEvent) -> None:
-        self._freeze_events[int(event)] += 1
+    @staticmethod
+    def _count_freeze_event(event: FreezeHoldEvent) -> None:
+        _FREEZE_EVENTS.inc(event=FREEZE_HOLD_EVENT_NAMES[event])
 
-    def freeze_hold_event_count(self, event: FreezeHoldEvent) -> int:
+    @staticmethod
+    def freeze_hold_event_count(event: FreezeHoldEvent) -> int:
         """读取进程内指定冻结/复核事件累计计数（对齐 C++ PlayerBattleSystem::FreezeHoldEventCount）。"""
-        return self._freeze_events[int(event)]
+        return _FREEZE_EVENTS.value(event=FREEZE_HOLD_EVENT_NAMES[event])
 
-    def record_recent_result_event(self, event: RecentResultEvent) -> None:
+    @staticmethod
+    def record_recent_result_event(event: RecentResultEvent) -> None:
         """记录近期战斗结果事件（对齐 C++ CountRecentResultEvent）。"""
-        self._recent_result_events[int(event)] += 1
+        _RESULT_EVENTS.inc(event=RECENT_RESULT_EVENT_NAMES[event])
 
-    def recent_result_event_count(self, event: RecentResultEvent) -> int:
-        return self._recent_result_events[int(event)]
-
-    def record_item_guid_shortage(self, *, requested: bool) -> None:
+    @staticmethod
+    def record_item_guid_shortage(*, requested: bool) -> None:
         """记录战斗结算因物品号段不足延后的续段状态（requested / cannot_help）。"""
-        if requested:
-            self._item_guid_shortage_requested += 1
-        else:
-            self._item_guid_shortage_cannot_help += 1
-
-    def terminal_query_unknown_count(self) -> int:
-        """读取 SQL 终局查询返回 unknown 的累计次数（对齐 C++ battle_terminal_query::UnknownAnswers）。"""
-        return self._terminal_query_unknown
-
-    def render_battle_freeze_metrics(self) -> str:
-        """导出 Prometheus 文本格式 scene_battle_freeze_events_total 指标（对齐 WriteBattleFreezeMetrics）。"""
-        lines = [
-            "# HELP scene_battle_freeze_events_total Battle freeze reaper events on this scene node since process start, by event.",
-            "# TYPE scene_battle_freeze_events_total counter",
-        ]
-        for idx, name in enumerate(FREEZE_HOLD_EVENT_NAMES):
-            lines.append(f'scene_battle_freeze_events_total{{event="{name}"}} {self._freeze_events[idx]}')
-        return "\n".join(lines) + "\n"
-
-    def render_battle_settlement_metrics(self) -> str:
-        """导出 Prometheus 文本格式结算/近期结果/终局查询指标（对齐 WriteBattleSettlementMetrics）。"""
-        lines = [
-            "# HELP scene_battle_result_events_total Recent battle result events on this scene node since process start, by event.",
-            "# TYPE scene_battle_result_events_total counter",
-        ]
-        for idx, name in enumerate(RECENT_RESULT_EVENT_NAMES):
-            lines.append(f'scene_battle_result_events_total{{event="{name}"}} {self._recent_result_events[idx]}')
-        lines.extend([
-            "# HELP scene_battle_settlement_item_guid_shortage_total Battle settlements deferred because the item guid segment could not cover the drops.",
-            "# TYPE scene_battle_settlement_item_guid_shortage_total counter",
-            f'scene_battle_settlement_item_guid_shortage_total{{top_up="requested"}} {self._item_guid_shortage_requested}',
-            f'scene_battle_settlement_item_guid_shortage_total{{top_up="cannot_help"}} {self._item_guid_shortage_cannot_help}',
-            "# HELP scene_battle_terminal_query_unknown_total SQL terminal queries to match whose answer was unknown.",
-            "# TYPE scene_battle_terminal_query_unknown_total counter",
-            f"scene_battle_terminal_query_unknown_total {self._terminal_query_unknown}",
-        ])
-        return "\n".join(lines) + "\n"
+        _ITEM_GUID_SHORTAGE.inc(top_up="requested" if requested else "cannot_help")
 
     def current(self, player_id: int) -> int:
         entry = self._freezes.get(player_id)
@@ -395,6 +378,12 @@ class SceneBattle:
                                 current.jianghu_component.pending_silver_fee_review_after_ms = 0
                                 changed = True
                     elif consume_stale_fee and int(current.jianghu_component.pending_silver_fee_battle_id) == battle_id:
+                        # 清掉不退：判反了玩家就少退 500，每清一次都留一条错误日志和一次计数，供人工核对。
+                        logger.error(
+                            "[Jianghu] metric=jianghu_duel_fee_consumed_after_applied_settlement player_id=%s battle_id=%s amount=%s",
+                            player_id, battle_id, current.jianghu_component.pending_silver_fee_amount,
+                        )
+                        self._count_freeze_event(FreezeHoldEvent.DUEL_FEE_CONSUMED_AFTER_APPLIED)
                         current.jianghu_component.pending_silver_fee_battle_id = 0
                         current.jianghu_component.pending_silver_fee_amount = 0
                         current.jianghu_component.pending_silver_fee_review_after_ms = 0
@@ -584,7 +573,7 @@ class SceneBattle:
                 data = await self._match_call(TERMINAL, request.SerializeToString(deterministic=True))
             reply = self.protocol.parse("match.GetBattleTerminalDecisionResponse", data)
         except (grpc.RpcError, DecodeError, TimeoutError) as exc:
-            self._terminal_query_unknown += 1
+            _TERMINAL_QUERY_UNKNOWN.inc()
             logger.warning(
                 "[PlayerBattle] metric=battle_terminal_query_unknown battle_id=%s reply_present=0 message=%s",
                 battle_id, exc,
@@ -593,7 +582,7 @@ class SceneBattle:
         if reply.retry or reply.request_digest != digest or not verify_service_call(
             TERMINAL + "/reply", reply, "match", self._clock(), self._terminal_secret,
         ):
-            self._terminal_query_unknown += 1
+            _TERMINAL_QUERY_UNKNOWN.inc()
             logger.warning(
                 "[PlayerBattle] metric=battle_terminal_query_unknown battle_id=%s reply_present=1 retry=%s",
                 battle_id, bool(reply.retry),
@@ -674,15 +663,14 @@ class SceneBattle:
             response.error_message.id = 1005
             return response
         async with self.scene._lock(player_id):
-            world = self.scene.locations.get(player_id)
-            player = world.players.get(player_id) if world is not None else None
-            if player is None:
-                error = 1004
-            elif self.frozen(player_id) or not self.scene.mutable(player):
+            player = self._player(player_id)
+            travel = getattr(self.scene, "travel", None)
+            error = self._unavailable(player_id, player)
+            # 换图是他自己发起的，先发出的换图优先，备战让路。
+            if not error and (travel is not None and travel.busy(player_id)
+                              or self.frozen(player_id) or not self.scene.mutable(player)):
                 error = 1006
-            elif player.disconnect_at is not None or not player.gate_uuid or not player.session_id >> 17:
-                error = 1011
-            else:
+            if not error:
                 try:
                     await self.scene.flush_player_rows(player)
                     error = self._snapshot(player, response.snapshot, request=request)
@@ -793,11 +781,60 @@ class SceneBattle:
             if error:
                 response.ClearField("snapshot")
                 response.error_message.id = error
+                festival_beast = getattr(self.scene, "festival_beast", None)
+                if (festival_beast is not None and request.activity_context.HasField("festival_beast")
+                        and player is not None and self.scene.mutable(player)):
+                    try:
+                        await festival_beast.on_prepare_refused(player, request.activity_context.festival_beast, error)
+                    except (StoreRejected, StoreUnavailable):
+                        logger.warning("瑞兽开局被拒未记下 player_id=%s battle_id=%s",
+                                       player_id, request.battle_id, exc_info=True)
             else:
                 response.table_fingerprint = response.snapshot.table_fingerprint
         return response
 
-    def _snapshot(self, player, snapshot, *, request=None) -> int:
+    async def capture_garrison(self, request):
+        """帮战守旗阵登记时抓拍本人当前养成（guild 调用）。只读：不冻结、不写战斗锁、不建道具预留。"""
+        response = self.protocol.message("CaptureGarrisonSnapshotResponse")
+        player_id = request.player_id
+        if not player_id:
+            response.error_message.id = 1005
+            return response
+        async with self.scene._lock(player_id):
+            player = self._player(player_id)
+            snapshot = response.snapshot
+            error = self._unavailable(player_id, player) or self._snapshot(player, snapshot, garrison=True)
+        if error:
+            logger.warning("Garrison snapshot refused player_id=%s err=%s", player_id, error)
+            response.ClearField("snapshot")
+            response.error_message.id = error
+            return response
+        # 只留养成。路由与配表指纹只对这一刻的真人局有意义，存下来的旧指纹会让配表更新之后的每一局攻旗都开不了。
+        for field in ("buffs", "routing", "table_fingerprint"):
+            snapshot.ClearField(field)
+        snapshot.ai_controlled, snapshot.team_index = True, 1
+        logger.info("Garrison snapshot captured player_id=%s level=%s pets=%s bytes=%s",
+                    player_id, snapshot.level, len(snapshot.pets), snapshot.ByteSize())
+        return response
+
+    def _unavailable(self, player_id: int, player) -> int:
+        """备战与守旗阵抓拍共用的入口检查：角色已封存、不在本节点、正在离开本节点。
+
+        match 只把业务码 1006 判给玩家：他自己断线或退出，他（连同整队）出局；服务器在搬他或停机回故障码 1004，谁也不怪。
+        """
+        travel = getattr(self.scene, "travel", None)
+        if travel is not None and travel.sealed(player_id):
+            return 1006
+        if player is None:
+            return 1004
+        if player.disconnect_at is not None:
+            # 断线保留与离线托管的角色还在场上，由 _snapshot 按有没有挂机月卡托管判。
+            return 0 if self.scene.connection_holds.held(player) else 1006 if player.client_gone else 1004
+        if getattr(self.scene, "_closing", False) or travel is not None and travel.relocating(player_id):
+            return 1004
+        return 0
+
+    def _snapshot(self, player, snapshot, *, request=None, garrison: bool = False) -> int:
         data = self.scene.rows.assemble(player.snapshot)
         if not data.HasField("derived_attributes_component") or not data.HasField("level_component"):
             return 1003
@@ -836,9 +873,6 @@ class SceneBattle:
             and "custom_duel_rules" in request.DESCRIPTOR.fields_by_name
             and request.HasField("custom_duel_rules")
         )
-        is_pvp_challenge = bool(
-            request is not None and int(getattr(request, "match_mode", 0)) == MATCH_MODE_PVP_CHALLENGE
-        )
         is_jianghu_duel = bool(
             request is not None and int(getattr(request, "match_mode", 0)) == MATCH_MODE_JIANGHU_DUEL
         )
@@ -862,7 +896,7 @@ class SceneBattle:
 
         now_stamp = self._clock()
         world = self.scene.locations.get(player.player_id)
-        current_scene_config_id = int(getattr(world, "config_id", 0)) if world is not None else 0
+        current_scene_config_id = int(getattr(world, "scene_config_id", 0)) if world is not None else 0
 
         # 野外灵宠栖息地场景与灵潮珍兽潮窗口权威校验。
         if dungeon_row is not None and int(getattr(dungeon_row, "allow_pet_capture", 0)) == 1 and int(getattr(dungeon_row, "scene_id", 0)) > 1:
@@ -907,10 +941,13 @@ class SceneBattle:
                 return 1006
         tower_ctx_source = None
         prepared_tower_ctx = None
+        tower_preset_ids = (0, 0)
         if is_wuxing_tower:
+            if request.match_mode != _MATCH_MODE_PVE_SOLO or is_festival_beast:
+                return 1005
             season_sys = getattr(self.scene, "season", None)
             if season_sys is not None and hasattr(season_sys, "prepare_wuxing_tower_context"):
-                t_err, prepared_tower_ctx, _t_char_preset, _t_pet_preset = season_sys.prepare_wuxing_tower_context(
+                t_err, prepared_tower_ctx, *tower_preset_ids = season_sys.prepare_wuxing_tower_context(
                     data,
                     int(request.battle_config_id) if request is not None else 0,
                     now_ms_val=now_stamp,
@@ -933,6 +970,7 @@ class SceneBattle:
                 if request is not None and request.battle_config_id and request.battle_config_id != expected_dungeon:
                     return 1006
                 tower_ctx_source = tower
+                tower_preset_ids = (tower.character_preset_id, tower.pet_preset_id)
 
         # 瑞兽迎春准入硬隔离：boss_trial_kind=7 必须且仅能携带合法 FESTIVAL_BEAST 上下文。
         if (boss_trial_kind == BOSS_TRIAL_KIND_FESTIVAL_BEAST) != is_festival_beast:
@@ -958,8 +996,21 @@ class SceneBattle:
             if pet_err:
                 return pet_err
 
+        # 困难首领：普通难度通关任意一只后才开，组队时每个人都要各自满足。
+        trial_journal = getattr(self.scene, "trial_journal", None)
+        if (
+            is_boss_trial and dungeon_row.difficulty >= 2
+            and trial_journal is not None and not trial_journal.has_cleared_any_normal_boss(data)
+        ):
+            logger.warning(
+                "PrepareBattle rejected: hard boss trial locked player_id=%s battle_config_id=%s",
+                player.player_id, request.battle_config_id,
+            )
+            return 1006
+
         isolate_temp_state = (
-            use_free_preset
+            garrison
+            or use_free_preset
             or is_formal_ranked
             or is_boss_trial
             or is_guard_rescue
@@ -968,40 +1019,38 @@ class SceneBattle:
             or is_jianghu_duel
             or is_festival_beast
             or is_wuxing_tower
-            or has_custom_duel
-            or is_pvp_challenge
+            or (request is not None and request.match_mode == MATCH_MODE_PVP_CHALLENGE)
+        )
+        tower_fair_preset = bool(
+            (prepared_tower_ctx is not None and getattr(prepared_tower_ctx, "use_free_preset", False))
+            or (tower_ctx_source is not None and getattr(tower_ctx_source, "use_free_preset", False))
         )
         base = data.derived_attributes_component
         if not isolate_temp_state and not base.health:
             return 1006
-        stats = player_stats(self.protocol, self.tables, data)
+        # 挂机月卡离线托管的角色照常参战(afk-offline-hosted-battle.md):放不放行只由 match 判，这里如实标记，battle 开局即托管出手。
+        # 其余没有活会话的（断线保留）是他自己不在，回业务码；有会话却不知道在哪个 gate 进程上是服务发现的问题，回故障码。
+        offline_hosted = (
+            not garrison and player.disconnect_at is not None and self.scene.connection_holds.placement_eligible(player)
+        )
+        if player.disconnect_at is not None and not offline_hosted:
+            return 1006
+        if not offline_hosted and (not player.gate_uuid or not player.session_id >> 17):
+            return 1003
+        snapshot.offline_hosted = offline_hosted
         profile = data.profile_component
         snapshot.player_id, snapshot.player_name = player.player_id, profile.name
-        snapshot.appearance_id, snapshot.gender = profile.appearance_id, profile.gender
+        snapshot.appearance_id = effective_appearance_id(data, now_stamp // 1000)
+        snapshot.gender = profile.gender
         if "spectate_chat_pref" in snapshot.DESCRIPTOR.fields_by_name and "spectate_chat_pref" in profile.DESCRIPTOR.fields_by_name:
             snapshot.spectate_chat_pref = profile.spectate_chat_pref
-        from .scene_appearance import fill_battle_skill_vfx
         fill_battle_skill_vfx(self.tables, data, snapshot)
-        snapshot.class_id, snapshot.level = class_id(data), effective_level(data)
-        snapshot.base_attributes.CopyFrom(base)
-        if isolate_temp_state:
-            snapshot.base_attributes.health = stats.max_health
-            snapshot.base_attributes.mana = stats.max_mana
-        snapshot.base_attributes.speed = stats.speed
-        for key in ("max_health", "max_mana", "physical_attack", "magic_attack", "defense"):
-            setattr(snapshot, key, getattr(stats, key))
-        snapshot.combat.CopyFrom(stats.combat)
         snapshot.table_fingerprint = battle_table_fingerprint(self.tables)
         # 注入玩家当前已装配五行阵法与权威五行幻境上下文（技能克隆禁用阵法，防面板偏移）。
         if not is_skill_clone and data.HasField("season_component"):
             fid = int(data.season_component.equipped_formation_id)
             if is_valid_formation_id(fid):
                 snapshot.formation_id = fid
-        tower_fair_preset = bool(
-            (prepared_tower_ctx is not None and getattr(prepared_tower_ctx, "use_free_preset", False))
-            or (tower_ctx_source is not None and getattr(tower_ctx_source, "use_free_preset", False))
-        )
-        effective_free_preset = use_free_preset or tower_fair_preset
         if prepared_tower_ctx is not None:
             snapshot.tower_context.CopyFrom(prepared_tower_ctx)
         elif tower_ctx_source is not None:
@@ -1014,9 +1063,36 @@ class SceneBattle:
             if "use_free_preset" in tc.DESCRIPTOR.fields_by_name:
                 tc.use_free_preset = tower_fair_preset
         routing = snapshot.routing
-        routing.session_id, routing.gate_node_id, routing.gate_instance_id = player.session_id, player.session_id >> 17, player.gate_uuid
+        if not offline_hosted:  # 托管中的人没有大厅连接，大厅路由三项留空；battle 只对 offline_hosted 放行空路由
+            routing.session_id, routing.gate_node_id, routing.gate_instance_id = player.session_id, player.session_id >> 17, player.gate_uuid
         routing.scene_node_id, routing.scene_instance_id = self.scene.info.node_id, self.scene.info.node_uuid
         routing.zone_id = self.scene.info.zone_id
+        if use_free_preset or tower_fair_preset:
+            # 公平局到此为止：等级、属性、技能、宝宝全按预设，自己的养成、场外 Buff、道具和备选灵宠一概不带。
+            if tower_fair_preset:  # 幻境的预设在本人档案里，不经匹配服。
+                preset_ids = tower_preset_ids
+            else:
+                fair_err, *preset_ids = frozen_preset_ids(self.tables, request.ranked_context, player.player_id)
+                if fair_err:
+                    return fair_err
+            is_pve = tower_fair_preset or request.match_mode in _PVE_MODES
+            return fill_competitive_snapshot(
+                self.protocol, self.tables, data, snapshot, *preset_ids,
+                pvp_team_size=0 if is_pve else max(1, request.ranked_context.team_size),
+                allow_empty_pet=is_skill_clone or boss_trial_kind == BOSS_TRIAL_KIND_TACTICAL_PUZZLE,
+            )
+        stats = player_stats(self.protocol, self.tables, data)
+        snapshot.class_id, snapshot.level = class_id(data), effective_level(data)
+        snapshot.base_attributes.CopyFrom(base)
+        if isolate_temp_state:
+            snapshot.base_attributes.health = stats.max_health
+            snapshot.base_attributes.mana = stats.max_mana
+        snapshot.base_attributes.speed = stats.speed
+        for key in ("max_health", "max_mana", "physical_attack", "magic_attack", "defense"):
+            setattr(snapshot, key, getattr(stats, key))
+        snapshot.combat.CopyFrom(stats.combat)
+        if (equip_craft := getattr(self.scene, "equip_craft", None)) is not None:
+            equip_craft.collect_effects(data, snapshot.equipment_effects)
         active_season_rule = find_active_season_rule(self.tables, now_stamp)
         active_season_id = active_season_rule.id if active_season_rule is not None else 0
         battle_skills(self.tables, data, snapshot, active_season_id=active_season_id)
@@ -1028,20 +1104,18 @@ class SceneBattle:
             for row in data.bag_component.items:
                 if row.bag_type != 0:
                     continue
-                if row.HasField("instance"):
-                    item = row.instance
-                    guid, config, amount = item.item_id, item.config_id, item.size
-                else:
-                    item = row
-                    guid, config, amount = row.item_uuid, row.config_id, row.stack_size
-                rule = self.tables["Item"].get(config)
-                if rule is not None and rule.battle_usable and guid and amount and AssetInventory.countable(item):
-                    items[config] += amount
+                item = row.instance
+                rule = self.tables["Item"].get(item.config_id)
+                if (rule is not None and rule.battle_usable and item.item_id and item.size
+                        and AssetInventory.countable(item)):
+                    items[item.config_id] += item.size
             for config, amount in sorted(items.items()):
                 available = min(amount, self._inventory.removable_count(data, config))
                 if available:
                     snapshot.items.add(item_table_id=config, count=min((1 << 32) - 1, available))
-        if not is_skill_clone and data.pet_component.active_pet_id:
+            if (pets := getattr(self.scene, "pets", None)) is not None:
+                snapshot.pet_capture_slots = pets.available_capture_slots(data.pet_component)
+        if data.pet_component.active_pet_id:
             pet = next((item for item in data.pet_component.pets if item.pet_id == data.pet_component.active_pet_id), None)
             if pet is not None:
                 wire = self.protocol.message("BattlePetSnapshot")
@@ -1055,7 +1129,7 @@ class SceneBattle:
                     snapshot.pets.add().CopyFrom(wire)
         # 论剑 V3 战前 15 秒明牌变阵：仅正式自养论剑与赛季锦标赛打包备选灵宠（至多 5 只）与当季全部赛季印。
         is_tournament = request is not None and int(getattr(request, "match_mode", 0)) == _MATCH_MODE_SEASON_TOURNAMENT
-        if not effective_free_preset and (is_formal_ranked or is_tournament):
+        if is_formal_ranked or is_tournament:
             active_pet_id = snapshot.pets[0].pet_id if snapshot.pets else 0
             standby_pets = build_standby_battle_snapshots(
                 self.tables, player.player_id, data, active_pet_id, _MAX_STANDBY_PETS,
@@ -1071,16 +1145,8 @@ class SceneBattle:
                 seals.sort(key=lambda row: row.id)
                 for seal in seals:
                     snapshot.available_season_seals.add(
-                        season_id=active_season_rule.id,
-                        seal_id=seal.id,
-                        effect_id=seal.effect_id,
-                        bonus_bps=seal.bonus_bps,
-                        cap_bps=seal.cap_bps,
-                        per_round_limit=seal.per_round_limit,
-                        battle_limit=seal.battle_limit,
-                        active_rounds=seal.active_rounds,
-                        health_threshold_bps=seal.health_threshold_bps,
-                        name=seal.name,
+                        season_id=active_season_rule.id, seal_id=seal.id,
+                        **{field: getattr(seal, field) for field in _SEAL_EFFECT_FIELDS},
                     )
         return 0
 

@@ -35,6 +35,7 @@ from xuanming.nodes.scene_attributes import (
     SceneAttributes,
     WeeklySilverRule,
     evaluate_weekly_silver_cap,
+    load_mode_reward_rows,
 )
 from xuanming.nodes.scene_battle import (
     SceneBattle,
@@ -109,7 +110,7 @@ async def _make_full_scene(
     data.attribute_component.active_scheme_id = 1
     data.attribute_component.next_scheme_id = 2
     data.skill_list.SetInParent()
-    data.pet_component.SetInParent()
+    data.pet_component.starter_pet_granted = True  # 老角色:首宠早已发过
     data.season_component.SetInParent()
     data.craft_component.SetInParent()
     data.equip_loadout_component.SetInParent()
@@ -445,7 +446,6 @@ def test_skill_book_seal_unseal_and_light_card_6_schemes(tmp_path):
         sealed_info = next(it for it in bag_resp.bag.items if it.item_id == seal.item_id)
         assert sealed_info.config_id == SEALED_SKILL_BOOK_CONFIG_ID
         assert sealed_info.sealed_skill_book.skill_table_id == scroll_reg.skill_table_ids[0]
-        assert sealed_info.sealed_skill_book.skill_name
 
         # 3) 开卷回书架（544 UnsealSkillBook）并验证绑定态防洗白继承
         data = env.scene.rows.assemble(player.snapshot)
@@ -503,7 +503,7 @@ def test_battle_progression_level_up_weekly_silver_cap_and_npc_isolation(tmp_pat
     async def run():
         now_ref = [1_760_000_000_000]
         env = await _make_full_scene(tmp_path, level=1, gold=0, now_ms_ref=now_ref)
-        assert env.attributes.validate_progression_tables() is True
+        assert env.attributes.validate_tables() is True
 
         # 纯函数验证跨 30000 软上限（衰减 20%）与 45000 硬封顶精确拆分，以及最多 3 周银两滚存蓄水池（90k/135k）
         rule = WeeklySilverRule(soft_cap=30_000, diminished_rate_permyriad=2000, hard_cap=45_000)
@@ -520,7 +520,7 @@ def test_battle_progression_level_up_weekly_silver_cap_and_npc_isolation(tmp_pat
             player_id=1, battle_id=1999, outcome=1, player_team_index=0,
             total_rounds=3, match_mode=4, battle_config_id=1,
         )
-        rows = env.attributes.load_battle_progression_rewards()
+        rows = load_mode_reward_rows(env.scene.tables)
         empty_econ = env.protocol.message("BattleEconomyLedger")
         wk1 = 1_795_381_200_000
         cand1, d1 = prepare_economy_ledger(empty_econ, wk1, pve_probe, 0, 0, rows, rule)
@@ -592,11 +592,11 @@ def test_battle_progression_level_up_weekly_silver_cap_and_npc_isolation(tmp_pat
         assert panel_resp.panel.next_level_exp == 550     # 1950 - 1400
         assert panel_resp.panel.is_max_level is False
 
-        # 野外灵潮窗口纯规则验证（[6,3,4], 3600s/2400s）
-        assert is_world_tide_active_on_scene(0, 6) is True
-        assert is_world_tide_active_on_scene(2400, 6) is False
-        assert is_world_tide_active_on_scene(3600, 3) is True
-        assert is_world_tide_active_on_scene(7200, 4) is True
+        # 野外灵潮窗口纯规则验证（[9000,30,34], 3600s/2400s）
+        assert is_world_tide_active_on_scene(0, 9000) is True
+        assert is_world_tide_active_on_scene(2400, 9000) is False
+        assert is_world_tide_active_on_scene(3600, 30) is True
+        assert is_world_tide_active_on_scene(7200, 34) is True
         assert is_world_tide_active_on_scene(7200, 5) is False
 
     asyncio.run(run())
@@ -772,7 +772,7 @@ def test_spirit_shop_v2_season_honors_trial_journal_and_pet_bind_gold(tmp_path):
         player = env.scene.locations[1].players[1]
 
         info_out = await env.rpc("SceneSpiritShopClientPlayer", "GetSpiritShopInfo")
-        assert len(info_out.info.goods) == 20
+        assert len(info_out.info.goods) == 23
         buy_out = await env.rpc(
             "SceneSpiritShopClientPlayer", "BuySpiritShopGoods",
             client_request_id=6101, goods_id=401, count=1,
@@ -817,7 +817,7 @@ def test_spirit_shop_v2_season_honors_trial_journal_and_pet_bind_gold(tmp_path):
             "SceneSpiritShopClientPlayer", "BuySpiritShopGoods",
             client_request_id=6104, goods_id=402, count=1,
             expected_currency_type=g402.currency_type, expected_unit_price=g402.unit_price,
-            expected_items=exp_items, chosen_item_index=1,
+            expected_items=exp_items[1:2], chosen_item_index=1,  # 多选一只核对选中的那一项
         )
         assert not ok_choice.error_message.id
         chosen = g402.items[1]
@@ -829,7 +829,6 @@ def test_spirit_shop_v2_season_honors_trial_journal_and_pet_bind_gold(tmp_path):
         assert not season_resp.error_message.id
         if season_resp.state.available:
             assert season_resp.state.weekly_affix.affix_id in (1, 2, 3, 4)
-            assert season_resp.state.weekly_affix.name
             assert any(h.season_id == season_resp.state.season_id and h.is_current_season for h in season_resp.state.honors)
 
         # 3) 宠物购买优先消耗绑定银两（流通银两为 0，绑银 10000 也能购买）

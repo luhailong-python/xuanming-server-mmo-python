@@ -1,6 +1,7 @@
 from importlib.resources import files
 from dataclasses import replace
 import hashlib
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -18,11 +19,10 @@ def nav_context():
 def test_original_maps_snap_spawns_and_share_identical_config_paths(nav_context):
     tables, meshes = nav_context
     rows = [row for row in tables["BaseScene"].rows() if row.nav_bin_file]
-    assert set(meshes) == {row.id for row in rows} == (set(range(1, 36)) - {2, 5, 7, 8, 9, 13, 26, 32}) | {1000, 1007, 2000, 3000, 4000, 6000, 7000, 7001, 8000, 8100, 8200, 9000, 10100, 11000, 15000, 18000, 19000, 19002, 20000, 23000, 23007, 24000, 40140, 41081, 50001, 60000}
-    for removed_id in (2, 5, 7, 8, 9, 13, 26, 32, 8001, 11005, 19003, 33009):
+    assert set(meshes) == {row.id for row in rows} == {1, 15, 17, 18, 19, 20, 21, 30, 34, 9000, 18000, 40140}
+    for removed_id in (2, 3, 4, 10, 25, 7000, 8000, 8100, 19000, 20000, 23007, 50001):
         assert removed_id not in meshes and tables["BaseScene"].get(removed_id) is None and tables["World"].get(removed_id) is None
-    assert meshes[1] is not meshes[4] and meshes[17] is meshes[19]
-    assert meshes[1] is not meshes[6] and meshes[1] is not meshes[16]
+    assert meshes[1] is not meshes[34] and meshes[17] is meshes[19] and meshes[17] is not meshes[20]
     for row in rows:
         spawn = row.spawn_x, row.spawn_y, row.spawn_z
         assert meshes[row.id].snap(spawn) == spawn
@@ -58,16 +58,9 @@ def test_mset_loader_rejects_truncation_and_unsupported_tile_layout():
         NavigationMesh.from_bytes(layered)
 
 
-def test_yuexi_bay_routes_and_mask_geometry(nav_context):
+def test_mask_must_match_mesh_geometry(nav_context):
     _, meshes = nav_context
-    mesh = meshes[3]
-    spawn = (152.0, 67.0, 0.0)
-    for dock in ((169.75, 181.25, 0.0), (99.125, 148.4375, 0.0)):
-        path = mesh.find_path(spawn, dock)
-        assert path and path[0] == spawn and path[-1] == dock
-        assert all(mesh.validate_move(a, b)[0] for a, b in zip(path, path[1:]))
-    assert mesh.snap((138.8125, 226.5625, 0.0)) is None
-
+    mesh = meshes[30]
     mask = mesh.mask
     bitmap = bytearray(mask.packed)
     bitmap[0] ^= 0x80
@@ -115,18 +108,18 @@ def test_authored_navigation_contract_load_and_limits(tmp_path, monkeypatch):
 
 
 def test_approach_path_resolves_blocked_and_out_of_bounds_on_mask_and_mesh(nav_context):
-    # 1. 带严格位图的月汐湾：点击阻挡/越界点，严格 find_path 拒绝，find_approach_path 走到最近合法岸边且每段可走。
+    # 1. 带严格位图的地图（30）：点击阻挡/越界点，严格 find_path 拒绝，find_approach_path 走到最近合法岸边且每段可走。
     _, meshes = nav_context
-    yuexi = meshes[3]
-    spawn = (152.0, 67.0, 0.0)
-    far_outside = (152.0, 400.0, 0.0)
-    assert yuexi.find_path(spawn, far_outside) is None
-    approach = yuexi.find_approach_path(spawn, far_outside)
+    strict = meshes[30]
+    spawn = (52.0, 116.0, 0.0)
+    far_outside = (52.0, 600.0, 0.0)
+    assert strict.find_path(spawn, far_outside) is None
+    approach = strict.find_approach_path(spawn, far_outside)
     assert approach is not None and len(approach) >= 2
-    assert yuexi.snap(approach[-1]) is not None
-    assert all(yuexi.validate_move(a, b)[0] for a, b in zip(approach, approach[1:]))
-    assert yuexi.find_approach_path(approach[-1], far_outside) == (approach[-1],)
-    assert yuexi.find_approach_path(spawn, (float("nan"), 0.0, 0.0)) is None
+    assert strict.snap(approach[-1]) is not None
+    assert all(strict.validate_move(a, b)[0] for a, b in zip(approach, approach[1:]))
+    assert strict.find_approach_path(approach[-1], far_outside) == (approach[-1],)
+    assert strict.find_approach_path(spawn, (float("nan"), 0.0, 0.0)) is None
 
     # 2. 纯 Detour 网格：点击墙内/远处障碍，走到起点连通域最近合法点且每段通过 validate_move。
     main = NavigationMesh.from_bytes(files("xuanming.data").joinpath("nav", "main_scene.bin").read_bytes())
@@ -139,543 +132,37 @@ def test_approach_path_resolves_blocked_and_out_of_bounds_on_mask_and_mesh(nav_c
     assert all(main.validate_move(a, b)[0] for a, b in zip(mesh_approach, mesh_approach[1:]))
 
 
-def test_summit_snow_18000_routes_and_blocks_obstacles(nav_context):
-    _, meshes = nav_context
-    mesh = meshes[18000]
-    spawn = (249.84375, 148.4375, 0.0)
-    assert mesh.snap(spawn) == spawn
-    for target in (
-        (352.96875, 9.375, 0.0),     # 西北浮空石阶顶
-        (335.0, 153.125, 0.0),       # 山顶雪祠东前院
-        (35.78125, 197.65625, 0.0),  # 下层双石像南侧
-        (61.5625, 254.6875, 0.0),    # 下层双石像东侧
-    ):
-        path = mesh.find_path(spawn, target)
-        assert path and path[0] == spawn and path[-1] == target
-        assert all(mesh.validate_move(a, b)[0] for a, b in zip(path, path[1:]))
-    for blocked in (
-        (268.59375, 182.8125, 0.0),  # 中秋圆台玉兔月饼案台
-        (58.4375, 203.125, 0.0),     # 双石像雪池水面
-        (184.21875, 300.78125, 0.0), # 右侧填充边
-        (3.359375, 140.625, 0.0),    # 底部填充边
-    ):
-        assert mesh.snap(blocked) is None
-        assert mesh.find_path(spawn, blocked) is None
-
-
-def test_xuanyuan_tomb_f1_scene_10_strict_nav_and_approach_pathfinding(nav_context):
+# 可走的目标点取地图包自带的地标（随导航一起同步）；阻挡点与 C++ festival_navigation_test.cpp 同值，山顶雪区那张 C++ 没列，取右侧填充边。
+@pytest.mark.parametrize("scene_id,blocked", [
+    (1, (99.0, 252.0, 0.0)),
+    (15, (64.25, 232.25, 0.0)),
+    (30, (88.75, 73.25, 0.0)),
+    (34, (127.125, 200.0, 0.0)),
+    (9000, (272.0, 83.0, 0.0)),
+    (18000, (184.21875, 300.78125, 0.0)),
+    (40140, (46.0, 92.0, 0.0)),
+])
+def test_current_map_reaches_every_landmark_and_keeps_blocked_points(nav_context, scene_id, blocked):
     tables, meshes = nav_context
-    row10 = tables["BaseScene"].get(10)
-    assert row10 is not None and "xuanyuan-tomb-f1/xuanyuan-tomb-f1-hd4x-20261202-v001/scene.bin" in row10.nav_bin_file
-    spawn = (row10.spawn_x, row10.spawn_y, row10.spawn_z)
-    assert spawn == (55.0, 90.0, 0.0)
-
-    mesh = meshes[10]
-    assert mesh.versioned_mask and mesh.mask is not None
-    assert mesh.snap(spawn) == spawn
-
-    for target in (
-        (101.25, 71.6796875, 0.0),   # 北侧供台门廊
-        (71.953125, 51.5625, 0.0),   # 左石阶
-        (76.0546875, 130.859375, 0.0), # 右石阶
-        (37.578125, 56.640625, 0.0), # 西南长沟外廊
-        (32.890625, 143.75, 0.0),    # 东南洞口
-    ):
-        path = mesh.find_path(spawn, target)
-        assert path is not None and path[0] == spawn and path[-1] == target
-        assert all(mesh.validate_move(a, b)[0] for a, b in zip(path, path[1:]))
-
-    for blocked in (
-        (91.484375, 51.5625, 0.0),   # 双节供台
-        (67.65625, 96.875, 0.0),     # 中央巨骨
-        (45.78125, 150.0, 0.0),      # 东南双节道具
-        (61.40625, 183.59375, 0.0),  # 右侧补边
-        (4.375, 78.125, 0.0),        # 底部补边
-    ):
-        assert mesh.snap(blocked) is None
-        assert mesh.find_path(spawn, blocked) is None
-
-    approach = mesh.find_approach_path(spawn, (67.65625, 96.875, 0.0))
-    assert approach is not None and len(approach) >= 2
-    assert mesh.snap(approach[-1]) is not None
-    assert all(mesh.validate_move(a, b)[0] for a, b in zip(approach, approach[1:]))
-
-
-def test_map19002_scene_19002_strict_nav_and_approach_pathfinding(nav_context):
-    tables, meshes = nav_context
-    row = tables["BaseScene"].get(19002)
-    assert row is not None and "map19002/pc19002-hd8-20261128/scene.bin" in row.nav_bin_file
+    row, mesh = tables["BaseScene"].get(scene_id), meshes[scene_id]
     spawn = (row.spawn_x, row.spawn_y, row.spawn_z)
-    assert spawn == (117.5, 177.5, 0.0)
+    assert mesh.versioned_mask and mesh.mask is not None and mesh.snap(spawn) == spawn
 
-    mesh = meshes[19002]
-    assert mesh.versioned_mask and mesh.mask is not None
-    assert mesh.snap(spawn) == spawn
-
-    for target in (
-        (150.0, 175.78125, 0.0),      # 望星阁圆台
-        (116.015625, 129.6875, 0.0),  # 中央石拱桥
-        (176.171875, 75.78125, 0.0),  # 西北山门上院
-        (95.3125, 46.09375, 0.0),     # 月洞门
-        (61.71875, 60.15625, 0.0),    # 西南木桥
-        (21.875, 134.375, 0.0),       # 南主入口大道
-        (67.96875, 209.375, 0.0),     # 东南作坊院
-    ):
+    package = files("xuanming.data").joinpath("nav", *row.nav_bin_file.split("/")[2:-1], "navigation.json")
+    stats = json.loads(package.read_text("utf-8"))["stats"]
+    for name, mark in stats["landmarks"].items():
+        target = (mark["world"]["z"], mark["world"]["x"], 0.0)  # 客户端 (x, z) → 服务端 (z, x)
         path = mesh.find_path(spawn, target)
-        assert path is not None and path[0] == spawn and path[-1] == target
-        assert all(mesh.validate_move(a, b)[0] for a, b in zip(path, path[1:]))
+        assert path and path[0] == spawn and path[-1] == pytest.approx(target), name
+        assert all(mesh.validate_move(a, b)[0] for a, b in zip(path, path[1:])), name
 
-    for blocked in (
-        (170.3125, 210.9375, 0.0),    # 望星阁本体
-        (78.90625, 117.1875, 0.0),    # 莲池水面
-        (57.8125, 232.421875, 0.0),   # 作坊水井
-        (106.25, 273.4375, 0.0),      # 右侧补边
-        (5.46875, 132.8125, 0.0),     # 底部补边
-    ):
-        assert mesh.snap(blocked) is None
-        assert mesh.find_path(spawn, blocked) is None
+    marks = stats.get("blockedLandmarks") or stats.get("blockedProbes")
+    points = [blocked]
+    if isinstance(marks, dict):
+        points += [(mark["world"]["z"], mark["world"]["x"], 0.0) for mark in marks.values()]
+    for point in points:
+        assert mesh.snap(point) is None and mesh.find_path(spawn, point) is None, point
 
-    approach = mesh.find_approach_path(spawn, (78.90625, 117.1875, 0.0))
-    assert approach is not None and len(approach) >= 2
-    assert mesh.snap(approach[-1]) is not None
-    assert all(mesh.validate_move(a, b)[0] for a, b in zip(approach, approach[1:]))
-
-
-def test_map08100_scene_8100_strict_nav_and_approach_pathfinding(nav_context):
-    tables, meshes = nav_context
-    row = tables["BaseScene"].get(8100)
-    assert row is not None and "map08100/pc08100-hd4x-20261202/scene.bin" in row.nav_bin_file
-    spawn = (row.spawn_x, row.spawn_y, row.spawn_z)
-    assert spawn == (47.5, 102.5, 0.0)
-
-    mesh = meshes[8100]
-    assert mesh.versioned_mask and mesh.mask is not None
-    assert mesh.snap(spawn) == spawn
-
-    for target in (
-        (98.125, 85.0, 0.0),    # 北洞口门廊
-        (85.625, 65.0, 0.0),    # 北殿西翼
-        (87.5, 120.0, 0.0),     # 东北供台前
-        (67.5, 65.0, 0.0),      # 左侧宽石阶中段
-        (72.5, 145.0, 0.0),     # 右侧石阶中段
-        (52.5, 35.0, 0.0),      # 西侧弯道
-        (33.125, 72.5, 0.0),    # 西南外道中段
-        (20.0, 110.0, 0.0),     # 南侧路口
-        (32.5, 145.0, 0.0),     # 东南大厅中央
-        (33.75, 170.0, 0.0),    # 东南洞口前
-    ):
-        path = mesh.find_path(spawn, target)
-        assert path is not None and path[0] == spawn and path[-1] == target
-        assert all(mesh.validate_move(a, b)[0] for a, b in zip(path, path[1:]))
-
-    for blocked in (
-        (93.125, 78.75, 0.0),   # 左石台
-        (95.0, 118.75, 0.0),    # 春节聚宝盆供台
-        (96.25, 116.25, 0.0),   # 中秋大玉兔供台
-        (63.125, 110.0, 0.0),   # 中央石雕碎石
-        (61.875, 37.5, 0.0),    # 西侧小方坑
-        (42.5, 80.0, 0.0),      # 左下长沟
-        (45.0, 135.0, 0.0),     # 右下长沟
-        (30.625, 172.5, 0.0),   # 东南洞口灯笼
-        (60.0, 7.5, 0.0),       # 左侧留边
-        (60.0, 192.5, 0.0),     # 右侧留边
-        (118.125, 100.0, 0.0),  # 顶部留边
-        (1.875, 100.0, 0.0),    # 底部留边
-    ):
-        assert mesh.snap(blocked) is None
-        assert mesh.find_path(spawn, blocked) is None
-
-    approach = mesh.find_approach_path(spawn, (42.5, 80.0, 0.0))
-    assert approach is not None and len(approach) >= 2
-    assert mesh.snap(approach[-1]) is not None
-    assert all(mesh.validate_move(a, b)[0] for a, b in zip(approach, approach[1:]))
-
-
-def test_map10100_scene_10100_strict_nav_and_approach_pathfinding(nav_context):
-    tables, meshes = nav_context
-    row = tables["BaseScene"].get(10100)
-    assert row is not None and "map10100/pc10100-hd8-20261128/scene.bin" in row.nav_bin_file
-    spawn = (row.spawn_x, row.spawn_y, row.spawn_z)
-    assert spawn == (83.75, 113.75, 0.0)
-
-    mesh = meshes[10100]
-    assert mesh.versioned_mask and mesh.mask is not None
-    assert mesh.snap(spawn) == spawn
-
-    for target in (
-        (36.25, 34.25, 0.0),    # 左下阶梯北侧平台
-        (30.25, 33.25, 0.0),    # 左下阶梯南侧平台
-        (52.25, 7.25, 0.0),     # 西端外弯
-        (45.25, 43.25, 0.0),    # 西南鞭炮下方通道
-        (64.25, 56.25, 0.0),    # 西侧主岔口
-        (106.25, 97.75, 0.0),   # 北端山顶主弯
-        (69.25, 146.75, 0.0),   # 东侧折返北端
-        (58.75, 148.75, 0.0),   # 东侧折返弯头
-        (26.75, 82.25, 0.0),    # 南端底部大弯
-        (80.25, 175.25, 0.0),   # 东端石门洞口内廊
-    ):
-        path = mesh.find_path(spawn, target)
-        assert path is not None and path[0] == spawn and path[-1] == target
-        assert all(mesh.validate_move(a, b)[0] for a, b in zip(path, path[1:]))
-
-    for blocked in (
-        (33.25, 34.25, 0.0),    # 左下下沉阶梯坑口
-        (64.25, 44.25, 0.0),    # 西深谷尖峰顶
-        (83.75, 80.25, 0.0),    # 中央大裂谷
-        (38.75, 78.25, 0.0),    # 南侧长沟裂谷
-        (32.75, 46.25, 0.0),    # 阶梯右春节鞭炮/福垫
-        (47.25, 42.75, 0.0),    # 西南春节鞭炮/福垫
-        (68.75, 44.25, 0.0),    # 西石龛下春节鞭炮/福垫
-        (80.25, 96.25, 0.0),    # 太极台西南春节鞭炮/福垫
-        (50.75, 116.75, 0.0),   # 东南弯春节鞭炮/福垫
-        (82.75, 171.25, 0.0),   # 东石门左柱灯笼
-        (80.25, 179.75, 0.0),   # 东石门右柱灯笼
-        (74.75, 191.25, 0.0),   # 右侧透明补边
-        (7.75, 90.25, 0.0),     # 底部透明补边
-    ):
-        assert mesh.snap(blocked) is None
-        assert mesh.find_path(spawn, blocked) is None
-
-    approach = mesh.find_approach_path(spawn, (83.75, 80.25, 0.0))
-    assert approach is not None and len(approach) >= 2
-    assert mesh.snap(approach[-1]) is not None
-    assert all(mesh.validate_move(a, b)[0] for a, b in zip(approach, approach[1:]))
-
-
-@pytest.mark.parametrize(
-    "scene_id,nav_fragment,expected_spawn,walk_targets,blocked_points,approach_target",
-    [
-        (
-            11,
-            "xuanyuan-tomb-f2/xuanyuan-tomb-f2-hd4x-20261202-v002/scene.bin",
-            (77.75, 93.75, 0.0),
-            [(95.75, 96.25, 0.0), (54.25, 75.25, 0.0), (23.75, 73.25, 0.0), (56.75, 154.25, 0.0)],
-            [(102.75, 96.25, 0.0), (68.25, 96.25, 0.0), (34.75, 70.25, 0.0), (61.25, 187.75, 0.0)],
-            (68.25, 96.25, 0.0),
-        ),
-        (
-            12,
-            "hefeng-water-pavilion/hefeng-water-pavilion-20261128-v002/scene.bin",
-            (70.25, 80.25, 0.0),
-            [(197.75, 131.25, 0.0), (157.75, 66.25, 0.0), (123.75, 74.25, 0.0), (53.75, 133.75, 0.0), (70.25, 227.25, 0.0)],
-            [(175.75, 33.75, 0.0), (117.75, 36.75, 0.0), (114.25, 179.75, 0.0), (102.25, 237.75, 0.0)],
-            (114.25, 179.75, 0.0),
-        ),
-        (
-            14,
-            "tingzhu-village/tingzhu-village-20261128-v001/scene.bin",
-            (49.147705078125, 78.75, 0.0),
-            [(5.147705078125, 77.25, 0.0), (109.147705078125, 75.75, 0.0), (114.647705078125, 127.75, 0.0), (39.647705078125, 141.25, 0.0)],
-            [(129.147705078125, 78.75, 0.0), (82.647705078125, 124.25, 0.0), (100.647705078125, 132.25, 0.0), (72.147705078125, 154.25, 0.0)],
-            (100.647705078125, 132.25, 0.0),
-        ),
-        (
-            15,
-            "yunyin-estate/yunyin-estate-20261128-v001/scene.bin",
-            (65.25, 125.25, 0.0),
-            [(18.25, 64.25, 0.0), (76.75, 53.25, 0.0), (89.25, 69.75, 0.0), (91.25, 156.25, 0.0), (50.25, 180.25, 0.0), (82.25, 196.25, 0.0)],
-            [(58.25, 54.25, 0.0), (82.25, 53.25, 0.0), (96.25, 68.25, 0.0), (92.25, 184.25, 0.0), (64.25, 232.25, 0.0), (2.25, 120.25, 0.0)],
-            (58.25, 54.25, 0.0),
-        ),
-        (
-            8000,
-            "map08000/pc08000-taiji-hd4x-20261202/scene.bin",
-            (82.75, 134.25, 0.0),
-            [(28.25, 96.25, 0.0), (52.25, 52.25, 0.0), (62.25, 166.25, 0.0), (115.25, 176.25, 0.0), (96.25, 33.25, 0.0), (133.25, 70.75, 0.0)],
-            [(55.25, 32.25, 0.0), (95.25, 132.25, 0.0), (123.25, 167.25, 0.0), (28.25, 159.25, 0.0), (64.25, 112.25, 0.0), (139.25, 70.25, 0.0)],
-            (64.25, 112.25, 0.0),
-        ),
-        (
-            19000,
-            "map19000/pc19000-hd4x-20261202-v001/scene.bin",
-            (87.75, 75.25, 0.0),
-            [(117.75, 46.25, 0.0), (84.75, 32.25, 0.0), (96.75, 126.75, 0.0), (45.25, 133.75, 0.0)],
-            [(135.75, 39.25, 0.0), (122.25, 76.75, 0.0), (127.75, 99.25, 0.0), (115.25, 124.25, 0.0), (34.75, 78.25, 0.0)],
-            (34.75, 78.25, 0.0),
-        ),
-        (
-            16,
-            "palace-gallery/palace-gallery-hd4-20261202-v001/scene.bin",
-            (58.25, 100.25, 0.0),
-            [(36.25, 20.25, 0.0), (31.25, 58.25, 0.0), (90.25, 37.25, 0.0), (102.25, 93.25, 0.0), (76.25, 138.25, 0.0), (28.25, 134.25, 0.0)],
-            [(16.25, 36.25, 0.0), (19.25, 124.25, 0.0), (35.25, 38.25, 0.0), (112.25, 93.25, 0.0), (60.25, 186.25, 0.0)],
-            (112.25, 93.25, 0.0),
-        ),
-        (
-            22,
-            "xuanyuan-tomb-f3/xuanyuan-tomb-f3-hd4x-20261202-v004/scene.bin",
-            (58.25, 74.25, 0.0),
-            [(22.25, 88.25, 0.0), (56.25, 16.25, 0.0), (102.25, 98.25, 0.0), (82.25, 144.25, 0.0), (64.25, 160.25, 0.0), (42.25, 124.25, 0.0)],
-            [(80.25, 44.25, 0.0), (22.25, 68.25, 0.0), (56.25, 56.25, 0.0), (64.25, 136.25, 0.0), (60.25, 186.25, 0.0)],
-            (64.25, 136.25, 0.0),
-        ),
-        (
-            23,
-            "beihai-beach/beihai-beach-hd4x-20261202-v001/scene.bin",
-            (78.25, 58.25, 0.0),
-            [(122.25, 78.25, 0.0), (132.25, 108.25, 0.0), (136.25, 144.25, 0.0), (53.25, 102.25, 0.0), (67.25, 139.25, 0.0), (94.25, 148.25, 0.0)],
-            [(124.25, 28.25, 0.0), (58.25, 16.25, 0.0), (54.25, 44.25, 0.0), (96.25, 62.25, 0.0), (10.25, 80.25, 0.0)],
-            (96.25, 62.25, 0.0),
-        ),
-        (
-            24,
-            "wuming-town/wuming-town-1to1-20261204/scene.bin",
-            (86.25, 108.25, 0.0),
-            [(55.25, 55.25, 0.0), (45.25, 32.25, 0.0), (30.25, 174.25, 0.0), (166.25, 184.25, 0.0), (204.25, 134.25, 0.0), (232.25, 124.25, 0.0), (198.25, 56.25, 0.0)],
-            [(222.25, 54.25, 0.0), (160.25, 150.25, 0.0), (136.25, 34.25, 0.0), (90.25, 142.25, 0.0), (48.25, 148.25, 0.0), (120.25, 196.25, 0.0), (0.25, 100.25, 0.0)],
-            (136.25, 34.25, 0.0),
-        ),
-        (
-            8200,
-            "map08200/pc08200-hd4x-20261202/scene.bin",
-            (62.25, 56.25, 0.0),
-            [(58.25, 19.25, 0.0), (98.25, 96.25, 0.0), (56.25, 86.25, 0.0), (22.25, 72.25, 0.0), (48.25, 140.25, 0.0), (55.25, 158.25, 0.0)],
-            [(60.25, 10.25, 0.0), (86.25, 98.25, 0.0), (66.25, 90.25, 0.0), (70.25, 134.25, 0.0), (62.25, 156.25, 0.0), (60.25, 188.25, 0.0), (71.75, 65.25, 0.0), (32.75, 93.25, 0.0), (69.25, 115.75, 0.0), (54.75, 156.25, 0.0)],
-            (66.25, 90.25, 0.0),
-        ),
-        (
-            1007,
-            "map01007/pc01007-hd8x-2048-20261202/scene.bin",
-            (64.0, 112.1875, 0.0),
-            [(79.625, 120.0, 0.0), (112.125, 118.125, 0.0), (107.28125, 83.75, 0.0), (120.25, 43.125, 0.0), (116.8125, 160.3125, 0.0)],
-            [(115.875, 14.0625, 0.0), (75.25, 92.1875, 0.0), (50.25, 32.0, 0.0), (106.5, 193.75, 0.0), (54.9375, 140.625, 0.0)],
-            (75.25, 92.1875, 0.0),
-        ),
-        (
-            9000,
-            "map09000/pc09000-shoreline-v006-runtime2048-20261204/scene.bin",
-            (85.0, 172.00000000000003, 0.0),
-            [(100.0, 12.000000000000002, 0.0), (16.500000000000025, 168.50000000000003, 0.0), (273.0, 253.5, 0.0), (288.0, 269.0, 0.0)],
-            [(272.0, 83.00000000000001, 0.0), (233.5, 108.0, 0.0), (143.0, 81.5, 0.0), (190.0, 150.0, 0.0)],
-            (190.0, 150.0, 0.0),
-        ),
-        (
-            15000,
-            "map15000/pc15000-spring-393-7680x9192-20261202/scene.bin",
-            (42.5, 32.0, 0.0),
-            [(24.375, 22.5, 0.0), (36.5625, 57.5, 0.0), (60.0, 13.75, 0.0), (57.1875, 41.875, 0.0), (87.5, 55.0, 0.0)],
-            [(153.75, 10.0, 0.0), (91.25, 3.125, 0.0), (128.75, 75.0, 0.0), (103.75, 88.75, 0.0), (48.75, 62.5, 0.0)],
-            (48.75, 62.5, 0.0),
-        ),
-        (
-            23007,
-            "map23007/pc23007-hd4x-v003-495-492/scene.bin",
-            (75.625, 108.75, 0.0),
-            [(88.125, 58.125, 0.0), (51.875, 90.0, 0.0), (38.125, 200.0, 0.0), (116.875, 72.5, 0.0), (264.375, 81.25, 0.0)],
-            [(20.0, 37.5, 0.0), (20.0, 218.75, 0.0), (44.375, 130.625, 0.0), (119.375, 106.25, 0.0), (210.0, 87.5, 0.0)],
-            (44.375, 130.625, 0.0),
-        ),
-        (
-            1,
-            "main/rebuild-20261204-hd4x-pure-q/scene.bin",
-            (64.0, 150.0, 0.0),
-            [(132.5, 35.0, 0.0), (96.0, 208.0, 0.0), (140.625, 273.75, 0.0), (28.0, 240.0, 0.0), (21.0, 266.0, 0.0), (11.0, 131.0, 0.0), (20.0, 29.0, 0.0)],
-            [(96.0, 56.0, 0.0), (48.0, 32.0, 0.0), (103.75, 140.0, 0.0), (122.5, 208.0, 0.0), (120.0, 240.0, 0.0), (72.0, 240.0, 0.0)],
-            (72.0, 240.0, 0.0),
-        ),
-        (
-            27,
-            "taixuan-temple/taixuan-temple-dual-20261127-v001/scene.bin",
-            (76.25, 82.5, 0.0),
-            [(15.0, 22.5, 0.0), (27.5, 45.0, 0.0), (50.0, 77.5, 0.0), (117.5, 47.5, 0.0), (72.5, 117.5, 0.0), (116.25, 116.25, 0.0)],
-            [(50.0, 55.0, 0.0), (50.0, 105.0, 0.0), (46.25, 62.5, 0.0), (100.0, 87.5, 0.0), (125.0, 121.25, 0.0), (80.0, 3.90625, 0.0)],
-            (100.0, 87.5, 0.0),
-        ),
-        (
-            2000,
-            "map02000/map09-02000-1to1-20261204/scene.bin",
-            (240.0, 248.0, 0.0),
-            [(356.0, 225.0, 0.0), (256.0, 80.0, 0.0), (168.0, 164.0, 0.0), (126.0, 84.0, 0.0), (84.0, 104.0, 0.0), (56.0, 256.0, 0.0)],
-            [(336.0, 64.0, 0.0), (272.0, 184.0, 0.0), (216.0, 168.0, 0.0), (96.0, 168.0, 0.0), (16.0, 160.0, 0.0)],
-            (216.0, 168.0, 0.0),
-        ),
-        (
-            4000,
-            "map04000/pc04000-hd4x-20261202-v001/scene.bin",
-            (160.0, 112.0, 0.0),
-            [(246.0, 170.0, 0.0), (192.0, 72.0, 0.0), (118.0, 168.0, 0.0), (80.0, 192.0, 0.0), (80.0, 48.0, 0.0), (8.0, 114.0, 0.0), (24.0, 168.0, 0.0)],
-            [(240.0, 64.0, 0.0), (208.0, 160.0, 0.0), (124.0, 104.0, 0.0), (64.0, 88.0, 0.0), (60.0, 208.0, 0.0)],
-            (124.0, 104.0, 0.0),
-        ),
-        (
-            6000,
-            "map06000/pc06000-lindi-hd4x-nearfix-20261205/scene.bin",
-            (56.0, 60.0, 0.0),
-            [(86.0, 80.0, 0.0), (74.0, 40.0, 0.0), (72.0, 127.0, 0.0), (50.0, 80.0, 0.0), (26.0, 80.0, 0.0), (8.0, 18.0, 0.0)],
-            [(84.0, 20.0, 0.0), (64.0, 80.0, 0.0), (60.0, 104.0, 0.0), (40.0, 80.0, 0.0), (48.0, 4.0, 0.0), (48.0, 156.0, 0.0)],
-            (64.0, 80.0, 0.0),
-        ),
-        (
-            24000,
-            "map24000/festival24000hd4xnf1s499m496/scene.bin",
-            (-16.5, 5.5, 0.0),
-            [(60.5, -63.25, 0.0), (37.125, -38.5, 0.0), (11.0, 12.375, 0.0), (-19.25, 4.125, 0.0), (-50.875, 22.0, 0.0), (-64.625, 0.0, 0.0)],
-            [(55.0, -16.5, 0.0), (11.0, 33.0, 0.0), (22.0, -44.0, 0.0), (-33.0, -38.5, 0.0), (72.875, 0.0, 0.0), (-72.875, 0.0, 0.0)],
-            (11.0, 33.0, 0.0),
-        ),
-        (
-            60000,
-            "map60000/pc60000-double-halls-hd4x-close-detail-20261204/scene.bin",
-            (40.0, 70.0, 0.0),
-            [(42.5, 112.5, 0.0), (50.0, 130.0, 0.0), (35.0, 30.0, 0.0), (62.5, 75.0, 0.0), (61.25, 100.0, 0.0), (77.5, 47.5, 0.0), (76.25, 106.25, 0.0), (97.5, 80.0, 0.0)],
-            [(75.0, 90.0, 0.0), (47.5, 87.5, 0.0), (80.0, 32.5, 0.0), (80.0, 135.0, 0.0), (10.0, 70.0, 0.0), (25.0, 130.0, 0.0)],
-            (75.0, 90.0, 0.0),
-        ),
-        (
-            23000,
-            "map23000/pc23000-hd-20261202-v003/scene.bin",
-            (66.0, 106.0, 0.0),
-            [(30.5, 64.5, 0.0), (61.5, 30.0, 0.0), (18.0, 144.0, 0.0), (68.0, 74.0, 0.0), (106.0, 35.5, 0.0), (212.0, 18.5, 0.0), (132.0, 88.0, 0.0), (184.0, 140.0, 0.0)],
-            [(6.0, 96.0, 0.0), (22.0, 93.5, 0.0), (110.0, 22.0, 0.0), (146.5, 62.0, 0.0), (96.0, 108.0, 0.0), (200.0, 136.0, 0.0), (112.0, 184.0, 0.0), (1.0, 96.0, 0.0)],
-            (146.5, 62.0, 0.0),
-        ),
-        (
-            11000,
-            "map11000/map03-festivals-v001/scene.bin",
-            (76.0, 78.0, 0.0),
-            [(145.0, 16.0, 0.0), (135.0, 144.0, 0.0), (92.0, 42.0, 0.0), (93.0, 142.0, 0.0), (50.0, 174.0, 0.0), (27.0, 168.0, 0.0), (24.0, 24.0, 0.0), (38.0, 92.0, 0.0)],
-            [(156.0, 110.0, 0.0), (70.0, 200.0, 0.0), (128.0, 78.0, 0.0), (90.0, 108.0, 0.0), (104.0, 156.0, 0.0), (20.0, 72.0, 0.0), (80.0, 216.0, 0.0), (4.0, 110.0, 0.0)],
-            (90.0, 108.0, 0.0),
-        ),
-        (
-            28,
-            "wulong-cavern/map20-wulong-hd-20261202-v003/scene.bin",
-            (56.0, 78.0, 0.0),
-            [(43.0, 12.0, 0.0), (22.5, 68.0, 0.0), (46.0, 114.0, 0.0), (72.0, 53.0, 0.0), (81.5, 68.0, 0.0), (62.0, 138.0, 0.0)],
-            [(44.0, 32.0, 0.0), (44.0, 66.0, 0.0), (82.0, 88.0, 0.0), (68.0, 88.0, 0.0), (32.0, 136.0, 0.0), (48.0, 152.0, 0.0), (6.0, 80.0, 0.0), (52.0, 56.0, 0.0), (84.0, 68.0, 0.0), (72.0, 70.0, 0.0), (48.0, 102.0, 0.0)],
-            (44.0, 66.0, 0.0),
-        ),
-        (
-            1000,
-            "map01000/pc01000-lowland-near-detail-v2-20261204/scene.bin",
-            (13.000001953125008, -10.00000976562498, 0.0),
-            [(-33.0, -2.0, 0.0), (4.0, 118.0, 0.0), (2.0, 146.0, 0.0), (23.0, 102.0, 0.0), (82.0, -22.0, 0.0), (-58.0, -126.0, 0.0), (-86.0, -114.0, 0.0), (-18.0, -144.0, 0.0), (-30.0, 82.0, 0.0)],
-            [(-8.0, 0.0, 0.0), (0.0, -80.0, 0.0), (8.0, 60.0, 0.0), (52.0, -64.0, 0.0), (68.0, 36.0, 0.0), (-64.0, 4.0, 0.0), (-78.0, -72.0, 0.0), (97.0, 0.0, 0.0), (-97.0, 0.0, 0.0)],
-            (-8.0, 0.0, 0.0),
-        ),
-        (
-            50001,
-            "map50001/pc50001-spring-hd4x-20261204-v004/scene.bin",
-            (44.0, 68.0, 0.0),
-            [(12.0, 10.0, 0.0), (24.0, 26.0, 0.0), (72.5, 20.5, 0.0), (20.5, 113.0, 0.0), (70.0, 110.0, 0.0), (96.0, 102.0, 0.0), (74.0, 142.0, 0.0)],
-            [(100.0, 40.0, 0.0), (40.0, 146.0, 0.0), (8.0, 68.0, 0.0), (94.0, 122.0, 0.0), (64.0, 176.0, 0.0), (2.0, 80.0, 0.0)],
-            (94.0, 122.0, 0.0),
-        ),
-        (
-            29,
-            "fenghuang-mountain/map04-fenghuang-hd8000-20261128/scene.bin",
-            (88.0, 120.0, 0.0),
-            [(20.0, 104.0, 0.0), (36.0, 34.0, 0.0), (66.0, 92.0, 0.0), (138.0, 56.0, 0.0), (130.0, 156.0, 0.0), (154.0, 110.0, 0.0), (199.0, 110.0, 0.0), (214.0, 202.0, 0.0), (224.5, 242.0, 0.0)],
-            [(174.0, 102.0, 0.0), (120.0, 110.0, 0.0), (80.0, 88.0, 0.0), (224.5, 233.5, 0.0), (78.0, 168.0, 0.0), (212.0, 62.0, 0.0), (220.0, 24.0, 0.0), (128.0, 253.0, 0.0), (2.0, 128.0, 0.0)],
-            (174.0, 102.0, 0.0),
-        ),
-        (
-            40140,
-            "map40140/pc40140-hd4x-20261202/scene.bin",
-            (48.0, 64.0, 0.0),
-            [(63.5, 14.0, 0.0), (73.5, 37.5, 0.0), (87.5, 68.5, 0.0), (44.0, 118.0, 0.0), (80.5, 83.0, 0.0), (17.5, 58.0, 0.0), (10.5, 46.0, 0.0), (30.0, 90.0, 0.0)],
-            [(66.0, 24.0, 0.0), (36.0, 14.0, 0.0), (60.0, 42.0, 0.0), (34.0, 110.0, 0.0), (74.0, 116.0, 0.0), (48.0, 148.0, 0.0), (2.0, 80.0, 0.0)],
-            (34.0, 110.0, 0.0),
-        ),
-        (
-            30,
-            "map14-courtyard/pc08000-map14-courtyard-hd-v001/scene.bin",
-            (52.0, 116.0, 0.0),
-            [(136.75, 5.25, 0.0), (6.75, 185.25, 0.0), (6.75, 47.25, 0.0), (132.75, 139.25, 0.0), (56.75, 111.25, 0.0), (64.75, 5.25, 0.0)],
-            [(142.75, 1.25, 0.0), (2.75, 189.25, 0.0), (142.75, 147.25, 0.0), (2.75, 43.25, 0.0), (88.75, 73.25, 0.0), (78.75, 189.25, 0.0)],
-            (88.75, 73.25, 0.0),
-        ),
-        (
-            3000,
-            "map03000/pc03000-festivals-hd8-20261205-v001/scene.bin",
-            (134.0, 74.0, 0.0),
-            [(150.75, 89.25, 0.0), (32.75, 5.25, 0.0), (54.75, 133.25, 0.0), (112.75, 17.25, 0.0), (64.75, 65.25, 0.0), (112.75, 133.25, 0.0)],
-            [(158.75, 1.25, 0.0), (2.75, 157.25, 0.0), (158.75, 157.25, 0.0), (2.75, 1.25, 0.0), (80.75, 79.25, 0.0), (158.75, 79.25, 0.0)],
-            (80.75, 79.25, 0.0),
-        ),
-        (
-            7001,
-            "map07001/pc07001-festivals-20261123-v001/scene.bin",
-            (100.0, 72.0, 0.0),
-            [(148.75, 79.25, 0.0), (12.75, 15.25, 0.0), (42.75, 183.25, 0.0), (54.75, 95.25, 0.0), (128.75, 165.25, 0.0), (92.75, 27.25, 0.0)],
-            [(158.75, 1.25, 0.0), (2.75, 189.25, 0.0), (158.75, 161.25, 0.0), (2.75, 29.25, 0.0), (68.75, 109.25, 0.0), (150.75, 81.25, 0.0)],
-            (68.75, 109.25, 0.0),
-        ),
-        (
-            41081,
-            "map41081/pc41081-festivals-20261123-v001/scene.bin",
-            (52.0, 66.0, 0.0),
-            [(88.75, 81.25, 0.0), (34.75, 3.25, 0.0), (18.75, 69.25, 0.0), (52.75, 119.25, 0.0), (78.75, 31.25, 0.0), (56.75, 61.25, 0.0)],
-            [(94.75, 1.25, 0.0), (2.75, 125.25, 0.0), (94.75, 97.25, 0.0), (2.75, 29.25, 0.0), (38.75, 79.25, 0.0), (80.75, 49.25, 0.0)],
-            (38.75, 79.25, 0.0),
-        ),
-        (
-            31,
-            "dieyun-pass/dieyun-pass-hd4x-20261203/scene.bin",
-            (13.578734, 65.489711, 0.0),
-            [(37.13579, 91.192109, 0.0), (48.760011, 114.838313, 0.0), (53.080512, 85.743206, 0.0), (58.944064, 56.236843, 0.0), (71.802709, 44.824989, 0.0), (85.690057, 73.406048, 0.0), (94.228201, 74.022903, 0.0)],
-            [(110.0, 4.0, 0.0), (110.0, 140.0, 0.0), (106.0, 72.0, 0.0), (58.0, 34.0, 0.0), (30.0, 24.0, 0.0), (26.0, 118.0, 0.0), (58.0, 118.0, 0.0), (-6.0, 72.0, 0.0)],
-            (106.0, 72.0, 0.0),
-        ),
-        (
-            7000,
-            "map07000/pc07000-hd4x-20261202/scene.bin",
-            (123.75, 110.25, 0.0),
-            [(45.75, 62.25, 0.0), (85.75, 85.25, 0.0), (148.75, 38.25, 0.0), (144.75, 72.25, 0.0), (199.75, 118.25, 0.0), (190.75, 173.25, 0.0), (166.75, 187.25, 0.0), (125.75, 208.25, 0.0), (105.75, 251.25, 0.0), (51.75, 185.25, 0.0), (47.75, 233.25, 0.0), (31.75, 136.25, 0.0)],
-            [(201.75, 45.25, 0.0), (211.75, 140.25, 0.0), (123.75, 36.25, 0.0), (80.75, 120.25, 0.0), (118.75, 192.25, 0.0), (165.75, 66.25, 0.0), (205.75, 175.25, 0.0), (78.75, 195.25, 0.0), (118.75, 145.25, 0.0), (123.75, 276.25, 0.0), (1.75, 130.25, 0.0)],
-            (118.75, 145.25, 0.0),
-        ),
-        (
-            33,
-            "chitao-market/chitao-market-hd4x-20261204/scene.bin",
-            (27.421875, 16.25, 0.0),
-            [(50.828125, 23.3125, 0.0), (79.71875, 30.65625, 0.0), (98.578125, 36.46875, 0.0), (107.171875, 73.546875, 0.0), (98.265625, 92.203125, 0.0), (87.1875, 128.875, 0.0), (54.140625, 130.3125, 0.0), (57.765625, 114.15625, 0.0), (61.90625, 76.140625, 0.0), (28.140625, 72.203125, 0.0)],
-            [(74.125, 75.625, 0.0), (106.03125, 39.578125, 0.0), (108.734375, 104.0, 0.0), (69.46875, 111.984375, 0.0), (86.046875, 122.65625, 0.0), (69.265625, 11.078125, 0.0), (51.03125, 142.125, 0.0), (64.0, 155.0, 0.0), (7.5, 75.0, 0.0)],
-            (74.125, 75.625, 0.0),
-        ),
-        (
-            34,
-            "waterfall-town/pc01000-map01-native-20261204/scene.bin",
-            (111.0, 167.5, 0.0),
-            [(220.0, 176.0, 0.0), (171.0, 181.0, 0.0), (168.0, 92.0, 0.0), (203.0, 62.0, 0.0), (134.0, 179.0, 0.0), (154.0, 244.0, 0.0), (195.0, 250.0, 0.0), (173.0, 280.0, 0.0), (104.0, 284.0, 0.0), (69.0, 286.0, 0.0), (56.0, 236.0, 0.0), (126.0, 132.0, 0.0), (88.0, 50.0, 0.0), (47.0, 58.0, 0.0), (137.0, 26.0, 0.0)],
-            [(186.5, 25.0, 0.0), (127.125, 200.0, 0.0), (80.25, 260.0, 0.0), (184.0, 105.0, 0.0), (166.0, 210.0, 0.0), (76.0, 170.0, 0.0), (92.0, 188.0, 0.0), (84.0, 300.0, 0.0), (130.0, 316.0, 0.0), (16.0, 156.5, 0.0)],
-            (127.125, 200.0, 0.0),
-        ),
-        (
-            35,
-            "windmoon-garden/pc07000-spring-255-20261203-v001/scene.bin",
-            (101.75, 130.25, 0.0),
-            [(147.75, 130.25, 0.0), (126.75, 87.75, 0.0), (123.75, 164.75, 0.0), (46.25, 63.75, 0.0), (85.75, 87.25, 0.0), (150.75, 29.25, 0.0), (164.75, 25.75, 0.0), (170.25, 138.75, 0.0), (201.75, 116.75, 0.0), (192.75, 178.75, 0.0), (164.25, 188.25, 0.0), (126.75, 215.75, 0.0), (88.25, 257.75, 0.0), (54.75, 192.25, 0.0), (45.25, 227.25, 0.0), (28.25, 177.75, 0.0)],
-            [(200.25, 41.25, 0.0), (121.75, 36.75, 0.0), (186.25, 152.75, 0.0), (142.75, 247.25, 0.0), (80.75, 124.25, 0.0), (41.75, 247.25, 0.0), (130.25, 129.25, 0.0), (144.25, 100.25, 0.0), (143.75, 159.75, 0.0), (110.75, 159.75, 0.0), (160.25, 65.75, 0.0), (70.25, 42.75, 0.0), (216.25, 120.75, 0.0), (32.75, 170.75, 0.0), (123.75, 276.25, 0.0), (1.75, 130.25, 0.0)],
-            (130.25, 129.25, 0.0),
-        ),
-    ],
-)
-def test_batch_20261129_maps_strict_nav_and_approach_pathfinding(
-    nav_context, scene_id, nav_fragment, expected_spawn, walk_targets, blocked_points, approach_target
-):
-    tables, meshes = nav_context
-    row = tables["BaseScene"].get(scene_id)
-    assert row is not None and nav_fragment in row.nav_bin_file
-    spawn = (row.spawn_x, row.spawn_y, row.spawn_z)
-    assert spawn == pytest.approx(expected_spawn, abs=1e-9)
-
-    mesh = meshes[scene_id]
-    assert mesh.versioned_mask and mesh.mask is not None
-    assert mesh.snap(spawn) == pytest.approx(spawn, abs=1e-9)
-
-    for target in walk_targets:
-        path = mesh.find_path(spawn, target)
-        assert path is not None and len(path) >= 2
-        assert path[0] == pytest.approx(spawn, abs=1e-6)
-        assert path[-1] == pytest.approx(target, abs=1e-6)
-        assert all(mesh.validate_move(a, b)[0] for a, b in zip(path, path[1:]))
-
-    for blocked in blocked_points:
-        assert mesh.snap(blocked) is None
-        assert mesh.find_path(spawn, blocked) is None
-
-    approach = mesh.find_approach_path(spawn, approach_target)
-    assert approach is not None and len(approach) >= 2
-    assert mesh.snap(approach[-1]) is not None
+    approach = mesh.find_approach_path(spawn, blocked)
+    assert approach is not None and len(approach) >= 2 and mesh.snap(approach[-1]) is not None
     assert all(mesh.validate_move(a, b)[0] for a, b in zip(approach, approach[1:]))

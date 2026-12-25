@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+from unittest.mock import patch
 
 from test_monopoly import TOKEN, _enter, _settings
+from xuanming.match.errors import ERR_MATCH_INTERNAL, ERR_MATCH_TOURNAMENT_LEVEL_TOO_LOW
 from xuanming.runtime import Runtime
 from xuanming.smoke import connect
 
@@ -15,6 +17,30 @@ async def _call(client, call_id: int, message_name: str, **fields):
     message_id = p.message_ids[message_name]
     request = p.message(p.routes[message_id].request_type, **fields)
     return await client.rpc(message_id, call_id, request)
+
+
+def test_local_single_process_has_every_world_map(tmp_path):
+    """World 表里的图都进得去：帮战总览指得出三座灵脉在哪，人也走得过去。"""
+
+    async def exercise():
+        async with (
+            Runtime(_settings(tmp_path), "local", dev_token=TOKEN) as runtime,
+            _enter(runtime, account="alpha") as (client, player_id),
+        ):
+            assert set(runtime.scene.worlds) == {row.scene_id for row in runtime.scene.tables["World"].rows()}
+            created = await _call(client, 10, "GuildServiceCreateGuild", name="玄冥剑宗")
+            assert not created.error_message.id
+            overview = await _call(client, 11, "GuildServiceGetGuildWarOverview")
+            places = [(row.recommended_scene_id, row.recommended_channel_no) for row in overview.leylines]
+            assert places == [(9000, 1), (34, 1), (30, 1)]
+            for call_id, (scene_id, _) in enumerate(places, 12):
+                entered = await _call(
+                    client, call_id, "SceneSceneClientPlayerEnterScene", scene_info={"scene_config_id": scene_id}
+                )
+                assert not entered.error_message.id
+                assert runtime.scene.locations[player_id].scene_id == scene_id
+
+    asyncio.run(exercise())
 
 
 def test_local_single_process_routes_all_client_microservices(tmp_path):
@@ -88,7 +114,7 @@ def test_local_single_process_routes_all_client_microservices(tmp_path):
                         body="测试单进程本地邮件直投",
                     )
                     entry.items.add(config_id=valid_item_id, count=2)
-                    mail_reply = await runtime.local_services.send_personal_mail(player_a, entry)
+                    mail_reply = await runtime.local_services.mail_sender(player_a, entry)
                     assert not mail_reply.error_message.id
                     listed = await _call(client_a, 17, "ClientPlayerMailListMails", limit=20)
                     assert not listed.error_message.id
@@ -97,6 +123,16 @@ def test_local_single_process_routes_all_client_microservices(tmp_path):
                     read = await _call(client_a, 18, "ClientPlayerMailReadMail", mail_id=mail_id)
                     assert not read.error_message.id
                     assert read.mail.title == "本地战斗溢出奖励"
+
+                    # 名匠代打的手工费寄给宗师本人，不是下单的买家；银两附件照带。
+                    fee = runtime.protocol.message(
+                        "MailOutboxEntry", request_id=700002, source=2, title="代打手工费", body="已到账", recipient_player_id=player_b,
+                    )
+                    fee.currencies.add(currency_type=0, amount=57)
+                    assert not (await runtime.local_services.mail_sender(player_a, fee)).error_message.id
+                    received = (await _call(client_b, 30, "ClientPlayerMailListMails", limit=20)).mails
+                    assert [(c.currency_type, c.amount) for mail in received if mail.title == "代打手工费"
+                            for c in mail.attachments.currencies] == [(0, 57)]
 
                     # 5. Guild: CreateGuild -> GetPlayerGuild -> GetGuild
                     created_guild = await _call(
@@ -130,12 +166,24 @@ def test_local_single_process_routes_all_client_microservices(tmp_path):
                     assert not ranked_profile.error_message.id
                     tournament_overview = await _call(client_a, 26, "MatchServiceGetTournamentOverview")
                     assert not tournament_overview.error_message.id
-                    squad = await _call(
-                        client_a,
-                        27,
-                        "MatchServiceCreateTournamentSquad",
-                        squad_name="剑宗战队",
-                    )
+
+                    async def create_squad(call_id: int):
+                        return await _call(client_a, call_id, "MatchServiceCreateTournamentSquad", squad_name="剑宗战队")
+
+                    # 参赛要 15 级：新角色是 1 级，不够；等级没读到是服务内部错误，不说成等级不足
+                    assert (await create_squad(27)).error_message.id == ERR_MATCH_TOURNAMENT_LEVEL_TOO_LOW
+                    for unreadable in ({"return_value": None}, {"side_effect": RuntimeError("snapshot unreadable")}):
+                        with patch.object(runtime.scene, "snapshot_player_brief", **unreadable):
+                            displays = await runtime.local_services.bridge.batch_get_player_display([player_a, player_b])
+                            assert displays == {}
+                            assert (await create_squad(32)).error_message.id == ERR_MATCH_INTERNAL
+                        await asyncio.sleep(1.0)  # 同一消息号吃 gate 默认限流
+                    async with runtime.scene.player_lock(player_a):
+                        player = runtime.scene.locations[player_a].players[player_a]
+                        data = runtime.scene.rows.assemble(player.snapshot)
+                        data.level_component.level = 15
+                        await runtime.scene.commit_player_data(player, data)
+                    squad = await create_squad(33)
                     assert not squad.error_message.id
                     assert squad.squad.name == "剑宗战队"
 
