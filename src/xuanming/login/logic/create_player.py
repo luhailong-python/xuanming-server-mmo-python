@@ -92,11 +92,7 @@ async def run(ctx, request, details):
     try:
         return await _create_locked(ctx, request, response, fail, account, lock)
     finally:
-        try:
-            async with asyncio.timeout(1):
-                await lock.release()
-        except Exception:
-            logger.exception("CreatePlayer 锁释放失败 account=%s", account)
+        await lock.release_detached()
 
 
 async def _check_role_name_content(ctx, requested: str, account: str) -> int:

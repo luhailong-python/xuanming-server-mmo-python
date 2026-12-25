@@ -11,6 +11,7 @@ from xuanming.nodes.scene_equip_craft import (
     EQUIP_LEVEL_CHANGED,
     SceneEquipCraft,
 )
+from xuanming.nodes.scene_mission import now_ms
 from xuanming.nodes.scene_pets import ScenePets
 from xuanming.nodes.scene_season import (
     SEASON_CATCHUP_CURRENCY_NOT_ENOUGH,
@@ -20,7 +21,11 @@ from xuanming.nodes.scene_season import (
     SEASON_SEAL_ALREADY_MAX,
     SEASON_SEAL_INVALID,
     SceneSeason,
+    collect_season_effects,
+    resolve_active_season,
+    sync_record_for_term,
 )
+from xuanming.nodes.scene_stats import player_stats
 from xuanming.nodes.scene_trial_journal import (
     BOUND_ARTIFACT_VOUCHER_ITEM_ID,
     BOUND_REFORGE_SAND_ITEM_ID,
@@ -45,7 +50,7 @@ async def _make_scene(tmp_path, *, level: int = 1, gold: int = 0, diamond: int =
     data = protocol.message("player_database", player_id=1)
     data.level_component.level = level
     data.currency.values.extend([gold, diamond, 0])
-    data.pet_component.SetInParent()
+    data.pet_component.starter_pet_granted = True  # 老角色:首宠早已发过
     data.season_component.SetInParent()
     data.trial_journal_component.SetInParent()
     await store.commit(seed, codec.project(data), release=True)
@@ -105,7 +110,7 @@ async def _make_scene(tmp_path, *, level: int = 1, gold: int = 0, diamond: int =
 def test_season_state_equip_battle_progress_catchup_and_archive(tmp_path):
     async def exercise():
         now = [1_760_000_000_000]
-        protocol, _, scene, _, season, _, _, _, rpc = await _make_scene(
+        protocol, tables, scene, _, season, _, _, _, rpc = await _make_scene(
             tmp_path, level=20, gold=500, diamond=100, now_ref=now,
         )
         try:
@@ -145,7 +150,7 @@ def test_season_state_equip_battle_progress_catchup_and_archive(tmp_path):
             await scene.commit_player_data(player, data)
 
             effects = protocol.message("EquipmentEffects")
-            season.collect_effects(data, effects)
+            collect_season_effects(tables, data, effects, now[0])
             assert effects.season_seal.seal_id == 103
             assert effects.season_max_health_bps == 100 and effects.season_defense_bps == 100
 
@@ -358,9 +363,9 @@ def test_trial_journal_progress_milestones_and_bound_artifact_voucher(tmp_path):
             # 验证专属外观里程碑（M105 -> 技能特效 #3 寒星流华，M302 -> 灵宠幻化 #3 月弦师）展示、校验与直授闭环。
             snap_cos = (await rpc("SceneTrialJournalClientPlayer", "GetTrialJournal")).snapshot
             m105_view = next(m for m in snap_cos.milestones if m.milestone_id == 105)
-            assert m105_view.grant_skill_vfx_id == 3 and m105_view.grant_skill_vfx_name == "寒星流华"
+            assert m105_view.grant_skill_vfx_id == 3
             m302_view = next(m for m in snap_cos.milestones if m.milestone_id == 302)
-            assert m302_view.grant_pet_cosmetic_id == 3 and m302_view.grant_pet_cosmetic_name == "月弦师"
+            assert m302_view.grant_pet_cosmetic_id == 3
             assert not journal._is_valid_exclusive_pet_cosmetic(1)
             assert journal._is_valid_exclusive_pet_cosmetic(3)
             assert not journal._is_valid_exclusive_skill_vfx(1)
@@ -427,15 +432,13 @@ def test_equip_craft_rules_preview_commit_and_material_reward(tmp_path):
             assert not mr0.error_message.id and mr0.snapshot.available
             assert mr0.snapshot.available_units == 0 and not mr0.snapshot.can_claim
 
-            # 同日两场战斗各入账 10 份达到日上限 20，第三场同日不再入账；跨日后可再入账 10 份且保留旧余额。
-            assert craft.credit_battle_material_reward(1, now_ms_val=day1_ms) == 10
-            assert craft.credit_battle_material_reward(1, now_ms_val=day1_ms) == 10
-            assert craft.credit_battle_material_reward(1, now_ms_val=day1_ms) == 0
+            # 三场战斗各入账 10 份，没有每日上限；一批最多领 20 份。
+            for _ in range(3):
+                assert craft.credit_battle_material_reward_v2(1, is_win=True, now_ms_val=day1_ms) == (10, 0)
             now[0] = day1_ms + DAY_MS
-            assert craft.credit_battle_material_reward(1, now_ms_val=now[0]) == 10
 
             mr1 = (await rpc("SceneBagClientPlayer", "GetEquipmentMaterialReward")).snapshot
-            assert (mr1.available_units, mr1.batch_units, mr1.earned_today, mr1.can_claim) == (30, 20, 10, True)
+            assert (mr1.available_units, mr1.batch_units, mr1.lifetime_earned, mr1.can_claim) == (30, 20, 30, True)
 
             # 错误分配总数拒绝；水位过期返回 UNKNOWN。
             bad_split = await rpc(
@@ -589,7 +592,7 @@ def test_pet_shop_buy_and_entries_preview_save_replay(tmp_path):
             assert not bought.error_message.id and bought.pet_id > 0
             assert bought.gold == 1500 and bought.next_purchase_sequence == 2
             pet_id = bought.pet_id
-            assert bought.pets.pets[0].cultivation_tier == 1 and bought.pets.pets[0].cultivation_tier_name == "普通"
+            assert bought.pets.pets[0].cultivation_tier == 1
 
             replay_buy = await rpc(
                 "ScenePetClientPlayer", "BuyPet", pet_table_id=6, purchase_sequence=1, price_gold=1000,
@@ -697,3 +700,32 @@ def test_pet_shop_buy_and_entries_preview_save_replay(tmp_path):
             await scene.close()
 
     asyncio.run(exercise())
+
+
+def test_passives_gear_and_season_bonuses_add_up_before_one_multiplication():
+    protocol, tables = Protocol(), ConfigTables()
+    data = protocol.message("player_database", player_id=1)
+    setattr(data.uint32_pb_component, "class", 1)
+    data.level_component.level = 45
+    worn = ((3101, 1, 101), (3201, 1, 301), (3201, 2, 302))
+    for pos, (config, _, _) in enumerate(((3101, 0, 0), (3201, 0, 0))):
+        entry = data.bag_component.items.add(pos=pos, bag_type=2)
+        entry.instance.CopyFrom(protocol.message("ItemComp", item_id=pos + 1, config_id=config, size=1))
+        entry.instance.equip.SetInParent()
+    plain = player_stats(protocol, tables, data)
+
+    for config, slot, affix in worn:  # 物攻 +8%、气血 +4%、速度 +1%
+        item = next(e.instance for e in data.bag_component.items if e.instance.config_id == config)
+        item.equip.fixed_affixes.add(slot=slot, affix_id=affix, quality_tier=5)
+    for skill in (1106, 1107, 1108):  # 防御 +8%、物攻 +6%、气血 +8%
+        data.skill_list.skill_list.add(skill_table_id=skill, rank=1)
+    rule, term, *_ = resolve_active_season(tables, now_ms())
+    sync_record_for_term(tables, data.season_component, rule, term).progress_points = rule.seal_max_points
+    full = player_stats(protocol, tables, data)
+
+    hp, defense = rule.max_health_bps_cap / 10000, rule.defense_bps_cap / 10000
+    assert hp and defense
+    for key, bonus in (("max_health", .08 + .04 + hp), ("physical_attack", .06 + .08),
+                       ("speed", .01), ("defense", .08 + defense), ("magic_attack", 0), ("max_mana", 0)):
+        before, after = getattr(plain, key), getattr(full, key)
+        assert before and abs(after - before * (1 + bonus)) <= 2, (key, before, after)

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import email.utils
 import io
 import json
 import logging
@@ -25,44 +24,40 @@ from xuanming.grpc_runtime import (
     serve_grpc,
 )
 from xuanming.login.password_auth import hash_password
-from xuanming.ops import (
-    CLASS_BOUNDED,
-    CLASS_OUTBOX,
-    CLASS_SWEPT,
+from xuanming.ops.admin_cli import (
     PUBLIC_KEYS_ENV,
     SIGNING_KEY_ENV,
-    ClockCheck,
-    ClockSkewError,
-    DbGuard,
-    FieldBudget,
-    LiveViewGate,
-    LoopLiveness,
-    PayloadLimitError,
-    RequiredIndexSpec,
-    TableBudget,
-    TableRegistryEntry,
     ZoneMergeError,
-    admin_cli_main,
+    main as admin_cli_main,
     apply_zone_merge,
-    audit_live_database,
-    audit_offline_schemas,
     check_lexicon_text,
-    compare_snapshots,
-    dbcheck_main,
     generate_identity_keypair,
-    index_columns_match_prefix,
     lexicon_stats,
     password_admin_disable,
     password_admin_set,
     password_admin_verify_account,
     plan_zone_merge,
-    read_snapshot,
     run_data_consistency_check,
     validate_lexicon_file,
     verify_identity_seed,
     verify_password,
+)
+from xuanming.ops.dbcheck import (
+    CLASS_BOUNDED,
+    CLASS_OUTBOX,
+    CLASS_SWEPT,
+    FieldBudget,
+    RequiredIndexSpec,
+    TableRegistryEntry,
+    audit_live_database,
+    audit_offline_schemas,
+    compare_snapshots,
+    main as dbcheck_main,
+    index_columns_match_prefix,
+    read_snapshot,
     write_snapshot,
 )
+from xuanming.ops.resilience import LiveViewGate, TableBudget, check_table_capacity
 from xuanming.protocol import Protocol
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -172,125 +167,27 @@ def _assert_zero_writes(executed: list[tuple[str, object]]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 1. ClockCheck 测试
+# 2. 表容量巡检
 # ---------------------------------------------------------------------------
 
 
-def test_clock_check_modes_and_http_date() -> None:
-    # strict 模式下偏差 <= 30s 放行，> 30s 抛 ClockSkewError。
-    strict = ClockCheck(max_skew_sec=30.0, mode="strict")
-    ok_res = strict.check_clock_skew(1_700_000_010.0, 1_700_000_000.0)
-    assert ok_res.ok is True
-    assert ok_res.warn_only is False
-    assert ok_res.skew_sec == pytest.approx(10.0)
-
-    with pytest.raises(ClockSkewError) as exc_info:
-        strict.check_clock_skew(1_700_000_045.0, 1_700_000_000.0)
-    assert exc_info.value.skew_sec == pytest.approx(45.0)
-    assert exc_info.value.max_skew_sec == pytest.approx(30.0)
-
-    # warn 模式超限不阻断，返回 ok=True 且 warn_only=True。
-    warn = ClockCheck(max_skew_sec=30.0, environ={"MMORPG_CLOCK_CHECK_MODE": "warn"})
-    warn_res = warn.check_clock_skew(1_700_000_000.0, 1_700_000_120.0)
-    assert warn_res.ok is True
-    assert warn_res.warn_only is True
-    assert warn_res.skew_sec == pytest.approx(-120.0)
-
-    # off 模式直接跳过（即使 HTTP Date 畸形也不解析）。
-    off = ClockCheck(mode="off")
-    off_res = off.check_http_date_skew("not-a-date", sent_ts=0.0, received_ts=0.0)
-    assert off_res.ok is True and off_res.mode == "off"
-
-    # HTTP Date 头按收发中点与整秒中点(+0.5s)核对。
-    ref_ts = 1_700_000_000.0
-    date_header = email.utils.formatdate(ref_ts, usegmt=True)
-    http_ok = strict.check_http_date_skew(date_header, sent_ts=ref_ts, received_ts=ref_ts + 1.0)
-    assert http_ok.ok is True
-    assert abs(http_ok.skew_sec) < 0.01
-
-    with pytest.raises(ClockSkewError):
-        strict.check_http_date_skew(date_header, sent_ts=ref_ts + 60.0, received_ts=ref_ts + 61.0)
-
-    with pytest.raises(ValueError, match="unusable HTTP Date"):
-        strict.check_http_date_skew("invalid-date", sent_ts=ref_ts, received_ts=ref_ts)
-
-    with pytest.raises(ValueError, match="invalid clock check mode"):
-        ClockCheck(mode="bogus")
-
-
-# ---------------------------------------------------------------------------
-# 2. DbGuard 测试
-# ---------------------------------------------------------------------------
-
-
-def test_db_guard_payload_thresholds_and_cutoff(caplog: pytest.LogCaptureFixture) -> None:
-    caplog.set_level(logging.WARNING)
-
-    # < 80% 静默放行。
-    normal = DbGuard.check_payload("player_inbox_item", "payload", 799, 1000)
-    assert normal.ok is True and normal.warned is False
-
-    # >= 80% 且 < 100% 放行并记录 WARN。
-    warned = DbGuard.check_payload("player_inbox_item", "payload", 800, 1000)
-    assert warned.ok is True and warned.warned is True
-    assert any("db_payload_approaching_limit" in rec.message for rec in caplog.records)
-
-    # 100% fail-closed 拒写。
-    with pytest.raises(PayloadLimitError) as err:
-        DbGuard.check_payload("player_inbox_item", "payload", 1000, 1000)
-    assert err.value.size_bytes == 1000
-    assert err.value.limit_bytes == 1000
-
-    # allow_equal=True 允许恰好等于上限，超过才拒写。
-    eq_ok = DbGuard.check_payload("player_inbox_item", "payload", 1000, 1000, allow_equal=True)
-    assert eq_ok.ok is True and eq_ok.warned is True
-    with pytest.raises(PayloadLimitError):
-        DbGuard.check_payload("player_inbox_item", "payload", 1001, 1000, allow_equal=True)
-
-    # sweep_cutoff_ms：正常返回正截止点；负值或零值下溢返回 None 跳过本轮。
-    assert DbGuard.sweep_cutoff_ms(1_700_000_000_000, 86_400_000) == 1_699_913_600_000
-    assert DbGuard.sweep_cutoff_ms(10_000, 86_400_000) is None
-    assert DbGuard.sweep_cutoff_ms(86_400_000, 86_400_000) is None
-    with pytest.raises(ValueError, match="retention_ms"):
-        DbGuard.sweep_cutoff_ms(1_700_000_000_000, 0)
-    with pytest.raises(ValueError, match="retention_ms"):
-        DbGuard.sweep_cutoff_ms(1_700_000_000_000, 40_000 * 86_400_000)
-
-
-def test_db_guard_check_table_capacity_readonly() -> None:
-    def handler(sql: str, args):
-        upper = sql.upper()
-        if upper.startswith("SELECT DATABASE()"):
-            return [("mmorpg_chat",)]
-        if "INFORMATION_SCHEMA.TABLES" in upper:
-            assert args == ("mmorpg_chat",)
-            return [
-                ("chat_send_authority", 5000, 10_000_000, 2000),
-                ("chat_policy", 10, 4096, 409),
-            ]
-        raise AssertionError(f"unexpected SQL: {sql}")
-
-    pool = _FakeAsyncPool(handler)
-    report = asyncio.run(
-        DbGuard.check_table_capacity(
-            pool,
-            [
-                TableBudget(
-                    table="chat_send_authority",
-                    max_rows=1000,
-                    max_bytes=5_000_000,
-                    max_avg_row_bytes=1024,
-                    note="chat send log",
-                ),
-                TableBudget(table="chat_policy", max_rows=100),
-            ],
+def test_table_capacity_reports_only_what_is_over_budget(caplog: pytest.LogCaptureFixture) -> None:
+    async def query(sql: str):
+        assert not _WRITE_SQL_RE.match(sql)
+        return (
+            ("chat_send_authority", 5000, 10_000_000, 2000),
+            ("chat_policy", 10, 4096, 409),
+            ("one_row", 1, 16384, 16384),  # 只有几行：平均行宽是页大小除以行数，不能当超预算报
         )
-    )
-    _assert_zero_writes(pool.executed)
-    assert report.db_name == "mmorpg_chat"
-    assert report.checked == 2
-    assert report.ok is False
-    assert {v.kind for v in report.violations} == {"rows", "bytes", "avg_row_bytes"}
+
+    exceeded = asyncio.run(check_table_capacity(query, (
+        TableBudget("chat_send_authority", max_rows=1000, max_bytes=5_000_000, max_avg_row_bytes=1024),
+        TableBudget("chat_policy", max_rows=10),
+        TableBudget("one_row", max_avg_row_bytes=2048),
+        TableBudget("not_created_yet", max_rows=1),
+    )))
+    assert exceeded == [("chat_send_authority", kind) for kind in ("rows", "bytes", "avg_row_bytes")]
+    assert "table=chat_send_authority kind=rows actual=5000 budget=1000" in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -298,86 +195,26 @@ def test_db_guard_check_table_capacity_readonly() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_live_view_gate_empty_drop_expiry_recovery_and_override() -> None:
-    gate = LiveViewGate(hold_sec=30.0)
+def test_live_view_gate_holds_empty_and_sharp_drops() -> None:
+    def see(gate: LiveViewGate, known: int, missing: int, now: float, *, empty: bool = False) -> str:
+        return gate.observe(known=known, missing=missing, empty=empty, now=now).value
 
-    # 1. 初次快照直接接受。
-    d0 = gate.observe({"g1", "g2", "g3", "g4"}, now=100.0)
-    assert d0.verdict == "accept" and not d0.held
-    assert d0.active == frozenset({"g1", "g2", "g3", "g4"})
+    gate = LiveViewGate(30.0)
+    # 没有基线、没有缺席、基线太小、缺席不过半，都照收。
+    assert [see(gate, *view, now=0.0) for view in ((0, 0), (4, 0), (3, 2), (4, 2))] == ["accept"] * 4
+    # 读空一直压住，过了 hold_sec 也不放行；全回来就复位。
+    assert see(gate, 4, 4, 5.0, empty=True) == see(gate, 4, 4, 500.0, empty=True) == "held_empty"
+    assert see(gate, 4, 0, 501.0) == "accept"
+    # 缺席过半：缺席数变了从头计时，稳定满 hold_sec 才放行，放行之后一段时间里不再压同一批。
+    assert [see(gate, 8, 5, 600.0), see(gate, 8, 6, 620.0), see(gate, 8, 6, 649.0)] == ["held_drop"] * 3
+    assert see(gate, 8, 6, 650.0) == "released" and see(gate, 8, 6, 651.0) == "accept"
 
-    # 2. 空快照永远压住旧视图（即使超过 hold_sec 也不自动放行）。
-    d1 = gate.observe(set(), now=105.0)
-    assert d1.verdict == "held_empty" and d1.held
-    assert d1.active == frozenset({"g1", "g2", "g3", "g4"})
-    d2 = gate.observe(set(), now=200.0)
-    assert d2.verdict == "held_empty" and d2.held
-    assert d2.active == frozenset({"g1", "g2", "g3", "g4"})
-
-    # 3. 回到 4 台完整视图 -> 复位放行。
-    d3 = gate.observe({"g1", "g2", "g3", "g4"}, now=205.0)
-    assert d3.verdict == "accept" and not d3.held and not gate.is_holding
-
-    # 4. 骤降：prev=4, curr=1 (1*2 < 4) -> 压住旧快照。
-    d4 = gate.observe({"g1"}, now=300.0)
-    assert d4.verdict == "held_drop" and d4.held
-    assert d4.active == frozenset({"g1", "g2", "g3", "g4"})
-
-    # 压住期间视图未满 hold_sec 继续压住。
-    d5 = gate.observe({"g1"}, now=329.0)
-    assert d5.verdict == "held_drop" and d5.held
-
-    # 稳定满 30s 后自动放行并替换基线。
-    d6 = gate.observe({"g1"}, now=330.0)
-    assert d6.verdict == "released" and not d6.held
-    assert d6.active == frozenset({"g1"})
-    assert gate.snapshot == frozenset({"g1"})
-
-    # 5. 小集群（len(prev) < 4）降幅不触发骤降压住。
-    gate.reset({"n1", "n2", "n3"})
-    d_small = gate.observe({"n1"}, now=400.0)
-    assert d_small.verdict == "accept" and not d_small.held
-    assert d_small.active == frozenset({"n1"})
-
-    # 6. override=True 可强制接受空快照。
-    d_over = gate.observe(set(), now=410.0, override=True)
-    assert d_over.verdict == "accept" and not d_over.held
-    assert d_over.active == frozenset()
-
-
-# ---------------------------------------------------------------------------
-# 4. LoopLiveness 测试
-# ---------------------------------------------------------------------------
-
-
-def test_loop_liveness_lifecycle_and_stale_detection() -> None:
-    now_box = [1000.0]
-    live = LoopLiveness(clock=lambda: now_box[0])
-
-    live.register("inbox_relay")
-    live.register("rank_flush", now=950.0)
-    assert live.snapshot() == {"inbox_relay": 1000.0, "rank_flush": 950.0}
-    assert live.stale_loops(now=1005.0, threshold_sec=30.0) == ["rank_flush"]
-
-    # mark_ok 推进后不再 stale。
-    live.mark_ok("rank_flush", now=1004.0)
-    assert live.stale_loops(now=1005.0, threshold_sec=30.0) == []
-
-    # run_round 异常不推进时间戳，正常完成才推进。
-    now_box[0] = 1050.0
-    ok_fail, val_fail = live.run_round("inbox_relay", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
-    assert ok_fail is False and val_fail is None
-    assert live.snapshot()["inbox_relay"] == 1000.0
-    assert live.stale_loops(now=1050.0, threshold_sec=30.0) == ["inbox_relay", "rank_flush"]
-
-    ok_pass, val_pass = live.run_round("inbox_relay", lambda: 42)
-    assert ok_pass is True and val_pass == 42
-    assert live.snapshot()["inbox_relay"] == 1050.0
-
-    # 有意停机注销后不再出现在快照或 stale 列表。
-    assert live.unregister("rank_flush") is True
-    assert live.unregister("rank_flush") is False
-    assert live.snapshot() == {"inbox_relay": 1050.0}
+    # 恢复到不足一半：缺省算恢复；recover_when_clear 时要缺席清零。
+    for strict, verdict in ((False, "accept"), (True, "held_drop")):
+        gate = LiveViewGate(30.0, recover_when_clear=strict)
+        assert see(gate, 8, 5, 0.0) == "held_drop"
+        assert see(gate, 8, 2, 1.0) == verdict
+        assert see(gate, 8, 0, 2.0) == "accept" and see(gate, 8, 2, 3.0) == "accept"
 
 
 # ---------------------------------------------------------------------------
@@ -457,7 +294,7 @@ def test_dbcheck_offline_registry_and_cleanup_index_prefix(tmp_path: Path, capsy
 
     # 刻意构造错误的清理索引前导列 -> 离线审计拦截。
     bad_registry = {
-        "mmorpg_data_service": {
+        "mmorpg_data_service_ledger": {
             "gm_recall_op": TableRegistryEntry(
                 table_class=CLASS_SWEPT,
                 required_indexes=(
@@ -858,6 +695,27 @@ def test_admin_cli_data_consistency_check_readonly_and_dry_run(
     assert clean_report.passed is True
     assert clean_report.live_zones == (1, 2)
     assert all(item.severity == "info" for item in clean_report.checks)
+
+    # 目录分片时每一片都要看：区号取并集，人数求和，任一片有问题就不通过。
+    def shard(zones, total, bad):
+        def handler(sql: str, args):
+            upper = sql.upper()
+            if "SELECT HOME_ZONE FROM PLAYER_ROUTE" in upper:
+                return [(zone,) for zone in zones if zone >= args[0]][:1]
+            return [(total, bad)] if "FROM PLAYER_ROUTE R LEFT JOIN" in upper else clean_handler(sql, args)
+        return _FakeAsyncPool(handler)
+
+    sharded = asyncio.run(
+        run_data_consistency_check(
+            route_pools=[shard([1], 10, 0), shard([1, 2], 20, 4)],
+            guild_pool=clean_pool,
+            mail_pool=clean_pool,
+            rank_keys_provider=lambda: [],
+        )
+    )
+    linkage = {c.name: c for c in sharded.checks}["player->account linkage"]
+    assert sharded.live_zones == (1, 2) and not sharded.passed
+    assert (linkage.severity, linkage.bad_count, linkage.total_count) == ("block", 4, 30)
 
     # 3. 异常数据场景：孤儿 account_role、孤儿 mail_state、死区 guild.zone_id、孤儿 guild_rank。
     def dirty_handler(sql: str, args):

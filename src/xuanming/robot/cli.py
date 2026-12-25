@@ -17,11 +17,13 @@ from .scenarios import (
     SMOKE_SCENARIOS,
     ScenarioResult,
     StressReport,
+    run_craft_proxy_smoke,
     run_local_smoke,
     run_local_stress,
     run_smoke_suite,
     run_stress,
 )
+from .tournament_scenarios import TOURNAMENT_SMOKES
 
 
 def _parse_scenarios(raw: str | None) -> list[str] | None:
@@ -29,6 +31,19 @@ def _parse_scenarios(raw: str | None) -> list[str] | None:
         return None
     items = [part.strip() for part in raw.split(",") if part.strip()]
     return items or None
+
+
+def _add_target_arguments(command: argparse.ArgumentParser) -> None:
+    command.add_argument("--gate-host", default="", help="Gate 主机地址")
+    command.add_argument("--gate-port", type=int, default=0, help="Gate 端口")
+    command.add_argument("--portal-url", default="", help="可选 Portal HTTP 地址（用于登录与分配 Gate 票据）")
+    command.add_argument("--zone-id", type=int, default=1, help="区服编号")
+    command.add_argument("--gate-node-id", type=int, default=1, help="直连签票使用的 Gate 节点编号")
+    command.add_argument("--password", default="", help="登录密码（或开发令牌）")
+    command.add_argument("--access-token", default="", help="登录访问令牌")
+    command.add_argument("--ticket-secret", default="", help="直连签票密钥（默认读 MMORPG_GATE_TOKEN_SECRET）")
+    command.add_argument("--websocket", action="store_true", help="通过 WebSocket 接入 Gate")
+    command.add_argument("--websocket-url", default="", help="显式指定 Gate WebSocket URL")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -44,17 +59,14 @@ def _build_parser() -> argparse.ArgumentParser:
     local_smoke.add_argument("--json", action="store_true", dest="as_json", help="输出 JSON 格式结果")
 
     smoke = sub.add_parser("smoke", help="连接指定 Gate/Portal 执行冒烟套件")
-    smoke.add_argument("--gate-host", default="", help="Gate 主机地址")
-    smoke.add_argument("--gate-port", type=int, default=0, help="Gate 端口")
-    smoke.add_argument("--portal-url", default="", help="可选 Portal HTTP 地址（用于登录与分配 Gate 票据）")
-    smoke.add_argument("--zone-id", type=int, default=1, help="区服编号")
-    smoke.add_argument("--gate-node-id", type=int, default=1, help="直连签票使用的 Gate 节点编号")
+    proxy = sub.add_parser("craft-proxy-smoke", help="两个新号走一遍宗师离线代制技能书（场景须放行 GM 消息）")
+    tournaments = [
+        sub.add_parser(name, help="群仙问道赛冒烟：一组新号走完整条链路（gate、scene、match 须跑在 dev / test 档）")
+        for name in TOURNAMENT_SMOKES
+    ]
+    for command in (smoke, proxy, *tournaments):
+        _add_target_arguments(command)
     smoke.add_argument("--account", default="robot-smoke", help="测试账号")
-    smoke.add_argument("--password", default="", help="登录密码（或开发令牌）")
-    smoke.add_argument("--access-token", default="", help="登录访问令牌")
-    smoke.add_argument("--ticket-secret", default="", help="直连签票密钥（默认读 MMORPG_GATE_TOKEN_SECRET）")
-    smoke.add_argument("--websocket", action="store_true", help="通过 WebSocket 接入 Gate")
-    smoke.add_argument("--websocket-url", default="", help="显式指定 Gate WebSocket URL")
     smoke.add_argument("--scenarios", default=None, help="逗号分隔的冒烟场景名列表")
     smoke.add_argument("--json", action="store_true", dest="as_json", help="输出 JSON 格式结果")
 
@@ -108,9 +120,9 @@ def _print_stress(report: StressReport, *, as_json: bool) -> int:
     return 0 if report.errors == 0 else 1
 
 
-async def _run_remote_smoke(args: argparse.Namespace) -> list[ScenarioResult]:
+async def _enter_remote(args: argparse.Namespace, account: str) -> GateRobotClient:
+    """取一张新票据，连上 Gate 并让账号入场；连接由调用方关闭。"""
     protocol = Protocol()
-    scenarios = _parse_scenarios(args.scenarios)
     host = args.gate_host
     port = args.gate_port
     ws_url = args.websocket_url
@@ -124,7 +136,7 @@ async def _run_remote_smoke(args: argparse.Namespace) -> list[ScenarioResult]:
             if not access_token:
                 login_resp = await portal.login(
                     zone_id=args.zone_id,
-                    account=args.account,
+                    account=account,
                     password=password,
                 )
                 if login_resp.get("code") != 0:
@@ -152,14 +164,23 @@ async def _run_remote_smoke(args: argparse.Namespace) -> list[ScenarioResult]:
             raise RobotError("Remote WebSocket smoke requires --websocket-url or --gate-host/--gate-port")
         ws_url = f"ws://{host}:{port}"
 
-    async with GateRobotClient(protocol) as client:
+    client = GateRobotClient(protocol)
+    try:
         if args.websocket:
             await client.connect_websocket(ws_url)
         else:
             await client.connect_tcp(host, port)
         await client.verify_ticket(payload, signature)
-        await client.login_and_enter(args.account, access_token, password=password)
-        results = await run_smoke_suite(client, scenarios=scenarios)
+        await client.login_and_enter(account, access_token, password=password, role_name=account[-12:])
+    except BaseException:
+        await client.close()
+        raise
+    return client
+
+
+async def _run_remote_smoke(args: argparse.Namespace) -> list[ScenarioResult]:
+    async with await _enter_remote(args, args.account) as client:
+        results = await run_smoke_suite(client, scenarios=_parse_scenarios(args.scenarios))
         await client.leave_game()
     return results
 
@@ -231,6 +252,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "smoke":
             results = asyncio.run(_run_remote_smoke(args))
             return _print_smoke(results, as_json=args.as_json)
+        if args.command == "craft-proxy-smoke":
+            try:
+                detail = asyncio.run(run_craft_proxy_smoke(lambda account: _enter_remote(args, account)))
+            except Exception as exc:
+                print(f"CRAFT_PROXY_SMOKE_FAIL {exc}", file=sys.stderr)
+                return 1
+            print(f"CRAFT_PROXY_SMOKE_OK {detail}")
+            return 0
+        if args.command in TOURNAMENT_SMOKES:
+            label = args.command.upper().replace("-", "_")
+            try:
+                detail = asyncio.run(TOURNAMENT_SMOKES[args.command](lambda account: _enter_remote(args, account)))
+            except Exception as exc:
+                print(f"{label}_FAIL {exc}", file=sys.stderr)
+                return 1
+            print(f"{label}_OK {detail}")
+            return 0
         if args.command == "stress":
             if args.local:
                 report = asyncio.run(

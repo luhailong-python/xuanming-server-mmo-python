@@ -115,6 +115,8 @@ def test_battle_runtime_publishes_sdk_admission_and_gates_grpc(monkeypatch):
     monkeypatch.setenv("MMORPG_MATCH_OUTCOME_SECRET_BATTLE", "m" * 32)
     monkeypatch.setenv("CLIENT_ENDPOINT_SOURCE", "agones")
     monkeypatch.setenv("CLIENT_ENDPOINT_HOST", "battle.example.test")
+    monkeypatch.setenv("CLIENT_WS_BASE_URL", "wss://play.example.test")
+    monkeypatch.setenv("POD_IP", "127.0.0.1")
     for key in ("AGONES_ENABLED", "AGONES_SDK_HOST", "CLIENT_ENDPOINT_PORT", "GLOBAL_MATCH_ENABLED", "MATCH_PROBE_SECRET"):
         monkeypatch.delenv(key, raising=False)
 
@@ -139,7 +141,7 @@ def test_battle_runtime_publishes_sdk_admission_and_gates_grpc(monkeypatch):
 
         async with sdk(handler) as port:
             monkeypatch.setenv("AGONES_SDK_HTTP_PORT", str(port))
-            runtime = Runtime(Settings(battle=NodeSettings(301), match="127.0.0.1:1"), "battle")
+            runtime = Runtime(Settings(battle=NodeSettings(301, websocket_port=0), match="127.0.0.1:1"), "battle")
             runtime.directory = SimpleNamespace(lease=1, register=publish, update=publish, maintain=idle)
             try:
                 await runtime._battle()
@@ -147,6 +149,8 @@ def test_battle_runtime_publishes_sdk_admission_and_gates_grpc(monkeypatch):
                 assert states == [2]
                 assert (info.client_endpoint.ip, info.client_endpoint.port) == ("battle.example.test", 17654)
                 assert (runtime.battle.host, runtime.battle.port) == ("battle.example.test", 17654)
+                port = runtime._websocket_servers[0].sockets[0].getsockname()[1]
+                assert runtime.battle.ws_url == info.client_ws_url == f"wss://play.example.test/127.0.0.1/{port}"
                 p = runtime.protocol
                 client = GrpcClient(grpc_address(info.grpc_endpoint.ip, info.grpc_endpoint.port))
                 fields = {"battle_id": 77, "target_instance_id": info.node_uuid, "placement_operation_id": "77"}

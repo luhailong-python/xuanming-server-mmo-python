@@ -21,10 +21,12 @@ from ..dualcontrol import ApprovalMissingError, DualControlError, extract_approv
 from ..grpc_runtime import GrpcClient, verify_service_call
 from ..login.caller_auth import AuthError, CallerVerifier, SESSION_DETAIL, parse_details
 from ..protocol import Protocol
+from . import metrics
 from .errors import (
     ERR_INVALID_PARAMETER,
     ERR_SERVICE_UNAVAILABLE,
     RankError,
+    RankUnavailableError,
     tip_code_for_error,
 )
 from .model import RANK_SCOPE_GLOBAL, valid_account
@@ -230,10 +232,24 @@ class RankService:
 
     # -- RankAdmin ------------------------------------------------------------------------------------
 
+    async def _write(self, operation: str, work):
+        """做一次库内写，按最终结局计数：回执是原来那次的算 replay，业务上不收的算 rejected。"""
+        outcome = "error"
+        try:
+            reply = await self._with_budget(work)
+            outcome = "replay" if getattr(reply, "duplicated", False) else "ok"
+            return reply
+        except RankError as error:
+            if not isinstance(error, RankUnavailableError):
+                outcome = "rejected"
+            raise
+        finally:
+            metrics.WRITES.inc(operation=operation, outcome=outcome)
+
     async def open_rank_generation(self, request: Message, context, path: str) -> Message:
         caller = await self._admit_admin(context, request, path)
         try:
-            return await self._with_budget(self.store.open_generation(caller, request))
+            return await self._write("open", self.store.open_generation(caller, request))
         except RankError as exc:
             return self._reject("rankpb.OpenRankGenerationResponse", exc.tip_code)
         except Exception:
@@ -243,7 +259,7 @@ class RankService:
     async def submit_rank_scores(self, request: Message, context, path: str) -> Message:
         caller = await self._admit_admin(context, request, path)
         try:
-            return await self._with_budget(self.store.submit_scores(caller, request))
+            return await self._write("submit", self.store.submit_scores(caller, request))
         except RankError as exc:
             return self._reject("rankpb.SubmitRankScoresResponse", exc.tip_code)
         except Exception:
@@ -260,7 +276,7 @@ class RankService:
     async def freeze_rank_generation(self, request: Message, context, path: str) -> Message:
         caller = await self._admit_admin(context, request, path)
         try:
-            return await self._with_budget(self.store.freeze_generation(caller, request))
+            return await self._write("freeze", self.store.freeze_generation(caller, request))
         except RankError as exc:
             return self._reject("rankpb.FreezeRankGenerationResponse", exc.tip_code)
         except Exception:
@@ -306,6 +322,7 @@ class RankService:
             )
             await context.abort(CODE.PERMISSION_DENIED, f"dual_control_approval_invalid: {exc}")
         if not approved:
+            metrics.ADMIN_UNAPPROVED.inc(method=path.rsplit("/", 1)[-1])
             logger.error(
                 "[RankAdmin] %s accepted without a dual-control approval record caller=%s board_id=%d generation=%d request_id=%d (AdminAllowUnapproved is on)",
                 path,
@@ -319,7 +336,7 @@ class RankService:
         caller = await self._admit_admin(context, request, path)
         await self._admit_remove_approval(context, caller, path, request)
         try:
-            await self._with_budget(self.store.remove_entry(caller, request, hide=False))
+            await self._write("remove", self.store.remove_entry(caller, request, hide=False))
             return self._reject("rankpb.RankAdminResponse", 0)
         except RankError as exc:
             return self._reject("rankpb.RankAdminResponse", tip_code_for_error(exc))
@@ -337,7 +354,7 @@ class RankService:
         caller = await self._admit_admin(context, request, path)
         await self._admit_remove_approval(context, caller, path, request)
         try:
-            await self._with_budget(self.store.remove_entry(caller, request, hide=True))
+            await self._write("delete", self.store.remove_entry(caller, request, hide=True))
             return self._reject("rankpb.RankAdminResponse", 0)
         except RankError as exc:
             return self._reject("rankpb.RankAdminResponse", tip_code_for_error(exc))

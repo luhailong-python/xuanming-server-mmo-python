@@ -81,7 +81,10 @@ def default_monotonic_id_generator(start: int = 1) -> IdGenerator:
 class RewardStore(TypingProtocol):
     """奖励投递工作器对 ``rank_mail_reward`` 表的全部依赖接口。"""
 
-    async def due_rewards(self, now_ms: int, limit: int) -> list[int]: ...
+    async def due_rewards(self, now_ms: int, limit: int) -> list[tuple[int, int]]:
+        """到期的 (reward_id, next_attempt_ms)，最早的在前。"""
+        ...
+
 
     async def claim_reward(self, reward_id: int, now_ms: int, until_ms: int, token: int) -> RewardRow | None: ...
 
@@ -702,7 +705,7 @@ class MemoryRankStore:
 
     # -- RewardStore 实现 -----------------------------------------------------------------------------
 
-    async def due_rewards(self, now_ms: int, limit: int) -> list[int]:
+    async def due_rewards(self, now_ms: int, limit: int) -> list[tuple[int, int]]:
         if limit <= 0 or limit > 1000:
             raise RankInvalidError("invalid due_rewards limit")
         async with self._lock:
@@ -712,7 +715,7 @@ class MemoryRankStore:
                 if row.status == REWARD_PENDING and row.next_attempt_ms <= now_ms and row.lease_until_ms < now_ms
             ]
             due.sort(key=lambda r: (r.next_attempt_ms, r.reward_id))
-            return [row.reward_id for row in due[:limit]]
+            return [(row.reward_id, row.next_attempt_ms) for row in due[:limit]]
 
     async def claim_reward(self, reward_id: int, now_ms: int, until_ms: int, token: int) -> RewardRow | None:
         async with self._lock:

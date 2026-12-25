@@ -45,7 +45,7 @@ CAMPAIGN_SEALED = 2
 ASSET_STREAM_SYSTEM_CREDIT = 5
 TX_MAIL_ATTACHMENT = 2
 ASSET_OP_MAX_PENDING = 16
-ASSET_OP_MAX_SPAN = 512
+ASSET_OP_MAX_SPAN = 128  # 账本窗口 256 位的一半，另一半留给 scene 从未见过就被终结的号
 FRESH_ATTEMPT_LIMIT = 3
 ASSET_OP_CALLER = "mail"
 ROLE_FENCE_CALLER = "mail"
@@ -58,10 +58,11 @@ SENDER_KINDS: dict[str, int] = {
     "rank": 3,
     "trade": 4,
     "battle": 5,
+    "match": 6,
 }
 
 # 附件与内容边界常量
-KNOWN_CURRENCIES = frozenset((0, 1, 2))
+KNOWN_CURRENCIES = frozenset((0, 1, 2, 3))  # 与 eCurrencyType 同源；3 是绑定银两
 MAX_CURRENCIES = 4
 MAX_ITEM_LINES = 16
 MAX_TOTAL_ITEMS = 4096
@@ -131,6 +132,9 @@ class RoleFenceRow:
     updated_ms: int = 0
 
 
+NO_APPROVAL = ("", "", "")  # 双人复核留痕：(批准流水号, 发起人, 批准人)，请求不带时全空
+
+
 @dataclass(frozen=True, slots=True)
 class MailRow:
     """mail_message 表记录。"""
@@ -149,6 +153,23 @@ class MailRow:
     expire_ms: int
     campaign_id: int = 0
     manifest_generation: int = 0
+    approval: tuple[str, str, str] = NO_APPROVAL  # 只写不读
+
+
+@dataclass(frozen=True, slots=True)
+class MailRequestReceiptRow:
+    """mail_request_receipt 表记录：一个发件请求首次建的是哪封。
+
+    过期清理不删它：邮件行没了，同一请求再来仍回原信、不再建第二封，所以发件方重试多久都不会重复发物。
+    """
+
+    sender_kind: int
+    request_id: int
+    mail_id: int
+    request_hash: str
+    kind: int
+    created_ms: int
+    approval: tuple[str, str, str] = NO_APPROVAL  # 只写不读
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,6 +210,7 @@ class MailCampaignRow:
     sealed_ms: int
     kind: int
     guild_id: int
+    approval: tuple[str, str, str] = NO_APPROVAL  # 只写不读
 
 
 @dataclass(frozen=True, slots=True)

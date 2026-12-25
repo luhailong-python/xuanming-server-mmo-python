@@ -8,10 +8,10 @@ from types import SimpleNamespace
 import pytest
 
 from xuanming.data import ConfigTables, PlayerSnapshot
-from xuanming.nodes import _handoff_lua as lua
+from xuanming.nodes import _handoff_lua as lua, scene_travel
 from xuanming.nodes.battle_control import service_digest, sign_service_call, verify_service_call
 from xuanming.nodes.gate import GateNode, Session, issue_gate_ticket
-from xuanming.nodes.scene_travel import SceneTravel, _Travel, _keys
+from xuanming.nodes.scene_travel import Admission, AdmissionError, SceneTravel, _Travel, _keys
 from xuanming.protocol import Protocol
 
 
@@ -42,6 +42,8 @@ class _RecordingRedis:
             self.values[keys[2]] = args[1].encode()
             return 1
         if script == lua.JUDGE:
+            if self.values.get(keys[1]) not in [arg.encode() for arg in args[:3]]:
+                return [self.values[keys[0]], self.values.get(keys[3])]
             self.values[keys[1]] = args[2].encode()
             self.values.pop(keys[2], None)
             return [self.values[keys[0]], self.values.get(keys[3])]
@@ -92,7 +94,7 @@ def test_world_drain_sends_evacuation_with_scene_hints_and_hosted_identity(dunge
         protocol = Protocol()
         player = SimpleNamespace(player_id=42, session_id=(1 << 17) | 1, generation=3,
                                  owner_revision=7, gate_uuid="gate-a", admission=object(),
-                                 disconnect_at=1 if hosted else None,
+                                 disconnect_at=1 if hosted else None, evacuate_after=0.,
                                  snapshot=SimpleNamespace(owner_epoch=9, released=False),
                                  motion=SimpleNamespace(velocity=(0., 0., 0.)))
 
@@ -157,7 +159,7 @@ def test_planned_drain_shares_one_relocation_budget_across_worlds(monkeypatch):
         def player(player_id):
             return SimpleNamespace(player_id=player_id, admission=object(), gate_uuid="gate",
                                    session_id=(1 << 17) | player_id, owner_revision=1, disconnect_at=None,
-                                   snapshot=SimpleNamespace(owner_epoch=1, released=False))
+                                   evacuate_after=0., snapshot=SimpleNamespace(owner_epoch=1, released=False))
 
         class World:
             def __init__(self, first):
@@ -180,7 +182,69 @@ def test_planned_drain_shares_one_relocation_budget_across_worlds(monkeypatch):
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("outcome", ("granted", "rejected", "rolled_back", "sealed", "credential", "grouped", "team_retry"))
+def test_admission_check_survives_a_redis_hiccup_but_fails_closed(monkeypatch):
+    async def exercise():
+        protocol = Protocol()
+        replies = []
+
+        class Redis:
+            async def eval(self, script, *_args):
+                assert script == lua.CONFIRM
+                reply = replies.pop(0) if replies else ConnectionError("down")
+                if isinstance(reply, Exception):
+                    raise reply
+                return reply
+
+        scene = SimpleNamespace(protocol=protocol, info=protocol.message("NodeInfo", zone_id=1), register=lambda *_: None)
+        travel = SceneTravel(scene, ConfigTables(), None, Redis(), None, b"x" * 32)
+        admission = Admission(protocol.message("common.base.RoleAdmissionIdentity", player_id=42, owner_epoch=9), "H")
+        monkeypatch.setattr(scene_travel, "_CONFIRM_BUDGET", 1.5)
+        replies[:] = [ConnectionError("down"), 0]
+        await travel.confirm(admission)
+        replies[:] = [-1]
+        with pytest.raises(AdmissionError):
+            await travel.confirm(admission)
+        with pytest.raises(TimeoutError):  # 一直没有结果，不能当成有资格
+            await travel.confirm(admission)
+
+    asyncio.run(exercise())
+
+
+def test_a_refused_evacuation_waits_before_it_is_tried_again(monkeypatch):
+    async def exercise():
+        protocol = Protocol()
+        clock, attempts = [10.], []
+        monkeypatch.setattr(SceneTravel, "_clock", property(lambda _: clock[0]))
+        player = SimpleNamespace(player_id=42, admission=object(), gate_uuid="gate", session_id=(1 << 17) | 1,
+                                 generation=1, owner_revision=1, disconnect_at=None, evacuate_after=0.,
+                                 snapshot=SimpleNamespace(owner_epoch=1, released=False),
+                                 motion=SimpleNamespace(velocity=(0., 0., 0.)))
+
+        class World:
+            info = protocol.message("SceneInfoComp", scene_id=23, scene_config_id=17)
+            players = {42: player}
+
+        world = World()
+        scene = SimpleNamespace(protocol=protocol, info=protocol.message("NodeInfo", zone_id=1), battle=None,
+                                register=lambda *_: None, locations={42: world})
+        travel = SceneTravel(scene, ConfigTables(), None, None, None, b"x" * 32)
+
+        async def refused(trip, _failure):  # 被拒之后原地恢复：人还在这个场景里
+            assert trip.evacuation
+            attempts.append(clock[0])
+
+        travel._handoff = refused
+        while clock[0] < 80:
+            travel.drain(world)
+            await asyncio.gather(*travel._tasks)
+            clock[0] += 1
+        assert attempts == [10, 15, 35, 55, 75]
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("outcome", ("granted", "rejected", "rolled_back", "sealed", "credential", "grouped", "team_retry",
+                                     "superseded", "rollback_pending"))
 def test_cross_zone_handoff_persists_before_dispatch_and_reconciles(outcome):
     async def scenario():
         protocol = Protocol()
@@ -198,6 +262,7 @@ def test_cross_zone_handoff_persists_before_dispatch_and_reconciles(outcome):
             redis = _RecordingRedis(calls)
             await redis.set(owner_key, b"9007199254740994")
         epoch = int(await redis.get(owner_key))
+        others_fence = f"{epoch + 1}|scene-b|5|{'a' * 32}|H|{'b' * 32}".encode()
         session_id = 1 << 17 | 1
         player = SimpleNamespace(
             player_id=player_id, owner_revision=7, session_id=session_id, generation=12, gate_uuid="gate-a",
@@ -228,7 +293,7 @@ def test_cross_zone_handoff_persists_before_dispatch_and_reconciles(outcome):
                 self.protocol = protocol
                 self.info = protocol.message("NodeInfo", node_id=2, zone_id=1, node_uuid="scene-a")
                 self.locations = {player_id: world}
-                self.battle = None
+                self.battle = self.audit_snapshots = None
                 self.store = Store()
                 self.lock = asyncio.Lock()
 
@@ -244,8 +309,8 @@ def test_cross_zone_handoff_persists_before_dispatch_and_reconciles(outcome):
             async def flush_player_rows(self, player):
                 calls.append(("sql", "flush"))
 
-            async def commit_player_rows(self, player, rows, *, force):
-                assert force and await redis.get(mark_key) is None
+            async def commit_player_rows(self, player, rows, *, force, audit_snapshots=()):
+                assert force and not audit_snapshots and await redis.get(mark_key) is None
                 calls.append(("sql", "save"))
                 player.snapshot = replace(player.snapshot, save_seq=2)
                 return player.snapshot
@@ -276,6 +341,22 @@ def test_cross_zone_handoff_persists_before_dispatch_and_reconciles(outcome):
                                                 owner_epoch=epoch + 2, rollback_receipt=mark.decode())
                     await redis.set(location_key, location.SerializeToString())
                     fields = {"error_code": 17, "owner_epoch_after_rollback": epoch + 2}
+                elif outcome == "rollback_pending":
+                    await redis.set(owner_key, str(epoch + 2).encode())
+                    location = protocol.message("storage.PlayerLocation", zone_id=1, node_id="2",
+                                                owner_epoch=epoch + 2, rollback_receipt="pending:" + mark.decode())
+                    await redis.set(location_key, location.SerializeToString())
+                    fields = {"error_code": 17}
+                elif outcome == "superseded":
+                    # 目标节点已经登记，本次应答却丢了：资格原件换成了别人的。
+                    await redis.set(owner_key, str(epoch + 1).encode())
+                    location = protocol.message("storage.PlayerLocation", zone_id=2, node_id="9", owner_epoch=epoch + 1)
+                    await redis.set(location_key, location.SerializeToString())
+                    if redis_url:
+                        await redis.hset(fence_key, "handoff_fence", others_fence)
+                    else:
+                        await redis.set(fence_key, others_fence)
+                    fields = {"error_code": 17}
                 else:
                     # RPC 回显自身不能授权另一个归属代次。
                     fields = {"error_code": 17, "owner_epoch_after_rollback": epoch + 10}
@@ -352,6 +433,12 @@ def test_cross_zone_handoff_persists_before_dispatch_and_reconciles(outcome):
             if outcome == "granted":
                 assert player_id not in scene.locations and ("data", "CloseRoleAdmissions") in calls
                 assert calls.count(("sql", "save")) == 1
+            elif outcome == "superseded":  # 人已经在目标节点：原件不动，也不给他补失败提示
+                assert player_id not in scene.locations and ("client", 3027) not in calls
+                assert await redis.hget(fence_key, "handoff_fence") == others_fence
+            elif outcome == "rollback_pending":  # 回滚还没确认落盘：不恢复写权，提示并踢线
+                assert player_id not in scene.locations and ("sql", "reclaim") not in calls
+                assert calls.count(("client", 3027)) == 2
             else:
                 assert player_id in scene.locations and ("client", 3027) in calls
                 assert await redis.get(mark_key) is None
@@ -377,7 +464,8 @@ def test_gate_redirect_stops_old_session_and_forwards_exact_ticket():
         ticket = issue_gate_ticket(protocol, 2, 2, b"x" * 32, player_id=42)
         event = protocol.message("contracts.kafka.RedirectToGateEvent", session_id=session.session_id, player_id=42,
                                  target_gate_ip="192.0.2.20", target_gate_port=8610, token_payload=ticket.payload,
-                                 token_signature=ticket.signature, token_deadline=int(time.time()) + 60)
+                                 token_signature=ticket.signature, token_deadline=int(time.time()) + 60,
+                                 target_gate_ws_url="wss://play.example.com/192.0.2.20/8616")
         payload = protocol.message("contracts.kafka.GateCommand", target_gate_id=1, target_instance_id="gate-a",
                                    event_id=protocol.event_ids["ContractsKafkaRedirectToGateEvent"],
                                    payload=event.SerializeToString()).SerializeToString()
@@ -389,5 +477,6 @@ def test_gate_redirect_stops_old_session_and_forwards_exact_ticket():
         assert (redirected.target_port, redirected.token_payload, redirected.token_signature) == (
             8610, ticket.payload, ticket.signature,
         )
+        assert redirected.target_ws_url == "wss://play.example.com/192.0.2.20/8616"
 
     asyncio.run(scenario())

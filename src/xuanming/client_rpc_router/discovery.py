@@ -12,7 +12,7 @@ from typing import Callable
 import grpc
 from google.protobuf import json_format
 
-from ..grpc_runtime import GrpcClient
+from ..grpc_runtime import ETCD_REQUIRE_LEADER, EtcdClient, GrpcClient
 from ..protocol import Protocol
 from .breaker import EndpointCircuitBreaker
 from .config import parse_release_track
@@ -170,7 +170,7 @@ class EtcdTargetWatcher:
     ) -> None:
         self.protocol = protocol
         self.directory = directory
-        self._client = GrpcClient(etcd_endpoint, timeout=4)
+        self._client = EtcdClient(etcd_endpoint)
         self._prefix = f"{directory.node_type_name}.rpc/".encode("utf-8")
         self._range_end = self._prefix[:-1] + bytes((self._prefix[-1] + 1,))
         self._resync_sec = resync_sec
@@ -200,7 +200,7 @@ class EtcdTargetWatcher:
             call = None
             try:
                 revision = await self._full_sync()
-                call = self._client.channel.stream_stream("/etcdserverpb.Watch/Watch")()
+                call = self._client.channel.stream_stream("/etcdserverpb.Watch/Watch")(metadata=ETCD_REQUIRE_LEADER)
                 watch_req = self.protocol.message(
                     "etcdserverpb.WatchRequest",
                     create_request={

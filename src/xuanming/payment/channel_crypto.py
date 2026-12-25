@@ -26,6 +26,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature, encode_dss_signature
 
+from ..http_body import read_limited
 from .errors import ChannelError
 from .model import BEIJING_TZ
 
@@ -428,7 +429,7 @@ class ChannelHttpClient:
                 allow_redirects=False,
                 timeout=timeout,
             ) as resp:
-                raw = await resp.content.read(MAX_CHANNEL_RESPONSE_BYTES + 1)
+                raw = await read_limited(resp.content, MAX_CHANNEL_RESPONSE_BYTES)
                 if len(raw) > MAX_CHANNEL_RESPONSE_BYTES:
                     raise ChannelError("payment channel: answer is too large")
                 return HttpResponseData(status=resp.status, headers=dict(resp.headers), body=raw)

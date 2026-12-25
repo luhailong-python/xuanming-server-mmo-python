@@ -11,6 +11,7 @@ from google.protobuf.message import Message
 ERR_OK = 0
 ERR_UNAVAILABLE = 1003
 ERR_INVALID_PARAMETER = 1005
+ERR_FEATURE_UNAVAILABLE = 1006
 ERR_RATE_LIMIT_EXCEEDED = 1008
 
 # -- 组队业务错误码（team_error 段，base = 4000）------------------------------------------------------
@@ -33,6 +34,7 @@ ERR_TEAM_DISBAND_NOT_LEADER = 4014
 ERR_TEAM_MEMBER_LIST_FULL = 4015
 ERR_TEAM_CREATE_MAX_SIZE = 4016
 ERR_TEAM_TARGET_OFFLINE = 4017
+ERR_TEAM_PLAYER_NOT_FOUND = 4017  # 与上一行同一个提示码（kTeamPlayerNotFound）：没有这名玩家
 ERR_TEAM_NOT_LEADER = 4018
 ERR_TEAM_HOME_ZONE_UNKNOWN = 4019
 ERR_TEAM_CROSS_ZONE_DENIED = 4020
@@ -132,6 +134,7 @@ ERR_MATCH_SPECTATE_CHAT_COOLDOWN = 16075
 ERR_MATCH_SPECTATE_CHAT_ROOM_BUSY = 16076
 ERR_MATCH_SPECTATE_CHAT_CONTENT_REJECTED = 16077
 ERR_MATCH_SPECTATE_CHAT_CHECK_UNAVAILABLE = 16078
+ERR_MATCH_TOURNAMENT_LEVEL_TOO_LOW = 16079
 
 # -- 邮件投递透传错误码（mail_error 段，base = 17000）-------------------------------------------------
 
@@ -154,6 +157,10 @@ ERR_JIANGHU_NO_ACTIVE_DEFEAT_MARK = 40011
 ERR_JIANGHU_GRUDGE_NOT_FOUND = 40012
 ERR_JIANGHU_SERVICE_BUSY = 40013
 ERR_JIANGHU_DUEL_SILVER_FEE_PENDING = 40014
+
+# -- 别的服务回的提示码 ------------------------------------------------------------------------------
+
+ERR_GUILD_NOT_IN_GUILD = 14002
 
 
 _CJK_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
@@ -186,7 +193,19 @@ class StoreUnavailableError(MatchError):
 
 
 class OriginalRoleError(MatchError):
-    """角色已冻结、已删除或原会话归属（account / owner_revision）不匹配。"""
+    """角色已冻结、已删除或原会话归属（account / owner_revision）不匹配；``player_id`` 是核护栏时被拒的那一位。"""
+
+    def __init__(self, message: str, player_id: int = 0) -> None:
+        super().__init__(message)
+        self.player_id = player_id
+
+
+class RoleFenceStaleError(MatchError):
+    """本库的护栏副本判不了这些人（缺行、落后、停在冻结）：读一次权威状态写进副本再从头来，见 ``role_fence.run_fenced``。"""
+
+    def __init__(self, *player_ids: int) -> None:
+        super().__init__(f"role fence replica is behind players={player_ids}")
+        self.player_ids = player_ids
 
 
 class InvalidRoleFenceStateError(MatchError):
@@ -203,14 +222,6 @@ class UnterminableOriginalError(MatchError):
 
 class BattleNotAllocatableError(MatchError):
     """Battle 节点返回 battle_not_allocatable，确认房间未建。"""
-
-
-class ActivityOutsideWindowError(MatchError):
-    """瑞兽迎春等限时活动开局不在权威开放时间窗 [start, end) 内。"""
-
-
-class ActivityIntentConflictError(MatchError):
-    """同一活动开局请求 UUID 携带不一致的请求正文。"""
 
 
 class PrepareRejectedError(MatchError):
@@ -244,15 +255,23 @@ class ActivityOutsideWindowError(MatchError):
     """活动开局不在权威时钟左闭右开时间窗 [start, end) 内。"""
 
 
-class ActivityIntentConflictError(MatchError):
-    """同幂等键的活动开局请求载荷与已登记记录不一致。"""
+class DirectIntentConflictError(MatchError):
+    """同一个幂等键的开局请求，正文和已登记的原件不一致。"""
 
 
-class GuildWarMemberOccupiedError(MatchError):
-    """帮战开局时某真人参与者已有活跃票据或正在战斗中。"""
+class DirectMemberOccupiedError(MatchError):
+    """指定名单开局时，某名玩家还在排队、在别的局里，或被帮会历练大厅占着。"""
 
-    def __init__(self, player_id: int, battle_id: int = 0, *, in_battle: bool = False) -> None:
-        super().__init__(f"guild war member occupied player={player_id} battle={battle_id}")
+    def __init__(self, player_id: int, *, queued: bool = False) -> None:
+        super().__init__(f"direct battle member occupied player={player_id} queued={queued}")
         self.player_id = int(player_id)
-        self.battle_id = int(battle_id)
-        self.in_battle = bool(in_battle)
+        self.queued = bool(queued)
+
+
+class DirectMemberNotReadyError(MatchError):
+    """指定名单开局前的预检没过：某名玩家离线、在战斗里或还没进场景。"""
+
+    def __init__(self, player_id: int, reject: int) -> None:
+        super().__init__(f"direct battle member not ready player={player_id} reject={reject}")
+        self.player_id = int(player_id)
+        self.reject = int(reject)  # match.ActivityBattleReject

@@ -2,23 +2,27 @@
 
 严格对齐 Go 侧 ``trade/internal/commerce/{seller_credit.go,reference_price.go,player_trade_guard.go}``
 与 ``trade/internal/logic/economy_credit_logic.go``：
-- 卖家信用按 ``(seller_player_id, owner_revision)`` 物理隔离每一任持有者；过户换人强制清空重算，
-  异地陌生新设备登录直接清 0 正面信用且保留黑历史（防借换机洗白）；
+- 一名角色只有一行信用档案，存现任持有者的；过户换人整行换成初始信用。没见过的设备出现在没见过的网段时
+  清 0 正面信用，差评与违约保留（防借换机洗白）；清掉的留底，误清了由人工补回；
+- 改档案、评价与违约凭证都在先锁住角色护栏行的事务里做，角色已删就拒绝，删角清掉的不会再被写回来；
 - 近 7 日参考价仅统计真实已结案市场撮合子单（kind=4, side=0, status=11），剔除同账号对敲，
   样本不足 10 笔明确标记 ``insufficient_sample=True``；
-- 当面交易防骗支持 ``strict_consumables``（方案 A）与 ``acquaintance_locked``（方案 B），未知模式 fail-closed。
+- 当面交易防骗用 ``strict_consumables``（方案 A）；``acquaintance_locked``（方案 B）缺好友查询与交割后的物品锁，启动即拒。
 """
 
 from __future__ import annotations
 
+import ipaddress
+import json
 import logging
-from collections.abc import Sequence
-from dataclasses import dataclass, field, replace
-from typing import Protocol as TypingProtocol
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import asdict, dataclass, replace
+from typing import Protocol as TypingProtocol, TypeVar
 
 from google.protobuf.message import DecodeError, Message
 
 from ..protocol import Protocol
+from .metrics import SELLER_CREDIT_CLEARED
 from .errors import (
     ERR_INVALID_PARAMETER,
     ERR_TRADE_ASSET_NOT_TRADABLE,
@@ -27,9 +31,13 @@ from .errors import (
     ERR_TRADE_ORDER_NOT_FOUND,
     ERR_TRADE_ORDER_STATE_CONFLICT,
     ERR_TRADE_REQUEST_CONFLICT,
+    ManualNotAllowedError,
+    ManualVersionChangedError,
     RoleDirectoryMissingError,
+    RoleFenceStaleError,
     StoreUnavailableError,
     TradeRejection,
+    TradeRoleConflictError,
 )
 from .model import (
     COMMERCE_KIND_AUCTION_LOT,
@@ -39,11 +47,14 @@ from .model import (
     COMMERCE_SETTLED,
     CURRENCY_GOLD,
     UINT64_MAX,
+    RoleFenceRow,
     is_known_currency,
 )
 from .role_trade import RoleTradeAuthority
 
 logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
 
 # -- 卖家店铺信用常量 ------------------------------------------------------------------------------------
 
@@ -66,6 +77,8 @@ POSITIVE_DELTA = 2
 NEGATIVE_PENALTY = 6
 VIOLATION_PENALTY = 25
 MAX_KNOWN_SELLER_DEVICES = 8
+MAX_KNOWN_SELLER_NETWORKS = 32
+PAIR_REVIEW_SCAN_ROWS = 200  # 判同一买家刷评时只看这一任持有者最近的这么多条评价
 MAX_SELLER_REVIEW_COMMENT_RUNES = 200
 
 # -- 近 7 日参考价与当面交易防骗常量 ---------------------------------------------------------------------
@@ -89,16 +102,45 @@ _MAX_CREDIT_COOLDOWN_MS = 30 * DAY_MS
 # -- 卖家信用领域模型与存储/目录协议 ---------------------------------------------------------------------
 
 @dataclass(frozen=True, slots=True)
-class SellerCreditKey:
-    """用 (角色 ID, 归属修订号) 唯一隔离一任持有者的店铺信用。"""
+class SellerCreditRuling:
+    """一次人工改信用的依据：谁、为什么、什么时候、谁批准的。``at_ms`` 为 0 表示没有过。"""
 
-    seller_player_id: int
-    owner_revision: int
+    at_ms: int = 0
+    operator: str = ""
+    reason: str = ""
+    approver: str = ""  # 与 approval_id 同空同有：没经双人复核（本机开发）时都为空
+    approval_id: str = ""
+
+    def replays(self, earlier: "SellerCreditRuling") -> bool:
+        """同一个批准号就是同一次处置的重放，不再改动；没有批准号的认不出重放。"""
+        return self.approval_id != "" and self.approval_id == earlier.approval_id
+
+    def __str__(self) -> str:
+        return f'at_ms={self.at_ms} operator="{self.operator}" approval_id="{self.approval_id}"'
+
+
+@dataclass(frozen=True, slots=True)
+class ClearedSellerCredit:
+    """这一任里异地换机清 0 时清掉的东西，误清时凭它补回。
+
+    数目是累加的：误清之后主人换回旧设备会再清一次，只留最近一次的话，真正攒下的那份就被冲掉了。
+    字段名就是 ``trade_seller_credit.cleared_credit_json`` 里的键名（与 Go 版共用），改名等于改存储格式。
+    """
+
+    completed_orders: int = 0
+    positive_reviews: int = 0
+    neutral_reviews: int = 0
+    known_devices: tuple[str, ...] = ()
+    known_networks: tuple[str, ...] = ()
+    last_restore: SellerCreditRuling = SellerCreditRuling()
 
 
 @dataclass(slots=True)
 class SellerCreditProfile:
-    """某角色在当前持有周期内的店铺信用档案（last_ip/last_device_id/known_devices 仅服务端内部使用）。"""
+    """某角色在当前持有周期内的店铺信用档案。
+
+    last_ip / known_devices / known_networks / cleared 只在服务端用，不下发给任何玩家，也不进日志。
+    """
 
     seller_player_id: int
     owner_account: str = ""
@@ -115,29 +157,39 @@ class SellerCreditProfile:
     env_reset_count: int = 0
     last_env_changed_at_ms: int = 0
     last_ip: str = ""
-    last_device_id: str = ""
-    known_devices: tuple[str, ...] = ()
+    known_devices: tuple[str, ...] = ()   # 常用设备摘要，最近用过的在最后
+    known_networks: tuple[str, ...] = ()  # 常用网段（network_of），最近用过的在最后
+    cleared: ClearedSellerCredit = ClearedSellerCredit()
     credit_score: int = DEFAULT_SELLER_INITIAL_SCORE
     star_rating_tenths: int = DEFAULT_SELLER_INITIAL_STAR_TENTHS
     positive_rate_bps: int = 0
     risk_tier: str = SELLER_RISK_TIER_NEW_OR_TRANSFERRED
 
+    @property
+    def guarded(self) -> bool:
+        """要保守对待的卖家：受限档，或者换过主人、被清过 0 之后还没重新攒够成交。头一次开店的新卖家不算。"""
+        return self.risk_tier == SELLER_RISK_TIER_RESTRICTED or (
+            self.risk_tier == SELLER_RISK_TIER_NEW_OR_TRANSFERRED
+            and (self.ownership_changed or self.env_credit_cleared)
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class SellerEnvironmentEvent:
-    """卖家一次由服务端可信网关/会话采集的登录或挂单环境事件。"""
+    """卖家一次进游戏或挂货时的来源，取自 gate 签名的会话（SessionDetails），不收客户端在请求里自报的。"""
 
     seller_player_id: int
     owner_account: str
     owner_revision: int
-    ip: str = ""
-    device_id: str = ""
+    ip: str = ""         # 公网来源地址，看不到时为空
+    device_id: str = ""  # 设备标识的摘要，没报时为空
     observed_at_ms: int = 0
+    existing_only: bool = False  # 没有档案就不登记：从没卖过东西的人不为此建行，也不留下他的地址和设备
 
 
 @dataclass(frozen=True, slots=True)
 class CompletedTradeFact:
-    """一笔经官方托管真实完成的交易事实（含可选的服务端可信 IP/设备指纹）。"""
+    """一笔经官方托管真实完成的交易事实。buyer_ip / buyer_device_id 是评价那一刻买家会话的来源，只有评价用。"""
 
     order_id: str
     seller_player_id: int
@@ -145,12 +197,25 @@ class CompletedTradeFact:
     seller_owner_revision: int
     buyer_player_id: int
     buyer_account: str = ""
-    seller_ip: str = ""
-    seller_device_id: str = ""
     buyer_ip: str = ""
     buyer_device_id: str = ""
     amount_minor: int = 0
     settled_at_ms: int = 0
+
+    def check(self) -> None:
+        """核一笔成交事实是否齐全，并拒绝自己买自己的。"""
+        if (
+            not self.order_id
+            or int(self.seller_player_id) <= 0
+            or int(self.buyer_player_id) <= 0
+            or int(self.seller_owner_revision) <= 0
+            or not self.seller_account
+        ):
+            raise TradeRejection(ERR_INVALID_PARAMETER, "incomplete completed trade fact")
+        if self.seller_player_id == self.buyer_player_id or (
+            self.buyer_account and self.seller_account == self.buyer_account
+        ):
+            raise TradeRejection(ERR_TRADE_CANNOT_TRADE_SELF, "cannot count or review a self trade")
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,16 +245,31 @@ class SellerReviewRecord:
 
 
 @dataclass(frozen=True, slots=True)
-class SellerViolationRecord:
-    """经核实的卖家违约/欺诈/拒付扣分记录（按 case_id 幂等唯一）。"""
+class ContractSeller:
+    """一张合同的卖家：角色，以及卖出时持有它的账号与归属修订号。"""
 
-    case_id: str
-    order_id: str
-    seller_player_id: int
-    seller_account: str
-    seller_owner_revision: int
-    reason: str
-    recorded_at_ms: int
+    player_id: int
+    account: str
+    owner_revision: int
+
+
+@dataclass(frozen=True, slots=True)
+class SellerViolationRecord:
+    """一条经核实的卖家违约、欺诈或拒付凭证，一张合同最多一条。"""
+
+    contract_id: int
+    seller: ContractSeller
+    ruling: SellerCreditRuling
+    revocation: SellerCreditRuling = SellerCreditRuling()
+
+
+@dataclass(slots=True)
+class SellerCreditOutcome:
+    """一次人工改信用的结果：这名角色现任的档案改之前与改之后，不影响现任时两份相同。"""
+
+    before: SellerCreditProfile
+    after: SellerCreditProfile
+    replayed: SellerCreditRuling | None = None  # 非空：同一个批准号早就执行过，这次什么都没改
 
 
 @dataclass(frozen=True, slots=True)
@@ -243,17 +323,20 @@ class RoleOwnershipLookup(TypingProtocol):
     async def lookup_ownership(self, player_id: int) -> tuple[str, int]: ...
 
 
-class SellerCreditStore(TypingProtocol):
-    """卖家信用、成交计数、评价与违约记录持久化协议（MemoryTradeStore 与 SqlTradeStore 共同实现）。"""
+class SellerCreditTx(TypingProtocol):
+    """一笔已锁住卖家护栏行的事务里的信用读写。
 
-    async def get_credit_profile(self, key: SellerCreditKey) -> SellerCreditProfile | None: ...
-    async def has_prior_credit_epoch(self, seller_player_id: int, current_revision: int) -> bool: ...
+    改同一份档案的人都在护栏行上排队，所以「读档案、算、写整行」不会互相覆盖；评价、违约凭证与档案同时提交。
+    """
+
+    async def lock_role_fence(self, player_id: int) -> RoleFenceRow | None: ...
+    async def get_credit_profile(self, seller_player_id: int) -> SellerCreditProfile | None: ...
     async def save_credit_profile(self, profile: SellerCreditProfile) -> None: ...
-    async def mark_seller_order_completed(self, order_id: str, key: SellerCreditKey) -> bool: ...
-    async def get_seller_review_by_order(self, order_id: str) -> SellerReviewRecord | None: ...
+    async def get_seller_review(self, order_id: str) -> SellerReviewRecord | None: ...
     async def count_pair_scored_reviews(
         self,
-        key: SellerCreditKey,
+        seller_player_id: int,
+        owner_revision: int,
         buyer_key: str,
         buyer_ip: str,
         buyer_device_id: str,
@@ -261,8 +344,17 @@ class SellerCreditStore(TypingProtocol):
         now_ms: int,
     ) -> int: ...
     async def save_seller_review(self, rec: SellerReviewRecord) -> None: ...
-    async def has_seller_violation(self, case_id: str) -> bool: ...
+    async def get_seller_violation(self, contract_id: int) -> SellerViolationRecord | None: ...
     async def save_seller_violation(self, rec: SellerViolationRecord) -> None: ...
+    async def save_violation_revocation(self, contract_id: int, ruling: SellerCreditRuling) -> None: ...
+    async def forget_buyer(self, buyer_player_id: int, keep_account: str) -> bool: ...
+
+
+class SellerCreditStore(TypingProtocol):
+    """卖家信用的存储（MemoryTradeStore 与 SqlTradeStore）。读档案不用开事务，改动只能在 run_role_tx 里做。"""
+
+    async def get_credit_profile(self, seller_player_id: int) -> SellerCreditProfile | None: ...
+    async def run_role_tx(self, body: Callable[[SellerCreditTx], Awaitable[T]]) -> T: ...
 
 
 class DirectoryOwnershipLookup:
@@ -321,13 +413,58 @@ def normalize_env_token(raw: str) -> str:
     return raw.strip().lower()
 
 
-def _remember_known_device(devices: tuple[str, ...], device: str) -> tuple[str, ...]:
-    if not device or device in devices:
-        return devices
-    out = (*devices, device)
-    if len(out) > MAX_KNOWN_SELLER_DEVICES:
-        out = out[-MAX_KNOWN_SELLER_DEVICES:]
-    return out
+def network_of(ip: str) -> str:
+    """来源地址所在的网段：IPv4 前 24 位，IPv6 前 48 位，认不出的地址回空。
+
+    判「换没换地方」按网段比：家用宽带重拨、手机流量每次地址都不同，按完整地址比，在家开一台新电脑就可能被清 0。
+    """
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return ""
+    return str(ipaddress.ip_network((addr, 24 if addr.version == 4 else 48), strict=False))
+
+
+def remember_recent(values: tuple[str, ...], value: str, limit: int) -> tuple[str, ...]:
+    """把 value 放到最后（已经有的挪过去），超过 limit 时丢掉最久没用过的；value 为空时原样回。"""
+    if not value:
+        return values
+    return (*(v for v in values if v != value), value)[-limit:]
+
+
+def merge_recent(older: tuple[str, ...], newer: tuple[str, ...], limit: int) -> tuple[str, ...]:
+    for value in newer:
+        older = remember_recent(older, value, limit)
+    return older
+
+
+def encode_cleared_credit(cleared: ClearedSellerCredit) -> str:
+    return json.dumps(asdict(cleared), ensure_ascii=False)
+
+
+def decode_cleared_credit(raw: str) -> ClearedSellerCredit:
+    """解不开当成没有留底，不让坏数据挡住他的信用读取。"""
+    try:
+        data = json.loads(raw)
+        return ClearedSellerCredit(
+            completed_orders=int(data.get("completed_orders", 0)),
+            positive_reviews=int(data.get("positive_reviews", 0)),
+            neutral_reviews=int(data.get("neutral_reviews", 0)),
+            known_devices=tuple(data.get("known_devices") or ()),
+            known_networks=tuple(data.get("known_networks") or ()),
+            last_restore=SellerCreditRuling(**(data.get("last_restore") or {})),
+        )
+    except (ValueError, TypeError, AttributeError):
+        return ClearedSellerCredit()
+
+
+def decode_known_tokens(raw: str) -> tuple[str, ...]:
+    """解常用设备 / 常用网段的 JSON 数组；解不开当成还没有记录，下一次来源重新记起，不因为坏数据把人清 0。"""
+    try:
+        values = json.loads(raw)
+    except ValueError:
+        return ()
+    return tuple(values) if isinstance(values, list) and all(isinstance(v, str) for v in values) else ()
 
 
 def new_initial_profile(
@@ -387,8 +524,82 @@ def recompute_credit_metrics(profile: SellerCreditProfile) -> None:
         profile.risk_tier = SELLER_RISK_TIER_STANDARD
 
 
+def epoch_profile(
+    stored: SellerCreditProfile | None,
+    player_id: int,
+    account: str,
+    revision: int,
+    now_ms: int,
+) -> tuple[SellerCreditProfile, bool]:
+    """给出 revision 这一任持有者的档案。只算不写：档案在第一次改动时才落库，查看别人的信用不会给他建行。
+
+    stored 属于更晚的一任时，这件事是前任的：回现任的档案与 False，调用方不能改它。
+    """
+    if stored is None:
+        return new_initial_profile(player_id, account, revision, int(revision) > 1, now_ms), True
+    if stored.owner_revision > int(revision):
+        return stored, False
+    if stored.owner_revision < int(revision) or stored.owner_account != account:
+        # 修订号没变而账号变了是异常或后台修复，同样按换人处理。
+        return new_initial_profile(player_id, account, revision, True, now_ms), True
+    return stored, True
+
+
+async def load_epoch_profile(
+    tx: SellerCreditTx,
+    player_id: int,
+    account: str,
+    revision: int,
+    now_ms: int,
+) -> tuple[SellerCreditProfile, bool]:
+    return epoch_profile(await tx.get_credit_profile(int(player_id)), player_id, account, revision, now_ms)
+
+
+def apply_environment(
+    profile: SellerCreditProfile,
+    ip: str,
+    device: str,
+    observed_at_ms: int,
+) -> tuple[bool, bool]:
+    """把一次来源记进档案，返回（档案变了要存，这次触发了清 0）。规则见 record_seller_environment。"""
+    updated = False
+    if ip and ip != profile.last_ip:
+        profile.last_ip = ip
+        updated = True
+    if not device:
+        # 没报设备就不判，也不把这个网段记成常用：只有常用设备才能带进新网段，不然先不报设备登一次就绕过去了。
+        return updated, False
+    network = network_of(ip)
+    strange_device = bool(profile.known_devices) and device not in profile.known_devices
+    strange_network = bool(network and profile.known_networks) and network not in profile.known_networks
+    cleared = strange_device and strange_network
+    if cleared:
+        kept = profile.cleared
+        profile.cleared = replace(
+            kept,
+            completed_orders=kept.completed_orders + profile.completed_orders,
+            positive_reviews=kept.positive_reviews + profile.positive_reviews,
+            neutral_reviews=kept.neutral_reviews + profile.neutral_reviews,
+            known_devices=merge_recent(kept.known_devices, profile.known_devices, MAX_KNOWN_SELLER_DEVICES),
+            known_networks=merge_recent(kept.known_networks, profile.known_networks, MAX_KNOWN_SELLER_NETWORKS),
+        )
+        # 刻意保留 negative_reviews 与 violation_count，严禁借异地换机洗白劣迹。
+        profile.completed_orders = profile.positive_reviews = profile.neutral_reviews = 0
+        SELLER_CREDIT_CLEARED.inc()
+        profile.env_credit_cleared = True
+        profile.env_reset_count += 1
+        profile.last_env_changed_at_ms = int(observed_at_ms)
+        profile.known_devices = profile.known_networks = ()
+        recompute_credit_metrics(profile)
+    devices = remember_recent(profile.known_devices, device, MAX_KNOWN_SELLER_DEVICES)
+    networks = remember_recent(profile.known_networks, network, MAX_KNOWN_SELLER_NETWORKS)
+    updated = updated or devices != profile.known_devices or networks != profile.known_networks
+    profile.known_devices, profile.known_networks = devices, networks
+    return updated, cleared
+
+
 class SellerCreditService:
-    """类店铺卖家信用评分服务：过户换人强制清空、异地陌生新设备清 0、多维度防刷分。"""
+    """类店铺卖家信用评分服务：过户换人强制清空、异地陌生新设备清 0、多维度防刷分、人工登记与撤销违约。"""
 
     def __init__(
         self,
@@ -400,99 +611,100 @@ class SellerCreditService:
         self.ownership = ownership
         self.policy = policy
 
-    async def _ensure_epoch_profile(
-        self,
-        player_id: int,
-        account: str,
-        revision: int,
-        now_ms: int,
-    ) -> SellerCreditProfile:
-        key = SellerCreditKey(seller_player_id=int(player_id), owner_revision=int(revision))
-        existing = await self.store.get_credit_profile(key)
-        if existing is not None:
-            # 即使修订号未变但账号发生变化（异常或后台修复场景），也强制按换人重置保护买家。
-            if existing.owner_account and account and existing.owner_account != account:
-                reset = new_initial_profile(player_id, account, revision, True, now_ms)
-                await self.store.save_credit_profile(reset)
-                return reset
-            return replace(existing)
-        has_prior = await self.store.has_prior_credit_epoch(int(player_id), int(revision))
-        changed = has_prior or int(revision) > 1
-        fresh = new_initial_profile(player_id, account, revision, changed, now_ms)
-        await self.store.save_credit_profile(fresh)
-        return fresh
+    async def _locked_tx(self, players: Sequence[int], body: Callable[[SellerCreditTx], Awaitable[T]]) -> T:
+        """开一笔事务：先按 ID 升序锁住各人的角色护栏行，有一名已删就拒绝（再写就把删角清掉的又写回去），再跑 body。"""
 
-    async def on_character_transferred(
+        async def _tx(tx: SellerCreditTx) -> T:
+            missing: list[int] = []
+            for pid in sorted({int(p) for p in players}):
+                fence = await tx.lock_role_fence(pid)
+                if fence is None:
+                    missing.append(pid)
+                elif not fence.account:
+                    raise TradeRoleConflictError(f"role {pid} deleted")
+            if missing:
+                raise RoleFenceStaleError(tuple(missing), reject=TradeRoleConflictError())
+            return await body(tx)
+
+        return await self.store.run_role_tx(_tx)
+
+    async def on_character_transferred_tx(
         self,
+        tx: SellerCreditTx,
         player_id: int,
         new_account: str,
         new_owner_revision: int,
         now_ms: int,
-    ) -> SellerCreditProfile:
-        """角色官方过户换账号后主动清空新持有周期信用档案并标记换人重算。"""
-        if self.store is None:
-            raise StoreUnavailableError("seller credit store not configured")
+    ) -> None:
+        """在过户结案的同一笔事务里把这名角色的信用换成新主人的初始档案，前任的账号、地址、设备与网段随之覆盖掉。"""
         if int(player_id) <= 0 or not new_account or int(new_owner_revision) <= 0:
             raise TradeRejection(ERR_INVALID_PARAMETER, "invalid character transfer credit reset arguments")
-        fresh = new_initial_profile(int(player_id), new_account, int(new_owner_revision), True, int(now_ms))
-        await self.store.save_credit_profile(fresh)
-        return fresh
+        await tx.save_credit_profile(
+            new_initial_profile(int(player_id), new_account, int(new_owner_revision), True, int(now_ms))
+        )
+
+    async def forget_former_buyer(self, player_id: int, new_account: str) -> None:
+        """过户提交之后、结案之前抹掉前任用这名角色写过的评价里的个人信息，新主人写的不动。
+
+        一批一笔事务，抹完才回；中途失败的话已抹的不重来。角色冻结之后前任写不进新的评价，所以抹得完。
+        """
+        pid = int(player_id)
+        if pid <= 0 or not new_account:
+            raise TradeRejection(ERR_INVALID_PARAMETER, "invalid former buyer cleanup arguments")
+        while await self._locked_tx((pid,), lambda tx: tx.forget_buyer(pid, new_account)):
+            pass
 
     async def record_seller_environment(
         self,
         ev: SellerEnvironmentEvent,
-    ) -> tuple[SellerCreditProfile, bool]:
-        """记录卖家登录/操作环境（IP + 设备指纹），命中异地陌生新设备时清 0 正面信用并保留黑历史。"""
-        if self.store is None:
-            raise StoreUnavailableError("seller credit store not configured")
+    ) -> tuple[SellerCreditProfile | None, bool]:
+        """登记卖家一次来源（网络与设备），返回档案（不为他建行时为 None）与这次有没有清 0。
+
+        - 第一次只记基线；
+        - 用过的设备换到任何网络：不影响，新网段记成常用；
+        - 没见过的设备出现在常用网段：不影响，设备记成常用；
+        - 没见过的设备出现在没见过的网段（私下卖号、外地借号、盗号换机）：成交、好评、中评与信用分清 0，
+          常用设备与网段只留这一次的；差评与违约保留。清掉的留底，误清了由 restore_cleared_credit 补回。
+
+        来源没变时只有一次按主键的读，不开事务。
+        """
         ip = normalize_env_token(ev.ip)
         device = normalize_env_token(ev.device_id)
-        if int(ev.seller_player_id) <= 0 or int(ev.owner_revision) <= 0 or not ev.owner_account or (not ip and not device):
+        seller = int(ev.seller_player_id)
+        if seller <= 0 or int(ev.owner_revision) <= 0 or not ev.owner_account or not (ip or device):
             raise TradeRejection(ERR_INVALID_PARAMETER, "invalid seller environment event")
+        stored = await self.store.get_credit_profile(seller)
+        if stored is None and ev.existing_only:
+            return None, False
+        profile, current = epoch_profile(stored, seller, ev.owner_account, ev.owner_revision, ev.observed_at_ms)
+        if not current:  # 前任的会话迟到了，与现任的信用无关
+            return profile, False
+        if not apply_environment(profile, ip, device, ev.observed_at_ms)[0]:
+            return profile, False
 
-        profile = await self._ensure_epoch_profile(
-            ev.seller_player_id, ev.owner_account, ev.owner_revision, ev.observed_at_ms
-        )
-        ip_changed = bool(ip and profile.last_ip and ip != profile.last_ip)
-        has_device_baseline = bool(profile.known_devices or profile.last_device_id)
-        is_unknown_new_device = bool(
-            device and has_device_baseline and device not in profile.known_devices and device != profile.last_device_id
-        )
+        # 上面是不加锁算的，只用来跳过没变的那些；要写就锁住之后重新读、重新算。
+        async def _tx(tx: SellerCreditTx) -> tuple[SellerCreditProfile, bool]:
+            fresh, still_current = await load_epoch_profile(
+                tx, seller, ev.owner_account, ev.owner_revision, ev.observed_at_ms
+            )
+            if not still_current:
+                return fresh, False
+            updated, was_cleared = apply_environment(fresh, ip, device, ev.observed_at_ms)
+            if updated:
+                await tx.save_credit_profile(fresh)
+            return fresh, was_cleared
 
-        updated = False
-        cleared = False
-        if ip and profile.last_ip != ip:
-            profile.last_ip = ip
-            updated = True
-
-        if is_unknown_new_device and ip_changed:
-            profile.completed_orders = 0
-            profile.positive_reviews = 0
-            profile.neutral_reviews = 0
-            # 刻意保留 negative_reviews 与 violation_count，严禁借异地换机洗白劣迹。
-            profile.env_credit_cleared = True
-            profile.env_reset_count += 1
-            profile.last_env_changed_at_ms = int(ev.observed_at_ms)
-            profile.last_device_id = device
-            profile.known_devices = (device,)
-            recompute_credit_metrics(profile)
-            cleared = True
-            updated = True
-        elif device:
-            if profile.last_device_id != device:
-                profile.last_device_id = device
-                updated = True
-            if device not in profile.known_devices:
-                profile.known_devices = _remember_known_device(profile.known_devices, device)
-                updated = True
-
-        if updated:
-            await self.store.save_credit_profile(profile)
+        profile, cleared = await self._locked_tx((seller,), _tx)
+        if cleared:
+            logger.warning("seller credit cleared: unfamiliar device on an unfamiliar network seller=%d", seller)
         return profile, cleared
 
-    async def get_profile(self, seller_player_id: int, now_ms: int) -> SellerCreditProfile:
-        """按当前权威归属查询卖家店铺信用档案（一旦过户立即自动切换新持有周期）。"""
-        if self.store is None or self.ownership is None:
+    async def get_profile(self, seller_player_id: int) -> SellerCreditProfile:
+        """按当前权威归属查询店铺信用档案（一旦过户立即自动切换新持有周期）。只读：没有档案按初始信用算一份回去。
+
+        这时不知道当任从哪天开始，时刻给 0，客户端显示成未知，不拿查看的时刻顶替。
+        """
+        if self.ownership is None:
             raise StoreUnavailableError("seller credit service not configured")
         pid = int(seller_player_id)
         if pid <= 0:
@@ -500,38 +712,23 @@ class SellerCreditService:
         account, rev = await self.ownership.lookup_ownership(pid)
         if not account or rev <= 0:
             raise TradeRejection(ERR_TRADE_ORDER_STATE_CONFLICT, "seller ownership invalid")
-        return await self._ensure_epoch_profile(pid, account, rev, int(now_ms))
-
-    async def record_completed_trade(self, fact: CompletedTradeFact) -> SellerCreditProfile:
-        """在官方托管交易结案后按 order_id 幂等累计卖家真实成交笔数（拒绝同账号对敲）。"""
-        if self.store is None:
-            raise StoreUnavailableError("seller credit store not configured")
-        if (
-            not fact.order_id
-            or int(fact.seller_player_id) <= 0
-            or int(fact.buyer_player_id) <= 0
-            or int(fact.seller_owner_revision) <= 0
-            or not fact.seller_account
-        ):
-            raise TradeRejection(ERR_INVALID_PARAMETER, "incomplete completed trade fact")
-        if int(fact.seller_player_id) == int(fact.buyer_player_id) or (
-            fact.buyer_account and fact.seller_account == fact.buyer_account
-        ):
-            raise TradeRejection(ERR_TRADE_CANNOT_TRADE_SELF, "cannot count self trade")
-
-        key = SellerCreditKey(
-            seller_player_id=int(fact.seller_player_id),
-            owner_revision=int(fact.seller_owner_revision),
-        )
-        profile = await self._ensure_epoch_profile(
-            fact.seller_player_id, fact.seller_account, fact.seller_owner_revision, fact.settled_at_ms
-        )
-        inserted = await self.store.mark_seller_order_completed(fact.order_id, key)
-        if inserted:
-            profile.completed_orders += 1
-            recompute_credit_metrics(profile)
-            await self.store.save_credit_profile(profile)
+        profile, _ = epoch_profile(await self.store.get_credit_profile(pid), pid, account, rev, 0)
         return profile
+
+    async def record_completed_trade_tx(self, tx: SellerCreditTx, fact: CompletedTradeFact) -> None:
+        """在合同结案的同一笔事务里给卖家加一笔真实成交；合同属于前任时不记到现任头上。
+
+        一张合同从没结案变成结案只发生一次，成交数随它一起提交，所以不需要按订单去重的行。
+        """
+        fact.check()
+        profile, current = await load_epoch_profile(
+            tx, fact.seller_player_id, fact.seller_account, fact.seller_owner_revision, fact.settled_at_ms
+        )
+        if not current:
+            return
+        profile.completed_orders += 1
+        recompute_credit_metrics(profile)
+        await tx.save_credit_profile(profile)
 
     async def submit_review(
         self,
@@ -539,35 +736,34 @@ class SellerCreditService:
         now_ms: int,
     ) -> tuple[SellerReviewRecord, SellerCreditProfile, bool]:
         """买家对已完成托管订单在 7 日窗口内提交评价（幂等、防改评、多维防刷分）。"""
-        if self.store is None:
-            raise StoreUnavailableError("seller credit store not configured")
         t = req.trade
-        rating = int(req.rating)
-        if (
-            not t.order_id
-            or int(t.seller_player_id) <= 0
-            or int(t.buyer_player_id) <= 0
-            or int(t.seller_owner_revision) <= 0
-            or not t.seller_account
-            or rating not in (SELLER_RATING_POSITIVE, SELLER_RATING_NEUTRAL, SELLER_RATING_NEGATIVE)
-        ):
-            raise TradeRejection(ERR_INVALID_PARAMETER, "invalid seller review request")
-        if int(t.seller_player_id) == int(t.buyer_player_id) or (
-            t.buyer_account and t.seller_account == t.buyer_account
-        ):
-            raise TradeRejection(ERR_TRADE_CANNOT_TRADE_SELF, "cannot review self")
-
+        if int(req.rating) not in (SELLER_RATING_POSITIVE, SELLER_RATING_NEUTRAL, SELLER_RATING_NEGATIVE):
+            raise TradeRejection(ERR_INVALID_PARAMETER, "invalid seller review rating")
+        t.check()
         policy = self.policy.normalized()
         now = int(now_ms)
         settled = int(t.settled_at_ms)
         if now < settled or now - settled > policy.review_window_ms:
             raise TradeRejection(ERR_TRADE_AUCTION_ENDED, "review window expired")
-
-        key = SellerCreditKey(
-            seller_player_id=int(t.seller_player_id),
-            owner_revision=int(t.seller_owner_revision),
+        # 买家的护栏行一起锁：评价行存着他的账号，删角清理跑过之后不能再写进去。
+        return await self._locked_tx(
+            (t.seller_player_id, t.buyer_player_id),
+            lambda tx: self._submit_review_tx(tx, policy, req, now),
         )
-        prior = await self.store.get_seller_review_by_order(t.order_id)
+
+    @staticmethod
+    async def _submit_review_tx(
+        tx: SellerCreditTx,
+        policy: SellerCreditPolicy,
+        req: SellerReviewRequest,
+        now: int,
+    ) -> tuple[SellerReviewRecord, SellerCreditProfile, bool]:
+        t = req.trade
+        rating = int(req.rating)
+        profile, current = await load_epoch_profile(
+            tx, t.seller_player_id, t.seller_account, t.seller_owner_revision, now
+        )
+        prior = await tx.get_seller_review(t.order_id)
         if prior is not None:
             if (
                 int(prior.rating) != rating
@@ -575,29 +771,26 @@ class SellerCreditService:
                 or int(prior.seller_player_id) != int(t.seller_player_id)
             ):
                 raise TradeRejection(ERR_TRADE_REQUEST_CONFLICT, "conflicting review replay")
-            profile = await self._ensure_epoch_profile(
-                t.seller_player_id, t.seller_account, t.seller_owner_revision, now
-            )
             return prior, profile, True
 
-        profile = await self.record_completed_trade(t)
-
         buyer_key = t.buyer_account or f"player:{int(t.buyer_player_id)}"
-        seller_ip = normalize_env_token(t.seller_ip) or profile.last_ip
-        seller_dev = normalize_env_token(t.seller_device_id) or profile.last_device_id
         buyer_ip = normalize_env_token(t.buyer_ip)
         buyer_dev = normalize_env_token(t.buyer_device_id)
-
-        window_start = now - policy.pair_score_window_ms if now > policy.pair_score_window_ms else 0
-        pair_count = await self.store.count_pair_scored_reviews(
-            key, buyer_key, buyer_ip, buyer_dev, window_start, now
+        pair_count = await tx.count_pair_scored_reviews(
+            int(t.seller_player_id),
+            int(t.seller_owner_revision),
+            buyer_key,
+            buyer_ip,
+            buyer_dev,
+            max(0, now - policy.pair_score_window_ms),
+            now,
         )
 
-        counted = True
-        # 1) 买卖双方同 IP 或同设备互评：防自开小号或工作室同机刷分。
-        if (seller_ip and buyer_ip and seller_ip == buyer_ip) or (
-            seller_dev and buyer_dev and seller_dev == buyer_dev
-        ):
+        # 0) 卖出这一单的主人已经不是现任：只留痕。
+        counted = current
+        # 1) 买卖双方同 IP 或同设备互评：防自开小号或工作室同机刷分。设备和卖家全部常用设备比；地址只和他最近一次的比，
+        #    手机流量的出口地址许多人共用，和他用过的地址都比一遍会误伤真买家。
+        if (buyer_ip and buyer_ip == profile.last_ip) or (buyer_dev and buyer_dev in profile.known_devices):
             counted = False
         # 2) 低于最低计分金额的好评不涨分。
         if rating == SELLER_RATING_POSITIVE and int(t.amount_minor) < policy.min_score_amount_minor:
@@ -628,39 +821,176 @@ class SellerCreditService:
             comment=req.comment.strip(),
             created_at_ms=now,
         )
-        await self.store.save_seller_review(rec)
+        await tx.save_seller_review(rec)
         if counted:
             if rating == SELLER_RATING_POSITIVE:
                 profile.positive_reviews += 1
             elif rating == SELLER_RATING_NEUTRAL:
                 profile.neutral_reviews += 1
-            elif rating == SELLER_RATING_NEGATIVE:
+            else:
                 profile.negative_reviews += 1
             recompute_credit_metrics(profile)
-            await self.store.save_credit_profile(profile)
+            await tx.save_credit_profile(profile)
         return rec, profile, False
 
-    async def record_violation(self, rec: SellerViolationRecord) -> SellerCreditProfile:
-        """记入核实违约/欺诈/拒付（按 case_id 幂等扣分并立即降级风控档）。"""
-        if self.store is None:
-            raise StoreUnavailableError("seller credit store not configured")
-        if (
-            not rec.case_id
-            or int(rec.seller_player_id) <= 0
-            or int(rec.seller_owner_revision) <= 0
-            or not rec.seller_account
-        ):
-            raise TradeRejection(ERR_INVALID_PARAMETER, "invalid seller violation record")
-        profile = await self._ensure_epoch_profile(
-            rec.seller_player_id, rec.seller_account, rec.seller_owner_revision, rec.recorded_at_ms
-        )
-        if await self.store.has_seller_violation(rec.case_id):
-            return profile
-        await self.store.save_seller_violation(rec)
-        profile.violation_count += 1
-        recompute_credit_metrics(profile)
-        await self.store.save_credit_profile(profile)
-        return profile
+    # -- 人工改信用（经后台双人复核；execute=False 时同样加锁试算，不写） -------------------------------------
+
+    async def _apply_ruling(
+        self,
+        seller: ContractSeller,
+        ruling: SellerCreditRuling,
+        body: Callable[[SellerCreditTx, bool, SellerCreditOutcome], Awaitable[None]],
+    ) -> SellerCreditOutcome:
+        """三种人工改信用的共同外壳：锁住卖家，读出这名角色现任的档案，交给 body 判断、修改与保存。
+
+        body 的第二个参数表示卖出那张合同的人就是现任。
+        """
+        if seller.player_id <= 0 or seller.owner_revision <= 0 or not seller.account or ruling.at_ms <= 0:
+            raise TradeRejection(ERR_INVALID_PARAMETER, "invalid seller credit ruling")
+
+        async def _tx(tx: SellerCreditTx) -> SellerCreditOutcome:
+            profile, current = await load_epoch_profile(
+                tx, seller.player_id, seller.account, seller.owner_revision, ruling.at_ms
+            )
+            out = SellerCreditOutcome(before=profile, after=replace(profile))
+            await body(tx, current, out)
+            return out
+
+        return await self._locked_tx((seller.player_id,), _tx)
+
+    async def record_violation(
+        self,
+        contract_id: int,
+        seller: ContractSeller,
+        ruling: SellerCreditRuling,
+        *,
+        execute: bool,
+    ) -> SellerCreditOutcome:
+        """给合同的卖家记一次经人工核实的违约、欺诈或恶意拒付：扣信用分、降到受限档，凭证留底。
+
+        违约的是前任时（角色已过户）只留凭证，不扣现任的分。一张合同最多一条：登记过的拒绝，撤销过的也不能再登记。
+        """
+
+        async def _body(tx: SellerCreditTx, current: bool, out: SellerCreditOutcome) -> None:
+            prior = await tx.get_seller_violation(contract_id)
+            if prior is not None:
+                if ruling.replays(prior.ruling):
+                    out.replayed = prior.ruling
+                    return
+                if prior.revocation.at_ms:
+                    raise ManualNotAllowedError(
+                        f"the violation of contract {contract_id} was recorded and then revoked ({prior.revocation}), "
+                        "one contract takes at most one"
+                    )
+                raise ManualNotAllowedError(
+                    f"a violation is already recorded for contract {contract_id} ({prior.ruling}), "
+                    "one contract takes at most one"
+                )
+            if current:
+                out.after.violation_count += 1
+                recompute_credit_metrics(out.after)
+            if not execute:
+                return
+            await tx.save_seller_violation(SellerViolationRecord(contract_id, seller, ruling))
+            if current:
+                await tx.save_credit_profile(out.after)
+
+        return await self._apply_ruling(seller, ruling, _body)
+
+    async def revoke_violation(
+        self,
+        contract_id: int,
+        seller: ContractSeller,
+        ruling: SellerCreditRuling,
+        *,
+        execute: bool,
+    ) -> SellerCreditOutcome:
+        """撤销登记错的那一次违约：凭证留着，标上撤销的依据；当初扣的是现任，就把那一次还给他，前任的不动现任的分。"""
+
+        async def _body(tx: SellerCreditTx, current: bool, out: SellerCreditOutcome) -> None:
+            violation = await tx.get_seller_violation(contract_id)
+            if violation is None:
+                raise ManualNotAllowedError(f"no violation is recorded for contract {contract_id}")
+            if ruling.replays(violation.revocation):
+                out.replayed = violation.revocation
+                return
+            if violation.revocation.at_ms:
+                raise ManualNotAllowedError(
+                    f"the violation of contract {contract_id} is already revoked ({violation.revocation})"
+                )
+            # 登记之后合同的卖家又改绑过（redirect）的，也没有谁的分要还。
+            counted = current and violation.seller == seller and out.before.violation_count > 0
+            if counted:
+                out.after.violation_count -= 1
+                recompute_credit_metrics(out.after)
+            if not execute:
+                return
+            await tx.save_violation_revocation(contract_id, ruling)
+            if counted:
+                await tx.save_credit_profile(out.after)
+
+        return await self._apply_ruling(seller, ruling, _body)
+
+    async def restore_cleared_credit(
+        self,
+        seller: ContractSeller,
+        reset_count: int,
+        ruling: SellerCreditRuling,
+        *,
+        execute: bool,
+    ) -> SellerCreditOutcome:
+        """把误清的信用补回去，用在核实过这一任从头到尾是同一个人之后。
+
+        清掉的成交、好评、中评加回现在的数目，冷静期结束；原来的常用设备与网段也并回来，不然他一用回旧设备又会被清一次。
+        reset_count 是操作人看过的清 0 次数：之后又清过一次，来的可能已经是别人，要重新核实。
+        """
+
+        async def _body(tx: SellerCreditTx, current: bool, out: SellerCreditOutcome) -> None:
+            cleared = out.before.cleared
+            if not current:
+                raise ManualNotAllowedError(
+                    f"role {seller.player_id} has changed hands since this contract, "
+                    "start from a contract sold by its current owner"
+                )
+            if ruling.replays(cleared.last_restore):
+                out.replayed = cleared.last_restore
+                return
+            if not out.before.env_credit_cleared:
+                raise ManualNotAllowedError(f"the credit of seller {seller.player_id} is not cleared")
+            if out.before.env_reset_count != int(reset_count):
+                raise ManualVersionChangedError(
+                    f"the credit of seller {seller.player_id} has been cleared {out.before.env_reset_count} times, "
+                    f"the operator reviewed {int(reset_count)}"
+                )
+            after = out.after
+            after.completed_orders += cleared.completed_orders
+            after.positive_reviews += cleared.positive_reviews
+            after.neutral_reviews += cleared.neutral_reviews
+            after.known_devices = merge_recent(cleared.known_devices, after.known_devices, MAX_KNOWN_SELLER_DEVICES)
+            after.known_networks = merge_recent(cleared.known_networks, after.known_networks, MAX_KNOWN_SELLER_NETWORKS)
+            after.env_credit_cleared = False
+            after.last_env_changed_at_ms = 0
+            after.cleared = ClearedSellerCredit(last_restore=ruling)
+            recompute_credit_metrics(after)
+            if execute:
+                await tx.save_credit_profile(after)
+
+        return await self._apply_ruling(seller, ruling, _body)
+
+    async def env_reset_count(self, seller_player_id: int) -> int:
+        """不加锁读这一任被清 0 的次数，没有档案回 0。给操作人看，补回时要原样带回来。"""
+        profile = await self.store.get_credit_profile(int(seller_player_id))
+        return 0 if profile is None else int(profile.env_reset_count)
+
+
+def seller_identity_of(rec: Message, w: Message) -> tuple[str, int]:
+    """合同的卖家建单时的账号与归属修订号；人民币寄售缺统一身份时取条款里冻结的那份。"""
+    account = str(w.seller_identity.account)
+    revision = int(w.seller_identity.owner_revision)
+    if int(rec.kind) == COMMERCE_KIND_RMB_CONSIGNMENT:
+        account = account or str(w.rmb.seller_account)
+        revision = revision or int(w.rmb.seller_owner_revision)
+    return account, revision
 
 
 def settled_trade_fact(
@@ -706,16 +1036,10 @@ def settled_trade_fact(
     if buyer_id == 0 or buyer_id == seller_id:
         return None
 
-    seller_acct = str(w.seller_identity.account) if w.HasField("seller_identity") else ""
-    seller_rev = int(w.seller_identity.owner_revision) if w.HasField("seller_identity") else 0
-    buyer_acct = str(w.buyer_identity.account) if w.HasField("buyer_identity") else ""
-    if kind == COMMERCE_KIND_RMB_CONSIGNMENT and w.HasField("rmb"):
-        if not seller_acct:
-            seller_acct = str(w.rmb.seller_account)
-        if seller_rev == 0:
-            seller_rev = int(w.rmb.seller_owner_revision)
-        if not buyer_acct:
-            buyer_acct = str(w.rmb.buyer_account)
+    seller_acct, seller_rev = seller_identity_of(rec, w)
+    buyer_acct = str(w.buyer_identity.account)
+    if kind == COMMERCE_KIND_RMB_CONSIGNMENT and not buyer_acct:
+        buyer_acct = str(w.rmb.buyer_account)
     if not seller_acct or seller_rev == 0 or (buyer_acct and seller_acct == buyer_acct):
         return None
 
@@ -742,8 +1066,8 @@ def parse_commerce_order_id(raw: str) -> int | None:
     return val if 0 < val <= UINT64_MAX else None
 
 
-def seller_credit_view(protocol: Protocol, profile: SellerCreditProfile) -> Message:
-    """投影对外脱敏的 trade.SellerCreditView（严禁下发账号、IP 与设备指纹）。"""
+def seller_credit_view(protocol: Protocol, profile: SellerCreditProfile, *, listing_limit: int = 0) -> Message:
+    """投影对外脱敏的 trade.SellerCreditView（严禁下发账号、IP 与设备指纹）。listing_limit 只在看自己时填，0 表示不展示。"""
     return protocol.message(
         "trade.SellerCreditView",
         seller_player_id=int(profile.seller_player_id),
@@ -763,6 +1087,7 @@ def seller_credit_view(protocol: Protocol, profile: SellerCreditProfile) -> Mess
         star_rating_tenths=int(profile.star_rating_tenths),
         positive_rate_bps=int(profile.positive_rate_bps),
         risk_tier=str(profile.risk_tier),
+        listing_limit=int(listing_limit),
     )
 
 
@@ -868,7 +1193,7 @@ class StoreReferencePriceReader:
             raise StoreUnavailableError("reference price store not configured")
         win = self.window_ms if self.window_ms > 0 else DEFAULT_REFERENCE_WINDOW_MS
         now = int(now_ms)
-        floor_ms = now - win if now > win else 0
+        floor_ms = max(1, now - win)  # 没结案的合同那一列恒为 0，从 1 起才不会扫到它们
         samples = await self._store.list_settled_market_fills(
             int(item_config_id),
             int(currency_type),
@@ -942,13 +1267,10 @@ class PlayerTradePolicy:
     allow_acquaintance_cooling_lock: bool = False
 
     def validate(self) -> None:
-        if self.mode and self.mode not in (
-            PLAYER_TRADE_MODE_STRICT_CONSUMABLES,
-            PLAYER_TRADE_MODE_ACQUAINTANCE_LOCKED,
-        ):
+        if self.mode not in ("", PLAYER_TRADE_MODE_STRICT_CONSUMABLES):
             raise ValueError(
-                f"player_trade.mode({self.mode!r}) must be empty, "
-                f"{PLAYER_TRADE_MODE_STRICT_CONSUMABLES!r} or {PLAYER_TRADE_MODE_ACQUAINTANCE_LOCKED!r}"
+                f"player_trade.mode({self.mode!r}) must be empty or {PLAYER_TRADE_MODE_STRICT_CONSUMABLES!r}: "
+                f"{PLAYER_TRADE_MODE_ACQUAINTANCE_LOCKED!r} still lacks the friend lookup and the post-trade item lock"
             )
         if int(self.max_reference_deviation_pct) < 0 or int(self.max_reference_deviation_pct) >= 100:
             raise ValueError(

@@ -112,11 +112,16 @@ class SceneSkillCasts:
             return 1003
         if not self.owner._usable(data, row):
             return 1001
-        if row.passive_stat or self._closed or self._frozen(player) or not data.derived_attributes_component.health:
+        if row.battle_model == 1 or row.passive_stat:
+            return 7004  # 回合模型只能在战斗里出手，不能交给旧即时制按秒再结算一遍；被动没有手动施放
+        target = self._target(world, request.target_id) if request.target_id else None
+        if target is not None and target is not player and self._player(target):
+            # 玩家之间只在回合制里交手：这里没有敌我、安全区和对人系数，门派技能也不进冷却，放行就能在主城把人打死
+            return 7002
+        if self._closed or self._frozen(player) or not data.derived_attributes_component.health:
             return 7004
         if self.scene.locations.get(player.player_id) is not world or world.players.get(player.player_id) is not player:
             return 7004
-        target = self._target(world, request.target_id) if request.target_id else None
         if row.targeting_mode and not request.target_id:
             return 7001
         for mode in row.targeting_mode:
@@ -214,7 +219,7 @@ class SceneSkillCasts:
             self._broadcast(world, actor, "ScenePlayerSyncSyncBaseAttribute", state)
 
     def _publish_self_state_flags(self, actor, action_mask: int, combat_mask: int, state_seq: int) -> None:
-        if not self._player(actor) or self._frozen(actor) or actor.disconnect_at is not None:
+        if not self._player(actor) or actor.disconnect_at is not None:
             return
         msg = self.protocol.message(
             "SelfActorStateFlagsS2C",
@@ -365,6 +370,16 @@ class SceneSkillCasts:
             task = asyncio.create_task(self._heal_player(actor, due))
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
+
+    def leave_finished_combat(self) -> None:
+        """每步在脱战计时之后调用：不在交手、也没有施法在途的，离开「战斗」状态。
+
+        冻结中的不动（那时不推送），解冻后的下一步再判。与 C++ 版 SkillSystem::LeaveFinishedCombat 同一规则。
+        """
+        for actor in self.buffs.actors_in_state(ACTOR_COMBAT):
+            if (actor.entity not in self.casts and not self._frozen(actor)
+                    and not self.scene.combat_engagement.engaged(actor)):
+                self.buffs.set_action_state(actor, ACTOR_COMBAT, False)
 
     async def _heal_player(self, player, due) -> None:
         try:

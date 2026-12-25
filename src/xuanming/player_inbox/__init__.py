@@ -6,16 +6,14 @@ from .notify import InboxNotifier, KafkaInboxNotifier, NotifyResult, NullInboxNo
 from .registry import InboxRegistry
 from .service import PlayerInboxService
 from .sql_store import SqlInboxStore, open_pool
-from .store import DataServiceDirectory, GrpcDataServiceDirectory, InboxStore, MemoryInboxStore
+from .store import DataServiceDirectory, GrpcDataServiceDirectory
 
 __all__ = [
     "DataServiceDirectory",
     "GrpcDataServiceDirectory",
     "InboxNotifier",
     "InboxRegistry",
-    "InboxStore",
     "KafkaInboxNotifier",
-    "MemoryInboxStore",
     "NotifyResult",
     "NullInboxNotifier",
     "PlayerInboxConfig",

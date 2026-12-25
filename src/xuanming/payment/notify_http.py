@@ -13,8 +13,10 @@ import logging
 
 from aiohttp import web
 
+from ..http_body import read_limited
 from .channels import HandshakeChannel
 from .errors import BadSignatureError, TempUnavailableError
+from .metrics import NOTIFICATIONS
 from .model import AckKind
 from .service import PaymentCore
 
@@ -79,12 +81,14 @@ class PaymentNotifyServer:
             return web.Response(status=405, text="method not allowed")
 
         def ack(kind: AckKind) -> web.Response:
+            NOTIFICATIONS.inc(
+                channel=ch.name, outcome={AckKind.OK: "handled", AckKind.RETRY: "retry"}.get(kind, "rejected"))
             status, body, content_type = ch.format_ack(kind)
             headers = {"Content-Type": content_type} if content_type else None
             return web.Response(status=status, body=body, headers=headers)
 
         try:
-            body = await request.content.read(MAX_BODY_BYTES + 1)
+            body = await read_limited(request.content, MAX_BODY_BYTES)
         except Exception as exc:
             logger.warning("payment notify read body failed channel=%s: %s", ch.name, exc)
             return ack(AckKind.REJECTED)

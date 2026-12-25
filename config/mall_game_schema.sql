@@ -7,6 +7,9 @@ CREATE TABLE IF NOT EXISTS commerce_schema_version (
   storage_contract VARCHAR(80) NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- 种子行，由 schemamigrate 写；值与 mall_game/models.py 的 STORAGE_CONTRACT 一致，服务启动时核对。
+INSERT IGNORE INTO commerce_schema_version(version, storage_contract) VALUES (1, 'mall-game-official-sku-v6-reversal-refund');
+
 CREATE TABLE IF NOT EXISTS commerce_buyer_guard (
   buyer_id VARCHAR(20) PRIMARY KEY
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
@@ -166,6 +169,8 @@ CREATE TABLE IF NOT EXISTS commerce_admin_command (
   request_digest VARCHAR(64) NOT NULL,
   result_json MEDIUMTEXT NOT NULL,
   created_ms BIGINT NOT NULL,
+  proposer VARBINARY(64) NULL,
+  approver VARBINARY(64) NULL,
   PRIMARY KEY (actor, request_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -196,7 +201,7 @@ CREATE TABLE IF NOT EXISTS commerce_consignment (
   market_zone BIGINT NOT NULL,
   asset_kind VARCHAR(16) NOT NULL,
   asset_currency_type INT NULL,
-  escrow_reference VARCHAR(20) NOT NULL,
+  escrow_reference VARCHAR(32) NOT NULL,
   escrow_proof VARCHAR(64) NOT NULL,
   request_digest VARCHAR(64) NOT NULL,
   title VARCHAR(128) NOT NULL,
@@ -207,6 +212,7 @@ CREATE TABLE IF NOT EXISTS commerce_consignment (
   sale_end_ms BIGINT NOT NULL,
   state VARCHAR(24) NOT NULL,
   current_order_sn VARCHAR(36) NULL,
+  designated_buyer_account VARBINARY(191) NULL,
   created_ms BIGINT NOT NULL,
   UNIQUE KEY uk_consignment_escrow (escrow_reference),
   INDEX idx_consignment_state (state, listing_id),
@@ -222,7 +228,7 @@ CREATE TABLE IF NOT EXISTS commerce_consignment_order (
   buyer_owner_revision VARBINARY(20) NOT NULL,
   request_id VARBINARY(128) NOT NULL,
   seller_account VARBINARY(191) NOT NULL,
-  escrow_reference VARCHAR(20) NOT NULL,
+  escrow_reference VARCHAR(32) NOT NULL,
   escrow_proof VARCHAR(64) NOT NULL,
   fee_bps INT NOT NULL,
   cooling_ms BIGINT NOT NULL,
@@ -243,12 +249,15 @@ CREATE TABLE IF NOT EXISTS commerce_seller_income (
   reserved_fen BIGINT NOT NULL DEFAULT 0,
   paid_fen BIGINT NOT NULL DEFAULT 0,
   forfeited_fen BIGINT NOT NULL DEFAULT 0,
+  dispute_frozen_fen BIGINT NOT NULL DEFAULT 0,
+  dispute_case_id VARCHAR(64) NULL,
   available_ms BIGINT NOT NULL,
   INDEX idx_seller_income (account, order_sn),
   CHECK (gross_fen > 0),
   CHECK (fee_fen >= 0 AND net_fen >= 0),
   CHECK (fee_fen + net_fen = gross_fen),
-  CHECK (reserved_fen >= 0 AND paid_fen >= 0 AND forfeited_fen >= 0 AND reserved_fen + paid_fen + forfeited_fen <= net_fen)
+  CHECK (reserved_fen >= 0 AND paid_fen >= 0 AND forfeited_fen >= 0 AND dispute_frozen_fen >= 0
+    AND reserved_fen + paid_fen + forfeited_fen + dispute_frozen_fen <= net_fen)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS commerce_withdrawal (
@@ -310,7 +319,7 @@ CREATE TABLE IF NOT EXISTS commerce_reversal_intent (
   updated_ms BIGINT NOT NULL,
   INDEX idx_commerce_reversal_pending (status, updated_ms, order_sn),
   CHECK (revision > 0),
-  CHECK (status IN ('PENDING', 'REVERSED', 'DELIVERED', 'MANUAL')),
+  CHECK (status IN ('PENDING', 'REVERSED', 'DELIVERED', 'MANUAL', 'REFUND_PENDING')),
   CHECK (updated_ms >= 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 

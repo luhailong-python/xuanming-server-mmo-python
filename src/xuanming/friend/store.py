@@ -45,6 +45,7 @@ from .model import (
     FriendEntry,
     FriendRequestEntry,
     FriendRules,
+    PURGE_BATCH_STATEMENTS,
     PlayerBrief,
     RECOMMEND_ANCHOR_WINDOW,
     REQUEST_ID_BIZ_TAG,
@@ -279,7 +280,11 @@ class FriendTxHandle(TypingProtocol):
         self, player_id: int, exclude: Sequence[int], pivot: int, limit: int
     ) -> list[RecommendCandidate]: ...
 
-    async def query_purge_peers(self, player_id: int) -> list[int]: ...
+    async def query_purge_friends(self, player_id: int, limit: int) -> list[int]: ...
+
+    async def query_purge_requests(self, player_id: int, limit: int) -> list[tuple[int, int]]: ...
+
+    async def query_purge_blocks(self, player_id: int, limit: int) -> list[tuple[int, int]]: ...
 
     async def delete_request_row(self, from_player_id: int, to_player_id: int) -> None: ...
 
@@ -922,31 +927,43 @@ class FriendStoreCore:
         return self._protocol.message("rolefence.ApplyRoleFenceResponse")
 
     async def purge_removed_role(self, state: Message) -> Message:
+        """注销清理。一批一个事务；调用方的预算用完就停在两批之间，下一轮接着清。"""
         if not valid_role_fence_state(state) or state.account != "" or int(state.freeze_token) != 0:
             raise InvalidRoleFenceStateError("PurgeRemovedRole requires tombstone state (empty account, zero token)")
 
         player_id = int(state.player_id)
 
-        async def _work(tx: FriendTxHandle) -> Message:
+        async def _purge_batch(tx: FriendTxHandle) -> bool:
             now_ms = self._clock_ms()
             await tx.apply_role_fence(state, now_ms)
             fence = await tx.lock_role_fence(player_id)
             if fence is None or fence.account != "":
                 raise StoreUnavailableError(f"role_fence replica is not tombstone player={player_id}")
 
-            peers = ascending_unique_ids(await tx.query_purge_peers(player_id))
-            # 与写路径同一锁序：role_fence -> friend_capacity(本角色 + 全部对端升序点锁) -> 主键点删。
-            for guard_id in ascending_unique_ids((player_id, *peers)):
+            # 与写路径同一锁序：role_fence -> friend_capacity（本角色 + 这一批对端升序点锁）-> 主键点删。
+            # 每个好友五条语句：锁对端容量、删两条边、减两边计数。
+            friends = await tx.query_purge_friends(player_id, PURGE_BATCH_STATEMENTS // 5)
+            for guard_id in ascending_unique_ids((player_id, *friends)):
                 await tx.lock_capacity_row(guard_id)
-            for peer in peers:
-                await _delete_friend_edges(tx, player_id, peer, now_ms)
-                for left, right in ((player_id, peer), (peer, player_id)):
-                    await tx.delete_request_row(left, right)
-                    await tx.delete_block(left, right)
+            for friend in friends:
+                await _delete_friend_edges(tx, player_id, friend, now_ms)
+            if friends:
+                return True
+            for query, delete in (
+                (tx.query_purge_requests, tx.delete_request_row),
+                (tx.query_purge_blocks, tx.delete_block),
+            ):
+                pairs = sorted(await query(player_id, PURGE_BATCH_STATEMENTS))
+                for left, right in pairs:
+                    await delete(left, right)
+                if pairs:
+                    return True
             await tx.delete_capacity_row(player_id)
-            return self._protocol.message("rolefence.PurgeRemovedRoleResponse")
+            return False
 
-        return await self._driver.run_tx(_work)
+        while await self._driver.run_tx(_purge_batch):
+            pass
+        return self._protocol.message("rolefence.PurgeRemovedRoleResponse")
 
 
 # ---------------------------------------------------------------------------
@@ -1244,24 +1261,14 @@ class _MemoryTx:
                 break
         return out
 
-    async def query_purge_peers(self, player_id: int) -> list[int]:
-        peers: set[int] = set()
-        for p, f in self._s.friends:
-            if p == player_id:
-                peers.add(f)
-            if f == player_id:
-                peers.add(p)
-        for f, t in self._s.requests:
-            if f == player_id:
-                peers.add(t)
-            if t == player_id:
-                peers.add(f)
-        for p, b in self._s.blocks:
-            if p == player_id:
-                peers.add(b)
-            if b == player_id:
-                peers.add(p)
-        return sorted(peers)
+    async def query_purge_friends(self, player_id: int, limit: int) -> list[int]:
+        return sorted({b if a == player_id else a for a, b in self._s.friends if player_id in (a, b)})[:limit]
+
+    async def query_purge_requests(self, player_id: int, limit: int) -> list[tuple[int, int]]:
+        return [pair for pair in self._s.requests if player_id in pair][:limit]
+
+    async def query_purge_blocks(self, player_id: int, limit: int) -> list[tuple[int, int]]:
+        return [pair for pair in self._s.blocks if player_id in pair][:limit]
 
     async def delete_request_row(self, from_player_id: int, to_player_id: int) -> None:
         self._s.requests.pop((from_player_id, to_player_id), None)

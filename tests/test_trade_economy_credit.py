@@ -17,6 +17,7 @@ from xuanming.login.caller_auth import CallerVerifier
 from xuanming.protocol import Protocol
 from xuanming.runtime import Runtime
 from xuanming.trade import (
+    BASE_MARKET_LISTING_LIMIT,
     COMMERCE_KIND_AUCTION_LOT,
     COMMERCE_KIND_CONSIGNMENT,
     COMMERCE_KIND_MARKET_MATCH,
@@ -36,14 +37,13 @@ from xuanming.trade import (
     ERR_TRADE_CANNOT_TRADE_SELF,
     ERR_TRADE_COUNTERPARTY_UNKNOWN,
     ERR_TRADE_FEATURE_DISABLED,
+    ERR_TRADE_ORDER_LIMIT,
     ERR_TRADE_ORDER_NOT_FOUND,
     ERR_TRADE_ORDER_STATE_CONFLICT,
     ERR_TRADE_REQUEST_CONFLICT,
     ERR_TRADE_TITLE_SENSITIVE,
     PLAYER_TRADE_MODE_ACQUAINTANCE_LOCKED,
     PLAYER_TRADE_MODE_STRICT_CONSUMABLES,
-    SELLER_CREDIT_SCHEMA_DDL,
-    SELLER_CREDIT_TABLES,
     SELLER_RATING_NEGATIVE,
     SELLER_RATING_NEUTRAL,
     SELLER_RATING_POSITIVE,
@@ -52,9 +52,11 @@ from xuanming.trade import (
     SELLER_RISK_TIER_TRUSTED,
     TEXT_VERDICT_PASS,
     TEXT_VERDICT_REJECT,
+    CachedMarketQuotes,
     CommerceEngine,
     CompletedTradeFact,
     ContentCheckResult,
+    ContractSeller,
     MarketFillSample,
     MemoryTradeStore,
     PlayerTradeGuard,
@@ -62,9 +64,9 @@ from xuanming.trade import (
     ReferencePrice,
     RmbConsignments,
     RoleOriginal,
-    SellerCreditKey,
     SellerCreditPolicy,
     SellerCreditProfile,
+    SellerCreditRuling,
     SellerCreditService,
     SellerEnvironmentEvent,
     SellerReviewRecord,
@@ -81,7 +83,17 @@ from xuanming.trade import (
     compute_reference_price,
     settled_trade_fact,
 )
+from xuanming.trade.commerce_engine import GUARDED_SELLER_LISTING_LIMIT, TRUSTED_SELLER_EXTRA_LISTINGS
+from xuanming.trade.economy_credit import ClearedSellerCredit
+from xuanming.trade.errors import (
+    InvalidRoleFenceStateError,
+    ManualNotAllowedError,
+    ManualVersionChangedError,
+    StoreUnavailableError,
+    TradeRoleConflictError,
+)
 from xuanming.trade.mall_adapter import MallAdapter, parse_rmb_listing_view
+from xuanming.trade.model import CommerceCursor, ListingQuery
 from xuanming.trade.store import _MemoryTx
 
 PROTOCOL = Protocol()
@@ -164,276 +176,390 @@ async def _seed_commerce_record(store: MemoryTradeStore, rec, wf) -> None:
 
 # -- 1. SellerCreditService 核心规则（累计/过户清空/异地换机清 0/防刷分/违约） ---------------------------
 
-@_async_test
-async def test_seller_credit_accumulates_and_resets_completely_on_transfer():
-    base_now = 1_760_000_000_000
+NOW = 1_760_000_000_000
+
+
+def _credit_rig(owners: dict[int, str], policy: SellerCreditPolicy = SellerCreditPolicy()):
     role_dir = StubRoleDir()
-    role_dir.register(1001, "old-owner-acct", owner_revision=1)
+    for player_id, account in owners.items():
+        role_dir.register(player_id, account)
     store = MemoryTradeStore(PROTOCOL, role_directory=role_dir)
-    svc = SellerCreditService(
-        store=store,
-        ownership=StoreOwnershipLookup(store),
-        policy=SellerCreditPolicy(min_score_amount_minor=100),
-    )
+    return role_dir, store, SellerCreditService(store=store, ownership=StoreOwnershipLookup(store), policy=policy)
 
-    for i in range(1, 21):
-        fact = CompletedTradeFact(
-            order_id=f"order-old-{i:02d}",
-            seller_player_id=1001,
-            seller_account="old-owner-acct",
-            seller_owner_revision=1,
-            buyer_player_id=2000 + i,
-            buyer_account=f"buyer-acct-{i:02d}",
-            amount_minor=500,
-            settled_at_ms=base_now + i * 1000,
-        )
-        rec, _, replayed = await svc.submit_review(
-            SellerReviewRequest(trade=fact, rating=SELLER_RATING_POSITIVE),
-            fact.settled_at_ms + 500,
-        )
-        assert not replayed
-        assert rec.counted_for_score
 
-    old_prof = await svc.get_profile(1001, base_now + 30_000)
-    assert old_prof.completed_orders == 20
-    assert old_prof.positive_reviews == 20
-    assert old_prof.credit_score == 100
-    assert old_prof.star_rating_tenths == 50
-    assert old_prof.positive_rate_bps == 10000
-    assert old_prof.risk_tier == SELLER_RISK_TIER_TRUSTED
-    assert not old_prof.ownership_changed
+def _fact(order_id: str, buyer: int, **kwargs) -> CompletedTradeFact:
+    fields = {
+        "seller_player_id": 5001,
+        "seller_account": "seller-env",
+        "seller_owner_revision": 1,
+        "buyer_account": f"buyer-{buyer}",
+        "amount_minor": 500,
+        "settled_at_ms": NOW,
+    }
+    return CompletedTradeFact(order_id=order_id, buyer_player_id=buyer, **{**fields, **kwargs})
 
-    # 角色过户给新号主 -> 历史信用清空并进入 new_or_transferred 保护档
-    transfer_time = base_now + 100_000
-    role_dir.register(1001, "new-owner-acct", owner_revision=2)
-    await svc.on_character_transferred(1001, "new-owner-acct", 2, transfer_time)
 
-    new_prof = await svc.get_profile(1001, transfer_time + 1_000)
-    assert new_prof.owner_account == "new-owner-acct"
-    assert new_prof.owner_revision == 2
-    assert new_prof.ownership_changed is True
-    assert new_prof.ownership_changed_at_ms == transfer_time
-    assert new_prof.completed_orders == 0
-    assert new_prof.positive_reviews == 0
-    assert new_prof.credit_score == DEFAULT_SELLER_INITIAL_SCORE
-    assert new_prof.star_rating_tenths == DEFAULT_SELLER_INITIAL_STAR_TENTHS
-    assert new_prof.risk_tier == SELLER_RISK_TIER_NEW_OR_TRANSFERRED
+async def _settle(store: MemoryTradeStore, svc: SellerCreditService, fact: CompletedTradeFact) -> None:
+    """合同结案那笔事务里给卖家加一笔成交。"""
 
-    # 过户前旧单迟到好评只落 revision=1，不污染新号主 revision=2
-    late_old = CompletedTradeFact(
-        order_id="order-old-late-99",
-        seller_player_id=1001,
-        seller_account="old-owner-acct",
-        seller_owner_revision=1,
-        buyer_player_id=2999,
-        buyer_account="buyer-late-99",
-        amount_minor=500,
-        settled_at_ms=transfer_time - 1_000,
-    )
-    await svc.submit_review(SellerReviewRequest(trade=late_old, rating=SELLER_RATING_POSITIVE), transfer_time + 2_000)
-    still_clean = await svc.get_profile(1001, transfer_time + 3_000)
-    assert still_clean.completed_orders == 0
-    assert still_clean.positive_reviews == 0
-    assert still_clean.credit_score == DEFAULT_SELLER_INITIAL_SCORE
+    async def _tx(tx) -> None:
+        await svc.record_completed_trade_tx(tx, fact)
+
+    await store.run_role_tx(_tx)
+
+
+async def _review(svc: SellerCreditService, fact: CompletedTradeFact, rating: int = SELLER_RATING_POSITIVE, at: int = NOW):
+    return await svc.submit_review(SellerReviewRequest(trade=fact, rating=rating), at)
 
 
 @_async_test
-async def test_seller_credit_anti_wash_env_wipe_and_violations():
-    now = 1_760_000_000_000
-    role_dir = StubRoleDir()
-    role_dir.register(5001, "seller-env", owner_revision=1)
-    store = MemoryTradeStore(PROTOCOL, role_directory=role_dir)
-    svc = SellerCreditService(
-        store=store,
-        ownership=StoreOwnershipLookup(store),
-        policy=SellerCreditPolicy(
-            max_scored_reviews_per_pair_in_window=1,
-            min_score_amount_minor=100,
-            post_env_change_score_cooldown_ms=5_000,
-        ),
+async def test_seller_credit_accumulates_and_resets_completely_on_transfer():
+    role_dir, store, svc = _credit_rig(
+        {5001: "seller-env", **{pid: f"buyer-{pid}" for pid in (*range(2001, 2021), 2999)}},
+        SellerCreditPolicy(min_score_amount_minor=100),
     )
+    for buyer in range(2001, 2021):
+        fact = _fact(f"commerce:{buyer}", buyer)
+        await _settle(store, svc, fact)
+        rec, _, replayed = await _review(svc, fact)
+        assert rec.counted_for_score and not replayed
 
-    # 同账号自评拒绝
+    old = await svc.get_profile(5001)
+    assert (old.completed_orders, old.positive_reviews, old.credit_score) == (20, 20, 100)
+    assert (old.star_rating_tenths, old.positive_rate_bps, old.risk_tier) == (50, 10000, SELLER_RISK_TIER_TRUSTED)
+    assert not old.ownership_changed
+
+    # 过户：前任写过的评价抹掉个人信息，档案整行换成新主人的初始信用
+    await svc.record_seller_environment(SellerEnvironmentEvent(5001, "seller-env", 1, "203.0.113.10", "dev-old", NOW))
+    role_dir.register(5001, "new-owner", owner_revision=2)
+    await store.merge_role_fence(role_dir.states[5001], NOW)
+
+    async def _transfer(tx) -> None:
+        await svc.on_character_transferred_tx(tx, 5001, "new-owner", 2, NOW + 1_000)
+
+    await store.run_role_tx(_transfer)
+    new = await svc.get_profile(5001)
+    assert (new.owner_account, new.owner_revision) == ("new-owner", 2)
+    assert new.ownership_changed and new.ownership_changed_at_ms == NOW + 1_000
+    assert (new.completed_orders, new.positive_reviews, new.credit_score) == (0, 0, DEFAULT_SELLER_INITIAL_SCORE)
+    assert (new.star_rating_tenths, new.risk_tier) == (
+        DEFAULT_SELLER_INITIAL_STAR_TENTHS,
+        SELLER_RISK_TIER_NEW_OR_TRANSFERRED,
+    )
+    assert new.last_ip == "" and new.known_devices == () and new.known_networks == ()
+
+    # 前任的旧单：成交、评价、迟到的来源都不记到新主人头上，评价仍留痕
+    late = _fact("commerce:2999", 2999)
+    await _settle(store, svc, late)
+    late_rec, _, _ = await _review(svc, late)
+    assert not late_rec.counted_for_score
+    _, cleared = await svc.record_seller_environment(
+        SellerEnvironmentEvent(5001, "seller-env", 1, "198.51.100.9", "dev-x", NOW + 2_000)
+    )
+    assert not cleared
+    assert await svc.get_profile(5001) == new
+
+
+@_async_test
+async def test_seller_environment_is_compared_by_network():
+    _, _, svc = _credit_rig({5001: "seller-env"})
+
+    async def seen(ip: str, device: str, *, existing_only: bool = False):
+        return await svc.record_seller_environment(
+            SellerEnvironmentEvent(5001, "seller-env", 1, ip, device, NOW, existing_only)
+        )
+
+    # 从没卖过东西的人只是进游戏，不为他建行
+    assert await seen("203.0.113.10", "DEV-A", existing_only=True) == (None, False)
+
+    assert (await seen("203.0.113.10", "DEV-A"))[1] is False
+    # 同一网段里的新设备（家里开新电脑，宽带重拨换了末段）、常用设备去外地，都不算换人
+    assert (await seen("203.0.113.77", "dev-pc"))[1] is False
+    prof, cleared = await seen("198.51.100.22", "dev-a")
+    assert not cleared and prof.known_networks == ("203.0.113.0/24", "198.51.100.0/24")
+    # 没报设备：不判，也不把这个网段记成常用，不然先不报设备登一次就把陌生网段洗白了
+    prof, cleared = await seen("192.0.2.5", "")
+    assert not cleared and "192.0.2.0/24" not in prof.known_networks and prof.last_ip == "192.0.2.5"
+    # IPv6 按前 48 位比
+    assert (await seen("2001:db8:1::1", "dev-a"))[1] is False
+    assert (await seen("2001:db8:1:ffff::9", "dev-new"))[1] is False
+    # 没见过的设备出现在没见过的网段：清 0，常用设备与网段只留这一次的
+    prof, cleared = await seen("192.0.2.5", "dev-thief")
+    assert cleared and prof.known_devices == ("dev-thief",) and prof.known_networks == ("192.0.2.0/24",)
+
+
+@_async_test
+async def test_seller_credit_anti_wash_and_environment_wipe():
+    buyers = {pid: f"buyer-{pid}" for pid in (5901, 5902, 6000, 6001, 6002, 6003, 6010, 6011)}
+    _, store, svc = _credit_rig(
+        {5001: "seller-env", **buyers},
+        SellerCreditPolicy(min_score_amount_minor=100, post_env_change_score_cooldown_ms=5_000),
+    )
     with pytest.raises(TradeRejection) as exc_self:
-        await svc.submit_review(
-            SellerReviewRequest(
-                trade=CompletedTradeFact(
-                    order_id="self-ord",
-                    seller_player_id=5001,
-                    seller_account="seller-env",
-                    seller_owner_revision=1,
-                    buyer_player_id=5002,
-                    buyer_account="seller-env",
-                    amount_minor=500,
-                    settled_at_ms=now,
-                ),
-                rating=SELLER_RATING_POSITIVE,
-            ),
-            now + 100,
-        )
+        await _review(svc, _fact("commerce:1", 6000, buyer_account="seller-env"))
     assert exc_self.value.tip_id == ERR_TRADE_CANNOT_TRADE_SELF
-
-    # 超出 7 天评价窗口拒绝
     with pytest.raises(TradeRejection) as exc_end:
-        await svc.submit_review(
-            SellerReviewRequest(
-                trade=CompletedTradeFact(
-                    order_id="expired-ord",
-                    seller_player_id=5001,
-                    seller_account="seller-env",
-                    seller_owner_revision=1,
-                    buyer_player_id=6000,
-                    buyer_account="buyer-exp",
-                    amount_minor=500,
-                    settled_at_ms=now,
-                ),
-                rating=SELLER_RATING_POSITIVE,
-            ),
-            now + 8 * DAY_MS,
-        )
+        await _review(svc, _fact("commerce:1", 6000), at=NOW + 8 * DAY_MS)
     assert exc_end.value.tip_id == ERR_TRADE_AUCTION_ENDED
 
-    # 基线环境 + 2 笔真实好评 (60 -> 64)
-    p0, cleared = await svc.record_seller_environment(
-        SellerEnvironmentEvent(5001, "seller-env", 1, ip="203.0.113.10", device_id="DEV-AAA", observed_at_ms=now)
-    )
-    assert not cleared and p0.credit_score == 60
-    for i in (1, 2):
+    env = functools.partial(SellerEnvironmentEvent, 5001, "seller-env", 1)
+    await svc.record_seller_environment(env("203.0.113.10", "dev-aaa", NOW))
+    for buyer in (5901, 5902):
+        fact = _fact(f"commerce:{buyer}", buyer)
+        await _settle(store, svc, fact)
+        await _review(svc, fact)
+    assert (await svc.get_profile(5001)).credit_score == 64
+
+    wiped, cleared = await svc.record_seller_environment(env("198.51.100.88", "dev-ccc", NOW + 1_000))
+    assert cleared and wiped.env_credit_cleared and wiped.env_reset_count == 1
+    assert (wiped.completed_orders, wiped.positive_reviews, wiped.credit_score, wiped.star_rating_tenths) == (0, 0, 0, 10)
+    assert wiped.risk_tier == SELLER_RISK_TIER_RESTRICTED and wiped.guarded
+    assert (wiped.cleared.completed_orders, wiped.cleared.positive_reviews) == (2, 2)
+
+    # 冷静期内的好评、和卖家同地址或同设备的好评、小额好评：只留痕，不涨分
+    for order, kwargs, at in (
+        ("commerce:11", {}, NOW + 2_000),
+        ("commerce:12", {"buyer_ip": "198.51.100.88"}, NOW + 9_000),
+        ("commerce:13", {"buyer_device_id": "dev-ccc"}, NOW + 9_000),
+        ("commerce:14", {"amount_minor": 99}, NOW + 9_000),
+    ):
+        rec, prof, _ = await _review(svc, _fact(order, 6000 + int(order[-1]) - 1, **kwargs), at=at)
+        assert not rec.counted_for_score and prof.credit_score == 0, order
+
+    rec, prof, _ = await _review(svc, _fact("commerce:21", 6010, buyer_device_id="emu-1"), at=NOW + 9_000)
+    assert rec.counted_for_score and prof.credit_score == 2
+    rec, prof, _ = await _review(svc, _fact("commerce:22", 6011, buyer_device_id="emu-1"), at=NOW + 9_100)
+    assert not rec.counted_for_score and prof.credit_score == 2
+
+
+@_async_test
+async def test_violation_rulings_and_credit_restore():
+    role_dir, store, svc = _credit_rig({5001: "seller-env", 5901: "buyer-5901"})
+    seller = ContractSeller(5001, "seller-env", 1)
+    env = functools.partial(SellerEnvironmentEvent, 5001, "seller-env", 1)
+    await svc.record_seller_environment(env("203.0.113.10", "dev-aaa", NOW))
+    fact = _fact("commerce:5901", 5901)
+    await _settle(store, svc, fact)
+    await _review(svc, fact)
+
+    def ruling(approval: str) -> SellerCreditRuling:
+        return SellerCreditRuling(NOW + 5, "alice.w", "ticket", "bob.k" if approval else "", approval)
+
+    # 试算不写；执行一次；同一个批准号重放不再扣；一张合同最多一条
+    dry = await svc.record_violation(77, seller, ruling("9001"), execute=False)
+    assert (dry.before.violation_count, dry.after.violation_count) == (0, 1)
+    assert (await svc.get_profile(5001)).violation_count == 0
+    done = await svc.record_violation(77, seller, ruling("9001"), execute=True)
+    assert done.replayed is None and done.after.risk_tier == SELLER_RISK_TIER_RESTRICTED
+    replay = await svc.record_violation(77, seller, ruling("9001"), execute=True)
+    assert replay.replayed == ruling("9001") and replay.after.violation_count == 1
+    with pytest.raises(ManualNotAllowedError):
+        await svc.record_violation(77, seller, ruling("9002"), execute=True)
+
+    # 异地换机清 0 不洗白违约；补回要带看过的清 0 次数
+    wiped, cleared = await svc.record_seller_environment(env("198.51.100.88", "dev-thief", NOW + 10))
+    assert cleared and wiped.violation_count == 1
+    with pytest.raises(ManualVersionChangedError):
+        await svc.restore_cleared_credit(seller, 9, ruling("9003"), execute=True)
+    back = (await svc.restore_cleared_credit(seller, 1, ruling("9003"), execute=True)).after
+    assert (back.completed_orders, back.positive_reviews, back.env_credit_cleared) == (1, 1, False)
+    assert back.known_devices == ("dev-aaa", "dev-thief") and back.last_env_changed_at_ms == 0
+    assert (await svc.restore_cleared_credit(seller, 1, ruling("9003"), execute=True)).replayed == ruling("9003")
+    with pytest.raises(ManualNotAllowedError):
+        await svc.restore_cleared_credit(seller, 1, ruling("9004"), execute=True)
+
+    # 撤销一次、不能再撤销，也不能在同一张合同上再登记
+    revoked = await svc.revoke_violation(77, seller, ruling("9005"), execute=True)
+    assert (revoked.before.violation_count, revoked.after.violation_count) == (1, 0)
+    assert (await svc.revoke_violation(77, seller, ruling("9005"), execute=True)).replayed == ruling("9005")
+    for call in (svc.revoke_violation, svc.record_violation):
+        with pytest.raises(ManualNotAllowedError):
+            await call(77, seller, ruling("9006"), execute=True)
+
+    # 违约的是前任：只留凭证，不扣现任；补回也要从现任卖出的合同做起
+    role_dir.register(5001, "new-owner", owner_revision=2)
+    await store.merge_role_fence(role_dir.states[5001], NOW)
+    await svc.record_seller_environment(SellerEnvironmentEvent(5001, "new-owner", 2, "192.0.2.1", "dev-n", NOW))
+    former = await svc.record_violation(78, seller, ruling("9007"), execute=True)
+    assert former.before.violation_count == former.after.violation_count == 0
+    with pytest.raises(ManualNotAllowedError):
+        await svc.restore_cleared_credit(seller, 1, ruling("9008"), execute=True)
+
+
+@_async_test
+async def test_removed_role_credit_is_purged_in_batches_and_never_written_back(monkeypatch):
+    monkeypatch.setattr("xuanming.trade.store.PURGE_BATCH_ROWS", 2)
+    buyers = {pid: f"buyer-{pid}" for pid in (6001,)}
+    _, store, svc = _credit_rig({5001: "seller-env", 5002: "seller-2", 5003: "seller-3", **buyers})
+    await svc.record_seller_environment(SellerEnvironmentEvent(5001, "seller-env", 1, "203.0.113.10", "dev", NOW))
+    # 6001 给三名卖家各写过一条评价
+    for order, seller, account in ((1, 5001, "seller-env"), (2, 5002, "seller-2"), (3, 5003, "seller-3")):
         await svc.submit_review(
             SellerReviewRequest(
-                trade=CompletedTradeFact(
-                    order_id=f"init-{i}",
-                    seller_player_id=5001,
-                    seller_account="seller-env",
-                    seller_owner_revision=1,
-                    buyer_player_id=5900 + i,
-                    buyer_account=f"init-buyer-{i}",
-                    buyer_ip=f"192.0.2.{i}",
-                    buyer_device_id=f"init-dev-{i}",
-                    amount_minor=500,
-                    settled_at_ms=now + 500,
-                ),
-                rating=SELLER_RATING_POSITIVE,
+                _fact(f"commerce:{order}", 6001, seller_player_id=seller, seller_account=account, buyer_ip="192.0.2.9"),
+                SELLER_RATING_POSITIVE,
+                "发货快",
             ),
-            now + 1_000,
+            NOW,
+        )
+    await store.insert_favorite(6001, 42, NOW)
+
+    def tombstone(player_id: int):
+        return PROTOCOL.message("rolefence.RoleFenceState", player_id=player_id, owner_revision=2, version=9, home_zone=1)
+
+    # 一批最多抹 2 条：第一批回「还有剩」，第二批抹完
+    assert await store.purge_removed_role(tombstone(6001)) is True
+    assert await store.purge_removed_role(tombstone(6001)) is False
+    reviews = store._state.credit_reviews.values()
+    assert all((r.buyer_account, r.buyer_ip, r.buyer_device_id, r.comment) == ("", "", "", "") for r in reviews)
+    assert [r.rating for r in reviews] == [SELLER_RATING_POSITIVE] * 3
+    assert await store.count_favorites(6001) == 0
+    # 已删的角色写不进新评价
+    with pytest.raises(TradeRoleConflictError):
+        await _review(svc, _fact("commerce:4", 6001))
+
+    # 卖家删角：档案整行删，之后的来源、违约登记都写不回来
+    assert await store.get_credit_profile(5001) is not None
+    assert await store.purge_removed_role(tombstone(5001)) is False
+    assert await store.get_credit_profile(5001) is None
+    for call in (
+        svc.record_seller_environment(SellerEnvironmentEvent(5001, "seller-env", 1, "203.0.113.10", "dev", NOW)),
+        svc.record_violation(9, ContractSeller(5001, "seller-env", 1), SellerCreditRuling(NOW, "a", "b"), execute=True),
+    ):
+        with pytest.raises(TradeRoleConflictError):
+            await call
+    assert await store.get_credit_profile(5001) is None
+
+    # 不是墓碑的状态不许清
+    with pytest.raises(InvalidRoleFenceStateError):
+        await store.purge_removed_role(
+            PROTOCOL.message(
+                "rolefence.RoleFenceState", player_id=5002, account="seller-2", owner_revision=1, version=9, home_zone=1
+            )
         )
 
-    # 同设备换 IP（出差/切 5G）不扣分；同 IP 换新设备记入常用设备不扣分
-    p_travel, cleared = await svc.record_seller_environment(
-        SellerEnvironmentEvent(5001, "seller-env", 1, ip="198.51.100.22", device_id="dev-aaa", observed_at_ms=now + 2_000)
-    )
-    assert not cleared and p_travel.credit_score == 64
-    p_pc, cleared = await svc.record_seller_environment(
-        SellerEnvironmentEvent(5001, "seller-env", 1, ip="198.51.100.22", device_id="dev-home-pc", observed_at_ms=now + 3_000)
-    )
-    assert not cleared and p_pc.credit_score == 64
 
-    # 异地 + 陌生新设备 -> 直接清 0
-    p_wiped, cleared = await svc.record_seller_environment(
-        SellerEnvironmentEvent(5001, "seller-env", 1, ip="198.51.100.88", device_id="dev-ccc", observed_at_ms=now + 8_000)
-    )
-    assert cleared is True
-    assert p_wiped.env_credit_cleared is True
-    assert p_wiped.credit_score == 0
-    assert p_wiped.star_rating_tenths == 10
-    assert p_wiped.risk_tier == SELLER_RISK_TIER_RESTRICTED
+@_async_test
+async def test_forget_former_buyer_keeps_reviews_of_the_new_owner():
+    role_dir, store, svc = _credit_rig({5001: "seller-env", 5002: "seller-2", 6001: "old-buyer"})
+    await _review(svc, _fact("commerce:1", 6001, buyer_account="old-buyer"))
+    role_dir.register(6001, "new-buyer", owner_revision=2)
+    await store.merge_role_fence(role_dir.states[6001], NOW)
+    await _review(svc, _fact("commerce:2", 6001, seller_player_id=5002, seller_account="seller-2", buyer_account="new-buyer"))
+    await svc.forget_former_buyer(6001, "new-buyer")
+    assert [r.buyer_account for r in store._state.credit_reviews.values()] == ["", "new-buyer"]
 
-    # 冷静期内好评留痕但不涨分
-    rec_cool, p_cool, _ = await svc.submit_review(
-        SellerReviewRequest(
-            trade=CompletedTradeFact(
-                order_id="cool-ord",
-                seller_player_id=5001,
-                seller_account="seller-env",
-                seller_owner_revision=1,
-                buyer_player_id=6001,
-                buyer_account="buyer-clean-1",
-                buyer_ip="192.0.2.10",
-                buyer_device_id="dev-buyer-1",
-                amount_minor=500,
-                settled_at_ms=now + 9_000,
-            ),
-            rating=SELLER_RATING_POSITIVE,
-        ),
-        now + 10_000,
-    )
-    assert not rec_cool.counted_for_score and p_cool.credit_score == 0
 
-    # 过冷静期后同 IP / 同设备互评不计分
-    rec_same_ip, p_same_ip, _ = await svc.submit_review(
-        SellerReviewRequest(
-            trade=CompletedTradeFact(
-                order_id="same-ip-ord",
-                seller_player_id=5001,
-                seller_account="seller-env",
-                seller_owner_revision=1,
-                buyer_player_id=6002,
-                buyer_account="buyer-same-ip",
-                buyer_ip="198.51.100.88",
-                buyer_device_id="dev-buyer-2",
-                amount_minor=500,
-                settled_at_ms=now + 14_000,
-            ),
-            rating=SELLER_RATING_POSITIVE,
-        ),
-        now + 15_000,
-    )
-    assert not rec_same_ip.counted_for_score and p_same_ip.credit_score == 0
+@_async_test
+async def test_listing_limit_follows_seller_credit():
+    async with EconomyRpcRig() as rig:
+        for pid in (9001, 9002, 9003):
+            rig.register_player(pid, f"acct-{pid}")
 
-    # 独立买家从 0 -> 2 起步，随后同设备换小号被拦截
-    rec_real, p_real, _ = await svc.submit_review(
-        SellerReviewRequest(
-            trade=CompletedTradeFact(
-                order_id="real-1",
-                seller_player_id=5001,
-                seller_account="seller-env",
-                seller_owner_revision=1,
-                buyer_player_id=6010,
-                buyer_account="alt-1",
-                buyer_ip="192.0.2.50",
-                buyer_device_id="emu-1",
-                amount_minor=500,
-                settled_at_ms=now + 15_000,
-            ),
-            rating=SELLER_RATING_POSITIVE,
-        ),
-        now + 16_000,
-    )
-    assert rec_real.counted_for_score and p_real.credit_score == 2
+        async def put_credit(player_id: int, **fields) -> None:
+            async def _tx(tx) -> None:
+                await tx.save_credit_profile(
+                    SellerCreditProfile(player_id, f"acct-{player_id}", owner_revision=1, **fields)
+                )
 
-    rec_alt, p_alt, _ = await svc.submit_review(
-        SellerReviewRequest(
-            trade=CompletedTradeFact(
-                order_id="alt-same-dev",
-                seller_player_id=5001,
-                seller_account="seller-env",
-                seller_owner_revision=1,
-                buyer_player_id=6011,
-                buyer_account="alt-2",
-                buyer_ip="192.0.2.51",
-                buyer_device_id="emu-1",
-                amount_minor=500,
-                settled_at_ms=now + 15_000,
-            ),
-            rating=SELLER_RATING_POSITIVE,
-        ),
-        now + 16_100,
-    )
-    assert not rec_alt.counted_for_score and p_alt.credit_score == 2
+            await rig.store.run_tx(_tx)
 
-    # 违约扣分幂等且不可借再次异地换机洗白
-    p_viol = await svc.record_violation(
-        SellerViolationRecord("CASE-1", "real-1", 5001, "seller-env", 1, "fraud", now + 17_000)
-    )
-    assert p_viol.violation_count == 1
-    p_viol_replay = await svc.record_violation(
-        SellerViolationRecord("CASE-1", "real-1", 5001, "seller-env", 1, "fraud", now + 17_500)
-    )
-    assert p_viol_replay.violation_count == 1
-    p_wash, cleared2 = await svc.record_seller_environment(
-        SellerEnvironmentEvent(5001, "seller-env", 1, ip="198.51.100.99", device_id="dev-wash", observed_at_ms=now + 18_000)
-    )
-    assert cleared2 and p_wash.violation_count == 1 and p_wash.risk_tier == SELLER_RISK_TIER_RESTRICTED
+        async def sell(player_id: int, index: int, method: str = "CreateConsignment") -> int:
+            fields = {"client_request_id": f"list-{player_id}-{index}", "currency_type": CURRENCY_GOLD, "duration_ms": 120_000}
+            if method == "CreateConsignment":
+                req = PROTOCOL.message("trade.CreateConsignmentRequest", price=100, **fields)
+                resp_type = "trade.CommerceOrderResponse"
+            else:
+                req = PROTOCOL.message(
+                    "trade.CreateAuctionLotRequest", opening_price=100, minimum_increment=1, **fields
+                )
+                resp_type = "trade.AuctionLotResponse"
+            req.assets.items[501] = 1
+            resp = await rig.call_client(method, req, resp_type, player_id, f"acct-{player_id}")
+            return resp.error_message.id
+
+        async def shown_limit(player_id: int, viewer: int) -> int:
+            resp = await rig.call_client(
+                "GetSellerCredit",
+                PROTOCOL.message("trade.GetSellerCreditRequest", seller_player_id=player_id),
+                "trade.SellerCreditResponse",
+                viewer,
+                f"acct-{viewer}",
+            )
+            assert resp.error_message.id == 0
+            return resp.profile.listing_limit
+
+        # 普通卖家：寄售占集市栏位 10 个，拍卖不占
+        for index in range(BASE_MARKET_LISTING_LIMIT):
+            assert await sell(9001, index) == 0
+        assert await sell(9001, 100) == ERR_TRADE_ORDER_LIMIT
+        assert await sell(9001, 101, "CreateAuctionLot") == 0
+        # 高信誉老店多 5 个；看别人的信用不给这个数
+        await put_credit(9001, risk_tier=SELLER_RISK_TIER_TRUSTED)
+        for index in range(TRUSTED_SELLER_EXTRA_LISTINGS):
+            assert await sell(9001, 200 + index) == 0
+        assert await sell(9001, 300) == ERR_TRADE_ORDER_LIMIT
+        assert await shown_limit(9001, 9001) == BASE_MARKET_LISTING_LIMIT + TRUSTED_SELLER_EXTRA_LISTINGS
+        assert await shown_limit(9001, 9002) == 0
+
+        # 受限的卖家：几种卖货合起来 5 单，拍卖也算；集市买单不受这条限制
+        await put_credit(9002, risk_tier=SELLER_RISK_TIER_RESTRICTED)
+        for index in range(GUARDED_SELLER_LISTING_LIMIT):
+            assert await sell(9002, index, "CreateAuctionLot" if index % 2 else "CreateConsignment") == 0
+        assert await sell(9002, 100) == ERR_TRADE_ORDER_LIMIT
+        assert await sell(9002, 101, "CreateAuctionLot") == ERR_TRADE_ORDER_LIMIT
+        assert await shown_limit(9002, 9002) == GUARDED_SELLER_LISTING_LIMIT
+        buy = PROTOCOL.message(
+            "trade.PlaceMarketOrderRequest",
+            client_request_id="buy-order-9002",
+            market_id=1,
+            item_config_id=501,
+            side=1,
+            quantity=1,
+            unit_price=10,
+            currency_type=CURRENCY_GOLD,
+        )
+        resp = await rig.call_client("PlaceMarketOrder", buy, "trade.MarketOrderResponse", 9002, "acct-9002")
+        assert resp.error_message.id == 0
+
+
+@_async_test
+async def test_listing_records_the_session_environment():
+    async with EconomyRpcRig() as rig:
+        rig.register_player(9001, "acct-9001")
+        req = PROTOCOL.message(
+            "trade.CreateConsignmentRequest",
+            client_request_id="env-consign-1",
+            currency_type=CURRENCY_GOLD,
+            price=100,
+            duration_ms=120_000,
+        )
+        req.assets.items[501] = 1
+
+        async def enter_game(ip: str, device: str):
+            return await rig.call_client(
+                "GetSellerCredit",
+                PROTOCOL.message("trade.GetSellerCreditRequest"),
+                "trade.SellerCreditResponse",
+                9001,
+                "acct-9001",
+                client_ip=ip,
+                client_device_digest=device,
+            )
+
+        # 只是进游戏看自己的信用，不建档；挂货才建档
+        await enter_game("203.0.113.10", "dev-a")
+        assert await rig.store.get_credit_profile(9001) is None
+        resp = await rig.call_client(
+            "CreateConsignment", req, "trade.CommerceOrderResponse", 9001, "acct-9001",
+            client_ip="203.0.113.10", client_device_digest="dev-a",
+        )
+        assert resp.error_message.id == 0
+        stored = await rig.store.get_credit_profile(9001)
+        assert stored.last_ip == "203.0.113.10" and stored.known_devices == ("dev-a",)
+        # 有了档案之后，进游戏那一次就能发现换了人
+        view = await enter_game("198.51.100.7", "dev-b")
+        assert view.profile.env_credit_cleared and view.profile.env_reset_count == 1
 
 
 def test_settled_trade_fact_extracts_official_escrow_only():
@@ -660,7 +786,7 @@ class EconomyRpcRig:
             self.store,
             commerce_ids=self._next_id,
             op_ids=self._next_id,
-            policy=TradePolicy(items=(501, 3403), item_titles={501: "红药", 3403: "灵石"}, currencies=(CURRENCY_GOLD,)),
+            policy=TradePolicy(items=(501, 3403), currencies=(CURRENCY_GOLD,)),
             credits=self.credits,
             player_trade_guard=PlayerTradeGuard(policy=player_trade_policy, daily_out=self.daily_out),
             clock_ms=self.clock,
@@ -699,7 +825,9 @@ class EconomyRpcRig:
     def register_player(self, player_id: int, account: str, owner_revision: int = 1, home_zone: int = 1) -> None:
         self.role_dir.register(player_id, account, owner_revision=owner_revision, home_zone=home_zone)
 
-    async def call_client(self, method: str, req, resp_type: str, player_id: int, account: str, owner_rev: int = 1):
+    async def call_client(
+        self, method: str, req, resp_type: str, player_id: int, account: str, owner_rev: int = 1, **session
+    ):
         assert self.client is not None
         path = f"/trade.ClientPlayerJubaozhai/{method}"
         details = PROTOCOL.message(
@@ -710,6 +838,7 @@ class EconomyRpcRig:
             player_id=player_id,
             authenticated_account=account,
             owner_revision=owner_rev,
+            **session,
         )
         md = session_metadata(
             details.SerializeToString(deterministic=True),
@@ -844,7 +973,7 @@ async def test_grpc_all_four_economy_credit_rpcs_and_errors():
         assert ok_rev.counted_for_score is True
         assert ok_rev.replayed is False
         assert ok_rev.profile.credit_score == 62
-        assert ok_rev.profile.completed_orders == 1
+        assert ok_rev.profile.completed_orders == 0  # 成交数只在合同结案那笔事务里加，这张单是直接造出来的
         assert ok_rev.profile.positive_reviews == 1
 
         replay_rev = await rig.call_client(
@@ -969,6 +1098,9 @@ async def test_grpc_all_four_economy_credit_rpcs_and_errors():
 @_async_test
 async def test_grpc_disabled_features_and_acquaintance_quota_defaults():
     policy_b = PlayerTradePolicy(mode=PLAYER_TRADE_MODE_ACQUAINTANCE_LOCKED, max_daily_currency_amount=5_000)
+    with pytest.raises(ValueError, match="friend lookup"):
+        policy_b.validate()  # 正式配置里选不了：好友查询与交割后的物品锁都还没有
+    PlayerTradePolicy(mode=PLAYER_TRADE_MODE_STRICT_CONSUMABLES).validate()
     async with EconomyRpcRig(credits_disabled=True, ref_disabled=True, player_trade_policy=policy_b) as rig:
         rig.register_player(8101, "acct-8101")
         r1 = await rig.call_client(
@@ -1214,97 +1346,96 @@ async def test_designated_buyer_consignment_and_rmb_dispute_fields():
         assert wf_rmb.rmb.designated_buyer_account == "rmb-buyer"
 
 
-# -- 4. SqlTradeStore 卖家信用 DDL 与参数化 SQL 查询验证 -------------------------------------------------
+# -- 4. SqlTradeStore 卖家信用列的往返 -------------------------------------------------------------------
+
+
+class _RowEchoPool:
+    """记下执行过的语句；对 `rows` 里登记过的片段回给定的行。"""
+
+    def __init__(self, rows: dict[str, list[tuple]]) -> None:
+        self.rows = rows
+        self.executed: list[tuple[str, tuple]] = []
+        self.rowcount = 1
+        self._last: list[tuple] = []
+
+    def acquire(self):
+        return self
+
+    def cursor(self):
+        return self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return None
+
+    async def begin(self):
+        return None
+
+    commit = rollback = begin
+
+    async def execute(self, sql: str, args=()):
+        self.executed.append((sql, tuple(args or ())))
+        self._last = next((rows for part, rows in self.rows.items() if part in sql), [])
+
+    async def fetchall(self):
+        return self._last
+
+    async def fetchone(self):
+        return self._last[0] if self._last else None
+
+    def last(self, part: str) -> tuple[str, tuple]:
+        return next(item for item in reversed(self.executed) if part in item[0])
+
 
 @_async_test
-async def test_sql_trade_store_seller_credit_ddl_and_queries():
-    for table in SELLER_CREDIT_TABLES:
-        assert f"CREATE TABLE IF NOT EXISTS `{table}`" in SELLER_CREDIT_SCHEMA_DDL
+async def test_sql_trade_store_seller_credit_rows_round_trip():
+    pool = _RowEchoPool({})
+    store = SqlTradeStore(pool, PROTOCOL)
 
-    executed: list[tuple[str, tuple]] = []
-
-    class FakeCursor:
-        def __init__(self) -> None:
-            self.rowcount = 1
-            self._rows: list[tuple] = []
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return None
-
-        async def execute(self, sql: str, args=()):
-            executed.append((sql, tuple(args) if args else ()))
-            if "FROM `trade_seller_credit` WHERE `seller_player_id`=%s AND `owner_revision`=%s" in sql:
-                self._rows = [
-                    (
-                        1001, 1, "acct-1", 0, 0, 1000, 3, 2, 0, 0, 0,
-                        0, 0, 0, "1.2.3.4", "dev-1", '["dev-1"]', 64, 36, 10000, "new_or_transferred", 2000,
-                    )
-                ]
-            elif "SELECT COUNT(*) FROM `trade_seller_review`" in sql:
-                self._rows = [(2,)]
-            elif "FROM `trade_seller_violation`" in sql:
-                self._rows = [(1,)]
-            else:
-                self._rows = []
-
-        async def fetchall(self):
-            return self._rows
-
-        async def fetchone(self):
-            return self._rows[0] if self._rows else None
-
-    class FakeConn:
-        def cursor(self):
-            return FakeCursor()
-
-        async def commit(self):
-            return None
-
-        async def rollback(self):
-            return None
-
-    class FakePoolCtx:
-        async def __aenter__(self):
-            return FakeConn()
-
-        async def __aexit__(self, *args):
-            return None
-
-    class FakePool:
-        def acquire(self):
-            return FakePoolCtx()
-
-    id_seq = iter(range(500, 600))
-
-    async def _alloc_id() -> int:
-        return next(id_seq)
-
-    sql_store = SqlTradeStore(FakePool(), PROTOCOL, id_allocator=_alloc_id, clock_ms=lambda: 1_760_000_000_000)
-    await sql_store.bootstrap()
-    assert any("trade_seller_credit" in stmt for stmt, _ in executed)
-    assert any("trade_seller_review" in stmt for stmt, _ in executed)
-
-    prof = await sql_store.get_credit_profile(SellerCreditKey(1001, 1))
-    assert prof is not None and prof.credit_score == 64 and prof.known_devices == ("dev-1",)
-    await sql_store.save_credit_profile(prof)
-    inserted = await sql_store.mark_seller_order_completed("commerce:1", SellerCreditKey(1001, 1))
-    assert inserted is True
-    cnt = await sql_store.count_pair_scored_reviews(SellerCreditKey(1001, 1), "buyer-1", "9.9.9.9", "d-9", 0, 9999)
-    assert cnt == 2
-    await sql_store.save_seller_review(
-        SellerReviewRecord("commerce:1", 1001, 1, 2001, "buyer-1", "9.9.9.9", "d-9", 1, True, "good", 1000)
+    profile = SellerCreditProfile(
+        1001, "acct-1", 3, completed_orders=7, positive_reviews=2, violation_count=1, last_ip="1.2.3.4",
+        known_devices=("dev-1",), known_networks=("1.2.3.0/24",), env_credit_cleared=True, env_reset_count=2,
+        cleared=ClearedSellerCredit(4, 3, 2, ("dev-0",), ("9.9.9.0/24",), SellerCreditRuling(5, "op", "why", "ap", "77")),
+        credit_score=64, risk_tier=SELLER_RISK_TIER_RESTRICTED,
     )
-    assert await sql_store.has_seller_violation("CASE-SQL-1") is True
-    await sql_store.save_seller_violation(
-        SellerViolationRecord("CASE-SQL-1", "commerce:1", 1001, "acct-1", 1, "fraud", 1000)
-    )
-    fills = await sql_store.list_settled_market_fills(3403, CURRENCY_GOLD, 0, 2_000_000_000_000)
-    assert fills == []
-    outflow = await sql_store.daily_player_trade_currency_outflow(1001, CURRENCY_GOLD, 0)
-    assert outflow == 0
+
+    async def write(tx) -> None:
+        await tx.save_credit_profile(profile)
+        await tx.save_seller_violation(
+            SellerViolationRecord(88, ContractSeller(1001, "acct-1", 3), SellerCreditRuling(6, "op", "why", "ap", "78"))
+        )
+        await tx.save_seller_review(
+            SellerReviewRecord("commerce:1", 1001, 3, 2001, "buyer-1", "9.9.9.9", "d-9", 1, True, "good", 1000)
+        )
+
+    await store.run_tx(write)
+    # 存进去的那一行原样读回来，写与读的列序因此对得上
+    _, saved = pool.last("INSERT INTO `trade_seller_credit`")
+    pool.rows["FROM `trade_seller_credit`"] = [saved]
+    assert await store.get_credit_profile(1001) == profile
+    _, violation = pool.last("INSERT INTO `trade_seller_violation`")
+    pool.rows["FROM `trade_seller_violation`"] = [(*violation, "", 0, "", "", "")]
+    _, review = pool.last("INSERT INTO `trade_seller_review`")
+    pool.rows["FROM `trade_seller_review` WHERE `order_id`"] = [review]
+    pool.rows["SELECT COUNT(*) FROM (SELECT `buyer_account`"] = [(2,)]
+
+    async def read(tx):
+        return (
+            await tx.get_seller_violation(88),
+            await tx.get_seller_review("commerce:1"),
+            await tx.count_pair_scored_reviews(1001, 3, "buyer-1", "9.9.9.9", "d-9", 0, 9999),
+            await tx.forget_buyer(2001, "keep"),
+        )
+
+    found, review_rec, pairs, more = await store.run_tx(read)
+    assert found.seller == ContractSeller(1001, "acct-1", 3) and found.ruling.approval_id == "78"
+    assert found.revocation.at_ms == 0
+    assert review_rec.comment == "good" and pairs == 2 and more is False
+    pool.rowcount = 0
+    with pytest.raises(StoreUnavailableError):
+        await store.run_tx(lambda tx: tx.save_violation_revocation(88, SellerCreditRuling(9, "op", "why")))
 
 
 # -- 5. Runtime("local") 单进程 Gate TCP 端到端验证（481 / 482 / 483 / 484） -----------------------------
@@ -1440,3 +1571,107 @@ def test_local_runtime_gate_tcp_economy_credit_rpcs_end_to_end(tmp_path):
                     assert quota_resp.server_now_ms > 0
 
     asyncio.run(exercise())
+
+
+# -- 6. 行情短时缓存 -------------------------------------------------------------------------------------
+
+@_async_test
+async def test_market_quotes_share_one_fetch_and_never_keep_failures(monkeypatch):
+    calls: list[tuple] = []
+    release = asyncio.Event()
+    clock = [100.0]
+
+    class Store:
+        fail = False
+
+        async def query_market_depth(self, *key):
+            calls.append(key)
+            await release.wait()
+            if self.fail:
+                raise StoreUnavailableError("db down")
+            return [(10, len(calls))], []
+
+    class Prices:
+        async def reference_price(self, item_config_id, currency_type, now_ms):
+            calls.append(("price", item_config_id, currency_type, now_ms))
+            return ReferencePrice(item_config_id, currency_type, median_unit_price=now_ms)
+
+    store = Store()
+    quotes = CachedMarketQuotes(store, Prices(), monotonic=lambda: clock[0])
+
+    # 同时到的三个请求只查一次；发起的那个中途断开，不影响别人
+    first, second, third = (asyncio.create_task(quotes.market_depth(1, 501, 0)) for _ in range(3))
+    await asyncio.sleep(0)
+    first.cancel()
+    release.set()
+    assert await second == await third == ([(10, 1)], [])
+    assert first.cancelled() and calls == [(1, 501, 0)]
+
+    # 有效期内不再查，过期再查；别的物品各查各的
+    assert await quotes.market_depth(1, 501, 0) == ([(10, 1)], [])
+    await quotes.market_depth(1, 502, 0)
+    clock[0] += 2.0
+    assert await quotes.market_depth(1, 501, 0) == ([(10, 3)], [])
+    assert calls == [(1, 501, 0), (1, 502, 0), (1, 501, 0)]
+
+    # 失败不留：下一个请求重新查
+    clock[0] += 2.0
+    store.fail = True
+    with pytest.raises(StoreUnavailableError):
+        await quotes.market_depth(1, 501, 0)
+    store.fail = False
+    assert await quotes.market_depth(1, 501, 0) == ([(10, 5)], [])
+
+    # 参考价按物品与币种缓存，与查询时刻无关
+    assert (await quotes.reference_price(501, 0, 7)).median_unit_price == 7
+    clock[0] += 9.0
+    assert (await quotes.reference_price(501, 0, 8)).median_unit_price == 7
+    clock[0] += 1.0
+    assert (await quotes.reference_price(501, 0, 9)).median_unit_price == 9
+
+    monkeypatch.setattr("xuanming.trade.market_quotes._MAX_KEYS", 2)
+    await quotes.market_depth(1, 777, 0)
+    assert len(quotes._entries) == 2
+
+
+@_async_test
+async def test_reads_that_must_stay_bounded_enter_their_indexes():
+    pool = _RowEchoPool({"SELECT COUNT(*) FROM (SELECT 1": [(3,)]})
+    store = SqlTradeStore(pool, PROTOCOL)
+
+    # 我的交易：买、卖两侧各按自己的历史时刻索引取一页再合并
+    await store.list_commerce_orders(1001, CommerceCursor(50, 7), 20)
+    sql, args = pool.last("UNION ALL")
+    assert "`seller_player_id`=%s" in sql and "`buyer_history_ms`>%s" in sql and " OR `buyer_player_id`" not in sql
+    assert args == (1001, 50, 50, 7, 20, 1001, 50, 50, 7, 20, 20)
+    await store.list_market_orders(1001, CommerceCursor(50, 7), 20)
+    assert "ORDER BY `seller_history_ms`,`commerce_id`" in pool.executed[-1][0]
+
+    # 到点与人工扫描逐个列出 64 个片号，不然片号打头的索引用不上
+    await store.list_due_commerce(9, 100)
+    assert pool.executed[-1][1] == (9, *range(64), 100)
+    await store.list_due_commerce(9, 100, frozenset({3, 1}))
+    assert pool.executed[-1][1] == (9, 1, 3, 100)
+    await store.list_manual_commerce(1, 2, 50)
+    assert pool.executed[-1][1] == (*range(64), 1, 1, 2, 50)
+
+    # 盘口先取最优的若干张再合计；商品列表只数到翻得到的页
+    await store.query_market_depth(1, 501, 0)
+    assert [args for sql, args in pool.executed[-2:]] == [(2, 1, 501, 0, 2000, 50), (1, 1, 501, 0, 2000, 50)]
+    query = ListingQuery(tab=2, category=1, subcategory=0, sort=1, now_ms=5)
+    assert await store.count_listings(query, 1000) == 3 and pool.executed[-1][1][-1] == 1000
+
+    # 过户前的在途检查：两侧各查一次，只读没结案的
+    state = PROTOCOL.message("rolefence.RoleFenceState", player_id=1001, account="a", owner_revision=1, version=1, home_zone=1)
+    pool.executed.clear()
+    assert await store.run_tx(lambda tx: tx.role_pending_blocker(state)) == ""
+    pending = [sql for sql, _ in pool.executed if "FROM `trade_commerce`" in sql]
+    assert len(pending) == 2 and all("`status` NOT IN (7,11)" in sql for sql in pending)
+
+    # 新建合同写上片号、成交时刻与两侧的历史时刻
+    fill = PROTOCOL.message(
+        "trade.TradeCommerceRecord", commerce_id=130, request_key="k", kind=4, side=0, status=COMMERCE_SETTLED,
+        seller_player_id=1, created_ms=40, updated_ms=60,
+    )
+    await store.run_tx(lambda tx: tx.insert_commerce(fill))
+    assert pool.last("INSERT INTO `trade_commerce`")[1][-4:] == (130 % 64, 60, 40, 0)

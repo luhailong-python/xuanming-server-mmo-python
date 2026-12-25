@@ -24,6 +24,7 @@ from ..data.asset_inventory import (
     clone,
 )
 from ..data.asset_ledger import UINT64_MAX
+from ..localization import encode
 from .battle_dropin_effects import (
     MAX_WUXING_FORMATION_ID,
     WUXING_FORMATIONS,
@@ -40,8 +41,10 @@ from .scene_stats import (
     LOADOUT_RENT_UNIT_PRICE_DIAMOND,
     active_rented_loadout_slots,
     class_id,
+    default_loadout_scheme_name,
     free_loadout_schemes_for_level,
     unlocked_skill_schemes,
+    validate_loadout_scheme_name,
 )
 
 logger = logging.getLogger(__name__)
@@ -54,7 +57,6 @@ FORMAL_SLOTS: tuple[int, ...] = (3, 4, 5, 6, 7, 8, 9, 10)
 FREE_SCHEMES = LOADOUT_BASE_FREE_SCHEMES
 MAX_SCHEMES = LOADOUT_MAX_SCHEMES
 MAX_ROLE_TAG = 4
-MAX_NAME_CODE_POINTS = 12
 UNLOCK_ITEM_CONFIG_ID = 3413
 
 CURRENCY_DIAMOND = 1
@@ -65,13 +67,14 @@ _PET_NOT_FOUND = 26000
 _PET_OWNER_LEVEL_LOW = 26003
 _PET_ALREADY_ACTIVE = 26004
 
-_FORMATION_DISPLAY_NAMES: dict[int, str] = {
-    1: "天覆阵",
-    2: "地载阵",
-    3: "风扬阵",
-    4: "云垂阵",
-    5: "虎翼阵",
-}
+# ServerText 文本号
+_TEXT_SKILL_SCHEME_1, _TEXT_SKILL_SCHEME_FMT = 202086, 202093
+_TEXT_ATTR_SCHEME_FMT = 202094
+_TEXT_FORMATION_1, _TEXT_FORMATION_NONE = 202104, 202109
+_TEXT_LINKED_ATTR_UNAVAILABLE = 202114
+_TEXT_LINKED_PET_NOT_FOUND, _TEXT_LINKED_PET_LEVEL_LOW, _TEXT_LINKED_PET_UNAVAILABLE = 202115, 202116, 202117
+_TEXT_LINKED_FORMATION_UNAVAILABLE = 202118
+_TEXT_LINKED_SKILL_UNAVAILABLE = 202119
 
 # 错误码（与 C++ equip_error_tip.pb.h 严格对齐）。
 EQUIP_ITEM_NOT_FOUND = 28000
@@ -99,21 +102,9 @@ _SLOT_EQUIPPED = 1
 _SLOT_IN_BAG = 2
 _SLOT_MISSING_OR_STORED = 3
 
-_FALLBACK_SLOT_META: dict[int, tuple[str, int]] = {
-    3: ("武器", 11),
-    4: ("帽子", 12),
-    5: ("衣服", 13),
-    6: ("鞋子", 14),
-    7: ("首饰一", 15),
-    8: ("首饰二", 15),
-    9: ("法宝一", 16),
-    10: ("法宝二", 16),
-}
+# 表里缺行时按正式槽位号兜底 equip_kind；部位名由客户端按 slot 查 EquipSlot 表。
+_FALLBACK_SLOT_KIND: dict[int, int] = {3: 11, 4: 12, 5: 13, 6: 14, 7: 15, 8: 15, 9: 16, 10: 16}
 _REQUEST_ID_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
-_BLOCKED_NAME_TERMS = ("官方", "客服", "管理员", "系统消息", "外挂", "代充", "私服", "gm", "admin")
-_INVISIBLE_CODE_POINTS = frozenset({
-    0x20, 0xA0, 0x2028, 0x2029, 0x202F, 0x205F, 0x2060, 0x3000, 0xFEFF,
-})
 
 
 class SwapPlanError(IntEnum):
@@ -206,21 +197,8 @@ def valid_scheme_id(scheme_id: int, unlocked_count: int) -> bool:
     return 1 <= scheme_id <= effective_unlocked_count(unlocked_count)
 
 
-def default_scheme_name(scheme_id: int) -> str:
-    names = {
-        1: "方案一",
-        2: "方案二",
-        3: "方案三",
-        4: "方案四",
-        5: "方案五",
-        6: "方案六",
-        7: "方案七",
-    }
-    return names.get(scheme_id, f"方案{scheme_id}")
-
-
 def formation_display_name(formation_id: int) -> str:
-    return _FORMATION_DISPLAY_NAMES.get(formation_id, "未布阵")
+    return encode(_TEXT_FORMATION_1 + formation_id - 1 if 1 <= formation_id <= 5 else _TEXT_FORMATION_NONE)
 
 
 def valid_request_id(request_id: str) -> bool:
@@ -259,31 +237,6 @@ def plan_unlock_payment(
     if diamond_balance < spec.cost_diamond:
         return UnlockPaymentPlan()
     return UnlockPaymentPlan(can_afford=True, spend_diamond=spec.cost_diamond)
-
-
-def default_sensitive_word_filter(text: str) -> bool:
-    lower = text.lower()
-    return not any(term in lower for term in _BLOCKED_NAME_TERMS)
-
-
-def validate_scheme_name(
-    name: str,
-    sensitive_word_filter: Callable[[str], bool] | None = None,
-) -> bool:
-    """校验方案名称：UTF-8 1..12 字符、非全空白、无控制字符与尖括号、过敏感词。"""
-    if not name or len(name) > MAX_NAME_CODE_POINTS:
-        return False
-    has_visible = False
-    for ch in name:
-        cp = ord(ch)
-        if cp < 0x20 or cp == 0x7F or 0x80 <= cp <= 0x9F or ch in ("<", ">"):
-            return False
-        if cp not in _INVISIBLE_CODE_POINTS and not (0x2000 <= cp <= 0x200F):
-            has_visible = True
-    if not has_visible:
-        return False
-    checker = sensitive_word_filter or default_sensitive_word_filter
-    return bool(checker(name))
 
 
 def plan_atomic_swap(
@@ -361,7 +314,7 @@ def _find_or_create_scheme(comp, scheme_id: int):
     existing = _find_scheme(comp, scheme_id)
     if existing is not None:
         return existing
-    return comp.schemes.add(scheme_id=scheme_id, name=default_scheme_name(scheme_id), role_tag=0)
+    return comp.schemes.add(scheme_id=scheme_id, name=default_loadout_scheme_name(scheme_id), role_tag=0)
 
 
 def _skill_scheme_display_name(data, scheme_id: int) -> str:
@@ -369,16 +322,9 @@ def _skill_scheme_display_name(data, scheme_id: int) -> str:
         for scheme in data.skill_list.loadout_schemes:
             if int(scheme.scheme_id) == scheme_id and scheme.name:
                 return str(scheme.name)
-    names = {
-        1: "战法方案一",
-        2: "战法方案二",
-        3: "战法方案三",
-        4: "战法方案四",
-        5: "战法方案五",
-        6: "战法方案六",
-        7: "战法方案七",
-    }
-    return names.get(scheme_id, f"战法方案{scheme_id}")
+    if 1 <= scheme_id <= 7:
+        return encode(_TEXT_SKILL_SCHEME_1 + scheme_id - 1)
+    return encode(_TEXT_SKILL_SCHEME_FMT, scheme_id)
 
 
 class SceneEquipLoadout:
@@ -390,14 +336,12 @@ class SceneEquipLoadout:
         tables,
         assets=None,
         *,
-        name_filter: Callable[[str], bool] | None = None,
         now_s: Callable[[], int] | None = None,
     ) -> None:
         self.scene = scene
         self.protocol = scene.protocol
         self.tables = tables
         self.assets = assets if assets is not None else getattr(scene, "assets", None)
-        self.name_filter = name_filter
         self._now_s = now_s
         tx_enum = self.protocol.pool.FindEnumTypeByName("TransactionType")
         unlock_tx = (
@@ -451,15 +395,6 @@ class SceneEquipLoadout:
             return False
         return any(int(pet.pet_id) == pet_id for pet in data.pet_component.pets)
 
-    def _pet_display_name(self, pet) -> str:
-        if pet.name:
-            return str(pet.name)
-        if "Pet" in self.tables.tables:
-            row = self.tables["Pet"].get(int(pet.pet_table_id))
-            if row is not None and getattr(row, "name", ""):
-                return str(row.name)
-        return f"灵宠#{int(pet.pet_table_id)}"
-
     def register(self) -> None:
         """向 SceneNode 注册 536..539 装备方案预设 RPC。"""
         self.scene.register(_SERVICE, "GetEquipLoadouts", self.get_loadouts)
@@ -485,18 +420,17 @@ class SceneEquipLoadout:
             return EQUIP_IN_BATTLE
         return 0
 
-    def _slot_meta(self, slot: int) -> tuple[str, int]:
+    def _slot_kind(self, slot: int) -> int:
         if "EquipSlot" in self.tables.tables:
             row = self.tables["EquipSlot"].get(slot)
             if row is not None:
-                return str(row.name), int(row.equip_kind)
-        return _FALLBACK_SLOT_META.get(slot, ("", 0))
+                return int(row.equip_kind)
+        return _FALLBACK_SLOT_KIND.get(slot, 0)
 
     def _slot_accepts_kind(self, slot: int, equip_kind: int) -> bool:
         if not is_formal_slot(slot) or not equip_kind:
             return False
-        _, accepted_kind = self._slot_meta(slot)
-        return accepted_kind == equip_kind
+        return self._slot_kind(slot) == equip_kind
 
     def _unlocked_skill_scheme_count(self, data) -> int:
         skills = getattr(self.scene, "skills", None)
@@ -583,7 +517,7 @@ class SceneEquipLoadout:
         for scheme_id in range(1, MAX_SCHEMES + 1):
             info = snapshot.schemes.add(scheme_id=scheme_id, unlocked=(scheme_id <= unlocked))
             stored = _find_scheme(comp, scheme_id)
-            info.name = stored.name if (stored is not None and stored.name) else default_scheme_name(scheme_id)
+            info.name = stored.name if (stored is not None and stored.name) else default_loadout_scheme_name(scheme_id)
             info.role_tag = int(stored.role_tag) if stored is not None else 0
             info.linked_skill_scheme_id = int(stored.linked_skill_scheme_id) if stored is not None else 0
             info.linked_attribute_scheme_id = int(stored.linked_attribute_scheme_id) if stored is not None else 0
@@ -599,10 +533,8 @@ class SceneEquipLoadout:
             missing_count = 0
             for slot in FORMAL_SLOTS:
                 slot_view = info.slots.add()
-                slot_name, equip_kind = self._slot_meta(slot)
                 slot_view.slot = slot
-                slot_view.slot_name = slot_name
-                slot_view.equip_kind = equip_kind
+                slot_view.equip_kind = self._slot_kind(slot)
                 guid = bound_by_slot.get(slot, 0)
                 if not guid:
                     slot_view.status = _SLOT_EMPTY
@@ -626,7 +558,7 @@ class SceneEquipLoadout:
             for s in data.attribute_component.schemes:
                 snapshot.attribute_schemes.add(
                     scheme_id=s.scheme_id,
-                    name=s.name or f"加点方案{s.scheme_id}",
+                    name=s.name or encode(_TEXT_ATTR_SCHEME_FMT, s.scheme_id),
                 )
         if data.HasField("pet_component"):
             active_pet_id = int(data.pet_component.active_pet_id)
@@ -634,7 +566,7 @@ class SceneEquipLoadout:
                 snapshot.pets.add(
                     pet_id=int(pet.pet_id),
                     pet_table_id=int(pet.pet_table_id),
-                    name=self._pet_display_name(pet),
+                    name=pet.name,
                     active=bool(pet.pet_id and int(pet.pet_id) == active_pet_id),
                 )
         for formation in WUXING_FORMATIONS:
@@ -722,8 +654,8 @@ class SceneEquipLoadout:
         if not valid_role_tag(int(request.role_tag)):
             return finish(INVALID, data)
 
-        final_name = request.name or default_scheme_name(int(request.scheme_id))
-        if request.name and not validate_scheme_name(final_name, self.name_filter):
+        final_name = request.name or default_loadout_scheme_name(int(request.scheme_id))
+        if request.name and not validate_loadout_scheme_name(final_name):
             return finish(EQUIP_LOADOUT_NAME_INVALID, data)
 
         if request.linked_skill_scheme_id and request.linked_skill_scheme_id > self._unlocked_skill_scheme_count(data):
@@ -1004,7 +936,7 @@ class SceneEquipLoadout:
                     if ok:
                         linked_changed = True
                 else:
-                    response.linked_notices.append("联动战法方案暂不可用，本次仅完成装备切换")
+                    response.linked_notices.append(encode(_TEXT_LINKED_SKILL_UNAVAILABLE))
             if stored_scheme.linked_attribute_scheme_id:
                 attributes = getattr(self.scene, "attributes", None)
                 if attributes is not None and hasattr(attributes, "try_switch_linked_scheme"):
@@ -1016,7 +948,7 @@ class SceneEquipLoadout:
                     if attr_ok:
                         linked_changed = True
                 else:
-                    response.linked_notices.append("属性加点方案暂不可切换，本次仅完成装备切换")
+                    response.linked_notices.append(encode(_TEXT_LINKED_ATTR_UNAVAILABLE))
             linked_pet_id = int(getattr(stored_scheme, "linked_pet_id", 0))
             if linked_pet_id:
                 pets = getattr(self.scene, "pets", None)
@@ -1033,11 +965,11 @@ class SceneEquipLoadout:
                 if pet_err == 0:
                     pet_changed = True
                 elif pet_err == _PET_NOT_FOUND:
-                    response.linked_notices.append("绑定的首发灵宠已不在灵宠栏，本次仅完成其余流派切换")
+                    response.linked_notices.append(encode(_TEXT_LINKED_PET_NOT_FOUND))
                 elif pet_err == _PET_OWNER_LEVEL_LOW:
-                    response.linked_notices.append("绑定的首发灵宠等级不满足出战条件，本次仅完成其余流派切换")
+                    response.linked_notices.append(encode(_TEXT_LINKED_PET_LEVEL_LOW))
                 elif pet_err != _PET_ALREADY_ACTIVE:
-                    response.linked_notices.append("绑定的首发灵宠暂不可出战，本次仅完成其余流派切换")
+                    response.linked_notices.append(encode(_TEXT_LINKED_PET_UNAVAILABLE))
             linked_formation_id = int(getattr(stored_scheme, "linked_formation_id", 0))
             if linked_formation_id:
                 season = getattr(self.scene, "season", None)
@@ -1049,7 +981,7 @@ class SceneEquipLoadout:
                 else:
                     form_err = INVALID
                 if form_err != 0:
-                    response.linked_notices.append("绑定的五行阵法暂不可切换，本次仅完成其余流派切换")
+                    response.linked_notices.append(encode(_TEXT_LINKED_FORMATION_UNAVAILABLE))
 
         if linked_changed:
             self.assets._update_worn_stats(data, staged)

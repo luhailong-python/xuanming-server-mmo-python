@@ -22,6 +22,7 @@ TESTS_DIR = Path(__file__).resolve().parent
 if str(TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(TESTS_DIR))
 
+from inbox_fakes import sqlite_inbox_store
 from login_fakes import FakeRedis
 
 from xuanming.chat.config import ADMIN_TOKEN_METADATA_KEY, resolve_admin_token
@@ -69,7 +70,6 @@ from xuanming.mail.service import MailService
 from xuanming.mail.store import MemoryMailStore
 from xuanming.player_inbox.registry import InboxRegistry
 from xuanming.player_inbox.service import PlayerInboxService
-from xuanming.player_inbox.store import MemoryInboxStore
 from xuanming.protocol import Protocol
 from xuanming.rank.service import RankService
 from xuanming.rank.store import MemoryRankStore
@@ -95,7 +95,6 @@ from xuanming.trade.model import (
     WANTED_PHASE_FULFILLING,
     WANTED_PHASE_OPEN,
     WANTED_PHASE_SETTLED,
-    WantedSkillInfo,
     wanted_seller_net_gold,
     wanted_tax_gold,
 )
@@ -300,9 +299,10 @@ def test_mail_rank_player_inbox_strict_dualcontrol():
                     account=f"acc_{player_id}",
                     owner_revision=1,
                     version=1,
+                    home_zone=1,
                 )
 
-        inbox_store = MemoryInboxStore(
+        inbox_store = sqlite_inbox_store(
             protocol,
             InboxRegistry(protocol),
             _FakeInboxDir(),
@@ -378,14 +378,10 @@ def test_mail_rank_player_inbox_strict_dualcontrol():
 
 class _FakeWantedCatalog:
     def __init__(self) -> None:
-        self._skills = {
-            1001: (WantedSkillInfo(scroll_id=1, skill_name="青莲剑诀", scroll_name="剑道初卷"), True),
-            1002: (WantedSkillInfo(scroll_id=2, skill_name="玄冥掌法", scroll_name="掌法初卷"), True),
-            9999: (WantedSkillInfo(scroll_id=9, skill_name="稀世绝学", scroll_name="稀世秘卷"), False),
-        }
+        self._skills = {1001: (1, True), 1002: (2, True), 9999: (9, False)}
 
-    def wanted_skill(self, skill_table_id: int) -> tuple[WantedSkillInfo, bool]:
-        return self._skills.get(int(skill_table_id), (WantedSkillInfo(), False))
+    def wanted_skill_scroll(self, skill_table_id: int) -> tuple[int, bool]:
+        return self._skills.get(int(skill_table_id), (0, False))
 
 
 def _sealed_book_snapshot(
@@ -510,7 +506,7 @@ def test_jubaozhai_wanted_skill_book_full_lifecycle_and_manual_dualcontrol():
             w = decode_workflow(protocol, rec)
             leg = find_leg(w, role)
             assert leg is not None and int(leg.op_id) > 0, f"leg {role} not issued yet"
-            op = await store.claim_op(int(leg.op_id), clock(), clock() + 30_000, clock() + 60_000, 1)
+            op = await store.claim_op(int(leg.op_id), int(leg.player_id), clock(), clock() + 30_000, clock() + 60_000, 1)
             assert op is not None
             await store.finalize_op(
                 op, status, status, 0, snapshot=snapshot, sql_committed=True, durable=True, now_ms=clock()
@@ -551,7 +547,7 @@ def test_jubaozhai_wanted_skill_book_full_lifecycle_and_manual_dualcontrol():
             assert resp1.error_message.id == 0
             assert resp1.order.phase == WANTED_PHASE_ESCROWING
             assert resp1.order.reward_gold == 2000 and resp1.order.seller_net_gold == 1900
-            assert resp1.order.skill_name == "青莲剑诀" and resp1.order.scroll_name == "剑道初卷"
+            assert resp1.order.skill_table_id == 1001 and resp1.order.scroll_id == 1
             assert resp1.order.is_mine is True
             cid1 = int(resp1.order.order_id)
 

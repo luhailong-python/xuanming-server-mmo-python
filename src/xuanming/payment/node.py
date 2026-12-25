@@ -14,6 +14,7 @@ from ..cluster import EtcdDirectory
 from ..grpc_runtime import serve_grpc
 from ..kill_switch import EtcdKillSwitch, KillSwitch
 from ..login.caller_auth import CallerVerifier
+from ..ops.schemamigrate import require_schema
 from ..protocol import Protocol
 from ..settings import Settings
 from .channels import build_channels
@@ -60,9 +61,7 @@ async def open_service(
     stack.push_async_callback(_close_pool, pool)
 
     store = SqlPaymentStore(pool)
-    if config.bootstrap_schema:
-        await store.bootstrap()
-    await store.verify_schema()
+    await require_schema(pool, "payment")
 
     mall_timeout_sec = (config.mall_timeout_ms or DEFAULT_MALL_TIMEOUT_MS) / 1000.0
     mall_client = HttpMallClient(
@@ -111,7 +110,7 @@ async def open_service(
 
 
 async def run(settings: Settings) -> None:
-    """运行 payment 节点直至收到 SIGTERM 或 etcd 租约失效。"""
+    """运行 payment 节点直至收到 SIGTERM，或节点号被别的进程接走。"""
     protocol = Protocol()
     config = PaymentConfig.from_settings(settings)
     loop = asyncio.get_running_loop()
@@ -172,7 +171,7 @@ async def run(settings: Settings) -> None:
 
             logger.info(
                 "payment ready node_id=%d zone=%d grpc=%s:%d notify=%s:%d ttl=%d track=%s",
-                config.node_id,
+                info.node_id,
                 config.zone_id,
                 config.advertise_host,
                 grpc_port,

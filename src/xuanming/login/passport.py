@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from typing import Protocol as TypingProtocol
 
 from . import tips
+from .metrics import PASSPORT_SESSION_CHECK
 from .tokens import TokenData, TokenManager
 
 logger = logging.getLogger(__name__)
@@ -310,6 +311,7 @@ class PassportSessionEnforcer:
                 try:
                     await self._kick(account, tips.PASSPORT_CREDENTIAL_CHANGED)
                 except Exception as exc:
+                    PASSPORT_SESSION_CHECK.inc(phase=phase, result="kick_failed")
                     logger.error(
                         "[passport] kicking online players failed (tokens are revoked): account=%s err=%s",
                         account,
@@ -326,13 +328,16 @@ class PassportSessionEnforcer:
             async with asyncio.timeout(self._lookup_timeout_sec):
                 status = await self._admin.lookup_user(sub)
         except Exception as exc:
+            PASSPORT_SESSION_CHECK.inc(phase="login", result="error")
             logger.error("[passport] login check failed, letting login through: account=%s err=%s", account, exc)
             return 0
         try:
             await self._settle("login", account, status)
         except Exception as exc:
+            PASSPORT_SESSION_CHECK.inc(phase="login", result="revoke_failed")
             logger.error("[passport] revoking earlier sessions at login failed: account=%s err=%s", account, exc)
         verdict = status.session_verdict(issued_at)
+        PASSPORT_SESSION_CHECK.inc(phase="login", result=verdict or "valid")
         if not verdict:
             return 0
         logger.info("[passport] login refused: account=%s reason=%s", account, verdict)
@@ -349,14 +354,17 @@ class PassportSessionEnforcer:
             async with asyncio.timeout(self._lookup_timeout_sec):
                 status = await self._admin.lookup_user(sub)
         except Exception as exc:
+            PASSPORT_SESSION_CHECK.inc(phase="refresh", result="error")
             logger.error("[passport] session check failed, renewing anyway: account=%s err=%s", data.account, exc)
             return False
         verdict = status.session_verdict(data.identity_issued_at)
+        PASSPORT_SESSION_CHECK.inc(phase="refresh", result=verdict or "valid")
         if not verdict:
             return False
         try:
             await self._settle("refresh", data.account, status)
         except Exception as exc:
+            PASSPORT_SESSION_CHECK.inc(phase="refresh", result="revoke_failed")
             logger.error(
                 "[passport] revoking sessions failed, refresh refused: account=%s reason=%s err=%s",
                 data.account,
@@ -374,10 +382,14 @@ class PassportSessionEnforcer:
         seen: set[str] = set()
         for ref in refs:
             status = await self._lookup_ref(ref)
-            if not status.sub or status.sub in seen:
+            if not status.sub:
+                PASSPORT_SESSION_CHECK.inc(phase="event", result="ignored")
+                continue
+            if status.sub in seen:
                 continue
             seen.add(status.sub)
             account = passport_account(status.sub)
-            await self._settle("event", account, status)
+            revoked = await self._settle("event", account, status)
+            PASSPORT_SESSION_CHECK.inc(phase="event", result=status.session_verdict(0) if revoked else "valid")
             checked += 1
         return checked

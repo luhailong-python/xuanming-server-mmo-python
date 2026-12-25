@@ -11,6 +11,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from data_service_fakes import MemoryStore as DataServiceMemoryStore
+from inbox_fakes import sqlite_inbox_store
 from test_scene_manager import FakeNodeRegistry, FakePublisher, FakeSceneNodes
 from xuanming.chat.config import ChatConfig
 from xuanming.chat.service import ChatService
@@ -32,7 +33,7 @@ from xuanming.login.sessions import PlayerLocator as LoginLocatorClient
 from xuanming.player_inbox.notify import NullInboxNotifier
 from xuanming.player_inbox.registry import InboxRegistry
 from xuanming.player_inbox.service import PlayerInboxService
-from xuanming.player_inbox.store import GrpcDataServiceDirectory, MemoryInboxStore
+from xuanming.player_inbox.store import GrpcDataServiceDirectory
 from xuanming.player_locator.config import PlayerLocatorConfig
 from xuanming.player_locator.service import PlayerLocatorService
 from xuanming.player_locator.store import MemorySessionStore
@@ -142,7 +143,7 @@ def test_pure_python_cluster_end_to_end_grpc_chain():
             # 5) 启动 PlayerInbox 并对接真实 DataService (VerifyRoleAdmission / GetRoleFenceState / GetPlayerHomeZone)
             inbox_dir = GrpcDataServiceDirectory(protocol, ds_client.call, secrets["player_inbox"])
             inbox_registry = InboxRegistry(protocol)
-            inbox_store = MemoryInboxStore(
+            inbox_store = sqlite_inbox_store(
                 protocol, inbox_registry, inbox_dir, allowed_types=frozenset({4}), notifier=NullInboxNotifier(),
             )
             inbox_svc = PlayerInboxService(

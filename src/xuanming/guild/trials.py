@@ -7,7 +7,7 @@ import hmac
 import logging
 import secrets
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Sequence
 
 from google.protobuf.message import DecodeError, Message
 
@@ -31,6 +31,7 @@ from .errors import (
     TrialInputInvalidError,
     TrialMatchUnavailableError,
 )
+from .metrics import TRIAL_RESULT_OVERDUE
 from .model import (
     ACTIVITY_TYPE_TRIAL,
     ASSET_STREAM_GUILD_CREDIT,
@@ -52,6 +53,8 @@ from .model import (
     OUTCOME_DECISION_COMPLETE,
     PendingAssetOp,
     RoleOriginal,
+    SYNC_DOMAIN_GUILD,
+    SYNC_DOMAIN_GUILD_ACTIVITY,
     TRIAL_LAUNCH_STATE_PREPARED,
     TRIAL_LOBBY_STATE_ENDED,
     TRIAL_LOBBY_STATE_LAUNCHED,
@@ -75,7 +78,9 @@ from .model import (
     joined_long_enough,
     pick_activity_for_write,
 )
+from .notify import GuildSyncDigest
 from .store import GuildNotifier, GuildStoreCore, OnlineStatusResolver
+from .war_roster import PlayerTeam
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +88,8 @@ _MATCH_INTERNAL_PREFIX = "/match.MatchInternal/"
 _PATH_ACQUIRE_OCCUPANCY = _MATCH_INTERNAL_PREFIX + "AcquireTrialOccupancy"
 _PATH_RELEASE_OCCUPANCY = _MATCH_INTERNAL_PREFIX + "ReleaseTrialOccupancy"
 _PATH_START_BATTLE = _MATCH_INTERNAL_PREFIX + "StartActivityBattle"
+_PATH_START_WAR_BATTLE = _MATCH_INTERNAL_PREFIX + "StartGuildWarBattle"
+_PATH_READ_PLAYER_TEAMS = _MATCH_INTERNAL_PREFIX + "ReadPlayerTeams"
 _PATH_CANCEL_BATTLE = _MATCH_INTERNAL_PREFIX + "CancelActivityBattle"
 _PATH_GET_COMPLETION = _MATCH_INTERNAL_PREFIX + "GetBattleCompletion"
 
@@ -112,6 +119,11 @@ def is_terminal_cancel_receipt(receipt: Message) -> bool:
     return False
 
 
+def _team_invalid(reason: str, offender: int = 0) -> tuple[int, tuple[str, ...]]:
+    """名单不合法的提示码与参数 [原因代号, 当事人玩家号]，客户端按代号选文案；没有具体当事人时是 0。"""
+    return ERR_GUILD_TRIAL_TEAM_INVALID, (reason, str(offender))
+
+
 def normalize_trial_roster(
     initiator_id: int,
     member_player_ids: Sequence[int],
@@ -128,15 +140,16 @@ def normalize_trial_roster(
     for raw_pid in member_player_ids:
         pid = int(raw_pid)
         if pid <= 0:
-            raise GuildError("zero player_id in trial roster", tip_id=ERR_GUILD_TRIAL_TEAM_INVALID)
+            tip_id, params = _team_invalid("duplicate")
+            raise GuildError("zero player_id in trial roster", tip_id=tip_id, parameters=params)
         if pid in seen:
             continue
         seen.add(pid)
         roster.append(pid)
     if not (lo <= len(roster) <= hi):
+        tip_id, params = _team_invalid("size")
         raise GuildError(
-            f"trial roster size {len(roster)} out of range [{lo}, {hi}]",
-            tip_id=ERR_GUILD_TRIAL_TEAM_INVALID,
+            f"trial roster size {len(roster)} out of range [{lo}, {hi}]", tip_id=tip_id, parameters=params
         )
     return roster
 
@@ -169,15 +182,17 @@ def build_trial_reward_payload(protocol: Protocol, reward_items: Sequence[tuple[
     return bundle.SerializeToString(deterministic=True)
 
 
-def _map_start_battle_reject_tip(reject: int) -> int:
-    if reject in (
-        ACTIVITY_BATTLE_REJECT_INVALID_ARGUMENT,
-        ACTIVITY_BATTLE_REJECT_MEMBER_OFFLINE,
-        ACTIVITY_BATTLE_REJECT_MEMBER_IN_BATTLE,
-        ACTIVITY_BATTLE_REJECT_MEMBER_NOT_READY,
-    ):
-        return ERR_GUILD_TRIAL_TEAM_INVALID
-    return ERR_GUILD_TRIAL_SERVICE_BUSY
+_START_BATTLE_REJECT_REASONS = {
+    ACTIVITY_BATTLE_REJECT_INVALID_ARGUMENT: "invalid",
+    ACTIVITY_BATTLE_REJECT_MEMBER_OFFLINE: "offline",
+    ACTIVITY_BATTLE_REJECT_MEMBER_IN_BATTLE: "in_battle",
+    ACTIVITY_BATTLE_REJECT_MEMBER_NOT_READY: "not_ready",
+}
+
+
+def _start_battle_reject_tip(reject: int, offender: int) -> tuple[int, tuple[str, ...]]:
+    reason = _START_BATTLE_REJECT_REASONS.get(reject)
+    return (ERR_GUILD_TRIAL_SERVICE_BUSY, ()) if reason is None else _team_invalid(reason, offender)
 
 
 class MatchInternalClient:
@@ -263,6 +278,40 @@ class MatchInternalClient:
         resp = self._protocol.parse("match.StartActivityBattleResponse", raw)
         return int(resp.reject), int(resp.offender_player_id), int(resp.battle_id), int(resp.formation_state)
 
+    async def start_guild_war_battle(self, request: Message) -> Message:
+        """开一局全天帮战，返回 StartGuildWarBattleResponse；同一 request_id 重试返回原来那一局。"""
+        signed = self._protocol.message("match.StartGuildWarBattleRequest")
+        signed.CopyFrom(request)
+        sign_service_call(_PATH_START_WAR_BATTLE, signed, self._caller, self._clock_ms(), self._secret)
+        try:
+            raw = await self._call(
+                _PATH_START_WAR_BATTLE,
+                signed.SerializeToString(deterministic=True),
+                timeout=self._timeout_sec,
+            )
+        except Exception as exc:
+            raise TrialMatchUnavailableError(
+                f"StartGuildWarBattle failed request_id={request.request_id}: {exc}"
+            ) from exc
+        return self._protocol.parse("match.StartGuildWarBattleResponse", raw)
+
+    async def read_player_teams(self, player_ids: Collection[int]) -> dict[int, PlayerTeam]:
+        """这些玩家此刻各自在哪支队伍；没组队的不在结果里。读不到抛 TrialMatchUnavailableError，不当成没组队。"""
+        if not player_ids:
+            return {}
+        req = self._protocol.message("match.ReadPlayerTeamsRequest", player_ids=player_ids)
+        sign_service_call(_PATH_READ_PLAYER_TEAMS, req, self._caller, self._clock_ms(), self._secret)
+        try:
+            raw = await self._call(
+                _PATH_READ_PLAYER_TEAMS, req.SerializeToString(deterministic=True), timeout=self._timeout_sec
+            )
+        except Exception as exc:
+            raise TrialMatchUnavailableError(f"ReadPlayerTeams failed players={len(player_ids)}: {exc}") from exc
+        resp = self._protocol.parse("match.ReadPlayerTeamsResponse", raw)
+        if resp.reject:
+            raise TrialMatchUnavailableError(f"ReadPlayerTeams rejected reject={resp.reject}")
+        return {pid: PlayerTeam(team.leader_id, tuple(team.member_ids)) for pid, team in resp.teams.items()}
+
     async def cancel_activity_battle(self, original: Message) -> Message:
         """发送 CancelActivityBattle 并强制校验 'match' 签名与 request_digest（fail-closed）。"""
         req = self._protocol.message("match.CancelActivityBattleRequest")
@@ -319,6 +368,7 @@ class GuildTrialCoordinator:
         *,
         online_resolver: OnlineStatusResolver,
         notifier: GuildNotifier,
+        sync_digest: GuildSyncDigest | None = None,
         asset_loop: GuildAssetOpLoop | None = None,
         asset_op_lease_ms: int = 10_000,
         sweep_interval_sec: float = DEFAULT_TRIAL_SWEEP_INTERVAL_SEC,
@@ -331,12 +381,14 @@ class GuildTrialCoordinator:
         self.match_client = match_client
         self._online = online_resolver
         self._notifier = notifier
+        self._digest = sync_digest or GuildSyncDigest()
         self._asset_loop = asset_loop
         self._asset_op_lease_ms = asset_op_lease_ms
         self._sweep_interval_sec = sweep_interval_sec
         self._battle_overdue_ms = battle_overdue_ms
         self._battle_abandon_ms = battle_abandon_ms
         self._clock_ms = clock_ms
+        self._owed_cursor = (0, 0, 0)  # 溢出奖励转换上次看到哪了
 
     # -- 内部辅助 --------------------------------------------------------------------------------
 
@@ -365,13 +417,20 @@ class GuildTrialCoordinator:
         except Exception as exc:
             logger.warning("guild trial release occupancy failed owner=%d err=%s", owner_id, exc)
 
-    async def _notify_activity(self, guild_id: int, actor_id: int, recipients: Sequence[int]) -> None:
+    async def _notify_activity(
+        self, guild_id: int, actor_id: int, recipients: Sequence[int], *, target_id: int = 0
+    ) -> None:
         if not recipients:
             return
         try:
-            await self._notifier.notify(_CHANGE_ACTIVITY_CHANGED, guild_id, actor_id, 0, list(recipients))
+            await self._notifier.notify(_CHANGE_ACTIVITY_CHANGED, guild_id, actor_id, target_id, list(recipients))
         except Exception as exc:
             logger.warning("guild trial notify failed guild=%d err=%s", guild_id, exc)
+
+    async def _roster_changed(self, guild_id: int, actor_id: int, roster: Sequence[int]) -> None:
+        """房间状态变了：告诉名单里的其他人；摘要连操作的人一起记，他的回包也可能在断线时丢。"""
+        await self._notify_activity(guild_id, actor_id, [player_id for player_id in roster if player_id != actor_id])
+        self._digest.bump(roster, SYNC_DOMAIN_GUILD_ACTIVITY)
 
     async def _validate_trial_roster_and_rule(
         self,
@@ -379,33 +438,34 @@ class GuildTrialCoordinator:
         activity_id: int,
         roster: Sequence[int],
         now_ms: int,
-    ) -> tuple[ActivityRuleRow | None, int]:
-        """校验活动开放、帮会等级、全体成员资格/入会时长与严格在线状态。返回 (rule, tip_id)。"""
+    ) -> tuple[ActivityRuleRow | None, int, tuple[str, ...]]:
+        """校验活动开放、帮会等级、全体成员资格/入会时长与严格在线状态。返回 (rule, tip_id, 提示参数)。"""
         rule = pick_activity_for_write(self.store.catalog.activities, ACTIVITY_TYPE_TRIAL, activity_id, now_ms)
         if rule is None or rule.activity_type != ACTIVITY_TYPE_TRIAL:
-            return None, ERR_GUILD_ACTIVITY_NOT_OPEN
+            return None, ERR_GUILD_ACTIVITY_NOT_OPEN, ()
         if guild.level < rule.min_guild_level:
-            return None, ERR_GUILD_ACTIVITY_LEVEL_TOO_LOW
+            return None, ERR_GUILD_ACTIVITY_LEVEL_TOO_LOW, (str(rule.min_guild_level),)
 
         member_joins = await self.store.get_trial_roster_members(guild.guild_id, roster)
-        if len(member_joins) != len(roster):
-            return None, ERR_GUILD_TRIAL_TEAM_INVALID
         min_hours = self.store.catalog.rule.activity_join_min_hours
         for pid in roster:
             join_ms = member_joins.get(pid)
             if join_ms is None:
-                return None, ERR_GUILD_TRIAL_TEAM_INVALID
+                return None, *_team_invalid("not_member", pid)
             if not joined_long_enough(join_ms, now_ms, min_hours):
-                return None, ERR_GUILD_ACTIVITY_JOIN_TOO_RECENT if pid == roster[0] else ERR_GUILD_TRIAL_TEAM_INVALID
+                if pid == roster[0]:
+                    return None, ERR_GUILD_ACTIVITY_JOIN_TOO_RECENT, (str(min_hours),)
+                return None, *_team_invalid("join_recent", pid)
 
         try:
             online_map = await self._online.batch_online(roster, strict=True)
         except Exception as exc:
             logger.warning("guild trial strict online check failed guild=%d err=%s", guild.guild_id, exc)
-            return None, ERR_GUILD_TRIAL_SERVICE_BUSY
-        if not all(online_map.get(pid, False) for pid in roster):
-            return None, ERR_GUILD_TRIAL_TEAM_INVALID
-        return rule, 0
+            return None, ERR_GUILD_TRIAL_SERVICE_BUSY, ()
+        for pid in roster:
+            if not online_map.get(pid, False):
+                return None, *_team_invalid("offline", pid)
+        return rule, 0, ()
 
     # -- 玩家侧 RPC 流程 -------------------------------------------------------------------------
 
@@ -422,22 +482,22 @@ class GuildTrialCoordinator:
         if rule is None or rule.activity_type != ACTIVITY_TYPE_TRIAL:
             return ERR_GUILD_ACTIVITY_NOT_OPEN, ()
         if guild.level < rule.min_guild_level:
-            return ERR_GUILD_ACTIVITY_LEVEL_TOO_LOW, ()
+            return ERR_GUILD_ACTIVITY_LEVEL_TOO_LOW, (str(rule.min_guild_level),)
 
         try:
             roster = normalize_trial_roster(actor.player_id, member_player_ids, rule.team_size_min, rule.team_size_max)
         except GuildError as exc:
             return exc.tip_id, exc.parameters
 
-        rule, tip_id = await self._validate_trial_roster_and_rule(guild, rule.activity_id, roster, now_ms)
+        rule, tip_id, params = await self._validate_trial_roster_and_rule(guild, rule.activity_id, roster, now_ms)
         if tip_id != 0 or rule is None:
-            return tip_id, ()
+            return tip_id, params
 
         pre_status, extra = await self.store.precheck_trial_lobby_create(roster, actor.player_id, now_ms)
         if pre_status == "cooldown":
             return ERR_GUILD_TRIAL_INVITE_COOLDOWN, (str(max(1, (extra + 999) // 1000)),)
         if pre_status == "busy":
-            return ERR_GUILD_TRIAL_TEAM_INVALID, ()
+            return _team_invalid("busy", extra)
 
         ttl_ms = max(1_000, self.store.catalog.rule.trial_invite_ttl_seconds * 1000)
         cooldown_ms = max(0, self.store.catalog.rule.trial_invite_cooldown_seconds * 1000)
@@ -445,7 +505,7 @@ class GuildTrialCoordinator:
         identities = await self._resolve_roster_identities(roster, actor=actor)
 
         try:
-            reject, _offender = await self.match_client.acquire_trial_occupancy(
+            reject, offender = await self.match_client.acquire_trial_occupancy(
                 lobby_id, identities, ttl_ms + TRIAL_OCCUPANCY_MARGIN_MS
             )
         except TrialMatchUnavailableError as exc:
@@ -453,7 +513,7 @@ class GuildTrialCoordinator:
             return ERR_GUILD_TRIAL_SERVICE_BUSY, ()
 
         if reject in (TRIAL_OCCUPANCY_REJECT_OCCUPIED, TRIAL_OCCUPANCY_REJECT_ROLE):
-            return ERR_GUILD_TRIAL_TEAM_INVALID, ()
+            return _team_invalid("busy", offender)
         if reject != TRIAL_OCCUPANCY_REJECT_NONE:
             return ERR_GUILD_TRIAL_SERVICE_BUSY, ()
 
@@ -481,9 +541,11 @@ class GuildTrialCoordinator:
             return ERR_GUILD_TRIAL_INVITE_COOLDOWN, (str(max(1, (create_extra + 999) // 1000)),)
         if status == "busy":
             await self._release_occupancy_best_effort(lobby_id, roster)
-            return ERR_GUILD_TRIAL_TEAM_INVALID, ()
+            return _team_invalid("busy", create_extra)
 
-        await self._notify_activity(guild.guild_id, actor.player_id, roster)
+        for invitee in roster[1:]:  # 逐人推、对象填他自己：客户端靠这个决定弹不弹邀请框
+            await self._notify_activity(guild.guild_id, actor.player_id, (invitee,), target_id=invitee)
+        self._digest.bump(roster, SYNC_DOMAIN_GUILD_ACTIVITY)
         return 0, ()
 
     async def respond_invite(
@@ -514,11 +576,11 @@ class GuildTrialCoordinator:
                 for r in orig.roster
             ]
             try:
-                reject, _ = await self.match_client.acquire_trial_occupancy(
+                reject, offender = await self.match_client.acquire_trial_occupancy(
                     lobby_id, identities, remaining + TRIAL_OCCUPANCY_MARGIN_MS
                 )
                 if reject in (TRIAL_OCCUPANCY_REJECT_OCCUPIED, TRIAL_OCCUPANCY_REJECT_ROLE):
-                    return ERR_GUILD_TRIAL_TEAM_INVALID, ()
+                    return _team_invalid("busy", offender)
                 if reject != TRIAL_OCCUPANCY_REJECT_NONE:
                     return ERR_GUILD_TRIAL_SERVICE_BUSY, ()
             except TrialMatchUnavailableError as exc:
@@ -540,10 +602,10 @@ class GuildTrialCoordinator:
             return ERR_GUILD_TRIAL_INVITE_EXPIRED, ()
         if status == "declined":
             await self._release_occupancy_best_effort(lobby_id, roster_ids)
-            await self._notify_activity(guild.guild_id, actor.player_id, roster_ids)
+            await self._roster_changed(guild.guild_id, actor.player_id, roster_ids)
             return 0, ()
         if status == "accepted":
-            await self._notify_activity(guild.guild_id, actor.player_id, roster_ids)
+            await self._roster_changed(guild.guild_id, actor.player_id, roster_ids)
             return 0, ()
 
         assert status == "launch" and updated is not None
@@ -561,18 +623,21 @@ class GuildTrialCoordinator:
         roster_ids = [int(r.player_id) for r in orig.roster]
         request_id = lobby.lobby_id
 
-        rule, tip_id = await self._validate_trial_roster_and_rule(guild, lobby.activity_id, roster_ids, now_ms)
+        rule, tip_id, params = await self._validate_trial_roster_and_rule(
+            guild, lobby.activity_id, roster_ids, now_ms
+        )
         if tip_id != 0 or rule is None:
             await self.store.finish_trial_lobby(
                 lobby.lobby_id,
                 expected_state=TRIAL_LOBBY_STATE_LAUNCHING,
                 new_state=TRIAL_LOBBY_STATE_ENDED,
                 end_tip_id=tip_id or ERR_GUILD_ACTIVITY_NOT_OPEN,
+                end_params=params,
                 now_ms=now_ms,
             )
             await self._release_occupancy_best_effort(lobby.lobby_id, roster_ids)
-            await self._notify_activity(guild.guild_id, actor.player_id, roster_ids)
-            return tip_id or ERR_GUILD_ACTIVITY_NOT_OPEN, ()
+            await self._roster_changed(guild.guild_id, actor.player_id, roster_ids)
+            return tip_id or ERR_GUILD_ACTIVITY_NOT_OPEN, params
 
         p_key = day_key(now_ms)
         g_key = guild_period_key(rule, now_ms)
@@ -603,21 +668,22 @@ class GuildTrialCoordinator:
                 now_ms=now_ms,
             )
             await self._release_occupancy_best_effort(lobby.lobby_id, roster_ids)
-            await self._notify_activity(guild.guild_id, actor.player_id, roster_ids)
+            await self._roster_changed(guild.guild_id, actor.player_id, roster_ids)
             return ERR_GUILD_TRIAL_SERVICE_BUSY, ()
 
         start_req = build_start_activity_battle_request(self.protocol, launch_orig)
 
         reject = ACTIVITY_BATTLE_REJECT_INTERNAL
-        battle_id = 0
+        offender = battle_id = form_state = 0
         try:
-            reject, _offender, battle_id, _form_state = await self.match_client.start_activity_battle(start_req)
+            reject, offender, battle_id, form_state = await self.match_client.start_activity_battle(start_req)
         except TrialMatchUnavailableError as exc:
             logger.warning("guild trial StartActivityBattle failed request=%d err=%s", request_id, exc)
             reject = ACTIVITY_BATTLE_REJECT_INTERNAL
             battle_id = 0
 
-        if reject == ACTIVITY_BATTLE_REJECT_NONE and battle_id != 0:
+        # 备战失败的局也带着对局号，成局状态却已经终止：按没开成处理，由下面的签名取消把占用放掉。
+        if reject == ACTIVITY_BATTLE_REJECT_NONE and battle_id != 0 and form_state != _FORMATION_STATE_TERMINAL:
             registered_key = TrialBattleKey(
                 battle_id=battle_id,
                 guild_id=guild.guild_id,
@@ -635,19 +701,19 @@ class GuildTrialCoordinator:
                 battle_id=battle_id,
                 now_ms=now_ms,
             )
-            await self._notify_activity(guild.guild_id, actor.player_id, roster_ids)
+            await self._roster_changed(guild.guild_id, actor.player_id, roster_ids)
             return 0, ()
 
-        # 发战被拒或超时：记录实时提示并立即尝试经 match 签名取消释放；失败则留给后台 recover_launches_once
-        end_tip = _map_start_battle_reject_tip(reject)
-        await self.store.record_trial_launch_end_tip(request_id, end_tip)
+        # 发战被拒、超时或备战失败：记录实时提示并立即尝试经 match 签名取消释放；失败则留给后台 recover_launches_once
+        end_tip, end_params = _start_battle_reject_tip(reject, offender)
+        await self.store.record_trial_launch_end_tip(request_id, end_tip, end_params)
         await self.store.expedite_trial_launch_check(request_id, now_ms)
         launched_anyway = await self._reconcile_prepared_launch(launch_orig, start_req, now_ms)
         if launched_anyway:
-            await self._notify_activity(guild.guild_id, actor.player_id, roster_ids)
+            await self._roster_changed(guild.guild_id, actor.player_id, roster_ids)
             return 0, ()
-        await self._notify_activity(guild.guild_id, actor.player_id, roster_ids)
-        return end_tip, ()
+        await self._roster_changed(guild.guild_id, actor.player_id, roster_ids)
+        return end_tip, end_params
 
     async def _reconcile_prepared_launch(
         self, launch_orig: Message, start_req: Message, now_ms: int
@@ -765,15 +831,7 @@ class GuildTrialCoordinator:
                 now_ms=now_ms,
             )
         except (TrialInputInvalidError, TrialActivityPoisonError) as exc:
-            logger.error("guild trial battle settle poison battle=%d err=%s", battle_id, exc)
-            _outcome, rel_req, rel_players = await self.store.mark_trial_battle_poison(key, finished_at_ms, now_ms)
-            if rel_req != 0:
-                await self._release_occupancy_best_effort(rel_req, rel_players)
-            return TrialSettleResult(
-                status="poison",
-                release_request_id=rel_req,
-                release_players=rel_players,
-            )
+            return await self._poison_battle(key, finished_at_ms, now_ms, str(exc))
 
         if res.release_request_id != 0:
             await self._release_occupancy_best_effort(res.release_request_id, res.release_players)
@@ -807,8 +865,25 @@ class GuildTrialCoordinator:
 
         if res.status == "settled" and (res.rewarded or res.funds_granted or res.release_players):
             recipients = sorted(set(res.rewarded) | set(res.release_players))
+            if res.funds_granted:
+                # 帮会资金变了，全帮都要重拉。
+                guild = await self.store.get_guild(guild_id)
+                if guild is not None:
+                    recipients = sorted({*recipients, *(member.player_id for member in guild.members)})
             await self._notify_activity(guild_id, initiator_id, recipients)
+            self._digest.bump(recipients, SYNC_DOMAIN_GUILD_ACTIVITY)
+            self._digest.bump(recipients if res.funds_granted else res.rewarded, SYNC_DOMAIN_GUILD)
         return res
+
+    async def _poison_battle(
+        self, key: TrialBattleKey, finished_at_ms: int, now_ms: int, reason: str
+    ) -> TrialSettleResult:
+        """这一局确定结算不了：标毒、关大厅、放人，不再重试。"""
+        logger.error("guild trial battle settle poison battle=%d err=%s", key.battle_id, reason)
+        _outcome, rel_req, rel_players = await self.store.mark_trial_battle_poison(key, finished_at_ms, now_ms)
+        if rel_req != 0:
+            await self._release_occupancy_best_effort(rel_req, rel_players)
+        return TrialSettleResult(status="poison", release_request_id=rel_req, release_players=rel_players)
 
     # -- 视图查询 --------------------------------------------------------------------------------
 
@@ -830,12 +905,17 @@ class GuildTrialCoordinator:
 
     # -- 后台对账与清理循环 ----------------------------------------------------------------------
 
-    async def expire_pending_lobbies_once(self, limit: int = 50) -> int:
-        now_ms = self._clock_ms()
-        released = await self.store.expire_pending_trial_lobbies(now_ms, limit=limit)
+    async def expire_due_lobbies_once(self) -> int:
+        released = await self.store.expire_due_trial_lobbies(self._clock_ms())
         for lobby_id, pids in released:
             await self._release_occupancy_best_effort(lobby_id, pids)
         return len(released)
+
+    async def purge_ended_trials_once(self) -> int:
+        purged = await self.store.purge_ended_trials(self._clock_ms())
+        if purged:
+            logger.info("guild trial purged %d ended trials past retention", purged)
+        return purged
 
     async def recover_launches_once(self, limit: int = 20) -> int:
         now_ms = self._clock_ms()
@@ -853,19 +933,28 @@ class GuildTrialCoordinator:
         return processed
 
     async def convert_owed_rewards_once(self, limit: int = 50) -> int:
+        """把结算时溢出的奖励转成资产指令。从上次看到的地方接着看，读到表尾回到表头：未决长期满着的人挡不住后面的。"""
         now_ms = self._clock_ms()
-        rows = await self.store.list_trial_rewards_owed(limit=limit)
+        rows = await self.store.list_trial_rewards_owed(self._owed_cursor, limit)
         converted = 0
+        full: set[int] = set()
         for owed in rows:
+            self._owed_cursor = (owed.created_ms, owed.battle_id, owed.player_id)
+            if owed.player_id in full:
+                continue
             op_id = await self.store.allocate_op_id()
             status, op_row = await self.store.convert_owed_reward(owed, op_id, now_ms)
+            if status == "still_full":
+                full.add(owed.player_id)
             if status == "converted" and op_row is not None:
                 converted += 1
                 if self._asset_loop is not None:
                     try:
-                        await self._asset_loop.deliver_now(op_row.op_id)
+                        await self._asset_loop.deliver_now(op_row.op_id, op_row.player_id)
                     except Exception as exc:
                         logger.warning("guild trial owed reward delivery failed op_id=%d err=%s", op_row.op_id, exc)
+        if len(rows) < limit:
+            self._owed_cursor = (0, 0, 0)
         return converted
 
     async def sweep_overdue_battles_once(
@@ -880,7 +969,7 @@ class GuildTrialCoordinator:
         ov_ms = self._battle_overdue_ms if overdue_ms is None else overdue_ms
         ab_ms = self._battle_abandon_ms if abandon_ms is None else abandon_ms
         rows = await self.store.list_overdue_trial_battles(now_ms - ov_ms, limit=limit)
-        handled = 0
+        handled = undecided = 0
         for rec in rows:
             try:
                 reject, decision, raw_payload = await self.match_client.get_battle_completion(rec.battle_id)
@@ -889,15 +978,31 @@ class GuildTrialCoordinator:
                 continue
             if reject != TRIAL_OCCUPANCY_REJECT_NONE:
                 continue
-            if decision == OUTCOME_DECISION_COMPLETE and raw_payload:
+            if decision == OUTCOME_DECISION_COMPLETE:
                 try:
-                    ev = self.protocol.parse("contracts.kafka.BattleResultEvent", raw_payload)
+                    if raw_payload:
+                        ev = self.protocol.parse("contracts.kafka.BattleResultEvent", raw_payload)
+                        await self.handle_battle_result_event(ev)
+                    else:
+                        key = TrialBattleKey(
+                            battle_id=rec.battle_id,
+                            guild_id=rec.guild_id,
+                            activity_id=rec.activity_id,
+                            period_key=rec.period_key,
+                            guild_period_key=rec.guild_period_key,
+                            initiator_player_id=rec.initiator_player_id,
+                            launch_request_id=rec.launch_request_id,
+                        )
+                        await self._poison_battle(key, 0, now_ms, "result payload already cleared by match retention")
+                    handled += 1
                 except DecodeError:
                     logger.error("guild trial completion raw_payload corrupt battle=%d", rec.battle_id)
-                    continue
-                await self.handle_battle_result_event(ev)
-                handled += 1
-            elif decision == OUTCOME_DECISION_ABORT or (now_ms - rec.created_ms) >= ab_ms:
+                except Exception:
+                    # 一局结算出错只影响这一局：候选按登记时刻排序，让它中断整轮，后面的就永远轮不到。
+                    logger.error("guild trial recover result failed battle=%d", rec.battle_id, exc_info=True)
+            elif decision != OUTCOME_DECISION_ABORT and (now_ms - rec.created_ms) < ab_ms:
+                undecided += 1
+            else:
                 expired = await self.store.expire_trial_battle(rec.battle_id, rec.guild_id, now_ms)
                 if expired:
                     handled += 1
@@ -917,22 +1022,26 @@ class GuildTrialCoordinator:
                         )
                         if released:
                             await self._release_occupancy_best_effort(rec.launch_request_id, pids)
+        TRIAL_RESULT_OVERDUE.set(undecided)
         return handled
 
     async def tick(self) -> None:
-        await self.expire_pending_lobbies_once()
-        await self.recover_launches_once()
-        await self.convert_owed_rewards_once()
-        await self.sweep_overdue_battles_once()
+        for step in (
+            self.expire_due_lobbies_once,
+            self.purge_ended_trials_once,
+            self.recover_launches_once,
+            self.convert_owed_rewards_once,
+            self.sweep_overdue_battles_once,
+        ):
+            try:
+                await step()
+            except Exception:
+                # 各步互不依赖：一步出错只记日志，后面的照常做。
+                logger.error("guild trial background step failed step=%s", step.__name__, exc_info=True)
 
     async def run(self, *, stop_event: asyncio.Event | None = None) -> None:
         while stop_event is None or not stop_event.is_set():
-            try:
-                await self.tick()
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.error("guild trial background tick failed", exc_info=True)
+            await self.tick()
             if stop_event is None:
                 await asyncio.sleep(self._sweep_interval_sec)
             else:

@@ -10,8 +10,11 @@ from enum import IntEnum
 Position = tuple[float, float, float]
 Hex = tuple[int, int]
 
-VIEW_RADIUS = 10.0
-HEX_SIZE = 20.0
+# 视野口径（米，三维距离）。与 C++ 版 spatial/constants/view.h、Java 版 ViewIndex 相同，要改三版一起改。
+VIEW_RADIUS = 50.0  # 进视野：不超过它（含等号）
+LEAVE_RADIUS_FACTOR = 2.0  # 出视野：超过视野半径 × 它。中间一段保持原样，在边界来回走不会反复创建、移除
+REEVALUATE_DISTANCE = 1.0  # 移动中离上次重判满这么远才再判；静止的位置一变就判
+HEX_SIZE = VIEW_RADIUS  # 格心到顶点。进视野只在本格和六个邻格里找人，比视野半径小会漏人
 DEFAULT_CAPACITY = 100
 MIN_CAPACITY = 20
 MAX_CAPACITY = 200
@@ -58,7 +61,7 @@ def _round_away(value: float) -> int:
 
 
 def hex_at(position: Position) -> Hex:
-    """原版 flat 布局的轴向坐标，横纵尺寸均为 20 米。"""
+    """原版 flat 布局的轴向坐标，格心到顶点为 HEX_SIZE。"""
     x, y = position[0] / HEX_SIZE, position[1] / HEX_SIZE
     q, r = (2 / 3) * x, (-1 / 3) * x + _HEX_VERTICAL_FACTOR * y
     s = -q - r
@@ -123,13 +126,14 @@ class _Actor:
     desired_capacity: int | None
     stealthed: bool
     cell: Hex | None = None
+    evaluated_at: Position | None = None  # 上次重判时的位置；没入格时为空
 
 
-def _within_radius(observer: _Actor, target: _Actor) -> bool:
+def _within_radius(observer: _Actor, target: _Actor, factor: float = 1.0) -> bool:
     ax, ay, az = observer.position
     bx, by, bz = target.position
     dx, dy, dz = ax - bx, ay - by, az - bz
-    return math.sqrt(dx * dx + dy * dy + dz * dz) <= observer.radius
+    return math.sqrt(dx * dx + dy * dy + dz * dz) <= observer.radius * factor
 
 
 @dataclass(slots=True)
@@ -202,6 +206,12 @@ class SceneAoi:
     def _entry(self, watcher: int, target: int) -> _Entry | None:
         observer = self._outgoing.get(watcher)
         return observer.entries.get(target) if observer is not None else None
+
+    def _relations(self, entity: int) -> list[tuple[int, int]]:
+        """entity 牵涉的全部（观察者, 目标），两个方向。"""
+        observer = self._outgoing.get(entity)
+        pairs = [(entity, target) for target in observer.entries] if observer is not None else []
+        return pairs + [(watcher, entity) for watcher in self._incoming.get(entity, ())]
 
     def _insert(self, watcher: int, target: int, observer: _Observer, entry: _Entry) -> None:
         observer.entries[target] = entry
@@ -323,13 +333,14 @@ class SceneAoi:
 
     def _add_spatial(self, watcher: int, target: int, changes: list[VisibilityChange]) -> None:
         entry = self._entry(watcher, target)
+        if entry is not None and entry.spatial is not None:
+            return
         if not _within_radius(self._actors[watcher], self._actors[target]) or not self._eligible(target, entry):
             return
         priority = self._team_priority(watcher, target)
         observer = self._outgoing.setdefault(watcher, _Observer())
         if entry is not None and entry.visible:
-            if entry.spatial is None or priority_weight(priority, self.policy) > priority_weight(entry.spatial, self.policy):
-                entry.spatial = priority
+            entry.spatial = priority
             return
         is_new = entry is None
         if is_new:
@@ -372,36 +383,43 @@ class SceneAoi:
         self._actors[entity] = _Actor(position, team_id, radius, desired_capacity, stealthed)
         return self.move(entity, position)
 
-    def move(self, entity: int, position: Position) -> tuple[VisibilityChange, ...]:
+    def move(self, entity: int, position: Position, *, moving: bool = False) -> tuple[VisibilityChange, ...]:
+        """更新位置，到了该重判的时候重判视野。moving 指速度非零。
+
+        停步时位置不变，移动中不满 1 米的位移靠再调一次来补判：每个模拟步都要对每个玩家调一次，不能只在位置变化时调。
+        """
         actor = self._actors[entity]
-        cell = hex_at(position)
-        actor.position = position
-        if actor.cell == cell:
-            return ()
-        prior, current = _neighborhood(actor.cell), _neighborhood(cell)
-        self._remove_cell(entity, actor)
-        self._grid.setdefault(cell, set()).add(entity)
-        actor.cell = cell
+        if actor.cell is None or position != actor.position:
+            actor.position = position
+            cell = hex_at(position)
+            if cell != actor.cell:
+                self._remove_cell(entity, actor)
+                self._grid.setdefault(cell, set()).add(entity)
+                actor.cell = cell
+        if actor.evaluated_at is not None:
+            moved = math.dist(position, actor.evaluated_at)
+            # 曾因满表没收下附近的人，现在有了空名额：谁都没动也要补回来。
+            refill = entity in self._refill_needed and self._outgoing[entity].visible_count < self._capacity(entity)
+            if not refill and (moved < REEVALUATE_DISTANCE if moving else not moved):
+                return ()
+        actor.evaluated_at = position
+        self._refill_needed.discard(entity)
+        # 静止的一方不会自己来判，所以两个方向都在这里判。先撤后建：走远的先让出名额。
         changes: list[VisibilityChange] = []
-        for other in self._actors_in(current - prior, entity):
-            self._add_spatial(entity, other, changes)
-            self._add_spatial(other, entity, changes)
-        for other in self._actors_in(prior - current, entity):
-            self._remove_spatial(entity, other, changes)
-            self._remove_spatial(other, entity, changes)
+        for watcher, target in self._relations(entity):
+            if not _within_radius(self._actors[watcher], self._actors[target], LEAVE_RADIUS_FACTOR):
+                self._remove_spatial(watcher, target, changes)
+        self._refresh_nearby(entity, changes)
         return net_changes(changes)
 
     def reset(self, entity: int, position: Position) -> tuple[VisibilityChange, ...]:
         """瞬移后撤空间来源。下一次 move 才在新位置发现邻居。"""
         actor = self._actors[entity]
         actor.position = position
+        actor.evaluated_at = None
         changes: list[VisibilityChange] = []
-        observer = self._outgoing.get(entity)
-        if observer is not None:
-            for target in sorted(observer.entries):
-                self._remove_spatial(entity, target, changes)
-        for watcher in sorted(self._incoming.get(entity, ())):
-            self._remove_spatial(watcher, entity, changes)
+        for watcher, target in self._relations(entity):
+            self._remove_spatial(watcher, target, changes)
         self._remove_cell(entity, actor)
         return net_changes(changes)
 
@@ -443,17 +461,17 @@ class SceneAoi:
         if actor.team_id == team_id:
             return
         actor.team_id = team_id
-        for other in self._actors_in(_neighborhood(actor.cell), entity):
-            priority = self._team_priority(entity, other)
-            for watcher, target in ((entity, other), (other, entity)):
-                entry = self._entry(watcher, target)
-                if entry is None or entry.spatial is None:
-                    continue
-                if priority is Priority.TEAMMATE:
-                    if priority_weight(priority, self.policy) > priority_weight(entry.spatial, self.policy):
-                        entry.spatial = priority
-                elif entry.spatial is Priority.TEAMMATE:
-                    entry.spatial = Priority.NORMAL
+        # 按已有关系找，不按七格找：还没到离开距离的人可能已经在七格之外。
+        for watcher, target in self._relations(entity):
+            entry = self._outgoing[watcher].entries[target]
+            if entry.spatial is None:
+                continue
+            priority = self._team_priority(watcher, target)
+            if priority is Priority.TEAMMATE:
+                if priority_weight(priority, self.policy) > priority_weight(entry.spatial, self.policy):
+                    entry.spatial = priority
+            elif entry.spatial is Priority.TEAMMATE:
+                entry.spatial = Priority.NORMAL
 
     def follow(self, watcher: int, target: int, grant: FollowGrant) -> tuple[VisibilityChange, ...]:
         if watcher == target or watcher not in self._actors or target not in self._actors:

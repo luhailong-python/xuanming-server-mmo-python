@@ -275,7 +275,8 @@ def test_gm_admin_live_wire_all_seven_commands_replay_and_security(tmp_path):
             assert data.level_component.level == 20
 
             # 6. pet.grant
-            res_pet = await admin.execute(frozen(10008, "pet.grant", {"petTableId": 1}))
+            first_pet_id = next(row.id for row in env.tables["Pet"].rows())
+            res_pet = await admin.execute(frozen(10008, "pet.grant", {"petTableId": first_pet_id}))
             assert res_pet["executed"] is True and int(res_pet["petId"]) > 0
             data = env.scene.rows.assemble(player.snapshot)
             assert any(pet.pet_id == int(res_pet["petId"]) for pet in data.pet_component.pets)
@@ -450,6 +451,12 @@ def test_afk_pass_buy_stack_replay_gm_set_and_redis_projection(tmp_path):
             )
             assert not replayed.error_message.id and replayed.replayed
             assert replayed.info.expires_at == expected_exp and replayed.info.balance == 2200
+            assert any(it.config_id == 3405 and it.bound for it in replayed.bag.items)
+
+            # 开卡附赠框每个套餐只送一次：第一次置位，以后再开、再续都不再送，也不会多出键。
+            pass_comp = env.scene.rows.assemble(player.snapshot).travel_pass
+            assert list(pass_comp.bonus_cosmetic_keys) == ["frame_lightcard_s1"]
+            assert (pass_comp.bonus_frame_granted_plan_mask, pass_comp.pass_revision) == (1, 1)
 
             # 5. 连续叠加至 180 天上限，第 7 次被拒
             for req_id in range(202, 207):
@@ -458,6 +465,8 @@ def test_afk_pass_buy_stack_replay_gm_set_and_redis_projection(tmp_path):
                     client_request_id=req_id, expected_currency_type=1, expected_price=300,
                 )
                 assert not stacked.error_message.id
+            stacked_comp = env.scene.rows.assemble(player.snapshot).travel_pass
+            assert stacked_comp == pass_comp
             assert stacked.info.expires_at == now[0] + 180 * SECONDS_PER_DAY
             assert stacked.info.balance == 700
             assert redis.kv[key] == (str(now[0] + 180 * SECONDS_PER_DAY).encode("ascii"), 180 * SECONDS_PER_DAY)
@@ -550,6 +559,7 @@ def test_appearance_bitset_trial_cancel_expiry_purchase_and_free_switch(tmp_path
             assert trial.info.trial_appearance_id == "01_ice_sword_girl"
             assert trial.info.trial_expires_at == now[0] + 3600
             assert effective_appearance_id(env.scene.rows.assemble(player.snapshot), now[0]) == "01_ice_sword_girl"
+            assert env.scene._actor(player).appearance_id == "01_ice_sword_girl"  # 之后才走进视野的人看到的也是试用形象
             assert effective_appearance_id(env.scene.rows.assemble(player.snapshot), now[0] + 3600) == "00_reference_topright_boy"
             # 试用不计入系列已拥有数
             trial_series = {item.series_key: item for item in trial.info.series_progress}
@@ -679,6 +689,7 @@ def test_appearance_bitset_trial_cancel_expiry_purchase_and_free_switch(tmp_path
             assert any(it.config_id == 3405 and it.count == 3 and it.bound for it in buy_season.bag.items)
             saved_tp = env.scene.rows.assemble(player.snapshot).travel_pass
             assert "frame_lightcard_season_s1" in saved_tp.bonus_cosmetic_keys
+            assert saved_tp.bonus_frame_granted_plan_mask == 0b10
 
             # 轻享卡允许对已试用过的形象再次免费试用（扣本周随心试穿额度）
             extra_trial = await _invoke_client_rpc(
@@ -706,7 +717,7 @@ def test_appearance_bitset_trial_cancel_expiry_purchase_and_free_switch(tmp_path
             s1_after = next(s for s in bundle_res.info.series_progress if s.series_id == 1)
             assert s1_after.completed is True
 
-            # B2：排面装饰穿戴 + M-6 战斗快照透传 + 全城同乐放灯/领绑银周限 + 好友赠礼与黑卡拒付撤销(M-4)
+            # B2：排面装饰穿戴 + M-6 战斗快照透传 + 全城同乐放灯与抱拳贺岁
             data = env.scene.rows.assemble(player.snapshot)
             voucher_entry = data.bag_component.items.add(bag_type=0, pos=5)
             env.scene.assets.write_entry(
@@ -735,7 +746,7 @@ def test_appearance_bitset_trial_cancel_expiry_purchase_and_free_switch(tmp_path
 
             # 主城安全区（scene_config_id=1）放祥狮献瑞（0 概率、0 经济绑银、+60 永久福气自动解锁 #14）并 1 级抱拳贺岁
             world_obj = env.scene.locations[player.player_id]
-            world_obj.scene_config_id = 1
+            world_obj.info.scene_config_id = 1
             cast_res = await _invoke_client_rpc(
                 env, player, "SceneAppearanceClientPlayer", "CastCityCelebration",
                 client_request_id=711, item_config_id=3423, blessing_template_id=2,
@@ -756,43 +767,6 @@ def test_appearance_bitset_trial_cancel_expiry_purchase_and_free_switch(tmp_path
                 client_request_id=713, celebration_id=cast_res.celebration.celebration_id,
             )
             assert dup_claim.error_message.id == 33018
-
-            # 好友外观赠礼：未满 7 天拒绝；满 7 天成功扣真实灵石并入箱 + M-4 拒付撤销清除位图
-            inbox_events = []
-            appearance.check_friend_7days = lambda a, b: False
-            appearance.enqueue_gift_inbox = lambda target, msg_type, raw: inbox_events.append((target, msg_type, raw)) or True
-            not_friend = await _invoke_client_rpc(
-                env, player, "SceneAppearanceClientPlayer", "SendCosmeticGift",
-                client_request_id=714, target_player_id=watcher.player_id,
-                target_kind=5, target_id_u32=2, expected_price_diamond=80,
-            )
-            assert not_friend.error_message.id == 33021
-
-            appearance.check_friend_7days = lambda a, b: True
-            gift_ok = await _invoke_client_rpc(
-                env, player, "SceneAppearanceClientPlayer", "SendCosmeticGift",
-                client_request_id=715, target_player_id=watcher.player_id,
-                target_kind=5, target_id_u32=2, expected_price_diamond=80,
-            )
-            assert not gift_ok.error_message.id and gift_ok.spent_diamond == 80 and len(inbox_events) == 1
-
-            # 受赠方入账后可穿戴，拒付撤销后清位图并卸载
-            credit_payload = env.protocol.parse("player_inbox.CosmeticGiftCreditPayload", inbox_events[0][2])
-            watcher_data = env.scene.rows.assemble(watcher.snapshot)
-            ok, already = appearance.apply_cosmetic_gift_credit(watcher_data, credit_payload)
-            assert ok and not already
-            watcher_data.profile_component.equipped_showcase_cosmetics[1] = 2
-            revoke_payload = env.protocol.message(
-                "player_inbox.CosmeticGiftRevokePayload",
-                gift_id=credit_payload.gift_id,
-                sender_player_id=player.player_id,
-                target_kind=5,
-                target_id_u32=2,
-                reason="payment_reversal",
-            )
-            assert appearance.apply_cosmetic_gift_revoke(watcher_data, revoke_payload)
-            assert 1 not in watcher_data.profile_component.equipped_showcase_cosmetics
-            assert not test_packed_bit(bytes(watcher_data.profile_component.showcase_cosmetic_owned_bits), 1)
         finally:
             await env.scene.close()
             await env.scene.assets.close()

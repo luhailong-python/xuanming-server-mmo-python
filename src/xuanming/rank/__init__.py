@@ -84,7 +84,7 @@ from .reward_worker import (
     tip_verdict,
 )
 from .service import GrpcNameReader, NameReader, RankService, SERVICE_CLIENT_RANK, SERVICE_RANK_ADMIN
-from .sql_store import SCHEMA_FILE, SqlRankStore, open_pool
+from .sql_store import SqlRankStore, open_pool
 from .store import MemoryRankStore, RankStore, RewardStore
 
 __all__ = [
@@ -149,7 +149,6 @@ __all__ = [
     "RewardRow",
     "RewardStore",
     "RewardWorker",
-    "SCHEMA_FILE",
     "SEND_PERSONAL_MAIL_PATH",
     "SERVICE_CLIENT_RANK",
     "SERVICE_RANK_ADMIN",

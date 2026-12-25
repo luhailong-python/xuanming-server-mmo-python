@@ -11,11 +11,13 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 
 import grpc
 from google.protobuf.message import DecodeError
 
 from ..grpc_runtime import sign_service_call, verify_service_call
+from .metrics import PLAYER_STORE_REQUESTS, PLAYER_STORE_SECONDS
 from .model import (
     MAX_INSTANCE_BYTES,
     ClaimResult,
@@ -100,6 +102,9 @@ class DataServiceRouteResolver:
         return storage_id
 
 
+_REFUSED: ContextVar[str] = ContextVar("player_store_refused")  # 没给出应答时算哪种结局
+
+
 class DbService:
     """``db`` 节点 gRPC 处理器集合：鉴权、选库与结果拼装，事务细节委托给 ``PlayerStoreBackend``。"""
 
@@ -121,13 +126,31 @@ class DbService:
     def services(self) -> dict:
         return {
             PLAYER_STORE_SERVICE: {
-                "LoadAndClaim": self.load_and_claim,
-                "SavePlayer": self.save_player,
+                "LoadAndClaim": self._observed("claim", self.load_and_claim),
+                "SavePlayer": self._observed("save", self.save_player),
             },
             DB_SERVICE: {
                 "Test": self.test,
             },
         }
+
+    @staticmethod
+    def _observed(op: str, handler):
+        """记一次存档 RPC 的结局和耗时：有应答按应答里的枚举名，没有的按拒绝它的那一处。"""
+
+        async def observed(request, context, path):
+            started = time.monotonic()
+            _REFUSED.set("unknown_outcome")
+            try:
+                response = await handler(request, context, path)
+                names = response.DESCRIPTOR.fields_by_name["result"].enum_type.values_by_number
+                _REFUSED.set(names[response.result].name if response.result in names else "unknown_outcome")
+                return response
+            finally:
+                PLAYER_STORE_REQUESTS.inc(op=op, result=_REFUSED.get())
+                PLAYER_STORE_SECONDS.observe(time.monotonic() - started, op=op)
+
+        return observed
 
     async def _admit_scene(self, context, request, path: str) -> None:
         # 严格 fail-closed：直接 abort PERMISSION_DENIED，绝不落入 serve_grpc 的 FAILED_PRECONDITION 映射。
@@ -137,6 +160,7 @@ class DbService:
                 path,
                 request.auth.caller,
             )
+            _REFUSED.set("denied")
             await context.abort(grpc.StatusCode.PERMISSION_DENIED, "player store: caller denied")
 
     async def test(self, request, context, path):
@@ -159,11 +183,13 @@ class DbService:
             storage_id = await self._route_resolver.resolve_storage(player_id)
         except Exception as exc:
             logger.error("player_store resolve storage failed op=claim player_id=%d", player_id, exc_info=exc)
+            _REFUSED.set("unavailable")
             await context.abort(grpc.StatusCode.UNAVAILABLE, "player store: storage not resolved")
 
         try:
             outcome = await self._store.load_and_claim(
-                storage_id, player_id, owner_epoch, instance_id, binary_schema_gen
+                storage_id, player_id, owner_epoch, instance_id, binary_schema_gen,
+                save_seq_floor=int(request.save_seq_floor),
             )
         except StorageUnavailableError as exc:
             logger.error(
@@ -172,6 +198,7 @@ class DbService:
                 player_id,
                 exc_info=exc,
             )
+            _REFUSED.set("unavailable")
             await context.abort(grpc.StatusCode.UNAVAILABLE, "player store: storage unavailable")
         except (StoreBackendError, Exception) as exc:
             logger.error(
@@ -205,6 +232,7 @@ class DbService:
         instance_id = bytes(request.instance_id)
         release = bool(request.release)
         rows = [(int(row.kind), bytes(row.payload)) for row in request.rows]
+        detached = storage_id == 0 and not request.transaction_logs and not request.audit_snapshots
 
         if storage_id == 0:
             # storage_id=0 仅允许实体已释放后的空行释放（release_detached），带行或非释放一律直接拒绝。
@@ -221,6 +249,7 @@ class DbService:
                 storage_id = await self._route_resolver.resolve_storage(player_id)
             except Exception as exc:
                 logger.error("player_store resolve storage failed op=save player_id=%d", player_id, exc_info=exc)
+                _REFUSED.set("unavailable")
                 await context.abort(grpc.StatusCode.UNAVAILABLE, "player store: storage not resolved")
 
         try:
@@ -235,6 +264,7 @@ class DbService:
                 release,
                 transaction_logs=list(request.transaction_logs),
                 audit_snapshots=list(request.audit_snapshots),
+                detached=detached,
             )
         except StorageUnavailableError as exc:
             logger.error(
@@ -244,6 +274,7 @@ class DbService:
                 save_seq,
                 exc_info=exc,
             )
+            _REFUSED.set("unavailable")
             await context.abort(grpc.StatusCode.UNAVAILABLE, "player store: storage unavailable")
         except (StoreBackendError, Exception) as exc:
             logger.error(

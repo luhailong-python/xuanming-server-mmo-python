@@ -4,14 +4,16 @@ import logging
 from secrets import randbelow
 from time import time
 
-from ..data import client_request
+from ..data import StoreRejected, StoreUnavailable, client_request
 from ..data.asset_inventory import (
     BAG_INSUFFICIENT, FEATURE_UNAVAILABLE, INSUFFICIENT, INVALID, INVALID_DATA, UNAVAILABLE,
     balance, carries_unknown, clone,
 )
 from ..data.asset_ledger import INT64_MAX, UINT64_MAX
 from ..data.attribute_allocation import AllocationError, distribute_points, evaluate_pool, validate_allocation
+from ..localization import has_reserved_prefix
 from .scene_mission import effective_level, now_ms
+from .scene_rename import CONTENT_GUARD_CHECK_TEXT_PATH, TEXT_VERDICT_PASS
 from .scene_skills import _rescale
 from .scene_stats import (
     UINT32_MAX,
@@ -29,7 +31,7 @@ logger = logging.getLogger(__name__)
 _SERVICE = "ScenePetClientPlayer"
 _NOT_FOUND, _ROW_MISSING, _FULL, _LEVEL_LOW, _ACTIVE, _NOT_ACTIVE = range(26000, 26006)
 _INVALID_NAME, _IN_BATTLE, _POINTS_LOW, _CANNOT_DECREASE, _CAP, _UNKNOWN_DIM = range(26007, 26013)
-_GOLD_LOW, _NO_AUTO_PLAN, _NO_CHANGE, _ID_UNAVAILABLE = range(26013, 26017)
+_GOLD_LOW, _NO_AUTO_PLAN, _NO_CHANGE, _ID_UNAVAILABLE, _NAME_SENSITIVE = range(26013, 26018)
 PET_NOT_TRANSFERABLE = 26018
 PET_TIER_MAX_REACHED = 26019
 PET_TIER_CHANGED = 26020
@@ -51,6 +53,8 @@ _MAX_PRESET_SLOTS = 3
 _MAX_PRESET_TAG = 3
 _KEEP_PRESET_TAG = 0xFFFFFFFF
 _MAX_CULTIVATION_TIER = 5
+STARTER_PET_TABLE_ID = 6  # 绛铃:角色第一次进城发的首宠
+_TEXT_SCENE_PET_NAME = 3  # content_guard.TextScene
 _DEFAULT_ENTRY_CONFIG_VERSION = 1
 _DEFAULT_ENTRY_TOTAL_POINTS = 20
 _DEFAULT_ENTRY_MAX_DIRECTIONS = 0
@@ -67,7 +71,8 @@ _INVISIBLE = {0x20, 0xA0, 0x2028, 0x2029, 0x202F, 0x205F, 0x2060, 0x3000, 0xFEFF
 
 
 def _visible_name(name, limit):
-    if not 1 <= len(name) <= limit:
+    # 战斗里没起名的灵宠按多语言令牌显示,玩家起的名不能冒充。
+    if not 1 <= len(name) <= limit or has_reserved_prefix(name):
         return False
     points = tuple(map(ord, name))
     return (all(point >= 0x20 and point != 0x7F for point in points)
@@ -183,11 +188,8 @@ def _inventory_total_count(data, config_id: int) -> int:
     for entry in data.bag_component.items:
         if entry.bag_type != 0:
             continue
-        if entry.HasField("instance"):
-            if entry.instance.config_id == config_id:
-                total += entry.instance.size
-        elif entry.config_id == config_id:
-            total += entry.stack_size
+        if entry.instance.config_id == config_id:
+            total += entry.instance.size
     return total
 
 
@@ -252,7 +254,7 @@ def build_single_pet_battle_snapshot(
         out.ClearField("pet_cultivation")
     out.pet_id = pet.pet_id
     out.owner_player_id = player_id
-    out.pet_name = pet.name or row.name
+    out.pet_name = pet.name  # 只带玩家起的名;没起过为空,由战斗端按 pet_table_id 发表令牌
     out.pet_table_id = pet.pet_table_id
     out.level = eff_level
     cosmetic_id, cosmetic_art = resolve_pet_cosmetic_visual(tables, pet_owned_bits, pet)
@@ -366,6 +368,7 @@ class ScenePets:
     def __init__(self, scene, tables):
         self.scene, self.tables = scene, tables
         self.protocol, self.assets = scene.protocol, getattr(scene, "assets", None)
+        self.content_guard_call = None
         self.rule = next(iter(tables["PetRule"].rows()), None)
         self.max_pets = (self.rule.max_pets if self.rule is not None else 0) or 1
         self.rename_cost = self.rule.rename_cost_gold if self.rule is not None else 0
@@ -490,13 +493,13 @@ class ScenePets:
             cosmetic_id, cosmetic_art = resolve_pet_cosmetic_visual(self.tables, pet_owned_bits, pet)
             info = listing.pets.add(
                 pet_id=pet.pet_id, pet_table_id=pet.pet_table_id, level=level,
-                name=pet.name or (row.name if row is not None else ""), is_active=comp.active_pet_id == pet.pet_id,
+                name=pet.name, is_active=comp.active_pet_id == pet.pet_id,
                 pool_id=self.pool.id, total_points=allocation.total, remaining_points=allocation.remaining,
                 reset_cost_gold=self._reset_cost(level, allocation),
                 cosmetic_id=cosmetic_id, cosmetic_art_key=cosmetic_art,
             )
             if row is not None:
-                info.quality, info.model_id, info.desc = row.quality, row.model_id, row.desc
+                info.quality, info.model_id = row.quality, row.model_id
                 info.skill_table_ids.extend(pet_skills(pet, row))
             self._fill_cultivation_tier(pet, info)
             self._fill_tier_ascension(player, data, pet, level, info)
@@ -508,7 +511,7 @@ class ScenePets:
                 allocated = current[dim.id]
                 aptitude_total += aptitude or 10_000
                 info.dimensions.add(
-                    dimension_id=dim.id, pool_id=dim.pool_id, name=dim.name, desc=dim.desc,
+                    dimension_id=dim.id, pool_id=dim.pool_id,
                     allocated=allocated, value=dim.base_per_level * level + (allocated if allocation.effective else 0),
                     cap=self.pool.dimension_cap, sort=dim.sort, aptitude=aptitude,
                 )
@@ -602,9 +605,27 @@ class ScenePets:
         before = clone(data) if fee_operation and self.assets.audit_enabled else None
         if error := self._editors[method](data, request):
             return self._reply(route, error)
+        # 宝宝名别的玩家在战斗里看得到,别的条件都过了才送检,通过才落库。
+        if method == "RenamePet" and (error := await self._check_name(player, request.name)):
+            return self._reply(route, error)
         audit = self.assets.make_audit_callback(player, before, data, self.debit_tx) if before is not None else None
         await self.scene.commit_player_data(player, data, on_committed=audit)
         return self._reply(route, data=data, player=player)
+
+    async def _check_name(self, player, name) -> int:
+        """内容安全判定;服务没配、没问到都回不可用,不放行没检过的名字。"""
+        if self.content_guard_call is None:
+            return UNAVAILABLE
+        request = self.protocol.message(
+            "content_guard.CheckTextRequest", scene=_TEXT_SCENE_PET_NAME, text=name, player_id=player.player_id,
+        )
+        try:
+            raw = await self.content_guard_call(CONTENT_GUARD_CHECK_TEXT_PATH, request.SerializeToString())
+            verdict = self.protocol.parse("content_guard.CheckTextResponse", raw).verdict
+        except Exception:
+            logger.warning("Pet name content check failed player_id=%s", player.player_id, exc_info=True)
+            return UNAVAILABLE
+        return self._writable(player) if verdict == TEXT_VERDICT_PASS else _NAME_SENSITIVE
 
     def _summon(self, data, request):
         comp = data.pet_component
@@ -682,6 +703,17 @@ class ScenePets:
         self._recalculate_one(pet, row, effective_level(data), old)
         return 0
 
+    def _auto_plan(self, species):
+        """自动加点方案按宝宝种类取（须是宝宝池的行）；种类没配或配错，退回 class_id=0 的宝宝池通用方案。"""
+        plans = self.tables["AttributeAutoPlan"]
+        if plan_id := int(getattr(species, "auto_plan_id", 0)):
+            plan = plans.get(plan_id)
+            if plan is not None and plan.pool_id == self.pool.id:
+                return plan
+            logger.error("species auto plan is not a pet pool plan; using the generic plan: "
+                         "pet_table_id=%s auto_plan_id=%s", species.id, plan_id)
+        return next((row for row in plans.rows() if row.class_id == 0 and row.pool_id == self.pool.id), None)
+
     def auto_allocate(self, _world, player, route, request):
         if self.pool is None:
             return self._reply(route, INVALID_DATA)
@@ -691,11 +723,10 @@ class ScenePets:
         pet = _find(data.pet_component, request.pet_id)
         if pet is None:
             return self._reply(route, _NOT_FOUND)
-        plan = next((row for row in self.tables["AttributeAutoPlan"].rows()
-                     if row.class_id == 0 and row.pool_id == self.pool.id), None)
+        row = self.tables["Pet"].get(pet.pet_table_id)
+        plan = self._auto_plan(row)
         if plan is None or not plan.dimension:
             return self._reply(route, _NO_AUTO_PLAN)
-        row = self.tables["Pet"].get(pet.pet_table_id)
         suggested, allocation = self._allocation(pet, pet_level(pet.level, row))
         if not allocation.remaining:
             return self._reply(route, _NO_CHANGE)
@@ -709,9 +740,8 @@ class ScenePets:
         pet = _find(data.pet_component, request.pet_id)
         if pet is None:
             return _NOT_FOUND
-        row = self.tables["Pet"].get(pet.pet_table_id)
-        current = pet.name or (row.name if row is not None else "")
-        if current == request.name:
+        # 只比已存的自定义名:物种名随客户端语种显示,服务端不拿某一种语言的表文字当基准。
+        if pet.name == request.name:
             return _NO_CHANGE
         if error := self._deduct(data, self.rename_cost):
             return error
@@ -751,6 +781,35 @@ class ScenePets:
             return 0
         count = self.count_normal_pets(comp)
         return self.max_pets - count if count < self.max_pets else 0
+
+    async def add_captured_pets(self, data, pet_table_ids) -> int:
+        """本局捉到的野外灵宠入栏：整组先校验，再逐只分配永久 pet_id，全部备好才写组件（对照 C++ `PrepareCapturedPets`）。"""
+        comp = data.pet_component
+        if not data.HasField("pet_component") or not data.HasField("level_component") or not _pet_data_known(comp):
+            return UNAVAILABLE
+        if self.pool is None or carries_unknown(self.pool):
+            return INVALID_DATA
+        if len(pet_table_ids) > self.available_capture_slots(comp):
+            return _FULL
+        owner_level = effective_level(data)
+        rows = [self.tables["Pet"].get(pet_table_id) for pet_table_id in pet_table_ids]
+        for row in rows:
+            if row is None:
+                return _ROW_MISSING
+            if carries_unknown(row):
+                return INVALID_DATA
+            if _pet_acquisition_tier(row) or _pet_transfer_policy(row) or _pet_exclusive_gift_slots(row):
+                return FEATURE_UNAVAILABLE
+            if owner_level < row.unlock_level:
+                return _LEVEL_LOW
+        captured = []
+        for row in rows:
+            error, pet = await self._prepare_new_pet(comp, row, owner_level)
+            if error:
+                return error
+            captured.append(pet)
+        comp.pets.extend(captured)
+        return 0
 
     async def prepare_exclusive_activity_pet(self, data, pet_table_id: int):
         """专属活动神兽发放预备：校验专属赠送位与固定首发资质并分配永久 pet_id，不写组件。"""
@@ -813,6 +872,33 @@ class ScenePets:
         pet.health, pet.mana = stats["max_health"], stats["max_mana"]
         return 0, pet
 
+    async def grant_starter(self, player) -> None:
+        """角色进城时一次性发首宠并设为出战;已有宠物的只置标记。这次发不成就不置标记,下次进城再试。"""
+        data = self.scene.rows.assemble(player.snapshot)
+        comp = data.pet_component
+        if (comp.starter_pet_granted or not self.scene.mutable(player) or not data.HasField("level_component")
+                or not _pet_data_known(comp)):
+            return
+        on_committed = None
+        if not comp.pets:
+            row = self.tables["Pet"].get(STARTER_PET_TABLE_ID)
+            if row is None or self.pool is None:
+                logger.warning("Starter pet skipped: table row missing pet_table_id=%s player_id=%s",
+                               STARTER_PET_TABLE_ID, player.player_id)
+                return
+            error, candidate = await self._prepare_new_pet(comp, row, effective_level(data))
+            if error:
+                logger.warning("Starter pet grant deferred player_id=%s error=%s", player.player_id, error)
+                return
+            comp.pets.add().CopyFrom(candidate)
+            comp.active_pet_id = candidate.pet_id
+            on_committed = lambda _snapshot: self.notify(player)
+        comp.starter_pet_granted = True
+        try:
+            await self.scene.commit_player_data(player, data, on_committed=on_committed)
+        except (StoreRejected, StoreUnavailable, OSError):
+            logger.warning("Starter pet save failed player_id=%s", player.player_id, exc_info=True)
+
     async def grant(self, _world, player, route, request):
         if self.assets is None or not self.assets.allow_gm:
             return self._reply(route, FEATURE_UNAVAILABLE)
@@ -862,11 +948,9 @@ class ScenePets:
                 continue
             response.offers.add(
                 pet_table_id=row.id,
-                name=row.name,
                 model_id=row.model_id,
                 unlock_level=row.unlock_level,
                 price_gold=price,
-                desc=row.desc,
             )
         response.gold = balance(data, self.gold)
         response.next_purchase_sequence = _next_purchase_sequence(data.pet_component)
@@ -972,7 +1056,6 @@ class ScenePets:
         if "PetTier" in self.tables.tables:
             tier_row = self.tables["PetTier"].get(tier)
             if tier_row is not None:
-                info.cultivation_tier_name = tier_row.name
                 info.cultivation_art_key = tier_row.art_key
 
     def _fill_tier_ascension(self, player, data, pet, eff_level: int, info) -> None:
@@ -987,7 +1070,6 @@ class ScenePets:
             return
         out = info.next_tier
         out.next_tier = next_row.id
-        out.next_tier_name = next_row.name
         out.next_art_key = next_row.art_key
         out.min_pet_level = int(getattr(current_row, "ascend_min_pet_level", 0))
         out.cost_item_id = int(getattr(current_row, "ascend_cost_item_id", 0))
@@ -1074,8 +1156,6 @@ class ScenePets:
             effective_bps = points * row.per_point_bps if effective else 0
             info.entries.add(
                 id=row.id,
-                name=row.name,
-                desc=row.desc,
                 category=row.category,
                 channel=row.channel,
                 state_kind=row.state_kind,

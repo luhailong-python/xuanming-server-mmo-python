@@ -13,14 +13,17 @@ from typing import Protocol as TypingProtocol, TypeVar
 
 from google.protobuf.message import DecodeError, Message
 
+from ..data.id_segments import work_shard
 from ..grpc_runtime import sign_service_call
 from ..protocol import Protocol
 from .economy_credit import (
     MAX_DAILY_PLAYER_TRADE_SCAN_ROWS,
     MAX_REFERENCE_SCAN_ROWS,
+    PAIR_REVIEW_SCAN_ROWS,
     MarketFillSample,
-    SellerCreditKey,
     SellerCreditProfile,
+    SellerCreditRuling,
+    SellerCreditTx,
     SellerReviewRecord,
     SellerViolationRecord,
     saturating_add_uint64,
@@ -46,6 +49,7 @@ from .model import (
     COMMERCE_DELIVERED,
     COMMERCE_DELIVERING,
     COMMERCE_ESCROWING,
+    COMMERCE_KIND_AUCTION_LOT,
     COMMERCE_KIND_CONSIGNMENT,
     COMMERCE_KIND_MARKET_MATCH,
     COMMERCE_KIND_OFFICIAL,
@@ -53,7 +57,6 @@ from .model import (
     COMMERCE_KIND_RMB_CONSIGNMENT,
     COMMERCE_KIND_SKILL_BOOK_WANTED,
     COMMERCE_MANUAL,
-    COMMERCE_REFUND_PENDING,
     COMMERCE_SETTLED,
     COMMERCE_WAITING,
     DUE_STATUSES,
@@ -75,6 +78,7 @@ from .model import (
     OP_FINALIZABLE_STATUSES,
     OP_REF_KIND_ORDER,
     OP_ROLE_CLEAR_STATUSES,
+    OP_STATUS_ABANDONED,
     OP_STATUS_APPLIED,
     OP_STATUS_PENDING,
     OP_TERMINAL_STATUSES,
@@ -82,6 +86,7 @@ from .model import (
     ROLE_BLOCKER_COMMERCE,
     ROLE_BLOCKER_TOO_MANY_DEALS,
     ROLE_FENCE_CALLER,
+    TX_PAYMENT_REVERSAL,
     CommerceCursor,
     LegOutcome,
     ListingQuery,
@@ -91,7 +96,10 @@ from .model import (
     RoleOriginal,
     WantedBoardCursor,
     check_role_fence,
+    fill_settled_ms,
     on_book,
+    owner_changed,
+    valid_account,
     valid_role_fence_state,
 )
 
@@ -102,6 +110,9 @@ _ROLE_FENCE_TIMEOUT_SEC = 2.0
 _HOME_ZONE_TIMEOUT_SEC = 1.5
 _ID_ALLOC_TIMEOUT_SEC = 2.0
 _MERGED_ZONES_TIMEOUT_SEC = 2.0
+PURGE_BATCH_ROWS = 500  # 一条语句抹多行时一批的上限，与 Go rolefence.PurgeBatchRows 一致
+CLEANUP_BATCH_ROWS = 500  # 终态资产指令一次清多少行
+MARKET_DEPTH_LEVELS = 50  # 盘口深度每侧最多的价位数，也是客户端请求的上限
 
 T = TypeVar("T")
 
@@ -267,14 +278,23 @@ class IdSegmentAllocator:
 
 # -- 事务接口与公共存储基类 -----------------------------------------------------------------------------
 
-class TradeTx(TypingProtocol):
+class TradeTx(SellerCreditTx, TypingProtocol):
     """单次 READ COMMITTED 事务接口（Memory 与 SQL 共享全部业务引擎逻辑）。"""
 
     async def now_ms(self) -> int: ...
-    async def lock_role_fence(self, player_id: int) -> RoleFenceRow | None: ...
     async def upsert_role_fence(self, state: Message, now_ms: int) -> None: ...
     async def role_pending_blocker(self, state: Message) -> str: ...
-    async def purge_favorites(self, player_id: int) -> None: ...
+
+    async def purge_role(self, player_id: int) -> bool:
+        """删角清理的一批，返回还有没有剩下的。只动没有别的业务要读的数据：
+
+        - ``trade_favorite``、``trade_seller_credit``：整名角色的行一次删完；
+        - 他写给别人的 ``trade_seller_review``：抹掉账号、IP、设备与评语，行留着（按订单幂等，也是卖家的评分依据），一批一批抹。
+
+        合同、资产指令、违约凭证是资金审计必须留的；``trade_player_op_seq`` 删掉行会让序号倒退，资产指令从此卡死。
+        """
+        ...
+
     async def lock_guard(self, guard_id: int) -> None: ...
     async def lock_commerce(self, commerce_id: int) -> Message | None: ...
     async def insert_commerce(self, rec: Message) -> None: ...
@@ -282,14 +302,15 @@ class TradeTx(TypingProtocol):
     async def save_commerce_status(self, rec: Message, status: int, now_ms: int) -> None: ...
     async def reschedule_commerce(self, commerce_id: int, version: int, due_ms: int) -> None: ...
     async def find_market_counterparty(self, taker: Message) -> int | None: ...
-    async def count_pending_market_fills(self, parent_id: int) -> int: ...
+    async def has_open_market_fill(self, order: Message) -> bool: ...
     async def count_active_wanted_orders(self, buyer_player_id: int, limit: int = MAX_ACTIVE_WANTED_ORDERS) -> int: ...
     async def count_active_seller_listings(self, seller_player_id: int, limit: int = 20) -> int: ...
+    async def count_open_sales(self, seller_player_id: int, limit: int) -> int: ...
     async def allocate_seqs(
         self, now_ms: int, keys: Sequence[tuple[int, int]]
     ) -> dict[tuple[int, int], tuple[int, int]]: ...
     async def insert_asset_op(self, rec: Message) -> None: ...
-    async def read_leg_outcome(self, op_id: int) -> LegOutcome | None: ...
+    async def read_leg_outcome(self, op_id: int, player_id: int) -> LegOutcome | None: ...
     async def expire_commerce_escrow_debits(self, commerce_id: int, now_ms: int) -> None: ...
     async def mark_commerce_ops_consumed(self, commerce_id: int) -> None: ...
 
@@ -440,18 +461,19 @@ class TradeStoreBase:
         await self.merge_role_fence(state, self.now_ms())
         return self.protocol.message("rolefence.ApplyRoleFenceResponse")
 
-    async def purge_removed_role(self, state: Message) -> Message:
+    async def purge_removed_role(self, state: Message) -> bool:
+        """删角清理的一批（一笔事务），返回还有没有剩下的，有就再调一次；已提交的批不会因为后面失败而回滚。"""
         if not valid_role_fence_state(state) or state.account != "":
             raise InvalidRoleFenceStateError("PurgeRemovedRole requires valid tombstone state")
         now = self.now_ms()
+        pid = int(state.player_id)
 
-        async def _tx(tx: TradeTx) -> Message:
+        async def _tx(tx: TradeTx) -> bool:
             await tx.upsert_role_fence(state, now)
-            cur = await tx.lock_role_fence(int(state.player_id))
+            cur = await tx.lock_role_fence(pid)
             if cur is None or cur.account != "":
-                return self.protocol.message("rolefence.PurgeRemovedRoleResponse", retry=True)
-            await tx.purge_favorites(int(state.player_id))
-            return self.protocol.message("rolefence.PurgeRemovedRoleResponse", retry=False)
+                raise StoreUnavailableError(f"role {pid} is not a tombstone here, refusing to purge")
+            return await tx.purge_role(pid)
 
         return await self.run_tx(_tx)
 
@@ -507,7 +529,15 @@ def _is_role_pending_commerce(protocol: Protocol, rec: Message, state: Message) 
     if w is None:
         return True
     kind = int(rec.kind)
-    if kind == COMMERCE_KIND_OFFICIAL and status == COMMERCE_REFUND_PENDING and w.stage == "official_refund":
+    buyer = w.buyer_identity
+    if (
+        kind == COMMERCE_KIND_OFFICIAL
+        and int(rec.buyer_player_id) == int(state.player_id)
+        and int(buyer.owner_revision) != 0
+        and valid_account(str(buyer.account))
+        and owner_changed(state, buyer)
+    ):
+        # 前主人的官方订单对这名角色不会再发任何腿；算成在途的话，它一转人工，现主人的角色就再也卖不掉、删不掉。
         return False
     if (
         int(rec.commerce_id) == int(state.freeze_token)
@@ -558,11 +588,9 @@ class _MemoryState:
         self.commerce_by_req: dict[str, int] = {}  # request_key -> commerce_id
         self.guards: set[int] = set()
         self.role_fences: dict[int, RoleFenceRow] = {}
-        self.credit_profiles: dict[SellerCreditKey, SellerCreditProfile] = {}
-        self.credit_completed_orders: dict[str, SellerCreditKey] = {}
-        self.credit_reviews_by_order: dict[str, SellerReviewRecord] = {}
-        self.credit_reviews: list[SellerReviewRecord] = []
-        self.credit_violations: dict[str, SellerViolationRecord] = {}
+        self.credit_profiles: dict[int, SellerCreditProfile] = {}  # seller_player_id -> 现任持有者的档案
+        self.credit_reviews: dict[str, SellerReviewRecord] = {}  # order_id -> 评价
+        self.credit_violations: dict[int, SellerViolationRecord] = {}  # commerce_id -> 违约凭证
 
 
 class _MemoryTx:
@@ -595,18 +623,16 @@ class _MemoryTx:
 
     async def role_pending_blocker(self, state: Message) -> str:
         pid = int(state.player_id)
-        active = sorted(
-            (
-                rec
-                for rec in self._state.commerce.values()
-                if (int(rec.seller_player_id) == pid or int(rec.buyer_player_id) == pid)
-                and int(rec.status) not in (COMMERCE_CANCELLED, COMMERCE_SETTLED)
-            ),
-            key=lambda r: int(r.commerce_id),
-        )
-        if len(active) > MAX_ROLE_PENDING_COMMERCE:
-            return ROLE_BLOCKER_TOO_MANY_DEALS
-        for rec in active:
+        active = [
+            rec
+            for _, rec in sorted(self._state.commerce.items())
+            if int(rec.status) not in (COMMERCE_CANCELLED, COMMERCE_SETTLED)
+        ]
+        mine = [r for r in active if int(r.seller_player_id) == pid]
+        mine += [r for r in active if int(r.buyer_player_id) == pid]
+        for index, rec in enumerate(mine):
+            if index >= MAX_ROLE_PENDING_COMMERCE:
+                return ROLE_BLOCKER_TOO_MANY_DEALS
             if _is_role_pending_commerce(self._protocol, rec, state):
                 return ROLE_BLOCKER_COMMERCE
         for op in self._state.asset_ops.values():
@@ -614,10 +640,84 @@ class _MemoryTx:
                 return ROLE_BLOCKER_ASSET_OP
         return ""
 
-    async def purge_favorites(self, player_id: int) -> None:
+    async def purge_role(self, player_id: int) -> bool:
         pid = int(player_id)
         for key in [k for k in self._state.favorites if k[0] == pid]:
             del self._state.favorites[key]
+        self._state.credit_profiles.pop(pid, None)
+        return await self.forget_buyer(pid, "")
+
+    # -- 卖家信用（调用方已锁住卖家的护栏行） --
+
+    async def get_credit_profile(self, seller_player_id: int) -> SellerCreditProfile | None:
+        stored = self._state.credit_profiles.get(int(seller_player_id))
+        return None if stored is None else replace(stored)
+
+    async def save_credit_profile(self, profile: SellerCreditProfile) -> None:
+        self._state.credit_profiles[int(profile.seller_player_id)] = replace(profile)
+
+    async def get_seller_review(self, order_id: str) -> SellerReviewRecord | None:
+        return self._state.credit_reviews.get(order_id)
+
+    async def count_pair_scored_reviews(
+        self,
+        seller_player_id: int,
+        owner_revision: int,
+        buyer_key: str,
+        buyer_ip: str,
+        buyer_device_id: str,
+        since_ms: int,
+        now_ms: int,
+    ) -> int:
+        recent = [
+            r
+            for r in self._state.credit_reviews.values()
+            if r.seller_player_id == seller_player_id
+            and r.seller_owner_revision == owner_revision
+            and since_ms <= r.created_at_ms <= now_ms
+        ]
+        recent.sort(key=lambda r: r.created_at_ms, reverse=True)
+        return sum(
+            1
+            for r in recent[:PAIR_REVIEW_SCAN_ROWS]
+            if r.counted_for_score
+            and (
+                r.buyer_account == buyer_key
+                or (buyer_ip != "" and r.buyer_ip == buyer_ip)
+                or (buyer_device_id != "" and r.buyer_device_id == buyer_device_id)
+            )
+        )
+
+    async def save_seller_review(self, rec: SellerReviewRecord) -> None:
+        if rec.order_id in self._state.credit_reviews:
+            raise _DuplicateKeyError(f"duplicate review order_id={rec.order_id}")
+        self._state.credit_reviews[rec.order_id] = rec
+
+    async def get_seller_violation(self, contract_id: int) -> SellerViolationRecord | None:
+        return self._state.credit_violations.get(int(contract_id))
+
+    async def save_seller_violation(self, rec: SellerViolationRecord) -> None:
+        if rec.contract_id in self._state.credit_violations:
+            raise _DuplicateKeyError(f"duplicate violation commerce_id={rec.contract_id}")
+        self._state.credit_violations[rec.contract_id] = rec
+
+    async def save_violation_revocation(self, contract_id: int, ruling: SellerCreditRuling) -> None:
+        rec = self._state.credit_violations.get(int(contract_id))
+        if rec is None or rec.revocation.at_ms:
+            raise StoreUnavailableError(f"contract {contract_id} has no violation record left to revoke")
+        self._state.credit_violations[rec.contract_id] = replace(rec, revocation=ruling)
+
+    async def forget_buyer(self, buyer_player_id: int, keep_account: str) -> bool:
+        written = [
+            r
+            for r in self._state.credit_reviews.values()
+            if r.buyer_player_id == int(buyer_player_id) and r.buyer_account not in ("", keep_account)
+        ][:PURGE_BATCH_ROWS]
+        for r in written:
+            self._state.credit_reviews[r.order_id] = replace(
+                r, buyer_account="", buyer_ip="", buyer_device_id="", comment=""
+            )
+        return len(written) == PURGE_BATCH_ROWS
 
     async def lock_guard(self, guard_id: int) -> None:
         self._state.guards.add(int(guard_id))
@@ -637,9 +737,12 @@ class _MemoryTx:
             raise _DuplicateKeyError(f"duplicate commerce_id={cid}")
         w = _decode_workflow(self._protocol, bytes(rec.workflow_proto))
         rec.on_book = on_book(rec, w)
-        stored = _clone_msg(self._protocol, "trade.TradeCommerceRecord", rec)
-        self._state.commerce[cid] = stored
+        self._store_commerce(rec)
         self._state.commerce_by_req[req_key] = cid
+
+    def _store_commerce(self, rec: Message) -> None:
+        rec.fill_settled_ms = fill_settled_ms(rec, rec.status, rec.updated_ms)
+        self._state.commerce[int(rec.commerce_id)] = _clone_msg(self._protocol, "trade.TradeCommerceRecord", rec)
 
     async def save_commerce(self, rec: Message, workflow: Message, now_ms: int) -> None:
         cid = int(rec.commerce_id)
@@ -651,7 +754,7 @@ class _MemoryTx:
         rec.updated_ms = now_ms
         rec.version = int(rec.version) + 1
         rec.on_book = on_book(rec, workflow)
-        self._state.commerce[cid] = _clone_msg(self._protocol, "trade.TradeCommerceRecord", rec)
+        self._store_commerce(rec)
 
     async def save_commerce_status(self, rec: Message, status: int, now_ms: int) -> None:
         cid = int(rec.commerce_id)
@@ -661,7 +764,7 @@ class _MemoryTx:
         rec.status = status
         rec.updated_ms = now_ms
         rec.version = int(rec.version) + 1
-        self._state.commerce[cid] = _clone_msg(self._protocol, "trade.TradeCommerceRecord", rec)
+        self._store_commerce(rec)
 
     async def reschedule_commerce(self, commerce_id: int, version: int, due_ms: int) -> None:
         cur = self._state.commerce.get(int(commerce_id))
@@ -671,15 +774,14 @@ class _MemoryTx:
     async def find_market_counterparty(self, taker: Message) -> int | None:
         return _memory_find_market_counterparty(self._state, taker)
 
-    async def count_pending_market_fills(self, parent_id: int) -> int:
-        pid = int(parent_id)
-        return sum(
-            1
-            for rec in self._state.commerce.values()
-            if int(rec.kind) == COMMERCE_KIND_MARKET_MATCH
+    async def has_open_market_fill(self, order: Message) -> bool:
+        column = "parent_id" if int(order.side) == 1 else "counterparty_id"
+        return any(
+            int(rec.kind) == COMMERCE_KIND_MARKET_MATCH
             and int(rec.side) == 0
-            and (int(rec.parent_id) == pid or int(rec.counterparty_id) == pid)
+            and int(getattr(rec, column)) == int(order.commerce_id)
             and int(rec.status) not in (COMMERCE_CANCELLED, COMMERCE_SETTLED)
+            for rec in self._state.commerce.values()
         )
 
     async def count_active_wanted_orders(self, buyer_player_id: int, limit: int = MAX_ACTIVE_WANTED_ORDERS) -> int:
@@ -714,6 +816,21 @@ class _MemoryTx:
                 if count >= cap:
                     break
         return count
+
+    async def count_open_sales(self, seller_player_id: int, limit: int) -> int:
+        """卖家还没结案的挂售（寄售、拍卖、人民币寄售与集市卖单），最多数到 limit。"""
+        count = sum(
+            1
+            for rec in self._state.commerce.values()
+            if int(rec.seller_player_id) == int(seller_player_id)
+            and (
+                int(rec.kind) in (COMMERCE_KIND_CONSIGNMENT, COMMERCE_KIND_AUCTION_LOT, COMMERCE_KIND_RMB_CONSIGNMENT)
+                or (int(rec.kind) == COMMERCE_KIND_MARKET_MATCH and int(rec.side) == 2)
+            )
+            and int(rec.parent_id) == 0
+            and int(rec.status) not in (COMMERCE_CANCELLED, COMMERCE_SETTLED)
+        )
+        return min(count, int(limit))
 
     async def allocate_seqs(
         self, now_ms: int, keys: Sequence[tuple[int, int]]
@@ -755,8 +872,8 @@ class _MemoryTx:
         stored.last_send_ms = max(int(stored.last_send_ms), int(stored.created_ms))
         self._state.asset_ops[oid] = stored
 
-    async def read_leg_outcome(self, op_id: int) -> LegOutcome | None:
-        return _memory_read_leg_outcome(self._state, op_id)
+    async def read_leg_outcome(self, op_id: int, player_id: int) -> LegOutcome | None:
+        return _memory_read_leg_outcome(self._state, op_id, player_id)
 
     async def expire_commerce_escrow_debits(self, commerce_id: int, now_ms: int) -> None:
         cid = int(commerce_id)
@@ -807,8 +924,20 @@ def _memory_find_market_counterparty(state: _MemoryState, taker: Message) -> int
     return int(candidates[0].commerce_id)
 
 
-def _memory_read_leg_outcome(state: _MemoryState, op_id: int) -> LegOutcome | None:
+def check_abandonable(op: PendingAssetOp) -> None:
+    """自动放弃只碰扣款流。交付腿放弃了买家已付的款没人退；付款撤销的扣回不能因为玩家长期不上线就算了。"""
+    if op.lease_token == 0 or op.stream != ASSET_STREAM_TRADE_DEBIT or op.tx_type == TX_PAYMENT_REVERSAL:
+        raise ValueError(f"trade asset op {op.op_id} must not be abandoned automatically")
+
+
+def _memory_asset_op(state: _MemoryState, op_id: int, player_id: int) -> Message | None:
+    """按完整主键 (op_id, player_id) 取行，与 SQL 版的条件一致。"""
     op = state.asset_ops.get(int(op_id))
+    return op if op is not None and int(op.player_id) == int(player_id) else None
+
+
+def _memory_read_leg_outcome(state: _MemoryState, op_id: int, player_id: int) -> LegOutcome | None:
+    op = _memory_asset_op(state, op_id, player_id)
     if op is None:
         return None
     status = int(op.status)
@@ -903,8 +1032,8 @@ class MemoryTradeStore(TradeStoreBase):
             return sorted(rows, key=lambda r: (int(r.sale_end_ms), int(r.listing_id)))
         raise StoreUnavailableError(f"unsupported listing sort {sort}")
 
-    async def count_listings(self, query: ListingQuery) -> int:
-        return len(self._filter_listings(query))
+    async def count_listings(self, query: ListingQuery, limit: int) -> int:
+        return min(len(self._filter_listings(query)), int(limit))
 
     async def query_listings(self, query: ListingQuery, offset: int, limit: int) -> list[Message]:
         ordered = self._sort_listings(self._filter_listings(query), query.sort, query.tab)
@@ -992,7 +1121,7 @@ class MemoryTradeStore(TradeStoreBase):
         return [_clone_msg(self.protocol, "trade.TradeCommerceRecord", r) for r in rows[:limit]]
 
     async def query_market_depth(
-        self, market_id: int, item_config_id: int, currency_type: int, limit: int
+        self, market_id: int, item_config_id: int, currency_type: int
     ) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
         bids_map: dict[int, int] = {}
         asks_map: dict[int, int] = {}
@@ -1012,8 +1141,8 @@ class MemoryTradeStore(TradeStoreBase):
                     bids_map[price] = bids_map.get(price, 0) + rem
                 elif int(rec.side) == 2:
                     asks_map[price] = asks_map.get(price, 0) + rem
-        asks = sorted(asks_map.items(), key=lambda kv: kv[0])[:limit]
-        bids = sorted(bids_map.items(), key=lambda kv: -kv[0])[:limit]
+        asks = sorted(asks_map.items(), key=lambda kv: kv[0])[:MARKET_DEPTH_LEVELS]
+        bids = sorted(bids_map.items(), key=lambda kv: -kv[0])[:MARKET_DEPTH_LEVELS]
         return asks, bids
 
     async def browse_commerce_offers(self, kind: int, after_id: int, now_ms: int, limit: int) -> list[Message]:
@@ -1028,11 +1157,15 @@ class MemoryTradeStore(TradeStoreBase):
         rows.sort(key=lambda r: int(r.commerce_id))
         return [_clone_msg(self.protocol, "trade.TradeCommerceRecord", r) for r in rows[:limit]]
 
-    async def list_due_commerce(self, now_ms: int, limit: int) -> list[Message]:
+    async def list_due_commerce(
+        self, now_ms: int, limit: int, owned_shards: frozenset[int] | None = None
+    ) -> list[Message]:
         rows = [
             rec
             for rec in self._state.commerce.values()
-            if int(rec.status) in DUE_STATUSES and int(rec.updated_ms) <= now_ms
+            if int(rec.status) in DUE_STATUSES
+            and int(rec.updated_ms) <= now_ms
+            and (owned_shards is None or work_shard(int(rec.commerce_id)) in owned_shards)
         ]
         rows.sort(key=lambda r: (int(r.updated_ms), int(r.commerce_id)))
         return [_clone_msg(self.protocol, "trade.TradeCommerceRecord", r) for r in rows[:limit]]
@@ -1106,8 +1239,8 @@ class MemoryTradeStore(TradeStoreBase):
     async def find_market_counterparty(self, taker: Message) -> int | None:
         return _memory_find_market_counterparty(self._state, taker)
 
-    async def read_leg_outcome(self, op_id: int) -> LegOutcome | None:
-        return _memory_read_leg_outcome(self._state, op_id)
+    async def read_leg_outcome(self, op_id: int, player_id: int) -> LegOutcome | None:
+        return _memory_read_leg_outcome(self._state, op_id, player_id)
 
     async def ensure_seq_rows(self, now_ms: int, keys: Sequence[tuple[int, int]]) -> None:
         ordered = sorted({(int(pid), int(stream)) for pid, stream in keys})
@@ -1126,7 +1259,7 @@ class MemoryTradeStore(TradeStoreBase):
         limit: int,
         *,
         owned_shards: frozenset[int] | None = None,
-    ) -> list[int]:
+    ) -> list[tuple[int, int]]:
         if limit <= 0:
             return []
 
@@ -1135,41 +1268,88 @@ class MemoryTradeStore(TradeStoreBase):
                 return False
             if int(op.next_attempt_ms) > now_ms or int(op.lease_until_ms) >= now_ms:
                 return False
-            if owned_shards is not None and (int(op.player_id) % 64) not in owned_shards:
-                return False
-            return True
+            return owned_shards is None or work_shard(int(op.player_id)) in owned_shards
 
-        fresh = sorted(
-            (op for op in self._state.asset_ops.values() if _eligible(op) and int(op.attempts) < FRESH_ATTEMPT_LIMIT),
-            key=lambda o: (int(o.next_attempt_ms), int(o.op_id)),
+        due = sorted(
+            (op for op in self._state.asset_ops.values() if _eligible(op)),
+            key=lambda o: (int(o.attempts) >= FRESH_ATTEMPT_LIMIT, int(o.next_attempt_ms), int(o.op_id)),
         )
-        ids = [int(o.op_id) for o in fresh[:limit]]
-        if len(ids) >= limit:
-            return ids
-        seen = set(ids)
-        aged = sorted(
-            (op for op in self._state.asset_ops.values() if _eligible(op) and int(op.attempts) >= FRESH_ATTEMPT_LIMIT),
-            key=lambda o: (int(o.next_attempt_ms), int(o.op_id)),
+        return [(int(o.op_id), int(o.player_id)) for o in due[:limit]]
+
+    async def list_pending_ops(self, player_id: int, limit: int) -> list[int]:
+        pending = [
+            op
+            for op in self._state.asset_ops.values()
+            if int(op.player_id) == player_id and int(op.status) == OP_STATUS_PENDING
+        ]
+        pending.sort(key=lambda op: (int(op.stream), int(op.stream_epoch), int(op.seq)))
+        return [int(op.op_id) for op in pending[:limit]]
+
+    async def list_abandon_candidates(self, created_before_ms: int, after_op_id: int, limit: int) -> list[tuple[int, int]]:
+        found = sorted(
+            (int(op.op_id), int(op.player_id))
+            for op in self._state.asset_ops.values()
+            if int(op.status) == OP_STATUS_PENDING
+            and int(op.stream) == ASSET_STREAM_TRADE_DEBIT
+            and int(op.tx_type) != TX_PAYMENT_REVERSAL
+            and int(op.created_ms) < created_before_ms
+            and int(op.op_id) > after_op_id
         )
-        for op in aged:
-            oid = int(op.op_id)
-            if oid not in seen:
-                ids.append(oid)
-                seen.add(oid)
-                if len(ids) >= limit:
-                    break
-        return ids
+        return found[:limit]
+
+    async def abandon_op(self, op: PendingAssetOp, now_ms: int) -> None:
+        check_abandonable(op)
+        async with self._lock:
+            rec = self._leased_op(op)
+            rec.status = OP_STATUS_ABANDONED
+            rec.lease_until_ms = 0
+            rec.next_attempt_ms = now_ms
+            rec.updated_ms = now_ms
+            wake_id = int(rec.ref_id) if int(rec.ref_kind) == OP_REF_KIND_ORDER else 0
+        if wake_id:
+            await self.wake_commerce(wake_id, now_ms)
+
+    async def release_op_lease(self, op: PendingAssetOp, now_ms: int) -> None:
+        async with self._lock:
+            try:
+                rec = self._leased_op(op)
+            except AssetOpLeaseLostError:
+                return
+            rec.lease_until_ms = 0
+            rec.updated_ms = now_ms
+
+    def _leased_op(self, op: PendingAssetOp) -> Message:
+        rec = _memory_asset_op(self._state, op.op_id, op.player_id)
+        if rec is None or int(rec.status) != OP_STATUS_PENDING or int(rec.lease_token) != op.lease_token:
+            raise AssetOpLeaseLostError(f"lease lost op_id={op.op_id}")
+        return rec
+
+    async def cleanup_terminal_ops(self, cutoff_ms: int, owned_shards: frozenset[int] | None = None) -> int:
+        async with self._lock:
+            gone = [
+                key
+                for key, op in self._state.asset_ops.items()
+                if int(op.status) in OP_ROLE_CLEAR_STATUSES
+                and not op.receipt_ack_pending
+                and (int(op.ref_kind) != OP_REF_KIND_ORDER or op.business_consumed)
+                and int(op.next_attempt_ms) < cutoff_ms
+                and (owned_shards is None or work_shard(int(op.player_id)) in owned_shards)
+            ][:CLEANUP_BATCH_ROWS]
+            for key in gone:
+                del self._state.asset_ops[key]
+            return len(gone)
 
     async def claim_op(
         self,
         op_id: int,
+        player_id: int,
         now_ms: int,
         lease_until_ms: int,
         poison_until_ms: int,
         token: int,
     ) -> PendingAssetOp | None:
         async with self._lock:
-            op = self._state.asset_ops.get(int(op_id))
+            op = _memory_asset_op(self._state, op_id, player_id)
             if op is None or int(op.status) != OP_STATUS_PENDING or int(op.lease_until_ms) >= now_ms:
                 return None
             base_last = int(op.last_send_ms) or max(int(op.created_ms), int(op.updated_ms))
@@ -1197,9 +1377,7 @@ class MemoryTradeStore(TradeStoreBase):
         now_ms: int,
     ) -> None:
         async with self._lock:
-            rec = self._state.asset_ops.get(op.op_id)
-            if rec is None or int(rec.status) != OP_STATUS_PENDING or int(rec.lease_token) != op.lease_token:
-                raise AssetOpLeaseLostError(f"lease lost op_id={op.op_id}")
+            rec = self._leased_op(op)
             rec.attempts = int(rec.attempts) + 1
             rec.next_attempt_ms = next_attempt_ms
             rec.lease_until_ms = 0
@@ -1226,7 +1404,7 @@ class MemoryTradeStore(TradeStoreBase):
             raise StoreUnavailableError(f"invalid final asset op status: {final_status}")
         wake_cid = 0
         async with self._lock:
-            rec = self._state.asset_ops.get(op.op_id)
+            rec = _memory_asset_op(self._state, op.op_id, op.player_id)
             if rec is None or int(rec.status) != OP_STATUS_PENDING:
                 return False
             if int(rec.ref_kind) == OP_REF_KIND_ORDER and (not sql_committed or not durable):
@@ -1251,7 +1429,9 @@ class MemoryTradeStore(TradeStoreBase):
             await self.wake_commerce(wake_cid, now_ms)
         return True
 
-    async def list_ack_due_ops(self, after_op_id: int, limit: int) -> list[PendingAssetOp | tuple[int, None]]:
+    async def list_ack_due_ops(
+        self, after_op_id: int, limit: int, owned_shards: frozenset[int] | None = None
+    ) -> list[PendingAssetOp | tuple[int, None]]:
         rows = [
             rec
             for rec in self._state.asset_ops.values()
@@ -1259,6 +1439,7 @@ class MemoryTradeStore(TradeStoreBase):
             and int(rec.status) == OP_STATUS_APPLIED
             and bool(rec.durable)
             and int(rec.op_id) > after_op_id
+            and (owned_shards is None or work_shard(int(rec.player_id)) in owned_shards)
         ]
         rows.sort(key=lambda r: int(r.op_id))
         out: list[PendingAssetOp | tuple[int, None]] = []
@@ -1269,9 +1450,9 @@ class MemoryTradeStore(TradeStoreBase):
                 out.append((int(rec.op_id), None))
         return out
 
-    async def mark_op_acked(self, op_id: int) -> None:
+    async def mark_op_acked(self, op_id: int, player_id: int) -> None:
         async with self._lock:
-            rec = self._state.asset_ops.get(int(op_id))
+            rec = _memory_asset_op(self._state, op_id, player_id)
             if rec is not None and int(rec.status) == OP_STATUS_APPLIED and bool(rec.durable):
                 rec.receipt_ack_pending = False
 
@@ -1288,82 +1469,8 @@ class MemoryTradeStore(TradeStoreBase):
 
     # -- 卖家信用、近 7 日成交参考价与当面交易单日流出 ---------------------------------------------------
 
-    async def get_credit_profile(self, key: SellerCreditKey) -> SellerCreditProfile | None:
-        async with self._lock:
-            prof = self._state.credit_profiles.get(key)
-            return None if prof is None else replace(prof)
-
-    async def has_prior_credit_epoch(self, seller_player_id: int, current_revision: int) -> bool:
-        pid = int(seller_player_id)
-        rev = int(current_revision)
-        async with self._lock:
-            return any(
-                k.seller_player_id == pid and k.owner_revision < rev
-                for k in self._state.credit_profiles
-            )
-
-    async def save_credit_profile(self, profile: SellerCreditProfile) -> None:
-        key = SellerCreditKey(
-            seller_player_id=int(profile.seller_player_id),
-            owner_revision=int(profile.owner_revision),
-        )
-        async with self._lock:
-            self._state.credit_profiles[key] = replace(profile)
-
-    async def mark_seller_order_completed(self, order_id: str, key: SellerCreditKey) -> bool:
-        async with self._lock:
-            if order_id in self._state.credit_completed_orders:
-                return False
-            self._state.credit_completed_orders[order_id] = key
-            return True
-
-    async def get_seller_review_by_order(self, order_id: str) -> SellerReviewRecord | None:
-        async with self._lock:
-            rec = self._state.credit_reviews_by_order.get(order_id)
-            return None if rec is None else replace(rec)
-
-    async def count_pair_scored_reviews(
-        self,
-        key: SellerCreditKey,
-        buyer_key: str,
-        buyer_ip: str,
-        buyer_device_id: str,
-        since_ms: int,
-        now_ms: int,
-    ) -> int:
-        async with self._lock:
-            count = 0
-            for r in self._state.credit_reviews:
-                if (
-                    r.seller_player_id != key.seller_player_id
-                    or r.seller_owner_revision != key.owner_revision
-                    or not r.counted_for_score
-                    or r.created_at_ms < since_ms
-                    or r.created_at_ms > now_ms
-                ):
-                    continue
-                same_buyer = (
-                    r.buyer_account == buyer_key
-                    or (bool(buyer_ip) and bool(r.buyer_ip) and r.buyer_ip == buyer_ip)
-                    or (bool(buyer_device_id) and bool(r.buyer_device_id) and r.buyer_device_id == buyer_device_id)
-                )
-                if same_buyer:
-                    count += 1
-            return count
-
-    async def save_seller_review(self, rec: SellerReviewRecord) -> None:
-        async with self._lock:
-            cloned = replace(rec)
-            self._state.credit_reviews_by_order[cloned.order_id] = cloned
-            self._state.credit_reviews.append(cloned)
-
-    async def has_seller_violation(self, case_id: str) -> bool:
-        async with self._lock:
-            return case_id in self._state.credit_violations
-
-    async def save_seller_violation(self, rec: SellerViolationRecord) -> None:
-        async with self._lock:
-            self._state.credit_violations[rec.case_id] = replace(rec)
+    async def get_credit_profile(self, seller_player_id: int) -> SellerCreditProfile | None:
+        return await _MemoryTx(self, self._state).get_credit_profile(seller_player_id)
 
     async def list_settled_market_fills(
         self,
@@ -1386,9 +1493,9 @@ class MemoryTradeStore(TradeStoreBase):
                 and int(rec.status) == COMMERCE_SETTLED
                 and int(rec.item_config_id) == item_id
                 and int(rec.currency_type) == cur
-                and lo <= int(rec.updated_ms) <= hi
+                and lo <= int(rec.fill_settled_ms) <= hi
             ]
-            matched.sort(key=lambda r: (int(r.updated_ms), int(r.commerce_id)), reverse=True)
+            matched.sort(key=lambda r: (int(r.fill_settled_ms), int(r.commerce_id)), reverse=True)
             samples: list[MarketFillSample] = []
             for rec in matched[: int(limit)]:
                 seller_acct = ""
@@ -1408,7 +1515,7 @@ class MemoryTradeStore(TradeStoreBase):
                         quantity=int(rec.quantity),
                         seller_account=seller_acct,
                         buyer_account=buyer_acct,
-                        settled_at_ms=int(rec.updated_ms),
+                        settled_at_ms=int(rec.fill_settled_ms),
                     )
                 )
             return samples

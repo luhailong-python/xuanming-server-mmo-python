@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import hashlib
 from contextlib import AsyncExitStack, asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 import grpc
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from sqlite_mysql import SqlitePool
 
+from xuanming.cluster import owned_work_shards
 from xuanming.data.id_segments import mix_guid
 from xuanming.friend import (
     COORDINATOR_SECRET_ENV,
@@ -52,7 +56,6 @@ from xuanming.friend import (
     RedisQuotaLimiter,
     RedisSessionStore,
     RedisSyncDigestBumper,
-    SCHEMA_FILE,
     SYNC_DIGEST_BUMP_SCRIPT,
     SYNC_DOMAIN_FRIEND_BLOCK,
     SYNC_DOMAIN_FRIEND_LIST,
@@ -64,6 +67,7 @@ from xuanming.friend import (
 from xuanming.friend.errors import RoleFenceUnavailableError, StoreUnavailableError
 from xuanming.friend.model import ActorIdentity, AddFriendLimits, DIRECTORY_QUOTA_PER_MINUTE, SYNC_DIGEST_TTL_SEC
 from xuanming.friend.store import _MemRequestRow
+from xuanming.friend.sweep import FriendSweeper
 from xuanming.grpc_runtime import GrpcClient, serve_grpc, session_metadata, sign_service_call, verify_service_call
 from xuanming.login.caller_auth import CallerVerifier, SESSION_DETAIL
 from xuanming.protocol import Protocol
@@ -728,7 +732,8 @@ async def test_block_unblock_neutral_error_and_side_effects():
         h.register_player(pid, f"acc_{pid}")
     async with h.running():
         # Block 自己或 0 -> 1005（绝不能是 15000）
-        assert (await h.call_friend("Block", "friendpb.BlockRequest", "friendpb.BlockResponse", 201, "acc_201", target_player_id=0)).error_message.id == ERR_INVALID_PARAMETER
+        zero = await h.call_friend("Block", "friendpb.BlockRequest", "friendpb.BlockResponse", 201, "acc_201", target_player_id=0)
+        assert zero.error_message == h.protocol.message("TipInfoMessage", id=ERR_INVALID_PARAMETER)  # 只给码，文字由客户端查表
         assert (await h.call_friend("Block", "friendpb.BlockRequest", "friendpb.BlockResponse", 201, "acc_201", target_player_id=201)).error_message.id == ERR_INVALID_PARAMETER
         assert (await h.call_friend("Unblock", "friendpb.UnblockRequest", "friendpb.UnblockResponse", 201, "acc_201", target_player_id=201)).error_message.id == ERR_INVALID_PARAMETER
 
@@ -1376,7 +1381,7 @@ class _FakeSqlPool:
 
 @_async_test
 async def test_sql_friend_store_ddl_verify_unhex_and_lock_order():
-    ddl = SCHEMA_FILE.read_text("utf-8")
+    ddl = (Path(__file__).resolve().parents[1] / "config" / "friend_schema.sql").read_text("utf-8")
     for table in ("`friend`", "`friend_request`", "`friend_capacity`", "`friend_block`", "role_fence"):
         assert table in ddl
     assert "idx_friend_request_2" in ddl and "VARBINARY(191)" in ddl
@@ -1386,28 +1391,15 @@ async def test_sql_friend_store_ddl_verify_unhex_and_lock_order():
     ds.register_role(20, "acc_20")
     ds.register_role(10, "acc_10")
 
-    # 1) bootstrap + verify_schema
-    pool = _FakeSqlPool(
-        responses={
-            "information_schema.statistics WHERE table_schema=DATABASE() AND table_name='friend_request'": [[(1,)]],
-            "information_schema.COLUMNS": [[("varbinary", 191)]],
-            "INDEX_NAME='PRIMARY'": [[("player_id",)]],
-        }
-    )
+    # 1) apply_role_fence 使用 UNHEX(%s) 绑定 UTF-8 账号字节
+    pool = _FakeSqlPool(responses={})
     sql_store = SqlFriendStore(pool, protocol, ds, FriendRules())
-    await sql_store.bootstrap()
-    create_stmts = [sql for sql, _ in pool.log if sql.startswith("CREATE TABLE")]
-    assert len(create_stmts) == 5
-    await sql_store.verify_schema()
-
-    # 2) apply_role_fence 使用 UNHEX(%s) 绑定 UTF-8 账号字节
-    pool.log.clear()
     await sql_store.apply_role_fence(ds.fences[10])
     apply_sql, apply_params = pool.log[-1]
     assert "UNHEX(%s)" in apply_sql
     assert apply_params[1] == b"acc_10".hex()
 
-    # 3) CreateRequest 严格遵守锁序：role_fence(10->20) -> friend_capacity(10->20) -> 单行主键点锁
+    # 2) CreateRequest 严格遵守锁序：role_fence(10->20) -> friend_capacity(10->20) -> 单行主键点锁
     fence_10 = (b"acc_10", 1, 0, 0, 1, 1, 100)
     fence_20 = (b"acc_20", 1, 0, 0, 1, 1, 100)
     pool2 = _FakeSqlPool(
@@ -1460,6 +1452,7 @@ def test_friend_config_defaults_and_fail_closed_validation():
         release_track="stable",
         data_service="127.0.0.1:50500",
         redis="redis://127.0.0.1:6379/0",
+        redis_cluster=True,
         kafka="",
         kafka_generation=1,
         kafka_partitions=256,
@@ -1472,6 +1465,7 @@ def test_friend_config_defaults_and_fail_closed_validation():
     }
     cfg = FriendConfig.from_settings(settings, environ=env)
     assert cfg.grpc_port == 50400 and cfg.lease_ttl_sec == 60 and cfg.request_budget_sec == 3.5
+    assert cfg.redis_cluster is True
 
     # 禁止在 TOML 中明文配置密钥
     bad_settings = SimpleNamespace(
@@ -1486,3 +1480,127 @@ def test_friend_config_defaults_and_fail_closed_validation():
     # 缺少环境变量密钥 -> fail-closed 拒启
     with pytest.raises(ValueError):
         FriendConfig.from_settings(settings, environ={})
+
+
+# ---------------------------------------------------------------------------
+# 10. 注销清理分批、后台清理与按片分工（正式 SQL 跑在内存 sqlite 上）
+# ---------------------------------------------------------------------------
+
+
+def _sql_store(h: Harness) -> tuple[SqlFriendStore, SqlitePool]:
+    pool = SqlitePool("friend")
+    return SqlFriendStore(pool, h.protocol, h.ds, FriendRules(), clock_ms=h.clock.now_ms), pool
+
+
+async def _rows(pool, sql: str) -> list[tuple]:
+    async with pool.acquire() as conn, conn.cursor() as cursor:
+        await cursor.execute(sql)
+        return await cursor.fetchall()
+
+
+@_async_test
+async def test_role_purge_clears_every_relation_in_bounded_batches(monkeypatch):
+    monkeypatch.setattr("xuanming.friend.store.PURGE_BATCH_STATEMENTS", 10)  # 一批至多 2 个好友、10 行关系
+    h = Harness()
+    store, pool = _sql_store(h)
+    for pid in range(1, 40):
+        h.register_player(pid, f"acc_{pid}")
+    actors = {pid: ActorIdentity(pid, f"acc_{pid}", 1) for pid in range(1, 40)}
+    limits = AddFriendLimits(200, 50, 200)
+    for other in range(2, 7):
+        await store.create_request(actors[other], 1, limits)
+        ((request_id,),) = await _rows(pool, f"SELECT request_id FROM friend_request WHERE from_player_id={other}")
+        await store.accept_request(actors[1], request_id, 200)
+    for other in range(7, 32):
+        await store.create_request(actors[other], 1, limits)
+    await store.create_request(actors[1], 32, limits)
+    await store.create_request(actors[33], 34, limits)  # 与他无关的留着
+    for other in (35, 36):
+        await store.block(actors[1], other, 200)
+        await store.block(actors[other], 1, 200)
+
+    commits = []
+    pool.before_execute = lambda sql: commits.append(1) if sql.startswith("INSERT INTO role_fence") else None
+    tombstone = h.protocol.message("rolefence.RoleFenceState", player_id=1, account="", owner_revision=1, version=9, home_zone=1)
+    await store.purge_removed_role(tombstone)
+    pool.before_execute = None
+    assert len(commits) == 9  # 好友 5 个分 3 批，申请 31 行分 4 批，拉黑 4 行 1 批，最后一批删容量行
+    assert await _rows(pool, "SELECT * FROM friend") == [] and await _rows(pool, "SELECT * FROM friend_block") == []
+    assert await _rows(pool, "SELECT from_player_id,to_player_id FROM friend_request") == [(33, 34)]
+    assert await _rows(pool, "SELECT player_id FROM friend_capacity WHERE player_id=1 OR friend_count<>0") == []
+
+
+@_async_test
+async def test_sweeper_reclaims_only_expired_rows_of_its_own_shards():
+    h = Harness()
+    store, pool = _sql_store(h)
+    day_ms = 86_400_000
+    now_ms = h.clock.now_ms()
+    old, fresh = now_ms - 7 * day_ms, now_ms - 7 * day_ms + 1
+
+    async def seed():
+        async with pool.acquire() as conn, conn.cursor() as cursor:
+            for table in ("friend_request", "friend_capacity"):
+                await cursor.execute(f"DELETE FROM {table}")
+            for sender, status, updated_ms in (
+                (1, 2, old), (2, 3, old), (3, 3, fresh), (4, 1, old), (5, 2, 0), (6, 3, old),
+            ):
+                await cursor.execute(
+                    "INSERT INTO friend_request VALUES (%s,9,1,%s,%s,1,%s)", (sender, status, updated_ms, sender % 64))
+            for player, friends, created_ms in ((1, 0, old), (2, 1, old), (3, 0, fresh), (6, 0, old)):
+                await cursor.execute("INSERT INTO friend_capacity VALUES (%s,%s,%s)", (player, friends, created_ms))
+
+    def sweeper(owned, mode="delete", batch_limit=1000):
+        async def shards():
+            return owned
+        return FriendSweeper(store, mode=mode, interval_sec=300, retention_days=7, batch_limit=batch_limit,
+                             owned=shards, clock_ms=h.clock.now_ms)
+
+    async def left():
+        return ([row[0] for row in await _rows(pool, "SELECT from_player_id FROM friend_request ORDER BY 1")],
+                [row[0] for row in await _rows(pool, "SELECT player_id FROM friend_capacity ORDER BY 1")])
+
+    untouched = [1, 2, 3, 4, 5, 6], [1, 2, 3, 6]
+    await seed()
+    await sweeper([]).sweep_once()
+    await sweeper(list(range(64)), mode="report_only").sweep_once()
+    assert await left() == untouched
+    await sweeper([1, 2]).sweep_once()
+    assert await left() == ([3, 4, 5, 6], [2, 3, 6])  # 别的副本的片不动
+    await sweeper(list(range(64))).sweep_once()
+    assert await left() == ([3, 4, 5], [2, 3])  # 没满期的、还待处理的、没记处理时刻的、有好友的都留着
+    await seed()
+    await sweeper(list(range(64)), batch_limit=1).sweep_once()
+    assert [len(rows) for rows in await left()] == [5, 3]  # 每轮每张表至多一批
+
+    # 选出来之后变回有用的行：锁上再核一遍条件，不删。
+    await seed()
+
+    def accept_again(sql):
+        if sql.startswith("DELETE FROM friend_request"):
+            pool.db.execute("UPDATE friend_request SET status=1")
+    pool.before_execute = accept_again
+    await sweeper(list(range(64))).sweep_once()
+    pool.before_execute = None
+    assert (await left())[0] == untouched[0]
+
+
+@_async_test
+async def test_background_shards_are_split_between_stable_replicas_only():
+    nodes = [SimpleNamespace(node_uuid=uuid, release_track=track)
+             for uuid, track in (("a", "stable"), ("b", ""), ("c", "canary"), ("", "stable"))]
+
+    async def candidates(node_type, zone):
+        assert (node_type, zone) == (27, None)
+        return nodes
+
+    directory = SimpleNamespace(candidates=candidates)
+    first, second = [await owned_work_shards(directory, 27, uuid, "friend-sweep:") for uuid in ("a", "b")]
+    assert first and second and sorted(first + second) == list(range(64))
+    assert first != await owned_work_shards(directory, 27, "a", "other:")  # 各类工作各自分工
+    assert not await owned_work_shards(directory, 27, "c") and not await owned_work_shards(directory, 27, "unregistered")
+    nodes.append(SimpleNamespace(node_uuid="d", release_track="stable"))
+    assert set(await owned_work_shards(directory, 27, "a", "friend-sweep:")) < set(first)  # 加副本只让出，不和别人对换
+    # Go workshard.Owner 的算法：SHA-256(成员 + 0 字节 + 键) 前 8 字节按大端取最大。
+    weights = {uuid: int.from_bytes(hashlib.sha256(uuid.encode() + b"\0friend-sweep:0").digest()[:8], "big") for uuid in "abd"}
+    assert 0 in await owned_work_shards(directory, 27, max(weights, key=weights.get), "friend-sweep:")

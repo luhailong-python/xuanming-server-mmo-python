@@ -11,11 +11,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import IntEnum
 
 from google.protobuf.message import DecodeError, Message
@@ -55,6 +56,7 @@ from .model import (
     CallerIdentity,
     formation_outcome_decided,
 )
+from .spectate_cheer import FEED_CACHE_TTL_SEC, ROOM_CACHE_TTL_SEC, SpectateRoomCache
 from .store import MatchStore
 
 logger = logging.getLogger(__name__)
@@ -65,6 +67,8 @@ RING_LIMIT = 60
 DEFAULT_PULL_LIMIT = 20
 MAX_SENDER_NAME_RUNES = 16
 MEM_IDLE_TTL_MS = 2 * 3600 * 1000
+ROOM_TTL_SEC = 3600 + 120 + 60  # 最长的一局 + 成局工作租约 + 余量
+CLOSED_GRACE_SEC = 120  # 封房后消息再留这么久，供观众拉尾帧
 MEM_COOLDOWN_PRUNE_THRESHOLD = 1024
 
 # eSpectateChatPreference
@@ -242,33 +246,16 @@ def spectate_chat_enabled_for_battle(
 # -- 有界环形缓冲与限流中枢（对齐 Go spectatechat/hub.go）-------------------------------------------
 
 
-def sanitize_sender_name(raw: str, role: int) -> str:
-    """截断并兜底发言者公开展示名（最多 16 个字符）。"""
-    trimmed = (raw or "").strip()
-    if not trimmed:
-        return "参战道友" if int(role) == SPECTATE_CHAT_ROLE_PARTICIPANT else "观战道友"
-    if len(trimmed) > MAX_SENDER_NAME_RUNES:
-        return trimmed[:MAX_SENDER_NAME_RUNES]
-    return trimmed
-
-
-@dataclass(frozen=True, slots=True)
-class SpectateChatMessageItem:
-    """单条落定的观战交流不可变消息。"""
-
-    seq: int
-    sender_player_id: int
-    sender_name: str
-    role: int
-    content: str
-    created_ms: int
+def sanitize_sender_name(raw: str) -> str:
+    """截断发言者公开展示名（最多 16 个字符）。缺名字就下发空串，客户端按 role 显示本地化占位。"""
+    return (raw or "").strip()[:MAX_SENDER_NAME_RUNES]
 
 
 @dataclass(frozen=True, slots=True)
 class SpectateChatSendResult:
     """单次发送尝试的原子裁决结果。"""
 
-    message: SpectateChatMessageItem | None = None
+    message: Message | None = None
     cooldown_until_ms: int = 0
     hit_cooldown: bool = False
     hit_room_busy: bool = False
@@ -276,13 +263,23 @@ class SpectateChatSendResult:
 
 
 @dataclass(frozen=True, slots=True)
-class SpectateChatPullResult:
-    """增量拉取结果快照。"""
+class SpectateChatFeed:
+    """一场交流室此刻的近期消息（``seq`` 升序）与封房标记；多个请求共用同一份，只读。"""
 
-    messages: tuple[SpectateChatMessageItem, ...] = ()
-    latest_seq: int = 0
-    cooldown_until_ms: int = 0
-    room_closed: bool = False
+    messages: tuple[Message, ...] = ()
+    closed: bool = False
+
+    @property
+    def latest_seq(self) -> int:
+        return self.messages[-1].seq if self.messages else 0
+
+    def after(self, after_seq: int, limit: int) -> list[Message]:
+        """``seq`` 更大的消息里最近的 ``limit`` 条；不填时首次拉取给 ``DEFAULT_PULL_LIMIT`` 条，增量拉取给全部。"""
+        if limit <= 0 and after_seq == 0:
+            limit = DEFAULT_PULL_LIMIT
+        elif not 0 < limit <= RING_LIMIT:
+            limit = RING_LIMIT
+        return [message for message in self.messages if message.seq > after_seq][-limit:]
 
 
 @dataclass(slots=True)
@@ -292,125 +289,158 @@ class _ChatRoom:
     closed: bool = False
     rate_sec: int = 0
     rate_count: int = 0
-    messages: list[SpectateChatMessageItem] = field(default_factory=list)
+    messages: list[Message] = field(default_factory=list)
     cooldowns: dict[int, int] = field(default_factory=dict)
 
 
-class SpectateChatHub:
-    """管理「局外人观战交流模式」的单房有界环形队列、个人冷却与单房每秒总流速上限。"""
+class MemorySpectateChatHub:
+    """单进程与单测用的内存双生体，语义同 ``RedisSpectateChatHub``。"""
 
     def __init__(self) -> None:
         self._rooms: dict[int, _ChatRoom] = {}
 
-    def _evict_idle(self, now_ms: int) -> None:
-        if len(self._rooms) < 64:
-            return
-        stale = [
-            bid
-            for bid, room in self._rooms.items()
-            if now_ms > room.last_active_ms and now_ms - room.last_active_ms >= MEM_IDLE_TTL_MS
-        ]
-        for bid in stale:
-            self._rooms.pop(bid, None)
-
-    def _get_or_create(self, battle_id: int, now_ms: int) -> _ChatRoom:
-        room = self._rooms.get(battle_id)
-        if room is None:
-            room = _ChatRoom(last_active_ms=now_ms)
-            self._rooms[battle_id] = room
-        return room
-
-    def send(
-        self,
-        battle_id: int,
-        player_id: int,
-        sender_name: str,
-        role: int,
-        content: str,
-        now_ms: int,
-        cooldown_ms: int,
-        room_rate_limit: int,
+    async def send(
+        self, battle_id: int, message: Message, *, ttl_sec: int, cooldown_ms: int, room_rate_limit: int
     ) -> SpectateChatSendResult:
-        """原子校验封房状态、单人冷却与单房 1 秒流速并追加一条已通过审核的消息。"""
-        limit = room_rate_limit if room_rate_limit > 0 else 8
-        self._evict_idle(now_ms)
-        room = self._get_or_create(int(battle_id), now_ms)
+        now_ms, player_id = message.created_ms, message.sender_player_id
+        if len(self._rooms) >= 64:
+            self._rooms = {k: r for k, r in self._rooms.items() if now_ms - r.last_active_ms < MEM_IDLE_TTL_MS}
+        room = self._rooms.setdefault(battle_id, _ChatRoom())
         if room.closed:
             return SpectateChatSendResult(room_closed=True)
         room.last_active_ms = now_ms
-
-        prev_until = room.cooldowns.get(int(player_id), 0)
-        if prev_until > now_ms:
-            return SpectateChatSendResult(cooldown_until_ms=prev_until, hit_cooldown=True)
-
-        now_sec = now_ms // 1000
-        if room.rate_sec == now_sec:
-            if room.rate_count >= limit:
-                return SpectateChatSendResult(hit_room_busy=True)
-            room.rate_count += 1
-        else:
-            room.rate_sec = now_sec
-            room.rate_count = 1
-
+        until = room.cooldowns.get(player_id, 0)
+        if until > now_ms:
+            return SpectateChatSendResult(cooldown_until_ms=until, hit_cooldown=True)
+        if room.rate_sec != now_ms // 1000:
+            room.rate_sec, room.rate_count = now_ms // 1000, 0
+        if room.rate_count >= room_rate_limit:
+            return SpectateChatSendResult(hit_room_busy=True)
+        room.rate_count += 1
         room.next_seq += 1
-        item = SpectateChatMessageItem(
-            seq=room.next_seq,
-            sender_player_id=int(player_id),
-            sender_name=sanitize_sender_name(sender_name, role),
-            role=int(role),
-            content=content,
-            created_ms=now_ms,
-        )
-        room.messages.append(item)
-        if len(room.messages) > RING_LIMIT:
-            room.messages = room.messages[-RING_LIMIT:]
-
-        next_until = now_ms + max(0, int(cooldown_ms))
-        room.cooldowns[int(player_id)] = next_until
+        message.seq = room.next_seq
+        room.messages = [*room.messages, message][-RING_LIMIT:]
+        room.cooldowns[player_id] = now_ms + cooldown_ms
         if len(room.cooldowns) > MEM_COOLDOWN_PRUNE_THRESHOLD:
             room.cooldowns = {pid: u for pid, u in room.cooldowns.items() if u > now_ms}
-        return SpectateChatSendResult(message=item, cooldown_until_ms=next_until)
+        return SpectateChatSendResult(message=message, cooldown_until_ms=now_ms + cooldown_ms)
 
-    def pull(
-        self,
-        battle_id: int,
-        player_id: int,
-        after_seq: int,
-        limit: int,
-        now_ms: int,
-    ) -> SpectateChatPullResult:
-        """只读增量拉取指定战斗的观战交流消息（仅返回 ``seq > after_seq``）。"""
-        capped = int(limit)
-        if capped <= 0:
-            capped = DEFAULT_PULL_LIMIT if after_seq == 0 else RING_LIMIT
-        if capped > RING_LIMIT:
-            capped = RING_LIMIT
+    async def feed(self, battle_id: int) -> SpectateChatFeed:
+        room = self._rooms.get(battle_id)
+        return SpectateChatFeed(tuple(room.messages), room.closed) if room is not None else SpectateChatFeed()
 
-        room = self._rooms.get(int(battle_id))
-        if room is None:
-            return SpectateChatPullResult()
+    async def cooldown(self, battle_id: int, player_id: int, now_ms: int) -> int:
+        room = self._rooms.get(battle_id)
+        until = room.cooldowns.get(player_id, 0) if room is not None else 0
+        return until if until > now_ms else 0
 
-        cd_until = room.cooldowns.get(int(player_id), 0)
-        if cd_until <= now_ms:
-            cd_until = 0
-        filtered = [m for m in room.messages if m.seq > after_seq]
-        if len(filtered) > capped:
-            filtered = filtered[-capped:]
-        return SpectateChatPullResult(
-            messages=tuple(filtered),
-            latest_seq=room.next_seq,
-            cooldown_until_ms=cd_until,
-            room_closed=room.closed,
-        )
-
-    def mark_ended(self, battle_id: int) -> None:
-        """在战斗终局或回收时关闭该场观战交流室（拒收新发言，保留尾帧供拉取）。"""
-        bid = int(battle_id)
-        if bid <= 0:
-            return
-        room = self._rooms.get(bid)
+    async def mark_ended(self, battle_id: int) -> None:
+        room = self._rooms.get(battle_id)
         if room is not None:
             room.closed = True
+
+
+class RedisSpectateChatHub:
+    """各副本共用的交流室。一场的五个键共用 hash tag ``{battle_id}``，在一段 Lua 里原子更新。"""
+
+    # KEYS: 1=seq 2=近期消息(list，元素是 "<seq>:<消息原件>") 3=个人冷却(hash) 4=每秒总流速 5=封房标记
+    # ARGV: 1=现在 2=冷却毫秒 3=玩家 4=每秒总条数上限 5=保留秒数 6=近期消息条数上限 7=消息原件
+    # 返回 {0, 新 seq} 成功 / {1, 冷却结束时刻} / {2, 0} 本秒说话的人太多 / {3, 0} 已封房
+    _SEND_LUA = """
+if redis.call('EXISTS', KEYS[5]) == 1 then
+  return {3, 0}
+end
+local nowMs = tonumber(ARGV[1])
+local cooldownMs = tonumber(ARGV[2])
+local playerId = ARGV[3]
+local roomLimit = tonumber(ARGV[4])
+local ttlSec = tonumber(ARGV[5])
+local ringLimit = tonumber(ARGV[6])
+local payload = ARGV[7]
+
+local prevUntil = tonumber(redis.call('HGET', KEYS[3], playerId) or '0')
+if prevUntil > nowMs then
+  return {1, prevUntil}
+end
+
+local nowSec = math.floor(nowMs / 1000)
+local rateRaw = redis.call('GET', KEYS[4])
+local rateSec = 0
+local rateCount = 0
+if rateRaw then
+  local sep = string.find(rateRaw, ':', 1, true)
+  if sep then
+    rateSec = tonumber(string.sub(rateRaw, 1, sep - 1)) or 0
+    rateCount = tonumber(string.sub(rateRaw, sep + 1)) or 0
+  end
+end
+if rateSec == nowSec then
+  if rateCount >= roomLimit then
+    return {2, 0}
+  end
+  rateCount = rateCount + 1
+else
+  rateSec = nowSec
+  rateCount = 1
+end
+redis.call('SET', KEYS[4], tostring(rateSec) .. ':' .. tostring(rateCount), 'EX', ttlSec)
+
+local nextUntil = nowMs + cooldownMs
+redis.call('HSET', KEYS[3], playerId, tostring(nextUntil))
+redis.call('EXPIRE', KEYS[3], ttlSec)
+
+local seq = redis.call('INCR', KEYS[1])
+redis.call('EXPIRE', KEYS[1], ttlSec)
+
+redis.call('RPUSH', KEYS[2], tostring(seq) .. ':' .. payload)
+redis.call('LTRIM', KEYS[2], -ringLimit, -1)
+redis.call('EXPIRE', KEYS[2], ttlSec)
+return {0, seq}
+"""
+
+    def __init__(self, redis, protocol: Protocol) -> None:
+        self._redis = redis  # decode_responses=False：消息原件是二进制
+        self._protocol = protocol
+
+    @staticmethod
+    def _key(name: str, battle_id: int) -> str:
+        return f"spectate:chat:{name}:{{{battle_id}}}"
+
+    async def send(
+        self, battle_id: int, message: Message, *, ttl_sec: int, cooldown_ms: int, room_rate_limit: int
+    ) -> SpectateChatSendResult:
+        keys = [self._key(name, battle_id) for name in ("seq", "msgs", "cd", "rate", "closed")]
+        status, value = await self._redis.eval(
+            self._SEND_LUA, len(keys), *keys, message.created_ms, cooldown_ms, message.sender_player_id, room_rate_limit,
+            ttl_sec, RING_LIMIT, message.SerializeToString(),
+        )
+        if status == 0:
+            message.seq = value
+            return SpectateChatSendResult(message=message, cooldown_until_ms=message.created_ms + cooldown_ms)
+        return SpectateChatSendResult(
+            cooldown_until_ms=value, hit_cooldown=status == 1, hit_room_busy=status == 2, room_closed=status == 3
+        )
+
+    async def feed(self, battle_id: int) -> SpectateChatFeed:
+        entries, closed = await asyncio.gather(
+            self._redis.lrange(self._key("msgs", battle_id), 0, -1), self._redis.exists(self._key("closed", battle_id))
+        )
+        messages = []
+        for entry in entries:
+            seq, _, payload = entry.partition(b":")
+            message = self._protocol.parse("match.BattleSpectateChatMessage", payload)
+            message.seq = int(seq)
+            messages.append(message)
+        return SpectateChatFeed(tuple(messages), bool(closed))
+
+    async def cooldown(self, battle_id: int, player_id: int, now_ms: int) -> int:
+        until = int(await self._redis.hget(self._key("cd", battle_id), str(player_id)) or 0)
+        return until if until > now_ms else 0
+
+    async def mark_ended(self, battle_id: int) -> None:
+        await self._redis.set(self._key("closed", battle_id), 1, ex=CLOSED_GRACE_SEC)
+        for name in ("msgs", "seq", "cd", "rate"):
+            await self._redis.expire(self._key(name, battle_id), CLOSED_GRACE_SEC)
 
 
 # -- 房间事实加载与 587/588 业务逻辑（对齐 Go spectate_chat_logic.go）--------------------------------
@@ -418,7 +448,7 @@ class SpectateChatHub:
 
 @dataclass(frozen=True, slots=True)
 class SpectateChatRoomInfo:
-    """从权威成局原件提取的不可变观战交流室事实。"""
+    """从权威成局原件提取的不可变房间事实，观战交流与喝彩共用。"""
 
     battle_id: int
     visibility: int
@@ -426,6 +456,7 @@ class SpectateChatRoomInfo:
     ended: bool
     deadline_ms: int
     participants: frozenset[int]
+    tournament: bool = False  # 锦标赛对局（含热身），只有它能喝彩
 
 
 RoomLoaderFn = Callable[[int, int], Awaitable[SpectateChatRoomInfo | None]]
@@ -448,7 +479,7 @@ class SpectateChatManager:
         store: MatchStore,
         config: SpectateChatConfig | None = None,
         *,
-        hub: SpectateChatHub | None = None,
+        hub: MemorySpectateChatHub | RedisSpectateChatHub | None = None,
         content_guard: SpectateChatGuardFn | None = None,
         display_name_lookup: DisplayNameLookupFn | None = None,
         room_loader: RoomLoaderFn | None = None,
@@ -457,20 +488,32 @@ class SpectateChatManager:
         self.protocol = protocol
         self.store = store
         self.config = config if config is not None else SpectateChatConfig()
-        self.hub = hub if hub is not None else SpectateChatHub()
+        self.hub = hub if hub is not None else MemorySpectateChatHub()
         self.content_guard = content_guard
         self.display_name_lookup = display_name_lookup
         self.room_loader = room_loader
         self._clock_ms = clock_ms or (lambda: time.time_ns() // 1_000_000)
+        self._rooms = SpectateRoomCache(ROOM_CACHE_TTL_SEC)
+        self._feeds = SpectateRoomCache(FEED_CACHE_TTL_SEC)
 
     def _now_ms(self) -> int:
         return int(self._clock_ms())
 
-    def mark_battle_ended(self, battle_id: int) -> None:
-        """终局或回收时立即封房。"""
-        self.hub.mark_ended(battle_id)
+    async def mark_battle_ended(self, battle_id: int) -> None:
+        """终局或回收时封房，尽力而为：没封成也只到成局记录上的终局、截止时刻为止。"""
+        try:
+            await self.hub.mark_ended(battle_id)
+        except Exception:
+            logger.warning("match spectate_chat close failed battle_id=%d", battle_id, exc_info=True)
 
-    async def _load_room(self, battle_id: int, now_ms: int) -> SpectateChatRoomInfo | None:
+    async def load_room(self, battle_id: int, now_ms: int) -> SpectateChatRoomInfo | None:
+        """读房间事实，经本副本的 2 秒缓存；缓存里的终局标记可能旧，截止时刻按本次调用的时刻再判一次。"""
+        room = await self._rooms.load(battle_id, lambda: self._read_room(battle_id, now_ms))
+        if room is not None and not room.ended and 0 < room.deadline_ms < now_ms:
+            return replace(room, ended=True)
+        return room
+
+    async def _read_room(self, battle_id: int, now_ms: int) -> SpectateChatRoomInfo | None:
         if self.room_loader is not None:
             return await self.room_loader(battle_id, now_ms)
         formation = await self.store.get_formation(battle_id)
@@ -494,6 +537,7 @@ class SpectateChatManager:
             ended=ended,
             deadline_ms=deadline_ms,
             participants=participants,
+            tournament=int(create_req.match_mode) == MODE_SEASON_TOURNAMENT,
         )
 
     async def _check_content(self, player_id: int, text: str) -> SpectateChatGuardResult:
@@ -509,14 +553,6 @@ class SpectateChatManager:
         except Exception:
             logger.warning("match spectate_chat content_guard check failed player_id=%d", player_id, exc_info=True)
             return SpectateChatGuardResult(SpectateChatGuardVerdict.UNAVAILABLE)
-
-    def _fill_message_proto(self, dst: Message, item: SpectateChatMessageItem) -> None:
-        dst.seq = item.seq
-        dst.sender_player_id = item.sender_player_id
-        dst.sender_name = item.sender_name
-        dst.role = item.role
-        dst.content = item.content
-        dst.created_ms = item.created_ms
 
     async def send_chat(self, caller: CallerIdentity, request: Message) -> Message:
         """587 SendBattleSpectateChat：校验开关/终局/文本审核/冷却/流速并落盘到有界环形队列。"""
@@ -546,7 +582,7 @@ class SpectateChatManager:
             return set_tip(resp, ERR_MATCH_SPECTATE_CHAT_DISABLED)
 
         try:
-            room = await self._load_room(battle_id, now_ms)
+            room = await self.load_room(battle_id, now_ms)
         except Exception:
             logger.error("match spectate_chat load formation failed battle_id=%d", battle_id, exc_info=True)
             return set_tip(resp, ERR_MATCH_INTERNAL)
@@ -603,17 +639,22 @@ class SpectateChatManager:
                     "match spectate_chat lookup sender name failed player_id=%d", caller.player_id, exc_info=True
                 )
 
-        send_res = self.hub.send(
-            battle_id,
-            caller.player_id,
-            sender_name,
-            role,
-            final_content,
-            now_ms,
-            cooldown_ms,
-            cfg.effective_room_rate_limit_per_sec,
+        ttl_sec = ROOM_TTL_SEC
+        if room.deadline_ms > now_ms:
+            ttl_sec = min(ttl_sec, (room.deadline_ms - now_ms) // 1000 + 300)
+        message = self.protocol.message(
+            "match.BattleSpectateChatMessage", sender_player_id=caller.player_id, sender_name=sanitize_sender_name(sender_name),
+            role=role, content=final_content, created_ms=now_ms,
         )
         resp.enabled = True
+        try:
+            send_res = await self.hub.send(
+                battle_id, message, ttl_sec=ttl_sec, cooldown_ms=cooldown_ms,
+                room_rate_limit=cfg.effective_room_rate_limit_per_sec,
+            )
+        except Exception:
+            logger.error("match spectate_chat send failed battle_id=%d", battle_id, exc_info=True)
+            return set_tip(resp, ERR_MATCH_INTERNAL)
         if send_res.room_closed:
             resp.battle_ended = True
             return set_tip(resp, ERR_MATCH_SPECTATE_CHAT_ENDED)
@@ -626,7 +667,7 @@ class SpectateChatManager:
         resp.battle_ended = False
         resp.cooldown_until_ms = send_res.cooldown_until_ms
         if send_res.message is not None:
-            self._fill_message_proto(resp.message, send_res.message)
+            resp.message.CopyFrom(send_res.message)
         return resp
 
     async def pull_chat(self, caller: CallerIdentity, request: Message) -> Message:
@@ -647,7 +688,7 @@ class SpectateChatManager:
             return resp
 
         try:
-            room = await self._load_room(battle_id, now_ms)
+            room = await self.load_room(battle_id, now_ms)
         except Exception:
             logger.error("match spectate_chat pull load formation failed battle_id=%d", battle_id, exc_info=True)
             return set_tip(resp, ERR_MATCH_INTERNAL)
@@ -661,17 +702,18 @@ class SpectateChatManager:
             resp.battle_ended = room.ended
             return resp
 
-        pull_res = self.hub.pull(
-            battle_id,
-            caller.player_id,
-            int(getattr(request, "after_seq", 0)),
-            int(getattr(request, "limit", 0)),
-            now_ms,
-        )
         resp.enabled = True
-        resp.battle_ended = bool(room.ended or pull_res.room_closed)
-        resp.cooldown_until_ms = pull_res.cooldown_until_ms
-        resp.latest_seq = pull_res.latest_seq
-        for item in pull_res.messages:
-            self._fill_message_proto(resp.messages.add(), item)
+        resp.battle_ended = room.ended
+        after_seq = int(request.after_seq)
+        try:
+            feed = await self._feeds.load(battle_id, lambda: self.hub.feed(battle_id))
+            # 本人的冷却只在刚进场时读：之后每次发言的应答都带着它，客户端自己倒数；还没人说过话就没有人在冷却
+            if after_seq == 0 and feed.messages:
+                resp.cooldown_until_ms = await self.hub.cooldown(battle_id, caller.player_id, now_ms)
+        except Exception:
+            logger.error("match spectate_chat pull failed battle_id=%d", battle_id, exc_info=True)
+            return set_tip(resp, ERR_MATCH_INTERNAL)
+        resp.battle_ended = room.ended or feed.closed
+        resp.latest_seq = feed.latest_seq
+        resp.messages.extend(feed.after(after_seq, int(request.limit)))
         return resp

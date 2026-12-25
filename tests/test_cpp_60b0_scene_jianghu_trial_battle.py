@@ -656,7 +656,7 @@ def test_battle_trial_challenge_vows_and_wild_boss_mechanics():
     )
     ctrl_skill = BattleSkill(
         base_damage=0.0, mana_cost=10, class_id=1, effects=(9001,),
-        battle_model=1, ability_kind=1, caster_mask=1, target_team=1, max_targets=1,
+        battle_model=1, ability_kind=1, caster_mask=1, target_team=1, max_targets=1, max_rank=10,
     )
     p_snap = _player_snap(
         p, 11, team_index=0,

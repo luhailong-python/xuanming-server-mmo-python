@@ -54,6 +54,10 @@ ROLE_FENCE_TIMEOUT_SEC = 2.0
 
 # 角色护栏阻塞标签与 Kafka 通知事件号
 ROLE_BLOCKER_ITEM = "player_inbox_item"
+ROLE_BLOCKER_GIFT_REFUND = "player_inbox_gift_refund"
+# 注销收尾一批最多动多少行：每行各一条语句的至多 200 条，一条语句动多行的至多 500 行。
+PURGE_BATCH_STATEMENTS = 200
+PURGE_BATCH_ROWS = 500
 PLAYER_INBOX_NOTIFY_EVENT_ID = 49
 
 # Proto 枚举值常量
@@ -63,12 +67,19 @@ DOMAIN_UNSPECIFIED = 0
 DOMAIN_GM_SANCTION = 1
 DOMAIN_BATTLE_SETTLEMENT = 2
 DOMAIN_COSMETIC_GIFT = 3
+# 这两个域的条目不收人工作废：战斗结算、到账、退款、收回都必须走到真实结局。
+# 角色注销不等它们：还没终结的由注销收尾改成 VOIDED。
+REAL_OUTCOME_DOMAINS = (DOMAIN_BATTLE_SETTLEMENT, DOMAIN_COSMETIC_GIFT)
 
 PRODUCER_UNSPECIFIED = 0
 PRODUCER_GM = 1
 PRODUCER_MATCH = 2
 PRODUCER_SCENE = 3
-VALID_PRODUCERS = frozenset((PRODUCER_GM, PRODUCER_MATCH, PRODUCER_SCENE))
+PRODUCER_INBOX_GIFT_REFUND = 4
+PRODUCER_INBOX_GIFT_REVOKE = 5
+VALID_PRODUCERS = frozenset((
+    PRODUCER_GM, PRODUCER_MATCH, PRODUCER_SCENE, PRODUCER_INBOX_GIFT_REFUND, PRODUCER_INBOX_GIFT_REVOKE,
+))
 
 MSG_UNSPECIFIED = 0
 MSG_GM_BLOCK_CURRENCY_GAIN = 1
@@ -114,6 +125,7 @@ FORCE_VOID_LEDGER_INVALID = 7
 FINALIZER_UNSPECIFIED = 0
 FINALIZER_CONSUMER = 1
 FINALIZER_ADMIN = 2
+FINALIZER_ROLE_REMOVAL = 3
 
 OUTCOME_UNSPECIFIED = 0
 OUTCOME_APPLIED = 1
@@ -230,6 +242,8 @@ class AuditRow:
     content_sha256: bytes
     payload: bytes
     void_reason: int = 0
+    approval_id: str = ""
+    approver: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,6 +255,8 @@ class AuditInput:
     peer_addr: str
     reason: str
     void_reason: int = 0
+    approval_id: str = ""  # 双人复核的批准号与批准人，入口已核对过
+    approver: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,6 +296,8 @@ class VoidParams:
     note: str = ""
     peer_addr: str = "unknown"
     mode: int = VOID_MODE_NORMAL
+    approval_id: str = ""
+    approver: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -698,4 +716,6 @@ def build_audit_row(item: ItemRow, audit: AuditInput, now_ms: int) -> AuditRow:
         content_sha256=item.content_sha256 or b"",
         payload=item.payload or b"",
         void_reason=audit.void_reason,
+        approval_id=audit.approval_id,
+        approver=audit.approver,
     )

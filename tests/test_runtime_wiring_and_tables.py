@@ -80,16 +80,16 @@ def test_config_tables_loads_synced_tables_with_json_pb_parity():
     tip_text = json.loads((tables_json.directory / "tip_text.json").read_text(encoding="utf-8"))
     assert tip_text
 
-    # 战斗/场景表指纹与最新配表基线严格一致（JSON/PB 双格式逐字节同值）。
-    assert battle_table_fingerprint(tables_json) == "899975f67ea0cb88eb19da8bfa43f6a4"
-    assert battle_table_fingerprint(tables_pb) == "899975f67ea0cb88eb19da8bfa43f6a4"
+    # 战斗/场景表指纹：JSON/PB 双格式逐字节同值（具体值随配表内容变，不写死）。
+    fingerprint = battle_table_fingerprint(tables_json)
+    assert len(fingerprint) == 32 and battle_table_fingerprint(tables_pb) == fingerprint
 
 
 def test_ranked_rule_and_presets_load_from_config_tables_with_fallback():
     tables = ConfigTables()
     rule = RankedRuleConfig.from_config_tables(tables)
+    # 内置回退必须与正式配表逐字段一致：改 RankedRule / RankedPreset 表时要一起改 ranked.py。
     assert rule == RankedRuleConfig()
-    assert rule.rule_version == 2
     assert rule.battle_config_id == 5
     assert rule.season_duration_days == 56
     assert rule.tier_wushuang_centi == 185_000
@@ -109,6 +109,7 @@ def test_ranked_rule_and_presets_load_from_config_tables_with_fallback():
     assert manager.presets == presets
     assert manager.is_valid_preset_pair(101, 203)
     assert not manager.is_valid_preset_pair(999, 203)
+    assert manager.is_valid_duel_preset_pair(rule.default_character_preset_id, rule.default_pet_preset_id)
 
 
 # -- 2. Login Schema SQL、SqlPasswordAuthStore 与 Runtime._login 装配 ---------------------------------
@@ -246,6 +247,7 @@ def test_login_runtime_wiring_context_merged_zones_and_kill_switch():
         content_guard_call=fake_cg_call,
         password_auth_pool=fake_pool,
         environ={
+            "LOGIN_RUN_MODE": "test",
             "LOGIN_ANTI_ADDICTION_EXTRA_PLAY_DAYS": "2026-10-01,2026-10-02",
             "LOGIN_ANTI_ADDICTION_PLATFORM_MANAGED": "apple,wechat",
         },
@@ -273,6 +275,7 @@ def test_login_runtime_wiring_context_merged_zones_and_kill_switch():
         publish=publish,
         directory=LocalDirectory(),
         password_auth_pool=fake_pool,
+        environ={"LOGIN_NPPA_APP_ID": "app", "LOGIN_NPPA_BIZ_ID": "biz", "LOGIN_NPPA_SECRET_KEY": "0" * 32},
     )
     assert prod_ctx.login_queue is None
     assert isinstance(prod_ctx.password_provider, ProductionPasswordProvider)

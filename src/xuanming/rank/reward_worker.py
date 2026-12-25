@@ -15,9 +15,11 @@ from typing import Protocol as TypingProtocol, runtime_checkable
 from google.protobuf.message import DecodeError, Message
 
 from ..grpc_runtime import GrpcClient, sign_service_call
+from ..localization import encode
 from ..protocol import Protocol
 from ..tip_axis import is_allocated_tip, is_fault_tip
 from .errors import ERR_MAIL_RECIPIENT_DELETED, ERR_OK, ERR_SUCCESS
+from .metrics import REWARD_DISPATCH, REWARD_DUE_DELAY, REWARD_SCANS
 from .model import (
     MIN_REWARD_MAIL_CLAIM_WINDOW_MS,
     REWARD_ABANDONED,
@@ -49,9 +51,9 @@ REJECT_RETRY_CEILING_MS = 60 * 60_000
 MIN_CLAIM_MS = MIN_REWARD_MAIL_CLAIM_WINDOW_MS  # 24 小时
 EXPIRED_PROBE_DELAY_MS = 60 * 60_000  # 过期后 1 小时判重探询
 
-# 邮件载荷常量（标题与正文参与摘要计算，不可随意改动）
-REWARD_MAIL_TITLE = "排行榜结算奖励"
-REWARD_MAIL_BODY = "本期排行榜奖励已结算，请领取附件。"
+# 邮件载荷常量（标题与正文参与摘要计算，不可随意改动）；文字是多语言令牌，文本号同 Go shared/localization
+REWARD_MAIL_TITLE = encode(201001)
+REWARD_MAIL_BODY = encode(201002)
 REWARD_SENDER_KIND = 3
 MAIL_CALLER = "rank"
 SEND_PERSONAL_MAIL_PATH = "/mailpb.MailAdmin/SendPersonalMail"
@@ -198,23 +200,33 @@ class RewardWorker:
     async def tick(self) -> None:
         """扫描一批到期奖励并逐条领租约投递。"""
         now = self._clock_ms()
-        ids = await self.store.due_rewards(now, DUE_SCAN_LIMIT)
-        for reward_id in ids:
-            await self.process(reward_id)
+        try:
+            due = await self.store.due_rewards(now, DUE_SCAN_LIMIT)
+        except Exception:
+            REWARD_SCANS.inc(outcome="error")
+            raise
+        REWARD_SCANS.inc(outcome="ok")
+        REWARD_DUE_DELAY.set((now - due[0][1]) / 1000 if due else 0)
+        for reward_id, _ in due:
+            outcome = "error"
+            try:
+                outcome = await self.process(reward_id)
+            finally:
+                REWARD_DISPATCH.inc(outcome=outcome)
 
-    async def process(self, reward_id: int) -> None:
-        """领取单条奖励租约并按状态机完成推迟、投递、退避或放弃。"""
+    async def process(self, reward_id: int) -> str:
+        """领取单条奖励租约并按状态机完成推迟、投递、退避或放弃，返回结局（``rank_reward_dispatch_total`` 的取值）。"""
         token = secrets.randbits(64) or 1
         now = self._clock_ms()
         claimed = await self.store.claim_reward(reward_id, now, now + LEASE_DURATION_MS, token)
         if claimed is None:
-            return
+            return "busy"
 
-        async def _record(result: int, mail_id: int, stamp: int) -> None:
+        async def _record(result: int, mail_id: int, stamp: int, outcome: str) -> str:
             status, next_ms = next_step(result, claimed.attempts, stamp, claimed.expire_ms)
             if status != REWARD_ABANDONED:
                 await self.store.settle_reward(claimed, mail_id, next_ms, stamp)
-                return
+                return outcome
             await self.store.abandon_reward(claimed, stamp)
             if result == ATTEMPT_RECIPIENT_GONE:
                 logger.info(
@@ -232,6 +244,7 @@ class RewardWorker:
                     claimed.expire_ms,
                     result,
                 )
+            return "abandoned"
 
         # 解析附件原件并核查写定的过期时刻
         atts = self.protocol.message("mailpb.MailAttachments")
@@ -242,8 +255,7 @@ class RewardWorker:
             except DecodeError:
                 corrupt = True
         if corrupt:
-            await _record(ATTEMPT_REJECTED, 0, now)
-            return
+            return await _record(ATTEMPT_REJECTED, 0, now, "invalid")
 
         # 剩余可领不足 24h 且尚未到过期后 1h 判重探询时刻：不发新邮件，不计尝试次数
         probe_ms, deferred = send_deferred_to(now, claimed.expire_ms)
@@ -258,7 +270,7 @@ class RewardWorker:
                 claimed.expire_ms,
                 probe_ms,
             )
-            return
+            return "rejected"
 
         req = self.protocol.message(
             "mailpb.SendMailRequest",
@@ -281,4 +293,5 @@ class RewardWorker:
 
         result = classify_mail_reply(response, call_err)
         mail_id = int(response.mail_id) if result == ATTEMPT_DELIVERED and response is not None else 0
-        await _record(result, mail_id, self._clock_ms())
+        outcome = {ATTEMPT_DELIVERED: "delivered", ATTEMPT_UNKNOWN: "unknown"}.get(result, "rejected")
+        return await _record(result, mail_id, self._clock_ms(), outcome)

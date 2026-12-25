@@ -21,6 +21,7 @@ from typing import Any, Protocol
 from .config import MallGameConfig
 from .models import (
     ACTOR_RE,
+    AdminCaller,
     ALLOWED_CURRENCY_TYPES,
     BOUND_OFFICIAL_REVERSAL_STATUSES,
     CHANNEL_RE,
@@ -52,6 +53,7 @@ from .models import (
     REFUND_CURRENCY_MISMATCH,
     REFUND_DELIVERY_REJECTED,
     REFUND_DUPLICATE_PAYMENT,
+    REVERSAL_RECEIPT_STATES,
     RMB_ASSET_KINDS,
     TXN_ID_RE,
     UUID_RE,
@@ -71,11 +73,17 @@ from .models import (
     Sku,
     SkuTerms,
     calc_consignment_fee,
+    dispute_state,
+    income_dispute_payload,
+    next_dispute_frozen,
     order_state_name,
     refunds_orders_own_payment,
+    reversal_state_matches,
     validate_account,
     validate_channel,
     validate_currency,
+    validate_designated_buyer,
+    validate_escrow_reference,
     validate_order_id,
     validate_proof,
     validate_request_id,
@@ -176,23 +184,23 @@ class MallStore(Protocol):
 
     async def admin_list_skus(self, after_sku_id: int, limit: int) -> dict[str, Any]: ...
     async def admin_create_sku(
-        self, actor: str, request_id: str, sku_id: int, terms: SkuTerms, stock: int
+        self, actor: AdminCaller, request_id: str, sku_id: int, terms: SkuTerms, stock: int
     ) -> dict[str, Any]: ...
     async def admin_update_sku(
-        self, actor: str, request_id: str, sku_id: int, expected_revision: int, terms: SkuTerms
+        self, actor: AdminCaller, request_id: str, sku_id: int, expected_revision: int, terms: SkuTerms
     ) -> dict[str, Any]: ...
     async def admin_adjust_stock(
-        self, actor: str, request_id: str, sku_id: int, expected_revision: int, delta: int
+        self, actor: AdminCaller, request_id: str, sku_id: int, expected_revision: int, delta: int
     ) -> dict[str, Any]: ...
     async def admin_list_manual(
         self, after_order_id: str, after_listing_id: str, after_refund_cursor: str, limit: int
     ) -> dict[str, Any]: ...
     async def admin_resolve_order(
-        self, actor: str, request_id: str, order_id: str, action: str, reason: str
+        self, actor: AdminCaller, request_id: str, order_id: str, action: str, reason: str
     ) -> dict[str, Any]: ...
     async def admin_resolve_refund(
         self,
-        actor: str,
+        actor: AdminCaller,
         request_id: str,
         order_id: str,
         channel: str,
@@ -202,7 +210,10 @@ class MallStore(Protocol):
         reason: str,
     ) -> dict[str, Any]: ...
     async def admin_resolve_consignment(
-        self, actor: str, request_id: str, listing_id: str, action: str, reason: str
+        self, actor: AdminCaller, request_id: str, listing_id: str, action: str, reason: str
+    ) -> dict[str, Any]: ...
+    async def admin_resolve_income_dispute(
+        self, actor: AdminCaller, request_id: str, order_id: str, action: str, amount_fen: int, case_id: str, reason: str
     ) -> dict[str, Any]: ...
 
     async def consignment_register(
@@ -217,6 +228,7 @@ class MallStore(Protocol):
         escrow_proof: str,
         price_fen: int,
         title: str,
+        designated_buyer_account: str | None = None,
     ) -> dict[str, Any]: ...
     async def consignment_list(self, after_listing_id: str, limit: int) -> dict[str, Any]: ...
     async def consignment_get(self, listing_id: str) -> dict[str, Any]: ...
@@ -1021,16 +1033,7 @@ class MemoryMallStore:
             elif state == "MANUAL":
                 order.status = ORDER_STATUS_MANUAL
             elif state == "REFUND_PENDING":
-                bound = self._bound_receipt_by_order.get(order_id)
-                if bound is None:
-                    raise CommerceError(503, "PAYMENT_RECEIPT_MISSING", "交付退款缺订单付款回执")
-                self._refund_intents[bound] = RefundIntent(
-                    channel=bound[0],
-                    transaction_id=bound[1],
-                    order_sn=order_id,
-                    source=REFUND_DELIVERY_REJECTED,
-                    status="PENDING",
-                )
+                self._add_delivery_refund_locked(order_id, "交付退款缺订单付款回执")
                 order.status = ORDER_STATUS_REFUND_PENDING
 
     async def poll_refunds(self, limit: int = 100, cursor: str = "") -> dict[str, Any]:
@@ -1225,13 +1228,12 @@ class MemoryMallStore:
             or not isinstance(revision, int)
             or isinstance(revision, bool)
             or revision < 1
-            or state not in ("REVERSED", "DELIVERED", "MANUAL")
+            or state not in REVERSAL_RECEIPT_STATES
         ):
             raise CommerceError(400, "INVALID_REVERSAL_RECEIPT", "扣回回执非法")
         validate_uint64_str(trade_order_id, status=400, code="INVALID_TRADE_ORDER_ID", message="扣回回执非法")
         validate_proof(proof)
-        entitled = revision % 2 == 0
-        if state == ("REVERSED" if entitled else "DELIVERED"):
+        if not reversal_state_matches(revision, state):
             raise CommerceError(400, "REVERSAL_STATE_MISMATCH", "扣回回执的结论与修订号不符")
 
         async with self._lock:
@@ -1255,30 +1257,40 @@ class MemoryMallStore:
                 raise CommerceError(503, "REVERSAL_ALREADY_FINAL", "扣回待办已终结但缺这个修订号的回执")
             if order.status != ORDER_STATUS_REVERSING:
                 raise CommerceError(503, "ORDER_REVERSING_INCONSISTENT", "扣回中的订单状态不一致")
+            if state == "REFUND_PENDING":
+                self._add_delivery_refund_locked(order_id, "扣回退款缺订单付款回执")
             intent.status = state
             intent.updated_ms = self._now_ms()
-            if state == "REVERSED":
-                order.status = ORDER_STATUS_REVERSED
-            elif state == "DELIVERED":
-                order.status = ORDER_STATUS_DELIVERED
-            else:
-                order.status = ORDER_STATUS_MANUAL
+            order.status = REVERSAL_RECEIPT_STATES[state]
+
+    def _add_delivery_refund_locked(self, order_id: str, missing: str) -> None:
+        """这张订单不交付了：按绑定的那笔付款建退款待办。"""
+        bound = self._bound_receipt_by_order.get(order_id)
+        if bound is None:
+            raise CommerceError(503, "PAYMENT_RECEIPT_MISSING", missing)
+        self._refund_intents[bound] = RefundIntent(
+            channel=bound[0],
+            transaction_id=bound[1],
+            order_sn=order_id,
+            source=REFUND_DELIVERY_REJECTED,
+            status="PENDING",
+        )
 
     # -- Catalog & Manual Admin -------------------------------------------------------------------------------
 
     def _run_admin_command_locked(
         self,
-        actor: str,
+        actor: AdminCaller,
         request_id: str,
         kind: str,
         payload: dict[str, Any],
         mutation: Callable[[], dict[str, Any]],
     ) -> dict[str, Any]:
-        if not isinstance(actor, str) or not ACTOR_RE.fullmatch(actor) or not isinstance(request_id, str):
+        if not ACTOR_RE.fullmatch(actor.subject) or not isinstance(request_id, str):
             raise CommerceError(400, "INVALID_ADMIN_REQ", "管理主体或请求号非法")
         validate_request_id(request_id)
-        digest = _command_digest(kind, payload)
-        key = (actor, request_id)
+        digest = _command_digest(kind, actor.bind(payload))
+        key = (actor.subject, request_id)
         prior = self._admin_commands.get(key)
         if prior is not None:
             if prior.command_type != kind or prior.request_digest != digest:
@@ -1312,7 +1324,7 @@ class MemoryMallStore:
             return {"skus": items}
 
     async def admin_create_sku(
-        self, actor: str, request_id: str, sku_id: int, terms: SkuTerms, stock: int
+        self, actor: AdminCaller, request_id: str, sku_id: int, terms: SkuTerms, stock: int
     ) -> dict[str, Any]:
         if (
             not isinstance(sku_id, int)
@@ -1352,7 +1364,7 @@ class MemoryMallStore:
             return self._run_admin_command_locked(actor, request_id, "create", payload, _mutate)
 
     async def admin_update_sku(
-        self, actor: str, request_id: str, sku_id: int, expected_revision: int, terms: SkuTerms
+        self, actor: AdminCaller, request_id: str, sku_id: int, expected_revision: int, terms: SkuTerms
     ) -> dict[str, Any]:
         if not isinstance(sku_id, int) or isinstance(sku_id, bool) or sku_id <= 0:
             raise CommerceError(400, "INVALID_UPDATE_SKU", "修改SKU参数非法")
@@ -1393,7 +1405,7 @@ class MemoryMallStore:
             return self._run_admin_command_locked(actor, request_id, "update", payload, _mutate)
 
     async def admin_adjust_stock(
-        self, actor: str, request_id: str, sku_id: int, expected_revision: int, delta: int
+        self, actor: AdminCaller, request_id: str, sku_id: int, expected_revision: int, delta: int
     ) -> dict[str, Any]:
         if (
             not isinstance(sku_id, int)
@@ -1548,7 +1560,7 @@ class MemoryMallStore:
             }
 
     async def admin_resolve_order(
-        self, actor: str, request_id: str, order_id: str, action: str, reason: str
+        self, actor: AdminCaller, request_id: str, order_id: str, action: str, reason: str
     ) -> dict[str, Any]:
         if not isinstance(order_id, str) or not UUID_RE.fullmatch(order_id) or action not in MANUAL_ORDER_ACTIONS:
             raise CommerceError(400, "INVALID_MANUAL_ORDER", "invalid manual order resolution request")
@@ -1584,45 +1596,22 @@ class MemoryMallStore:
                     reversal.updated_ms = now
                     order.status = ORDER_STATUS_REVERSED
                     resulting_state = order_state_name(ORDER_STATUS_REVERSED)
-                elif action == "MARK_DELIVERED":
+                elif action == "RETRY_DELIVERY":
+                    # 发放有没有到账只有交易的合同知道，商城不自己下结论，只把交付待办放回去，由交易重新回执。
                     if reversal is not None:
-                        if reversal.status != "MANUAL":
-                            raise CommerceError(409, "REVERSAL_NOT_MANUAL", "order reversal intent is not in MANUAL state")
-                        if reversal.revision % 2 != 0:
-                            raise CommerceError(409, "ODD_REVISION", "odd payment revision is revoked and cannot be marked DELIVERED")
-                        reversal.status = "DELIVERED"
-                        reversal.updated_ms = now
-                    else:
-                        delivery = self._delivery_intents.get(order_id)
-                        if delivery is None or delivery.status != "MANUAL":
-                            raise CommerceError(409, "NO_MANUAL_DELIVERY", "order has no MANUAL delivery intent")
-                        delivery.status = "DELIVERED"
-                    order.status = ORDER_STATUS_DELIVERED
-                    resulting_state = order_state_name(ORDER_STATUS_DELIVERED)
-                elif action == "CREATE_REFUND":
-                    if reversal is not None:
-                        raise CommerceError(409, "REVERSAL_GOVERNED", "orders governed by payment reversal cannot create a new refund intent")
+                        raise CommerceError(409, "REVERSAL_GOVERNED", "order is governed by payment reversal; use RETRY_REVERSAL")
                     delivery = self._delivery_intents.get(order_id)
                     if delivery is None or delivery.status != "MANUAL":
-                        raise CommerceError(409, "NO_MANUAL_DELIVERY", "CREATE_REFUND requires a MANUAL delivery intent")
+                        raise CommerceError(409, "NO_MANUAL_DELIVERY", "order has no MANUAL delivery intent")
                     bound = self._bound_receipt_by_order.get(order_id)
-                    if bound is None:
-                        raise CommerceError(503, "RECEIPT_MISSING", "bound payment receipt missing for official order")
-                    receipt = self._payment_receipts[bound]
-                    if receipt.fact != FACT_PAID:
-                        raise CommerceError(409, "PAYMENT_NOT_PAID", "bound payment is not PAID")
-                    if bound in self._refund_intents:
-                        raise CommerceError(409, "REFUND_EXISTS", "refund intent already exists; resolve it through manual/refunds/resolve")
-                    self._refund_intents[bound] = RefundIntent(
-                        channel=bound[0],
-                        transaction_id=bound[1],
-                        order_sn=order_id,
-                        source=REFUND_DELIVERY_REJECTED,
-                        status="PENDING",
-                    )
-                    delivery.status = "REFUND_PENDING"
-                    order.status = ORDER_STATUS_REFUND_PENDING
-                    resulting_state = order_state_name(ORDER_STATUS_REFUND_PENDING)
+                    if bound is None or self._payment_receipts[bound].fact != FACT_PAID:
+                        raise CommerceError(503, "PAYMENT_NOT_PAID", "bound payment is revoked but the order has no reversal intent")
+                    if self._delivery_receipts.get(order_id, ("", "", ""))[1] != "MANUAL":
+                        raise CommerceError(503, "DELIVERY_RECEIPT_MISMATCH", "delivery receipt does not match its MANUAL delivery intent")
+                    del self._delivery_receipts[order_id]
+                    delivery.status = "PENDING"
+                    order.status = ORDER_STATUS_DELIVERY_PENDING
+                    resulting_state = order_state_name(ORDER_STATUS_DELIVERY_PENDING)
                 else:
                     raise CommerceError(400, "UNSUPPORTED_ACTION", "unsupported manual order action")
                 return {
@@ -1638,7 +1627,7 @@ class MemoryMallStore:
 
     async def admin_resolve_refund(
         self,
-        actor: str,
+        actor: AdminCaller,
         request_id: str,
         order_id: str,
         channel: str,
@@ -1737,7 +1726,7 @@ class MemoryMallStore:
             return self._run_admin_command_locked(actor, request_id, "manual_refund", payload, _mutate)
 
     async def admin_resolve_consignment(
-        self, actor: str, request_id: str, listing_id: str, action: str, reason: str
+        self, actor: AdminCaller, request_id: str, listing_id: str, action: str, reason: str
     ) -> dict[str, Any]:
         if action not in MANUAL_CONSIGNMENT_ACTIONS:
             raise CommerceError(400, "INVALID_MANUAL_CONSIGNMENT", "invalid manual consignment resolution request")
@@ -1756,13 +1745,37 @@ class MemoryMallStore:
                     raise CommerceError(503, "CONSIGNMENT_ORDER_BROKEN", "consignment current order record inconsistent")
 
                 now = self._now_ms()
-                if action == "RETURN_TO_SELLER":
+                if action == "RETRY_DELIVERY":
+                    # 付款仍有效、交付没有结局：商城不猜结局，把交付待办放回去，由交易按合同现状重新回执。
+                    # MANUAL 是交易报来的转人工（带一张回执）；REVOKED 是撤款时商城自己拦下的（没有回执），之后撤款又被撤回。
+                    if order is None or order.status != ORDER_STATUS_MANUAL:
+                        raise CommerceError(409, "ORDER_NOT_MANUAL", "consignment order is not in MANUAL state")
+                    if self._bound_payment_fact_locked(order.order_id) != FACT_PAID:
+                        raise CommerceError(409, "PAYMENT_REVOKED", "bound payment is revoked; use RETURN_TO_SELLER")
+                    d_intent = self._delivery_intents.get(order.order_id)
+                    if d_intent is None or d_intent.status not in ("MANUAL", "REVOKED"):
+                        raise CommerceError(409, "NO_MANUAL_DELIVERY", "consignment delivery intent is neither MANUAL nor REVOKED")
+                    receipt_state = self._delivery_receipts.get(order.order_id, ("", "", ""))[1]
+                    if receipt_state != ("MANUAL" if d_intent.status == "MANUAL" else ""):
+                        raise CommerceError(503, "DELIVERY_RECEIPT_MISMATCH", "consignment delivery receipt does not match its delivery intent")
+                    self._delivery_receipts.pop(order.order_id, None)
+                    d_intent.status = "PENDING"
+                    order.status = ORDER_STATUS_DELIVERY_PENDING
+                    cons.state = "SOLD"
+                    resulting_state = "SOLD"
+                elif action == "RETURN_TO_SELLER":
                     if cons.current_order_sn:
                         if cons.current_order_sn in self._seller_incomes:
                             raise CommerceError(
                                 409,
                                 "INCOME_EXISTS",
                                 "asset already delivered and seller income recorded; use UNFREEZE_INCOME or FORFEIT_INCOME",
+                            )
+                        # 付款还有效就退回托管，等于收了买家的钱既不交付也不退款
+                        if self._bound_payment_fact_locked(cons.current_order_sn) != FACT_REVOKED:
+                            raise CommerceError(
+                                409, "PAYMENT_STILL_PAID",
+                                "bound payment is still PAID; returning the asset would keep the buyer's money, use RETRY_DELIVERY",
                             )
                         d_intent = self._delivery_intents.get(cons.current_order_sn)
                         if d_intent is not None:
@@ -1801,6 +1814,8 @@ class MemoryMallStore:
                     if remaining < 0:
                         raise CommerceError(503, "ACCOUNTING_BROKEN", "seller income accounting invariant broken")
                     inc.forfeited_fen += remaining
+                    inc.dispute_frozen_fen = 0
+                    inc.dispute_case_id = None
                     inc.available_ms = INT64_MAX
                     cons.state = "FORFEITED"
                     if order is not None and order.status == ORDER_STATUS_MANUAL:
@@ -1820,6 +1835,41 @@ class MemoryMallStore:
 
             return self._run_admin_command_locked(actor, request_id, "manual_consign", payload, _mutate)
 
+    def _bound_payment_fact_locked(self, order_id: str) -> str:
+        bound = self._bound_receipt_by_order.get(order_id)
+        if bound is None:
+            raise CommerceError(503, "RECEIPT_MISSING", "bound payment receipt missing for order")
+        return self._payment_receipts[bound].fact
+
+    async def admin_resolve_income_dispute(
+        self, actor: AdminCaller, request_id: str, order_id: str, action: str, amount_fen: int, case_id: str, reason: str
+    ) -> dict[str, Any]:
+        """逐单冻结 / 释放卖家收入里有争议的一部分，冻结的部分提不走。"""
+        payload = income_dispute_payload(request_id, order_id, action, amount_fen, case_id, reason)
+        cleaned_reason = _require_reason(reason)
+        async with self._lock:
+            def _mutate() -> dict[str, Any]:
+                order = self._orders.get(order_id)
+                if order is None:
+                    raise CommerceError(404, "ORDER_NOT_FOUND", "order not found")
+                if order.sku_id != 0:
+                    raise CommerceError(409, "NOT_CONSIGNMENT", "dispute freeze only applies to consignment orders")
+                inc = self._seller_incomes.get(order_id)
+                if inc is None:
+                    raise CommerceError(404, "NO_INCOME", "seller income record not found")
+                inc.dispute_frozen_fen = next_dispute_frozen(action, amount_fen, inc.free_fen, inc.dispute_frozen_fen)
+                inc.dispute_case_id = case_id if inc.dispute_frozen_fen else None
+                return {
+                    "targetType": "INCOME_DISPUTE",
+                    "targetId": order_id,
+                    "action": action,
+                    "resultingState": dispute_state(inc.dispute_frozen_fen),
+                    "reason": cleaned_reason,
+                    "resolvedAtMs": self._now_ms(),
+                }
+
+            return self._run_admin_command_locked(actor, request_id, "income_dispute", payload, _mutate)
+
     # -- RMB 寄售全部 14 个操作 --------------------------------------------------------------------------------
 
     async def consignment_register(
@@ -1834,12 +1884,14 @@ class MemoryMallStore:
         escrow_proof: str,
         price_fen: int,
         title: str,
+        designated_buyer_account: str | None = None,
     ) -> dict[str, Any]:
         validate_uint64_str(listing_id, status=400, code="INVALID_RMB", message="人民币寄售或结算参数非法")
         validate_uint64_str(seller_player_id, status=400, code="INVALID_RMB", message="人民币寄售或结算参数非法")
-        validate_uint64_str(escrow_reference, status=400, code="INVALID_RMB", message="人民币寄售或结算参数非法")
+        validate_escrow_reference(escrow_reference)
         validate_account(seller_account)
         validate_proof(escrow_proof)
+        validate_designated_buyer(designated_buyer_account, seller_account)
         if (
             not isinstance(market_zone, int)
             or isinstance(market_zone, bool)
@@ -1874,6 +1926,7 @@ class MemoryMallStore:
             "escrowProof": escrow_proof,
             "priceFen": price_fen,
             "title": title,
+            "designatedBuyerAccount": designated_buyer_account,
         }
         digest = _consignment_digest(payload)
 
@@ -1908,6 +1961,7 @@ class MemoryMallStore:
                 state="LISTED",
                 current_order_sn=None,
                 created_ms=now,
+                designated_buyer_account=designated_buyer_account,
             )
             self._consignments[listing_id] = cons
             self._consignment_by_escrow[escrow_reference] = listing_id
@@ -1980,6 +2034,8 @@ class MemoryMallStore:
                 raise CommerceError(404, "CONSIGNMENT_NOT_FOUND", "寄售不存在")
             if cons.seller_account == buyer_account:
                 raise CommerceError(409, "SELF_BUY", "同账号不能购买自己的角色或资产")
+            if cons.designated_buyer_account not in (None, buyer_account):
+                raise CommerceError(409, "DESIGNATED_BUYER_ONLY", "该定向寄售仅限指定买家购买")
             now = self._now_ms()
             if cons.state != "LISTED" or now < cons.notice_end_ms or now >= cons.sale_end_ms:
                 raise CommerceError(409, "CONSIGNMENT_UNAVAILABLE", "寄售仍在公示、已结束或已被占用")
@@ -2208,7 +2264,7 @@ class MemoryMallStore:
         self, listing_id: str, escrow_reference: str, escrow_proof: str, return_proof: str
     ) -> None:
         validate_uint64_str(listing_id, status=400, code="INVALID_RMB", message="人民币寄售或结算参数非法")
-        validate_uint64_str(escrow_reference, status=400, code="INVALID_RMB", message="人民币寄售或结算参数非法")
+        validate_escrow_reference(escrow_reference)
         validate_proof(escrow_proof)
         validate_proof(return_proof)
         async with self._lock:
@@ -2263,13 +2319,12 @@ class MemoryMallStore:
                 for inc in sorted(self._seller_incomes.values(), key=lambda x: x.order_sn)
                 if inc.account == account
                 and inc.available_ms <= now
-                and (inc.net_fen - inc.reserved_fen - inc.paid_fen - inc.forfeited_fen) > 0
+                and inc.free_fen > 0
             ][:100]
 
             remaining = amount_fen
             for inc in funds:
-                avail = inc.net_fen - inc.reserved_fen - inc.paid_fen - inc.forfeited_fen
-                remaining -= min(remaining, avail)
+                remaining -= min(remaining, inc.free_fen)
             if remaining != 0:
                 raise CommerceError(409, "INSUFFICIENT_INCOME", "可提现收入不足或本次分配超过100单上限")
 
@@ -2287,8 +2342,7 @@ class MemoryMallStore:
             allocs: dict[str, int] = {}
             remaining = amount_fen
             for inc in funds:
-                avail = inc.net_fen - inc.reserved_fen - inc.paid_fen - inc.forfeited_fen
-                take = min(remaining, avail)
+                take = min(remaining, inc.free_fen)
                 if take == 0:
                     break
                 inc.reserved_fen += take

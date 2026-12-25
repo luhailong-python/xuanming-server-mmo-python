@@ -243,6 +243,20 @@ enum GuildChangeKind {
   GUILD_CHANGE_KIND_RENAMED              = 14;  // 帮会改名
   GUILD_CHANGE_KIND_WAR_UPDATED          = 15;  // 帮会全天帮战 V2 状态变动
   GUILD_CHANGE_KIND_EMBLEM_CHANGED       = 16;  // 帮会定制徽记变更
+  // 17 / 18 / 19 与 21 是下单人自己那一笔扣款的结局:只发给下单人本人(target = 本人),而且只在他手上没有回包时发
+  // (后台重投循环终结的那一笔;当场终结的,结局就在回包里)。17 / 19 的结局在拉取结果里看不出来
+  // (没扣成的买断不改帮会,作废的追杀令不上追杀榜);18 重拉追杀榜看得到,单独成类是为了让客户端同时重拉背包
+  // (托管银两已扣走)并给出"已发布"的提示,不必从 WAR_UPDATED 的收件人去猜是哪一种变化。
+  GUILD_CHANGE_KIND_EMBLEM_UNLOCK_NOT_CHARGED = 17;  // 帮徽买断没扣成(被拒 / 中止 / 放弃),灵石未扣,徽记未解锁
+  GUILD_CHANGE_KIND_WAR_BOUNTY_ACTIVATED      = 18;  // 追杀令的托管银两已扣到账,追杀令生效(扣款确认中 → 追杀中)
+  GUILD_CHANGE_KIND_WAR_BOUNTY_ESCROW_FAILED  = 19;  // 追杀令的托管银两没有足额扣到,追杀令作废(扣款确认中 → 扣款未成)
+  // 20 是收款人自己那一笔帮战入账(帮战奖励 WAR_REWARD;追杀令赏金与本金退还 BOUNTY_PAYOUT)没有全部到账的结局。
+  // 同样只发给收款人本人(target = 本人),只在他手上没有回包时发:后台重投循环终结的,以及帮战结算当场投递终结的
+  // (结算由 Kafka 消费触发,没有人拿着回包)。到账照旧发 DELIVERY_DONE。帮战没有经济页那样的"最近结果"可拉,
+  // 只发 DELIVERY_DONE 的话客户端重拉背包什么也没多,玩家不知道这笔没到。
+  GUILD_CHANGE_KIND_WAR_CREDIT_NOT_DELIVERED  = 20;  // 帮战奖励 / 追杀令赏金或退款没有全部到账(被拒 / 中止 / 放弃 / 只到一部分)
+  // 21 与 17 相反:灵石确实扣走了,徽记却没能解锁(扣款途中帮会解散了),正在原额退回。退款到账另发 DELIVERY_DONE。
+  GUILD_CHANGE_KIND_EMBLEM_UNLOCK_REFUNDING   = 21;  // 帮徽买断扣了款但没能解锁,灵石原额退回中
 }
 
 message GuildChangedS2C {
@@ -282,10 +296,12 @@ message GuildDonationView {
   uint64 created_ms            = 9;
 }
 
-// 捐献页的一个选项(配表行 + 本人今日用量)。客户端不加载配表,选项只能由服务端下发。
+// 捐献页的一个选项(配表行 + 本人今日用量)。选项清单与用量由服务端下发;名字由客户端按 donate_id 查本地化后的 GuildDonate 表。
 message GuildDonateOptionView {
   uint32 donate_id         = 1;
-  string name              = 2;
+  // 2 原为 name(GuildDonate.name 原样转发):展示文字不随协议下发,客户端按 donate_id 查表(localization-ui-text-system.md §8)。
+  reserved 2;
+  reserved "name";
   uint32 currency_type     = 3;
   uint64 cost_amount       = 4;
   uint64 contribution_gain = 5;
@@ -298,7 +314,9 @@ message GuildDonateOptionView {
 
 message GuildShopGoodsView {
   uint32 goods_id             = 1;
-  string name                 = 2;
+  // 2 原为 name(GuildShop.name 原样转发):客户端按 goods_id 查本地化后的 GuildShop 表(localization-ui-text-system.md §8)。
+  reserved 2;
+  reserved "name";
   uint32 category             = 3;   // 1 修行补给 / 2 帮会珍藏 / 3 节庆好礼
   uint32 item_id              = 4;
   uint32 item_count           = 5;   // 每份物品数
@@ -443,11 +461,13 @@ message GuildTrialLobbyView {
   repeated string end_parameters     = 9;  // 原因 tip 的参数
 }
 
-// 一个活动的完整视图(配表行 + 帮会进度 + 本人状态)。客户端不加载配表,一切展示数据只能由服务端下发。
+// 一个活动的完整视图(配表行 + 帮会进度 + 本人状态)。数值与状态由服务端下发;名字由客户端按 activity_id 查本地化后的 GuildActivity 表。
 message GuildActivityView {
   uint32 activity_id            = 1;   // GuildActivity.id;写 RPC 必须回传它
   GuildActivityType type        = 2;
-  string name                   = 3;
+  // 3 原为 name(GuildActivity.name 原样转发):客户端按 activity_id 查表(localization-ui-text-system.md §8)。
+  reserved 3;
+  reserved "name";
   GuildActivityState state      = 4;
   uint64 start_at_ms            = 5;   // start / end 都为 0 = 常开(仅开发配表)
   uint64 end_at_ms              = 6;
@@ -686,21 +706,23 @@ enum GuildWarBountyStatus {
   GUILD_WAR_BOUNTY_STATUS_ESCROW_PENDING = 1; // 扣款确认中
   GUILD_WAR_BOUNTY_STATUS_ACTIVE = 2;         // 追杀中
   GUILD_WAR_BOUNTY_STATUS_COMPLETED = 3;      // 追杀成功已销单
-  GUILD_WAR_BOUNTY_STATUS_TORN_BY_TARGET = 4; // 目标反杀 2 人撕单
+  GUILD_WAR_BOUNTY_STATUS_TORN_BY_TARGET = 4; // 目标反杀够撕单数的不同追兵撕单(撕单数见配表 GuildWarRule.bounty_counter_kill_tear,未填默认 2)
   GUILD_WAR_BOUNTY_STATUS_EXPIRED = 5;        // 24h 到期,托管原路退回:银两档退发布者、公费档退发单帮;发布者暂时收不了时退款排队晚到,发布者角色已注销时银两退款作废
-  GUILD_WAR_BOUNTY_STATUS_ESCROW_FAILED = 6;  // 预扣银两没扣成(被拒 / 中止 / 放弃),追杀令作废,没有托管可退
+  GUILD_WAR_BOUNTY_STATUS_ESCROW_FAILED = 6;  // 预扣银两没扣成(被拒 / 中止 / 放弃),追杀令作废,没有托管可退;只扣到一部分(转人工补偿)也落在这里
 }
 
 enum GuildWarAlertKind {
   GUILD_WAR_ALERT_KIND_UNSPECIFIED = 0;
   GUILD_WAR_ALERT_KIND_LEYLINE_UNDER_SIEGE = 1; // 本帮灵脉正被踢馆
-  GUILD_WAR_ALERT_KIND_LEYLINE_CAPTURED = 2;    // 灵脉易主广播
+  GUILD_WAR_ALERT_KIND_LEYLINE_CAPTURED = 2;    // 灵脉易主:攻方帮破旗占领(原属别帮或无主),推攻方帮与原占领帮
   GUILD_WAR_ALERT_KIND_PURSUER_ENTERED_MAP = 3; // 追兵踏入目标所在野外图
-  GUILD_WAR_ALERT_KIND_BOUNTY_RESOLVED = 4;     // 追杀雪耻或反杀撕单播报
+  GUILD_WAR_ALERT_KIND_BOUNTY_RESOLVED = 4;     // 追杀令结案:追杀成功销单(雪耻)或目标反杀撕单,结局见 bounty_status;推发单帮与本局攻守两帮
   GUILD_WAR_ALERT_KIND_STREAK_BOUNTY = 5;       // 连胜悬赏挂牌或终结播报
   GUILD_WAR_ALERT_KIND_FEUD_CHALLENGE = 6;      // 收到异帮宿敌约战战书
   GUILD_WAR_ALERT_KIND_FEUD_STARTED = 7;        // 2 小时宿敌约战正式打响
   GUILD_WAR_ALERT_KIND_FEUD_ENDED = 8;          // 宿敌约战收官捷报
+  GUILD_WAR_ALERT_KIND_LEYLINE_RETURNED_UNOWNED = 9; // 灵脉回归无主:攻方帮击溃占领帮大旗却占不了(已占别座,每帮限占 1 座不兼并;或开战后已解散),推攻方帮与原占领帮
+  GUILD_WAR_ALERT_KIND_BOUNTY_COUNTER_KILL = 10;      // 追杀令目标反杀一名追兵、还没到撕单数(追杀令仍挂单),带 counter_kills / counter_kill_tear;推发单帮与本局攻守两帮
 }
 
 enum GuildWarFeudStatus {
@@ -744,18 +766,24 @@ message GuildWarStanceView {
   uint64 next_track_at_ms = 11;
 }
 
+// 本文件里帮战视图的人名、帮名口径(localization-ui-text-system.md §8):服务端查不到就下发空串,不拼兜底文字;
+// 客户端按同一条里的玩家号 / 帮会号补本地化占位(「道友 · 编号」「帮会 · 编号」,帮会号 0 = 灵脉守卫)。
 message GuildWarBannerHonorView {
   uint32 occupied_leyline_id = 1;
-  repeated string weekly_mvps = 2;
-  repeated string first_win_names = 3;
+  repeated string weekly_mvps = 2;               // 与 weekly_mvp_player_ids 一一对应
+  repeated string first_win_names = 3;           // 与 first_win_player_ids 一一对应
   uint64 first_win_at_ms = 4;
   repeated uint64 rival_guild_ids = 5;  // 本周宿敌帮会 ID 列表(交战 +20% 帮贡战功)
-  repeated string rival_guild_names = 6;
+  repeated string rival_guild_names = 6;         // 与 rival_guild_ids 一一对应
+  repeated uint64 weekly_mvp_player_ids = 7;
+  repeated uint64 first_win_player_ids = 8;
 }
 
 message GuildWarLeylineView {
   uint32 leyline_id = 1;
-  string name = 2;
+  // 2 原为 name(服务端写死的灵脉中文名):客户端按 leyline_id 显示本地化灵脉名。
+  reserved 2;
+  reserved "name";
   uint32 scene_config_id = 3;
   uint64 owner_guild_id = 4;
   string owner_guild_name = 5;
@@ -777,7 +805,9 @@ message GuildWarMilestoneView {
   uint64 guild_merit = 3;
   bool   claimed = 4;
   bool   claimable = 5;
-  string reward_preview = 6;
+  // 6 原为 reward_preview(GuildWarMilestone.reward_preview 原样转发):要显示时客户端按 milestone_id 查本地化后的表。
+  reserved 6;
+  reserved "reward_preview";
   repeated GuildRewardItem reward_items = 7;
   uint64 reward_silver = 8;
   uint64 reward_contribution = 9;
@@ -809,8 +839,9 @@ message GuildWarLiveTargetView {
   string player_name = 2;
   uint64 guild_id = 3;
   string guild_name = 4;
-  uint32 level = 5;
-  string pet_name = 6;
+  // 原 level / pet_name:帮会服没有便宜的来源,一直发的是 0 和空串,界面显示成「Lv.0 出战:」(docs/design/localization-ui-text-system.md §八),2026-12-11 删除,不复用。
+  reserved 5, 6;
+  reserved "level", "pet_name";
   uint32 party_size = 7;
   uint32 streak = 8;
   bool   in_battle = 9;
@@ -841,6 +872,7 @@ message GuildWarEnemyView {
   uint64 occurred_at_ms = 7;
   bool   can_post_bounty = 8;
   uint32 blocked_tip_id = 9;
+  uint64 victim_player_id = 10;
 }
 
 message GuildWarBountyView {
@@ -872,14 +904,22 @@ message GuildWarRecentLogView {
   uint32 leyline_id = 3;
   string attacker_guild_name = 4;
   string defender_guild_name = 5;
-  string attacker_summary = 6;
-  string defender_summary = 7;
+  // 6 / 7 原为 attacker_summary / defender_summary:服务端用「、」把名单拼成一串,分隔符属于表现层。
+  // 改为下发名单(14..19),客户端用本地化分隔符拼接、空名逐个补占位。
+  reserved 6, 7;
+  reserved "attacker_summary", "defender_summary";
   uint32 outcome = 8;
   uint32 rounds = 9;
   int32  banner_hp_delta = 10;
   uint32 bounty_outcome_tag = 11;
   bool   self_participated = 12;
   uint64 finished_at_ms = 13;
+  uint64 attacker_guild_id = 14;
+  uint64 defender_guild_id = 15;                 // 0 = 无主灵脉的灵脉守卫(不是帮)
+  repeated uint64 attacker_player_ids = 16;
+  repeated string attacker_names = 17;           // 与 attacker_player_ids 一一对应,结算时的名字,查不到为空
+  repeated uint64 defender_player_ids = 18;
+  repeated string defender_names = 19;           // 与 defender_player_ids 一一对应
 }
 
 message GetGuildWarOverviewRequest {}
@@ -906,8 +946,11 @@ message GetGuildWarOverviewResponse {
   uint32 public_bounty_used_today = 20;
   uint32 public_bounty_daily_limit = 21;
   GuildWarFeudView active_feud = 22;    // 当前本帮生效中或待应答的宿敌约战战书
-  string last_feud_summary = 23;        // 最近一场已收官约战捷报摘要
+  // 23 原为 last_feud_summary(服务端拼好的中文捷报):改为下发那场约战本身(25),客户端按胜负用本地化模板渲染。
+  reserved 23;
+  reserved "last_feud_summary";
   uint64 next_feud_issue_at_ms = 24;    // 本帮下次可下发约战战书时刻(0=可立即下发)
+  GuildWarFeudView last_finished_feud = 25;  // 本帮最近一场已收官(FINISHED)的约战;没有则不填
 }
 
 message SetGuildWarStanceRequest {
@@ -921,8 +964,11 @@ message SetGuildWarStanceResponse {
 }
 
 message RegisterGuildWarGarrisonRequest {
-  uint32 action = 1;               // 1=登记/刷新本人守旗阵 / 2=下阵 / 3=帮主或长老置顶/移槽
-  uint64 target_player_id = 2;     // action=2/3 管理他人槽位时填
+  // 1 = 登记 / 刷新本人:由 scene 抓拍本人当前养成,本人 60 秒冷却(与此刻有没有槽位无关);target_player_id 须为 0 或本人。
+  // 2 = 下阵:target_player_id 为 0 或本人是自己下阵,填他人须是帮主 / 长老。
+  // 3 = 置顶:帮主 / 长老把 target_player_id 的槽位移到最前,其余槽按原顺序后移。其它取值一律拒绝。
+  uint32 action = 1;
+  uint64 target_player_id = 2;
 }
 message RegisterGuildWarGarrisonResponse {
   TipInfoMessage error_message = 1;
@@ -999,17 +1045,21 @@ message GetGuildWarBattleResultResponse {
   GuildWarBattleKind war_battle_kind = 4;
   uint32 outcome = 5;
   uint32 rounds = 6;
-  uint32 material_units_added = 7;
-  uint32 material_tradable_added = 8;
-  bool   material_pvp_loss_ineligible = 9;
+  // 7 / 8 / 9 原为 660 装备材料三项(material_units_added / material_tradable_added / material_pvp_loss_ineligible)。
+  // 材料由 scene 结算(EvaluateBattle),guild 拿不到,这三项从来没填过;结算页改取本局 BattleEndS2C 的同名事实。
+  reserved 7, 8, 9;
+  reserved "material_units_added", "material_tradable_added", "material_pvp_loss_ineligible";
+  // 以下是查看者本人这一局的实得:帮贡 / 银两 / 周战功 = 基础奖励(参战且没逃跑、负 / 平过了防挂机门槛才有)
+  // + 额外奖励(只有胜方首人有);帮会资金是查看者那一方的帮这一局入账的合计。
   uint64 contribution_gain = 10;
   uint64 silver_gain = 11;
   uint64 guild_funds_gain = 12;
   uint64 merit_gain = 13;
-  uint32 streak_after = 14;
+  uint32 streak_after = 14;        // 查看者此刻的连胜层数
+  // 额外奖励横幅:只发给胜方首人(终结连胜、破旗首功、追杀令领赏人都是他),数额是他这一局全部额外奖励的合计。
   uint64 bounty_jackpot_contribution = 15;
   uint64 bounty_jackpot_silver = 16;
-  uint32 bounty_outcome_tag = 17;  // 0无/1终结连胜/2追杀成功/3反杀成功/4反杀撕单/5破旗首功
+  uint32 bounty_outcome_tag = 17;  // 0无/1终结连胜/2追杀成功/3反杀成功/4反杀撕单/5破旗首功;同局几项都有时报后写的那项
   uint32 diminish_percent = 18;    // 100/50/20/0
   uint32 leyline_id = 19;
   uint32 banner_hp_before = 20;
@@ -1040,6 +1090,19 @@ message GuildWarAlertS2C {
   uint64 feud_id = 14;
   uint32 issuer_wins = 15;
   uint32 target_wins = 16;
+  // BOUNTY_RESOLVED 的结局,其余种类不填。两种结局里 actor_name 都是本局追兵、target_name 都是追杀目标,
+  // attacker_guild_name / defender_guild_name 是两人所在帮:COMPLETED = 追杀成功销单,reward_silver 是追兵领走的赏金;
+  // TORN_BY_TARGET = 目标反杀够数撕单,reward_silver 是目标拿走的那一半托管(另一半退发布方)。
+  GuildWarBountyStatus bounty_status = 17;
+  // BOUNTY_COUNTER_KILL:这张追杀令累计被反杀的不同追兵数(含本局)与撕单所需数,其余种类不填。actor_name 是本局被反杀的追兵、
+  // target_name 是反杀的追杀目标,attacker_guild_name / defender_guild_name 是两人所在帮(与 BOUNTY_RESOLVED 同一口径)。
+  uint32 counter_kills = 18;
+  uint32 counter_kill_tear = 19;
+  // 上面四个名字各自的主人:名字查不到时服务端下发空串,客户端按这些号补本地化占位。帮会号 0 = 没有这一方(如无主灵脉)。
+  uint64 attacker_guild_id = 20;
+  uint64 defender_guild_id = 21;
+  uint64 actor_player_id = 22;
+  uint64 target_player_id = 23;
 }
 
 message IssueGuildWarFeudRequest {
@@ -1106,8 +1169,8 @@ message GuildJianghuGrudgeRecordView {
   uint32 writ_tier = 5;         // 1=普通战书, 2=金帖生死状
   uint32 team_size = 6;
   uint32 total_rounds = 7;
-  string our_captain_name = 8;
-  string rival_captain_name = 9;
+  string our_captain_name = 8;    // 空串 = 昵称未知(本记录没有队长 ID),客户端显示本地化占位「无名道友」
+  string rival_captain_name = 9;  // 同上
   uint64 finished_ms = 10;
 }
 
@@ -1132,6 +1195,8 @@ message UnlockGuildEmblemResponse {
   bool replayed = 2;
   uint64 op_id = 3;
   GuildAssetOrderStatus status = 4;
+  // PENDING:最近一次暂时原因(0 = 刚提交);REJECTED:拒绝原因。
+  // APPLIED 时 0 = 已解锁并佩戴;非 0 = 灵石已扣但徽记没能解锁(值是原因,如帮会已解散),正在原额退回,不能提示"已解锁"。
   uint32 reason_tip_id = 5;
   uint32 emblem_id = 6;
   uint64 cost_diamond = 7;

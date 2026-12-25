@@ -7,6 +7,7 @@ Redis 用仓内既有替身 ``login_fakes.FakeRedis``；取走脚本按 C++ ``kT
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
@@ -27,6 +28,7 @@ from xuanming.nodes.scene_skill_craft import (
     proxy_hot_window_bucket_keys,
     proxy_reputation_ledger_key,
     proxy_stall_directory_key,
+    read_team_roster,
     record_proxy_order_reputation,
 )
 from xuanming.protocol import Protocol
@@ -45,6 +47,13 @@ def _hot_key(hour: int) -> bytes:
 def craft_ledger_redis() -> FakeRedis:
     """带两段脚本双生体的 FakeRedis：取走缺的字段回 None（同 Lua 里 HMGET 的 false 回成 nil）；求和跨 KEYS 按字段累加。"""
     redis = FakeRedis()
+
+    async def hget(key, field):
+        if "hget" in redis.fail:
+            raise ConnectionError("redis down")
+        return redis.data.get(key.encode(), {}).get(field.encode())
+
+    redis.hget = hget
 
     def take(keys_, argv):
         record = redis.data.get(keys_[0], {})
@@ -381,28 +390,21 @@ def test_stall_publish_refresh_and_live_lookup_follow_cpp(tmp_path):
             redis.data[_LEDGER] = {b"2:o": b"3", b"2:g": b"40", b"2:b": "丙".encode()}
             redis.data[_hot_key(_START_HOUR - 1)] = {b"300:o": b"2"}
             await directory.refresh(scene)
-            assert directory.find(300).viewer_gets_free_proxy is False
             await asyncio.gather(*tuple(scene._actor_tasks))
             craft = _craft(scene, 2)
             assert (craft.proxy_orders_completed, craft.unread_proxy_digest_net_gold) == (3, 40)
             assert craft.unread_proxy_digest_last_buyer == "丙"
             assert redis.data[_LEDGER] == {}
-            listed = {s.master_player_id: s for s in directory.list_stalls(scene=scene, viewer_player_id=1)}
+            listed = {s.master_player_id: s for s in directory.list_stalls(scene=scene)}
             assert listed[2].proxy_orders_completed == 3 and listed[300].recent_24h_orders == 2
+            assert not listed[300].viewer_gets_free_proxy  # 别的节点写进来的「你可以免费」不作数
 
-            # 镜像里没有本节点在线宗师时，买家仍以他的存档为准找到摊位；宗师不可写则找不到。
+            # 目录丢了本节点在线宗师的条目：下一轮对账照他的存档补发。
             redis.data[_STALLS].pop(b"2")
             await directory.refresh(scene)
-            assert directory.find(2) is None
-            assert directory.find(2, scene=scene).proxy_scroll_fee_gold == 80
-            real_mutable = scene.mutable
-            scene.mutable = lambda player: player.player_id != 2 and real_mutable(player)
-            assert directory.find(2, scene=scene) is None
-            scene.mutable = real_mutable
-
-            # 重新写穿后收摊：HDEL。
-            await directory.sync_player(2, scene.rows.assemble(master.snapshot))
             assert b"2" in redis.data[_STALLS]
+
+            # 收摊：HDEL。
             data = scene.rows.assemble(master.snapshot)
             data.craft_component.proxy_stall_open = False
             await directory.sync_player(2, data)
@@ -522,9 +524,187 @@ def test_refresh_parts_fail_independently(tmp_path):
             redis.data[_LEDGER][b"301:o"] = b"2"
             await directory.refresh(scene)
             assert directory.hot_window()[300].orders == 1
-            assert directory.find(301) is not None
+            assert 301 in directory._stalls
             assert directory.has_pending(301)
         finally:
             await scene.close()
+
+    asyncio.run(run())
+
+
+async def _open_stall(scene, pid, fee, **fields):
+    """宗师开摊并落盘；不经过 SetCraftProxyStall，发布由各用例自己触发。"""
+    master = _player(scene, pid)
+    data = scene.rows.assemble(master.snapshot)
+    craft = data.craft_component
+    craft.scroll_mastery_exp, craft.proxy_stall_open, craft.proxy_scroll_fee_gold = 60, True, fee
+    for name, value in fields.items():
+        setattr(craft, name, value)
+    await scene.commit_player_data(master, data)
+    return data
+
+
+def _published_fee(scene, redis, pid):
+    raw = redis.data.get(_STALLS, {}).get(str(pid).encode())
+    return raw and scene.protocol.parse("CraftProxyStallInfo", raw).proxy_scroll_fee_gold
+
+
+def test_stall_publish_is_resent_until_redis_confirms(tmp_path, caplog):
+    # 同 C++ ProxyStallDirectoryWritesAreResentUntilConfirmedAndOnlineMastersAreReconciled 前半。
+    async def run():
+        redis = craft_ledger_redis()
+        scene = await _scene_with_players(tmp_path, redis, 2)
+        directory = scene.craft_proxy_directory
+        try:
+            redis.fail.add("hset")
+            await directory.sync_player(2, await _open_stall(scene, 2, 80))
+            await directory.sync_player(2, await _open_stall(scene, 2, 70))  # 没确认时又调价：只留最新的一次
+            assert _published_fee(scene, redis, 2) is None and len(directory._unconfirmed) == 1
+
+            for _round in range(2):
+                await directory.refresh(scene)
+            assert caplog.text.count("metric=craft_proxy_stall_publish_unconfirmed count=1") == 1  # 连续第二轮才记一行
+
+            redis.fail.clear()
+            await directory.refresh(scene)
+            assert _published_fee(scene, redis, 2) == 70 and not directory._unconfirmed
+
+            # 写在路上时又调价：同一名宗师只有一条写在路上，发完接着发最新的，旧价不会盖掉新价。
+            real_hset, gate = redis.hset, asyncio.Event()
+
+            async def slow_hset(key, field, value):
+                await gate.wait()
+                return await real_hset(key, field, value)
+
+            redis.hset = slow_hset
+            first = asyncio.create_task(directory.sync_player(2, await _open_stall(scene, 2, 60)))
+            await asyncio.sleep(0)
+            await directory.sync_player(2, await _open_stall(scene, 2, 90))
+            gate.set()
+            await first
+            assert _published_fee(scene, redis, 2) == 90 and not directory._unconfirmed
+
+            # Redis 卡住时宗师改条款不陪着等：到时就回，没写下的留给下一轮刷新。
+            gate.clear()
+            async with asyncio.timeout(2):
+                await directory.sync_player(2, await _open_stall(scene, 2, 55))
+            assert _published_fee(scene, redis, 2) == 90 and len(directory._unconfirmed) == 1
+            gate.set()
+            await directory.refresh(scene)
+            assert _published_fee(scene, redis, 2) == 55 and not directory._unconfirmed
+        finally:
+            await scene.close()
+
+    asyncio.run(run())
+
+
+def test_refresh_reconciles_online_masters_with_their_saves(tmp_path):
+    async def run():
+        redis = craft_ledger_redis()
+        scene = await _scene_with_players(tmp_path, redis, 1, 2)
+        directory = scene.craft_proxy_directory
+        try:
+            await directory.sync_player(2, await _open_stall(scene, 2, 80))
+            stale = scene.protocol.parse("CraftProxyStallInfo", redis.data[_STALLS][b"2"])
+            stale.proxy_scroll_fee_gold = 50
+            closed = scene.protocol.message(
+                "CraftProxyStallInfo", master_player_id=1, scroll_mastery_tier=3, proxy_scroll_fee_gold=60,
+            )
+            # 迟到的旧写入盖掉了现价；早已收摊的玩家 1 还挂在目录里。
+            redis.data[_STALLS] = {b"2": stale.SerializeToString(), b"1": closed.SerializeToString()}
+
+            # 冻结、交接中的不算数：归属可能已在别的节点，不拿这边的内容去盖。
+            real_mutable = scene.mutable
+            scene.mutable = lambda _player: False
+            await directory.refresh(scene)
+            assert _published_fee(scene, redis, 2) == 50 and _published_fee(scene, redis, 1) == 60
+            scene.mutable = real_mutable
+
+            await directory.refresh(scene)
+            assert _published_fee(scene, redis, 2) == 80 and b"1" not in redis.data[_STALLS]
+            assert [stall.master_player_id for stall in directory.list_stalls(scene=scene)] == [2]
+        finally:
+            await scene.close()
+
+    asyncio.run(run())
+
+
+def test_order_trades_only_on_the_stall_read_for_this_request(tmp_path, monkeypatch, caplog):
+    # 同 C++ ProxyOrderForAbsentMasterTradesOnlyOnTheStallReadForThisRequest。
+    async def run():
+        redis = craft_ledger_redis()
+        scene = await _scene_with_players(tmp_path, redis, 1, 2)
+        directory = scene.craft_proxy_directory
+        remote = scene.protocol.message(
+            "CraftProxyStallInfo", master_player_id=300, master_name="远端宗师", scroll_mastery_tier=3, proxy_scroll_fee_gold=60,
+        )
+
+        async def fee():
+            stall = await directory.resolve_for_order(scene, 1, 300)
+            return stall and stall.proxy_scroll_fee_gold
+
+        try:
+            redis.data[_STALLS] = {b"300": remote.SerializeToString()}
+            await directory.refresh(scene)
+
+            remote.proxy_scroll_fee_gold = 90  # 镜像还是 60，目录已经是 90：按现读的，并写回镜像
+            redis.data[_STALLS][b"300"] = remote.SerializeToString()
+            assert await fee() == 90 and directory._stalls[300].proxy_scroll_fee_gold == 90
+
+            # 没读到结论：不成交，也不回退到镜像。
+            redis.fail.add("hget")
+            assert await fee() is None and "reason=no_answer master_id=300" in caplog.text
+            redis.fail.clear()
+            real_hget = redis.hget
+            monkeypatch.setattr(craft_module, "PROXY_STALL_READ_TIMEOUT_SEC", 0)
+            redis.hget = lambda *_args: asyncio.sleep(60)
+            assert await fee() is None and "reason=deadline master_id=300" in caplog.text
+            redis.hget = real_hget
+            monkeypatch.undo()
+            assert 300 in directory._stalls
+
+            # 目录答了，但不是一份能成交的摊位：挂在别人名下、解析不了、已经收摊。
+            for raw in (b"\xff\xff", scene.protocol.message(
+                "CraftProxyStallInfo", master_player_id=301, scroll_mastery_tier=3, proxy_scroll_fee_gold=60,
+            ).SerializeToString()):
+                redis.data[_STALLS][b"300"] = raw
+                assert await fee() is None
+            del redis.data[_STALLS][b"300"]
+            assert await fee() is None and 300 not in directory._stalls
+
+            # 宗师就在本节点：以他的存档为准；冻结中不接单；自己不能找自己代工。
+            await _open_stall(scene, 2, 80)
+            assert (await directory.resolve_for_order(scene, 1, 2)).proxy_scroll_fee_gold == 80
+            assert await directory.resolve_for_order(scene, 2, 2) is None
+            scene.mutable = lambda _player: False
+            assert await directory.resolve_for_order(scene, 1, 2) is None
+        finally:
+            del scene.mutable
+            await scene.close()
+
+    asyncio.run(run())
+
+
+def test_team_roster_is_read_per_request_and_unread_means_not_free(monkeypatch):
+    buyer = SimpleNamespace(player_id=1)
+
+    async def roster(reply):
+        async def read(_player):
+            if isinstance(reply, Exception):
+                raise reply
+            return reply if reply is not None else await asyncio.sleep(60)
+
+        return await read_team_roster(SimpleNamespace(travel=SimpleNamespace(read_team_membership=read)), buyer)
+
+    async def run():
+        in_team = Protocol().message("teampb.ReadTeamMembershipResponse", team_id=9)
+        in_team.record.members.add(player_id=1)
+        in_team.record.members.add(player_id=2)
+        assert await roster(in_team) == {1, 2}
+        assert await roster(Protocol().message("teampb.ReadTeamMembershipResponse")) == frozenset()
+        assert await roster(RuntimeError("team service down")) == frozenset()
+        monkeypatch.setattr(craft_module, "TEAM_ROSTER_READ_TIMEOUT_SEC", 0)
+        assert await roster(None) == frozenset()
+        assert await read_team_roster(SimpleNamespace(travel=None), buyer) == frozenset()
 
     asyncio.run(run())

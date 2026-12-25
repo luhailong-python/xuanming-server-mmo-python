@@ -12,28 +12,30 @@ from itertools import count
 import grpc
 from google.protobuf.message import DecodeError
 
+from ..cluster import COMMANDS_CONSUMED
 from ..data.config_tables import ConfigTables
 from ..grpc_runtime import session_metadata
 from ..node_link import GATE_BROADCAST_METHODS, SceneLinkNotReady, SceneNodeNotFound
 from ..protocol import RouteNode, RpcKind
 from ..transport import (
-    FrameError, Packet, RpcError, WebSocketPacketReader, WebSocketPacketWriter,
-    encode_packet, read_packet, write_packet,
+    FrameError, FrameTooLarge, Packet, RpcError, WebSocketPacketReader, WebSocketPacketWriter,
+    encode_packet, read_packet, read_packet_before, write_packet,
 )
+from ..transport.accept_admission import HANDSHAKE_TIMEOUT, PRE_AUTH_MAX_MESSAGE_BYTES, AdmissionLimits, ClientAdmission
 from ..transport.client_limits import illegal_packet_threshold as _illegal_packet_threshold
 from ..transport.client_output import ClientOutputQueue
 from .gate_chat import WorldChatFanout
 from .gate_drain_migration import GateDrainMigration
 from .gate_entry import FORCE_CLOSE_DELAY, PendingSceneEntry, retry_entry
 from .gate_login_renewal import LoginRenewal, RENEW_ID, RENEW_PATH
+from .gate_minor_deadline import LOGIN_MINOR_PLAY_TIME_OVER, MinorPlayDeadline
+from .gate_origin import device_digest, source_address
 from .gate_scene_lane import SceneLane
 
 logger = logging.getLogger(__name__)
 HEARTBEAT_INTERVAL = 10
 HEARTBEAT_TIMEOUT = 30
-HANDSHAKE_TIMEOUT = 10.0
 LOGIN_DEADLINE_AFTER_VERIFY = 60.0
-PRE_AUTH_MAX_MESSAGE_BYTES = 4096
 ROUTER_LANE_DEPTH = 32
 ROUTER_LANE_MAX_WAIT = 5.0
 SESSION_MASK = (1 << 17) - 1
@@ -46,14 +48,14 @@ MESSAGE_SIZE_EXCEEDED = 1010
 REQUEST_PARSE_ERROR = 1014
 LOGIN_IN_PROGRESS = 2005
 LOGIN_SESSION_NOT_FOUND = 2028
-LOGIN_MINOR_PLAY_TIME_OVER = 2049
 PYTHON_EXTENSION_ID_MIN = 10_000
 LOGIN_SERVICE = "loginpb.ClientPlayerLogin"
 _GM_CLIENT_MESSAGES = (
     "SceneCurrencyClientPlayerGmAddCurrency", "SceneCurrencyClientPlayerGmDeductCurrency",
     "SceneCurrencyClientPlayerGmBlockCurrency", "SceneCurrencyClientPlayerGmUnblockCurrency",
     "SceneAttributeClientPlayerGmSetPlayerLevel", "ScenePetClientPlayerGmGrantPet",
-    "SceneBagClientPlayerGmGrantItem",
+    "SceneBagClientPlayerGmGrantItem", "SceneAfkPassClientPlayerGmSetAfkPass",
+    "MatchServiceGmAdvanceTournamentStage",
 )
 
 
@@ -102,6 +104,8 @@ class Session:
     ticket_target_zone_id: int = 0
     ticket_account_digest: bytes = b""
     ticket_key: bytes = b""
+    client_ip: str = ""
+    client_device_digest: str = ""
     scene_id: int = 0
     scene_node_id: int = 0
     scene_instance_id: str = ""
@@ -122,6 +126,7 @@ class Session:
     redirected: bool = False
     lease_expired: bool = False
     exit_scene_immediately_on_close: bool = False
+    minor_play_deadline_ms: int = 0  # 未成年人当天能玩到的时刻，0 = 不限
     scene_route_reset_pending: bool = False
     lane_busy: bool = False
     queued_leave: int = 0
@@ -217,7 +222,7 @@ class GateNode:
         forward,
         *,
         max_connections: int = 1024,
-        max_pre_auth_connections: int | None = None,
+        limits: AdmissionLimits | None = None,
         handshake_timeout: float = HANDSHAKE_TIMEOUT,
         login_deadline_after_verify: float = LOGIN_DEADLINE_AFTER_VERIFY,
         pre_auth_max_message_bytes: int = PRE_AUTH_MAX_MESSAGE_BYTES,
@@ -228,10 +233,7 @@ class GateNode:
         self.info = info
         self.ticket_secret = ticket_secret
         self.forward = forward
-        self.max_connections = max_connections
-        self.max_pre_auth_connections = (
-            max_connections if max_pre_auth_connections is None else max(0, int(max_pre_auth_connections))
-        )
+        self.admission = ClientAdmission("gate", limits or AdmissionLimits.from_env("gate", max_connections))
         self.handshake_timeout = float(handshake_timeout)
         self.login_deadline_after_verify = float(login_deadline_after_verify)
         self.pre_auth_max_message_bytes = int(pre_auth_max_message_bytes)
@@ -246,14 +248,9 @@ class GateNode:
         self._disconnect_id = protocol.message_ids["ClientPlayerLoginDisconnect"]
         self._illegal_threshold = _illegal_packet_threshold()
         self.sessions: dict[int, Session] = {}
-        self.pre_auth_connections: dict[int, float] = {}
         self._active_tickets: dict[bytes, int] = {}
         self.admission_counters: dict[str, int] = {
-            "accepted": 0,
-            "rejected_capacity": 0,
-            "rejected_preauth_budget": 0,
             "rejected_ticket_in_use": 0,
-            "handshake_timeouts": 0,
             "login_timeouts": 0,
             "heartbeat_before_verify": 0,
             "preauth_oversize": 0,
@@ -311,6 +308,7 @@ class GateNode:
             "superseded": 0,
             "session_closed": 0,
             "player_changed": 0,
+            "scene_lost_closed": 0,
         }
         self._generation = count(1)
         self._calls = count(1)
@@ -319,17 +317,8 @@ class GateNode:
         self._detached_direct: set[asyncio.Task] = set()
         sender = getattr(forward, "renew_login", None)
         self.login_renewal = LoginRenewal(self, sender) if sender is not None else None
+        self.minor_deadline = MinorPlayDeadline(self)
         self.drain_migration = GateDrainMigration(self, getattr(forward, "request_migration", None))
-
-    @property
-    def pre_auth_count(self) -> int:
-        """当前处于未验签池中的连接数（对照 C++ gate_unauthenticated_connections）。"""
-        return len(self.pre_auth_connections)
-
-    @property
-    def total_connections(self) -> int:
-        """当前总连接数 = 已验签会话数 + 未验签连接数（总量上限按此口径校验）。"""
-        return len(self.sessions) + len(self.pre_auth_connections)
 
     def collect_lane_metrics(self) -> dict[str, object]:
         """返回与 C++ gate_router_lane_* / gate_scene_lane_* / gate_scene_entry_* 同源的计数与瞬时量快照。"""
@@ -395,41 +384,29 @@ class GateNode:
             ticket_player_id=session.ticket_player_id, ticket_target_zone_id=session.ticket_target_zone_id,
             session_incarnation=session.incarnation, gate_call_seq=seq,
             owner_revision=session.owner_revision, authenticated_account=session.account,
+            client_ip=session.client_ip, client_device_digest=session.client_device_digest,
         )
         if session.ticket_account_digest and "ticket_account_digest" in msg.DESCRIPTOR.fields_by_name:
             msg.ticket_account_digest = session.ticket_account_digest
         return msg
 
     async def handle_client(self, reader, writer) -> None:
-        if self.total_connections >= self.max_connections:
-            self.admission_counters["rejected_capacity"] += 1
-            writer.close()
+        await self._serve(reader, writer, self.admission.open(writer.transport))
+
+    async def handle_websocket(self, websocket) -> None:
+        await self._serve(WebSocketPacketReader(websocket), WebSocketPacketWriter(websocket),
+                          self.admission.open_websocket(websocket))
+
+    async def _serve(self, reader, writer, admission_key: int | None) -> None:
+        if admission_key is None:
             return
-        if len(self.pre_auth_connections) >= self.max_pre_auth_connections:
-            self.admission_counters["rejected_preauth_budget"] += 1
-            writer.close()
-            return
-        incarnation = next(self._generation)
-        self.pre_auth_connections[incarnation] = time.monotonic()
-        self.admission_counters["accepted"] += 1
-        session_id = 0
-        session = Session(0, incarnation, writer)
+        session = Session(0, next(self._generation), writer)
         task = asyncio.current_task()
         self._handlers.add(task)
         io_tasks = []
         try:
-            if not await self._verify(reader, session):
+            if not await self._verify(reader, session, admission_key):
                 return
-            session_id = self.info.node_id << 17 | incarnation & SESSION_MASK
-            while not session_id & SESSION_MASK or session_id in self.sessions or session_id == 0xFFFFFFFF:
-                incarnation = next(self._generation)
-                session_id = self.info.node_id << 17 | incarnation & SESSION_MASK
-            session.session_id = session_id
-            session.scene_lane = SceneLane(self, session)
-            self.pre_auth_connections.pop(session.incarnation, None)
-            self.sessions[session_id] = session
-            if session.ticket_key:
-                self._active_tickets[session.ticket_key] = session_id
             io_tasks = [
                 asyncio.create_task(self._receive(reader, session)),
                 asyncio.create_task(self._write(session)),
@@ -442,7 +419,8 @@ class GateNode:
         except (FrameError, DecodeError, TimeoutError, OSError):
             logger.debug("客户端连接结束", exc_info=True)
         finally:
-            self.pre_auth_connections.pop(session.incarnation, None)
+            session_id = session.session_id
+            self.admission.closed(admission_key)
             if session.ticket_key and self._active_tickets.get(session.ticket_key) == session_id:
                 self._active_tickets.pop(session.ticket_key, None)
             session.close()
@@ -472,22 +450,18 @@ class GateNode:
             finally:
                 self._handlers.discard(task)
 
-    async def handle_websocket(self, websocket) -> None:
-        reader = WebSocketPacketReader(websocket)
-        writer = WebSocketPacketWriter(websocket)
-        await self.handle_client(reader, writer)
-
-    async def _verify(self, reader, session: Session) -> bool:
+    async def _verify(self, reader, session: Session, admission_key: int) -> bool:
         try:
-            async with asyncio.timeout(self.handshake_timeout):
-                packet = await read_packet(reader)
+            packet = await read_packet_before(
+                reader, self.admission.handshake_deadline(admission_key, self.handshake_timeout),
+                max_size=self.pre_auth_max_message_bytes)
         except TimeoutError:
-            self.admission_counters["handshake_timeouts"] += 1
+            self.admission.timed_out()
             return False
-        if packet is None:
-            return False
-        if len(packet.payload) > self.pre_auth_max_message_bytes:
+        except FrameTooLarge:
             self.admission_counters["preauth_oversize"] += 1
+            return False
+        if packet is None or not self.admission.is_waiting(admission_key):
             return False
         if packet.type_name == "ClientHeartbeatRequest":
             self.admission_counters["heartbeat_before_verify"] += 1
@@ -504,26 +478,38 @@ class GateNode:
             and payload.target_zone_id in (0, self.info.zone_id)
             and payload.expire_timestamp > int(time.time())
         )
-        ticket_key = bytes(request.signature) if valid else b""
-        if valid and ticket_key and ticket_key in self._active_tickets:
+        error = "" if valid else "invalid gate token"
+        if valid and bytes(request.signature) in self._active_tickets:
             self.admission_counters["rejected_ticket_in_use"] += 1
-            reply = self.protocol.message("ClientTokenVerifyResponse", success=False, error="gate token already in use")
-            await write_packet(session.writer, Packet.from_message(reply))
-            return False
-        reply = self.protocol.message("ClientTokenVerifyResponse", success=valid)
-        if valid:
+            error = "gate token already in use"
+        reply = self.protocol.message("ClientTokenVerifyResponse", success=not error, error=error)
+        if not error:
             session.ticket_player_id = payload.player_id
             session.ticket_target_zone_id = payload.target_zone_id
             session.ticket_account_digest = bytes(getattr(payload, "account_digest", b""))
-            session.ticket_key = ticket_key
-            session.verified_at = time.monotonic()
+            session.ticket_key = bytes(request.signature)
+            session.client_ip = source_address(session.writer)
+            session.client_device_digest = device_digest(request.device_id)
+            # 登记要赶在回包之前，中间不能让出事件循环：两条连接同时出示同一张票时，后一条必须看得到前一条。
+            self.admission.authenticated(admission_key)
+            self._open_session(session)
             reply.heartbeat_interval_ms = HEARTBEAT_INTERVAL * 1000
             reply.heartbeat_timeout_ms = HEARTBEAT_TIMEOUT * 1000
-        else:
-            reply.error = "invalid gate token"
         await write_packet(session.writer, Packet.from_message(reply))
-        session.verified = valid
-        return valid
+        return not error
+
+    def _open_session(self, session: Session) -> None:
+        serial = session.incarnation
+        session_id = self.info.node_id << 17 | serial & SESSION_MASK
+        while not session_id & SESSION_MASK or session_id in self.sessions or session_id == 0xFFFFFFFF:
+            serial = next(self._generation)
+            session_id = self.info.node_id << 17 | serial & SESSION_MASK
+        session.session_id = session_id
+        session.scene_lane = SceneLane(self, session)
+        session.verified = True
+        session.verified_at = time.monotonic()
+        self.sessions[session_id] = session
+        self._active_tickets[session.ticket_key] = session_id
 
     async def _receive(self, reader, session: Session) -> None:
         heartbeat_at = None
@@ -799,12 +785,8 @@ class GateNode:
                 return
             if result is not None and (result.id != request.id or result.message_id != request.message_id):
                 result = self.protocol.content(request.message_id, request.id, error=UNAVAILABLE)
-            if (route.service == LOGIN_SERVICE and route.method == "Login" and result is not None
-                    and not result.error_message.id
-                    and not self.protocol.parse(route.response_type, result.serialized_message).error_message.id):
-                session.logged_in = True
-                if self.login_renewal is not None:
-                    self.login_renewal.login_succeeded(session)
+            if route.service == LOGIN_SERVICE and route.method == "Login" and result is not None:
+                self._login_replied(session, route, result)
             if result is not None:
                 session.emit(result)
         except (OSError, ValueError, RpcError, DecodeError, grpc.RpcError, RuntimeError):
@@ -933,12 +915,8 @@ class GateNode:
                 result = await self.forward(self, session, route, request, seq)
             if result is not None and (result.id != request.id or result.message_id != request.message_id):
                 return self._error(request, UNAVAILABLE)
-            if route.service == LOGIN_SERVICE and route.method == "Login":
-                if (result is not None and not result.error_message.id
-                        and not self.protocol.parse(route.response_type, result.serialized_message).error_message.id):
-                    session.logged_in = True
-                    if self.login_renewal is not None:
-                        self.login_renewal.login_succeeded(session)
+            if route.service == LOGIN_SERVICE and route.method == "Login" and result is not None:
+                self._login_replied(session, route, result)
             return result
         except (OSError, ValueError, RpcError, DecodeError, grpc.RpcError, RuntimeError):
             logger.debug("客户端请求失败 message_id=%s", request.message_id, exc_info=True)
@@ -946,6 +924,18 @@ class GateNode:
         finally:
             if leaving:
                 session.player_id = 0
+
+    def _login_replied(self, session: Session, route, result) -> None:
+        """成功的 Login 回包：记下已登录、开始续租，并按回包里的截止时刻安排未成年人到点断开。"""
+        if result.error_message.id:
+            return
+        reply = self.protocol.parse(route.response_type, result.serialized_message)
+        if reply.error_message.id:
+            return
+        session.logged_in = True
+        if self.login_renewal is not None:
+            self.login_renewal.login_succeeded(session)
+        self.minor_deadline.login_succeeded(session, reply.anti_addiction.play_deadline_ms)
 
     def _error(self, request, error: int):
         if request.id:
@@ -1249,8 +1239,9 @@ class GateNode:
     async def command(self, payload: bytes) -> None:
         try:
             command = self.protocol.parse("contracts.kafka.GateCommand", payload)
-            if (command.target_gate_id != self.info.node_id
-                    or command.target_instance_id != self.info.node_uuid):
+            own = command.target_gate_id == self.info.node_id
+            COMMANDS_CONSUMED.inc(node_type="gate", topic="gate-cmd", target="own" if own else "foreign")
+            if not own or command.target_instance_id != self.info.node_uuid:
                 return
             ids = self.protocol.event_ids
             event_id = command.event_id
@@ -1296,24 +1287,8 @@ class GateNode:
                     if session.redirected:
                         session.close()
                         return
-                    # The native Gate writes the reason before a graceful shutdown.
-                    # Write synchronously into the transport so close() can flush it;
-                    # enqueuing it would race with cancellation of the writer task.
-                    kick = self.protocol.message("GameKickPlayerRequest", reason={"id": reason_tip or 2017})
-                    content = self.protocol.content(
-                        self.protocol.message_ids["SceneClientPlayerCommonKickPlayer"],
-                        body=kick.SerializeToString(),
-                    )
-                    frame = encode_packet(Packet.from_message(content))
-                    try:
-                        session.writer.write(frame)
-                        if isinstance(session.writer, WebSocketPacketWriter):
-                            async with asyncio.timeout(2):
-                                await session.writer.drain()
-                    except TimeoutError:
-                        pass
-                    finally:
-                        session.close()
+                    await self.close_with(session, "SceneClientPlayerCommonKickPlayer", self.protocol.message(
+                        "GameKickPlayerRequest", reason={"id": reason_tip or 2017}))
             elif event_id in (
                 ids["ContractsKafkaBroadcastToPlayersEvent"], ids["ContractsKafkaBroadcastToSceneEvent"],
                 ids["ContractsKafkaBroadcastToAllEvent"],
@@ -1321,6 +1296,25 @@ class GateNode:
                 self._broadcast(event_id, command.payload)
         except (DecodeError, OSError, ValueError, RpcError, grpc.RpcError, RuntimeError):
             logger.warning("Gate 命令处理失败", exc_info=True)
+
+    async def close_with(self, session: Session, name: str, message) -> None:
+        """写出最后一条推送再关连接。
+
+        The native Gate writes the reason before a graceful shutdown.
+        Write synchronously into the transport so close() can flush it;
+        enqueuing it would race with cancellation of the writer task.
+        """
+        content = self.protocol.content(self.protocol.message_ids[name], body=message.SerializeToString())
+        frame = encode_packet(Packet.from_message(content))
+        try:
+            session.writer.write(frame)
+            if isinstance(session.writer, WebSocketPacketWriter):
+                async with asyncio.timeout(2):
+                    await session.writer.drain()
+        except TimeoutError:
+            pass
+        finally:
+            session.close()
 
     def _redirect(self, event) -> None:
         session = self.sessions.get(event.session_id)
@@ -1353,6 +1347,7 @@ class GateNode:
         session.queued_leave = 0
         notify = self.protocol.message(
             "RedirectToGateNotify", target_ip=event.target_gate_ip, target_port=event.target_gate_port,
+            target_ws_url=event.target_gate_ws_url,
             token_payload=event.token_payload, token_signature=event.token_signature, token_deadline=event.token_deadline,
         )
         session.emit(self.protocol.content(
@@ -1373,7 +1368,8 @@ class GateNode:
                 or token.zone_id != self.info.zone_id or token.expire_timestamp <= int(time.time())):
             return False
         notify = self.protocol.message("RedirectToGateNotify", target_ip=response.target_gate_ip,
-                                       target_port=response.target_gate_port, token_payload=response.token_payload,
+                                       target_port=response.target_gate_port,
+                                       target_ws_url=response.target_gate_ws_url, token_payload=response.token_payload,
                                        token_signature=response.token_signature, token_deadline=response.token_deadline)
         session.redirected = True
         if session.pending_route is not None:
@@ -1503,9 +1499,11 @@ class GateNode:
                                scene_node_id=scene_node_id, scene_uuid=scene_uuid)
 
     async def close(self) -> None:
+        self.admission.stop()
         await self.drain_migration.close()
         if self.login_renewal is not None:
             await self.login_renewal.close()
+        await self.minor_deadline.close()
         for session in tuple(self.sessions.values()):
             session.close()
         if self._handlers:

@@ -1,4 +1,4 @@
-"""与 C++ / Go 共享的资产签名、回执和 1024 位幂等窗口。"""
+"""与 C++ / Go 共享的资产签名、回执和 256 位幂等窗口。"""
 
 from __future__ import annotations
 
@@ -6,8 +6,9 @@ import hashlib
 import hmac
 from enum import IntEnum
 
-WINDOW = 1024
-WORDS = 16
+# 窗口内每个已记账的 seq 留一条回执，所以宽度决定账本在玩家存档里的体积上限；各服务的未决跨度上限按一半（128）卡死。
+WINDOW = 256
+WORDS = WINDOW // 64
 UINT64_MAX = (1 << 64) - 1
 INT64_MAX = (1 << 63) - 1
 INSTANCE_LIMIT = 16 * 1024

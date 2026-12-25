@@ -33,6 +33,7 @@ from .scene_afk_pass import (
     is_active as afk_pass_is_active,
     utc8_monday_05_week_start_ms,
 )
+from .scene_spirit_shop import is_in_sale_window
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +50,6 @@ _BUY_SERIES_BUNDLE_KIND = 31
 _EQUIP_SHOWCASE_COSMETIC_KIND = 32
 _CAST_CITY_CELEBRATION_KIND = 33
 _CLAIM_CITY_CELEBRATION_GIFT_KIND = 34
-_SEND_COSMETIC_GIFT_KIND = 35
 
 CURRENCY_DIAMOND = 1
 CURRENCY_BIND_DIAMOND = 2
@@ -57,11 +57,8 @@ CURRENCY_BIND_GOLD = 3
 TX_APPEARANCE_SERIES_BUNDLE = 52
 TX_SOCIAL_CELEBRATION_CAST = 54
 TX_SOCIAL_CELEBRATION_CLAIM = 55
-TX_COSMETIC_GIFT_SEND = 56
-TX_COSMETIC_GIFT_REFUND = 57
-TX_COSMETIC_GIFT_REVOKE = 58
 
-SAFE_CITY_SCENE_CONFIG_IDS = frozenset({1, 4})
+SAFE_CITY_SCENE_CONFIG_IDS = frozenset({1, 34})
 MAX_CONCURRENT_CELEBRATIONS_PER_SCENE = 5
 CELEBRATION_MAX_BLESSING_TEMPLATE_ID = 8
 CELEBRATION_KIND_FIREWORK = 1
@@ -88,16 +85,19 @@ CELEBRATION_FORTUNE_MILESTONES: tuple[tuple[int, int], ...] = (
     (300, 16),
 )
 COSMETIC_GIFT_WEEKLY_LIMIT = 5
-COSMETIC_GIFT_MIN_FRIEND_DAYS_MS = 7 * 86_400 * 1000
 SHOWCASE_SLOT_FORMATION = 1
 SHOWCASE_SLOT_ENTRANCE_VICTORY = 2
 SHOWCASE_SLOT_CHAT_BUBBLE = 3
 SHOWCASE_SLOT_SHARE_CARD = 4
+SHOWCASE_SLOT_PROFILE_CARD = 5
 
 MIN_TRIAL_DURATION_SECONDS = 60
 MAX_TRIAL_DURATION_SECONDS = 86_400
 MAX_CARD_ITEM_COUNT = 99
 MAX_MALL_PRICE_FEN = 1_000_000
+MIN_BUNDLE_DISCOUNT_BPS = 5_000
+MAX_BUNDLE_DISCOUNT_BPS = 9_999
+MAX_BUNDLE_UNIT_PRICE_DIAMOND = 1_000_000
 _UINT32_MAX = 0xFFFF_FFFF
 
 # 对应 C++ appearance_error_tip.pb.h / pet_error_tip.pb.h 错误码。
@@ -139,6 +139,21 @@ def compute_series_bundle_price(missing_count: int, unit_price_diamond: int, dis
     original = missing_count * unit_price_diamond
     discounted = max(1, (original * discount_bps + 9999) // 10_000)
     return original, discounted
+
+
+def bundle_pricing_valid(discount_bps: int, unit_price_diamond: int) -> bool:
+    """折扣 0 = 这一册不开补齐包；开了就要折扣 5000..9999、单价 1..1000000。"""
+    return discount_bps == 0 or (
+        MIN_BUNDLE_DISCOUNT_BPS <= discount_bps <= MAX_BUNDLE_DISCOUNT_BPS
+        and 0 < unit_price_diamond <= MAX_BUNDLE_UNIT_PRICE_DIAMOND
+    )
+
+
+def series_bundle_eligible(discount_bps: int, unit_price: int, total: int, owned: int, missing: int) -> bool:
+    """缺口 >= 2 整册打包，或总成员 >= 2 且已拥有 >= 1 时仅差 1 人同样享补齐折价。"""
+    if discount_bps == 0 or unit_price == 0 or missing == 0:
+        return False
+    return missing >= 2 or (total >= 2 and owned >= 1)
 
 
 class SwitchPlan(Enum):
@@ -362,18 +377,19 @@ class SceneAppearance:
         assets,
         *,
         now_s: Callable[[], int] | None = None,
+        gift_send_enabled: bool = False,
+        directory_sync=None,
     ) -> None:
         self.scene = scene
         self.protocol = scene.protocol
         self.tables = tables
         self.assets = assets
         self.now_s = now_s or (lambda: time.time_ns() // 1_000_000_000)
+        self._directory_sync = directory_sync
         self._active_trials: dict[int, int] = {}
         self._scene_celebrations: dict[int, list[dict]] = {}
         self._next_celebration_id = 1
-        self._next_gift_order_id = 1
-        self.check_friend_7days: Callable[[int, int], bool] | None = None
-        self.enqueue_gift_inbox: Callable[[int, int, bytes], bool] | None = None
+        self.gift_send_enabled = gift_send_enabled  # 本区好友赠礼的发行开关：客户端据此显示入口，送礼据此放行
         tx_enum = self.protocol.pool.FindEnumTypeByName("TransactionType")
         switch_tx = tx_enum.values_by_name.get("TX_APPEARANCE_SWITCH") or tx_enum.values_by_name["TX_ITEM_DESTROY"]
         self.switch_tx = switch_tx.number
@@ -391,7 +407,6 @@ class SceneAppearance:
         self.scene.register(_SERVICE, "EquipShowcaseCosmetic", self.equip_showcase_cosmetic, mutating=True)
         self.scene.register(_SERVICE, "CastCityCelebration", self.cast_city_celebration, mutating=True)
         self.scene.register(_SERVICE, "ClaimCityCelebrationGift", self.claim_city_celebration_gift, mutating=True)
-        self.scene.register(_SERVICE, "SendCosmeticGift", self.send_cosmetic_gift, mutating=True)
 
     def _table(self, name: str):
         try:
@@ -437,10 +452,22 @@ class SceneAppearance:
             logger.error("Appearance table validation failed: CharacterAppearance missing")
             return False
         series_table = self._table("AppearanceSeries")
-        enabled_series = {
-            int(row.id) for row in (series_table.rows() if series_table is not None else ())
-            if getattr(row, "enabled", 0)
-        }
+        enabled_series: set[int] = set()
+        enabled_series_keys: set[str] = set()
+        for row in series_table.rows() if series_table is not None else ():
+            if not row.id or not row.series_key or not row.name:
+                logger.error("Appearance table validation failed: invalid AppearanceSeries row id=%s", row.id)
+                return False
+            if not bundle_pricing_valid(int(row.bundle_discount_bps), int(row.unit_price_diamond)):
+                logger.error("Appearance table validation failed: invalid bundle pricing series_id=%s", row.id)
+                return False
+            if row.enabled:
+                if row.series_key in enabled_series_keys:
+                    logger.error("Appearance table validation failed: duplicate enabled series_key=%s", row.series_key)
+                    return False
+                enabled_series_keys.add(row.series_key)
+                enabled_series.add(int(row.id))
+        starters = 0
         seen_ids: set[str] = set()
         for row in table.rows():
             if not row.id or not row.appearance_id or row.appearance_id in seen_ids:
@@ -464,6 +491,10 @@ class SceneAppearance:
                 if series_id and series_id not in enabled_series:
                     logger.error("Appearance table validation failed: missing enabled series_id=%s for id=%s", series_id, row.id)
                     return False
+                starters += bool(row.starter_creatable)
+        if not starters:
+            logger.error("Appearance table validation failed: no enabled starter_creatable appearance")
+            return False
 
         item_table = self._table("Item")
         pet_table = self._table("Pet")
@@ -536,7 +567,8 @@ class SceneAppearance:
             seen_sc_keys: set[str] = set()
             for row in showcase_table.rows():
                 if (not row.id or is_blank_text(str(row.cosmetic_key)) or is_blank_text(str(row.name))
-                        or is_blank_text(str(row.asset_key)) or not (1 <= int(row.slot_kind) <= 4)):
+                        or is_blank_text(str(row.asset_key))
+                        or not SHOWCASE_SLOT_FORMATION <= int(row.slot_kind) <= SHOWCASE_SLOT_PROFILE_CARD):
                     return False
                 if _cosmetic_bit_index(self.tables, "CosmeticShowcase", int(row.id)) is None:
                     return False
@@ -615,10 +647,27 @@ class SceneAppearance:
         data.bag_component.CopyFrom(bag)
         return 0
 
+    def gift_unit_prices(self, now_ms: int) -> dict[int, int]:
+        """解锁卡 -> 送给好友时一张的价（真实灵石）；没有 = 现在不能送。
+
+        只认人人随时买得到的那一行：只卖这一张卡、不限购、不限等级、在售卖期内，几行都符合取最低。
+        限购、限等级的特价不算数，否则会变成人人每周都能照这个价送。
+        """
+        prices: dict[int, int] = {}
+        shop = self._table("SpiritShopGoods")
+        for goods in shop.rows() if shop is not None else ():
+            if (goods.enabled and goods.currency_type == CURRENCY_DIAMOND and goods.price
+                    and goods.item_count_1 == 1 and not goods.item_id_2
+                    and not (goods.limit_count or goods.limit_group_id or goods.min_level or goods.max_level)
+                    and is_in_sale_window(goods.start_time_ms, goods.end_time_ms, now_ms)):
+                prices[goods.item_id_1] = min(goods.price, prices.get(goods.item_id_1, goods.price))
+        return prices
+
     def fill_info(self, data, now_sec: int, info, *, world=None, player_id: int = 0) -> None:
         """按权威存档与当前配置表填充 ``PlayerAppearanceInfo``（只读，不产生脏写）。"""
         info.Clear()
         info.server_now = int(now_sec)
+        gift_prices = self.gift_unit_prices(int(now_sec) * 1000)
 
         profile = data.profile_component
         permanent = profile.appearance_id
@@ -648,6 +697,7 @@ class SceneAppearance:
             info.trial_duration_seconds = rule.trial_duration_seconds
             info.mall_sku_id = rule.mall_sku_id
             info.mall_price_fen = rule.mall_price_fen
+            info.character_gift_price_diamond = gift_prices.get(rule.card_item_id, 0) * rule.card_item_count
 
         entries = []
         appearances_table = self._table("CharacterAppearance")
@@ -660,18 +710,16 @@ class SceneAppearance:
                     int(row.sort_order),
                     int(row.id),
                     row.appearance_id,
-                    row.name,
                     bit_idx is not None and test_packed_bit(trial_bits, bit_idx),
                     is_owned_appearance(effective_owned, bit_idx, permanent, row.appearance_id),
                     bool(row.card_unlockable),
                     int(row.series_id),
                 ))
         entries.sort(key=lambda item: (item[0], item[1]))
-        for sort_order, cfg_id, app_id, name, trial_used, owned, card_unlockable, series_id in entries:
+        for sort_order, cfg_id, app_id, trial_used, owned, card_unlockable, series_id in entries:
             info.appearances.add(
                 config_id=cfg_id,
                 appearance_id=app_id,
-                name=name,
                 sort_order=sort_order,
                 trial_used=trial_used,
                 owned=owned,
@@ -688,10 +736,7 @@ class SceneAppearance:
                 series_map[int(row.id)] = {
                     "series_id": int(row.id),
                     "series_key": row.series_key,
-                    "name": row.name,
                     "sort_order": int(row.sort_order),
-                    "completion_badge_name": row.completion_badge_name,
-                    "epilogue_title": row.epilogue_title,
                     "discount_bps": int(getattr(row, "bundle_discount_bps", 0)),
                     "unit_price": int(getattr(row, "unit_price_diamond", 0)),
                     "owned_count": 0,
@@ -699,7 +744,7 @@ class SceneAppearance:
                     "members": [],
                     "missing_unlockable": [],
                 }
-            for _, _, app_id, _, _, owned, card_unlockable, series_id in entries:
+            for _, _, app_id, _, owned, card_unlockable, series_id in entries:
                 agg = series_map.get(series_id)
                 if agg is None:
                     continue
@@ -712,29 +757,25 @@ class SceneAppearance:
             for agg in sorted(series_map.values(), key=lambda item: (item["sort_order"], item["series_id"])):
                 if not agg["total_count"]:
                     continue
-                completed = agg["total_count"] > 0 and agg["owned_count"] >= agg["total_count"]
-                missing_ids = sorted(agg["missing_unlockable"]) if not completed else []
-                orig_price, disc_price = compute_series_bundle_price(
-                    len(missing_ids), agg["unit_price"], agg["discount_bps"],
-                )
-                bps_out = agg["discount_bps"] if disc_price > 0 else 0
-                info.series_progress.add(
+                missing_ids = sorted(agg["missing_unlockable"])
+                progress = info.series_progress.add(
                     series_id=agg["series_id"],
                     series_key=agg["series_key"],
-                    name=agg["name"],
                     sort_order=agg["sort_order"],
                     owned_count=agg["owned_count"],
                     total_count=agg["total_count"],
-                    completed=completed,
-                    completion_badge_name=agg["completion_badge_name"],
-                    epilogue_title=agg["epilogue_title"],
+                    completed=agg["owned_count"] >= agg["total_count"],
                     member_appearance_ids=agg["members"],
                     missing_unlockable_count=len(missing_ids),
-                    bundle_original_diamond=orig_price,
-                    bundle_discount_diamond=disc_price,
-                    bundle_discount_bps=bps_out,
-                    missing_appearance_ids=missing_ids if disc_price > 0 else [],
                 )
+                if series_bundle_eligible(
+                    agg["discount_bps"], agg["unit_price"], agg["total_count"], agg["owned_count"], len(missing_ids),
+                ):
+                    progress.bundle_discount_bps = agg["discount_bps"]
+                    progress.bundle_original_diamond, progress.bundle_discount_diamond = compute_series_bundle_price(
+                        len(missing_ids), agg["unit_price"], agg["discount_bps"],
+                    )
+                    progress.missing_appearance_ids.extend(missing_ids)
 
         # 仙途轻享卡本周随心试穿额度 + 真实/绑定灵石双余额快照
         light_card_active = (
@@ -742,11 +783,9 @@ class SceneAppearance:
             and afk_pass_is_active(int(data.uint64_pb_component.afk_pass_expires_at), now_sec)
         )
         info.light_card_trial_quota = LIGHT_CARD_WEEKLY_FREE_TRIAL_QUOTA if light_card_active else 0
-        if light_card_active:
-            week_start_ms = utc8_monday_05_week_start_ms(int(now_sec) * 1000)
-            stored_week = int(getattr(profile, "light_card_trial_week_start_ms", 0))
-            used = int(getattr(profile, "light_card_trial_used", 0)) if stored_week >= week_start_ms else 0
-            info.light_card_trial_used = min(LIGHT_CARD_WEEKLY_FREE_TRIAL_QUOTA, used)
+        week_start_ms = utc8_monday_05_week_start_ms(int(now_sec) * 1000)
+        if int(profile.light_card_trial_week_start_ms) >= week_start_ms:
+            info.light_card_trial_used = int(profile.light_card_trial_used)
         info.diamond_balance = balance(data, CURRENCY_DIAMOND)
         info.bind_diamond_balance = balance(data, CURRENCY_BIND_DIAMOND)
 
@@ -763,19 +802,17 @@ class SceneAppearance:
                 info.pet_cosmetics.add(
                     config_id=int(row.id),
                     cosmetic_key=str(row.cosmetic_key),
-                    name=str(row.name),
                     target_pet_table_id=int(row.target_pet_table_id),
                     visual_pet_table_id=int(row.visual_pet_table_id),
                     visual_art_key=str(row.visual_art_key),
                     sort_order=int(row.sort_order),
                     owned=bit_idx is not None and test_packed_bit(pet_bits, bit_idx),
                     mall_sku_id=int(row.mall_sku_id),
-                    acquire_hint=str(row.acquire_hint),
-                    desc=str(row.desc),
                     card_item_id=card_id,
                     card_item_count=int(getattr(row, "card_item_count", 0)),
                     owned_card_count=self._owned_card_count(data, card_id) if card_id else 0,
                     spirit_shop_goods_id=int(getattr(row, "spirit_shop_goods_id", 0)),
+                    gift_price_diamond=gift_prices.get(card_id, 0) * int(row.card_item_count),
                 )
         if data.HasField("pet_component"):
             for pet in data.pet_component.pets:
@@ -795,7 +832,6 @@ class SceneAppearance:
                 info.skill_vfx_cosmetics.add(
                     config_id=int(row.id),
                     vfx_key=str(row.vfx_key),
-                    name=str(row.name),
                     skill_table_id=int(row.skill_table_id),
                     fx_id=str(row.fx_id),
                     projectile_fx_id=str(row.projectile_fx_id),
@@ -804,12 +840,11 @@ class SceneAppearance:
                     sort_order=int(row.sort_order),
                     owned=bit_idx is not None and test_packed_bit(vfx_bits, bit_idx),
                     mall_sku_id=int(row.mall_sku_id),
-                    acquire_hint=str(row.acquire_hint),
-                    desc=str(row.desc),
                     card_item_id=card_id,
                     card_item_count=int(getattr(row, "card_item_count", 0)),
                     owned_card_count=self._owned_card_count(data, card_id) if card_id else 0,
                     spirit_shop_goods_id=int(getattr(row, "spirit_shop_goods_id", 0)),
+                    gift_price_diamond=gift_prices.get(card_id, 0) * int(row.card_item_count),
                 )
         if vfx_table is not None:
             for skill_id, cosmetic_id in dict(getattr(profile, "equipped_skill_vfx", {})).items():
@@ -828,7 +863,7 @@ class SceneAppearance:
         sc_table = self._table("CosmeticShowcase")
         if sc_table is not None:
             sc_rows = [row for row in sc_table.rows() if getattr(row, "enabled", 0)]
-            sc_rows.sort(key=lambda r: (int(r.slot_kind), int(r.sort_order), int(r.id)))
+            sc_rows.sort(key=lambda r: (int(r.sort_order), int(r.id)))
             for row in sc_rows:
                 bit_idx = _cosmetic_bit_index(self.tables, "CosmeticShowcase", int(row.id))
                 card_id = int(getattr(row, "card_item_id", 0))
@@ -836,7 +871,6 @@ class SceneAppearance:
                     config_id=int(row.id),
                     cosmetic_key=str(row.cosmetic_key),
                     slot_kind=int(row.slot_kind),
-                    name=str(row.name),
                     asset_key=str(row.asset_key),
                     secondary_asset_key=str(getattr(row, "secondary_asset_key", "")),
                     sort_order=int(row.sort_order),
@@ -845,8 +879,7 @@ class SceneAppearance:
                     card_item_count=int(getattr(row, "card_item_count", 0)),
                     owned_card_count=self._owned_card_count(data, card_id) if card_id else 0,
                     spirit_shop_goods_id=int(getattr(row, "spirit_shop_goods_id", 0)),
-                    acquire_hint=str(getattr(row, "acquire_hint", "")),
-                    desc=str(getattr(row, "desc", "")),
+                    gift_price_diamond=gift_prices.get(card_id, 0) * int(row.card_item_count),
                 )
             for slot_kind, cosmetic_id in dict(getattr(profile, "equipped_showcase_cosmetics", {})).items():
                 if not slot_kind or not cosmetic_id:
@@ -858,9 +891,6 @@ class SceneAppearance:
                 if bit_idx is not None and test_packed_bit(sc_bits, bit_idx):
                     info.equipped_showcase_cosmetics[int(slot_kind)] = int(cosmetic_id)
 
-        week_start_ms = utc8_monday_05_week_start_ms(int(now_sec) * 1000)
-        info.celebration_bind_gold_claimed = 0
-        info.celebration_bind_gold_weekly_cap = 0
         info.celebration_fortune_points = int(getattr(profile, "celebration_fortune_points", 0))
         info.celebration_cheer_received = int(getattr(profile, "celebration_cheer_received", 0))
         gift_week = int(getattr(profile, "cosmetic_gift_week_start_ms", 0))
@@ -868,6 +898,7 @@ class SceneAppearance:
             int(getattr(profile, "cosmetic_gift_sent_count", 0)) if gift_week >= week_start_ms else 0
         )
         info.cosmetic_gift_weekly_limit = COSMETIC_GIFT_WEEKLY_LIMIT
+        info.cosmetic_gift_send_enabled = self.gift_send_enabled
         if world is not None:
             scene_cfg_id = int(getattr(world, "scene_config_id", getattr(world, "config_id", 0)))
             scene_id = int(getattr(world, "scene_id", getattr(world, "id", 1)))
@@ -998,8 +1029,14 @@ class SceneAppearance:
             if consume_card
             else None
         )
+
+        async def committed(snapshot):
+            self.sync_directory(player.player_id, profile.appearance_id)
+            if audit is not None:
+                await audit(snapshot)
+
         try:
-            await self.scene.commit_player_data(player, data, on_committed=audit)
+            await self.scene.commit_player_data(player, data, on_committed=committed)
         except (StoreRejected, StoreUnavailable, OSError):
             logger.warning("Appearance switch save failed player_id=%d", player.player_id, exc_info=True)
             return self._reject(route, UNAVAILABLE)
@@ -1170,20 +1207,13 @@ class SceneAppearance:
         series_row = series_table.get(int(request.series_id))
         if series_row is None or not getattr(series_row, "enabled", 0):
             return self._reject(route, APPEARANCE_SERIES_BUNDLE_UNAVAILABLE)
-        discount_bps = int(getattr(series_row, "bundle_discount_bps", 0))
-        unit_price = int(getattr(series_row, "unit_price_diamond", 0))
-        if not (1 <= discount_bps < 10_000) or unit_price <= 0:
+        discount_bps = int(series_row.bundle_discount_bps)
+        unit_price = int(series_row.unit_price_diamond)
+        if not discount_bps or not bundle_pricing_valid(discount_bps, unit_price):
             return self._reject(route, APPEARANCE_SERIES_BUNDLE_UNAVAILABLE)
 
         profile = data.profile_component
-        permanent = profile.appearance_id
-        effective_owned = bytes(profile.appearance_owned_bits)
-        perm_cfg_id = self._find_config_id_any(permanent)
-        if perm_cfg_id:
-            perm_bit = self._bit_index(perm_cfg_id)
-            if perm_bit is not None:
-                effective_owned = set_packed_bit(effective_owned, perm_bit)
-
+        owned_bits = bytes(profile.appearance_owned_bits)
         total_members = 0
         owned_members = 0
         missing_targets: list[tuple[str, int]] = []
@@ -1191,27 +1221,22 @@ class SceneAppearance:
             if not row.enabled or int(row.series_id) != int(request.series_id):
                 continue
             bit_idx = self._bit_index(int(row.id))
-            if bit_idx is None:
-                return self._reject(route, APPEARANCE_UNAVAILABLE)
             total_members += 1
-            if is_owned_appearance(effective_owned, bit_idx, permanent, row.appearance_id):
+            if is_owned_appearance(owned_bits, bit_idx, profile.appearance_id, row.appearance_id):
                 owned_members += 1
-            elif bool(row.card_unlockable):
+            elif row.card_unlockable:
+                if bit_idx is None:
+                    return self._reject(route, APPEARANCE_UNAVAILABLE)
                 missing_targets.append((str(row.appearance_id), bit_idx))
 
-        if total_members == 0:
-            return self._reject(route, APPEARANCE_SERIES_BUNDLE_UNAVAILABLE)
-        if owned_members >= total_members:
-            return self._reject(route, APPEARANCE_SERIES_ALREADY_COMPLETED)
         if not missing_targets:
+            return self._reject(route, APPEARANCE_SERIES_ALREADY_COMPLETED)
+        if not series_bundle_eligible(discount_bps, unit_price, total_members, owned_members, len(missing_targets)):
             return self._reject(route, APPEARANCE_SERIES_BUNDLE_UNAVAILABLE)
 
         missing_targets.sort(key=lambda item: item[0])
         actual_ids = [item[0] for item in missing_targets]
         _, discount_price = compute_series_bundle_price(len(actual_ids), unit_price, discount_bps)
-        if discount_price <= 0:
-            return self._reject(route, APPEARANCE_SERIES_BUNDLE_UNAVAILABLE)
-
         expected_ids = sorted(str(x) for x in request.expected_missing_appearance_ids)
         if expected_ids != actual_ids or int(request.expected_price_diamond) != discount_price:
             return self._reject(route, APPEARANCE_SERIES_BUNDLE_PRICE_CHANGED)
@@ -1227,10 +1252,9 @@ class SceneAppearance:
         if deduct_err:
             return self._reject(route, APPEARANCE_UNAVAILABLE)
 
-        new_owned_bits = effective_owned
         for _, bit_idx in missing_targets:
-            new_owned_bits = set_packed_bit(new_owned_bits, bit_idx)
-        staged.profile_component.appearance_owned_bits = new_owned_bits
+            owned_bits = set_packed_bit(owned_bits, bit_idx)
+        staged.profile_component.appearance_owned_bits = owned_bits
         client_request.remember(
             staged.client_request_ledger,
             request.client_request_id,
@@ -1535,7 +1559,8 @@ class SceneAppearance:
 
     async def equip_showcase_cosmetic(self, _world, player, route, request):
         now_sec = self.now_s()
-        if not request.client_request_id or not (1 <= int(request.slot_kind) <= 4):
+        if (not request.client_request_id
+                or not SHOWCASE_SLOT_FORMATION <= int(request.slot_kind) <= SHOWCASE_SLOT_PROFILE_CARD):
             return self._reject(route, INVALID)
         data = self.scene.rows.assemble(player.snapshot)
         ledger = data.client_request_ledger
@@ -1667,17 +1692,27 @@ class SceneAppearance:
         error, fingerprint, prior = client_request.check(ledger, request, _CAST_CITY_CELEBRATION_KIND)
         if error:
             return self._reject(route, error)
+        scene_cfg_id = int(getattr(world, "scene_config_id", getattr(world, "config_id", 0))) if world is not None else 0
+        scene_id = int(getattr(world, "scene_id", getattr(world, "id", 1))) if world is not None else 1
         if prior is not None:
-            return self.protocol.message(
+            response = self.protocol.message(
                 route.response_type,
-                total_fortune_points=int(getattr(data.profile_component, "celebration_fortune_points", 0)),
+                total_fortune_points=int(data.profile_component.celebration_fortune_points),
                 replayed=True,
             )
+            first_id = int(prior.city_celebration_id)
+            cel = next((c for c in self._scene_celebrations.get(scene_id, ()) if c["celebration_id"] == first_id), None)
+            if cel is not None:
+                response.celebration.CopyFrom(self._celebration_view(cel, player.player_id))
+            else:
+                response.celebration.CopyFrom(self.protocol.message(
+                    "CityCelebrationView", celebration_id=first_id, item_config_id=item_id,
+                    blessing_template_id=blessing_tpl, celebration_kind=cel_kind, fortune_points_awarded=fortune_points,
+                ))
+            return response
         if mut_tip := self._check_mutability(player):
             return self._reject(route, mut_tip)
 
-        scene_cfg_id = int(getattr(world, "scene_config_id", getattr(world, "config_id", 0))) if world is not None else 0
-        scene_id = int(getattr(world, "scene_id", getattr(world, "id", 1))) if world is not None else 1
         if scene_cfg_id not in SAFE_CITY_SCENE_CONFIG_IDS:
             return self._reject(route, CITY_CELEBRATION_NOT_SAFE_CITY)
         active = self._prune_celebrations(scene_id, now_sec)
@@ -1713,7 +1748,11 @@ class SceneAppearance:
         if newly_unlocked:
             profile.showcase_cosmetic_owned_bits = sc_bits
 
-        client_request.remember(ledger, request.client_request_id, _CAST_CITY_CELEBRATION_KIND, fingerprint)
+        cel_id = self._next_celebration_id
+        self._next_celebration_id += 1
+        client_request.remember(
+            ledger, request.client_request_id, _CAST_CITY_CELEBRATION_KIND, fingerprint, city_celebration_id=cel_id,
+        )
         audit = self.assets.make_audit_callback(
             player, before_data, data, TX_SOCIAL_CELEBRATION_CAST, correlation=request.client_request_id,
         )
@@ -1722,12 +1761,10 @@ class SceneAppearance:
         except (StoreRejected, StoreUnavailable, OSError):
             return self._reject(route, UNAVAILABLE)
 
-        cel_id = self._next_celebration_id
-        self._next_celebration_id += 1
         cel = {
             "celebration_id": cel_id,
             "caster_player_id": player.player_id,
-            "caster_name": str(getattr(profile, "name", "") or f"道友 {player.player_id}"),
+            "caster_name": profile.name,
             "item_config_id": item_id,
             "blessing_template_id": blessing_tpl,
             "celebration_kind": cel_kind,
@@ -1820,12 +1857,11 @@ class SceneAppearance:
                 except (StoreRejected, StoreUnavailable, OSError):
                     pass
             if cheer_count <= 5 or cheer_count % 5 == 0:
-                cheerer_name = str(getattr(data.profile_component, "name", "") or f"道友 {player.player_id}")
                 cheer_notify = self.protocol.message(
                     "CityCelebrationNotify",
                     celebration=self._celebration_view(cel, 0),
                     active_count_in_scene=len(active),
-                    latest_cheerer_name=cheerer_name,
+                    latest_cheerer_name=data.profile_component.name,
                 )
                 for member in list(world.players.values()):
                     self.scene._push(member, _NOTIFY_CITY_CELEBRATION, cheer_notify)
@@ -1842,223 +1878,27 @@ class SceneAppearance:
             replayed=False,
         )
 
-    def _resolve_gift_price(self, target_kind: int, target_id_u32: int, target_id_str: str) -> int | None:
-        shop = self._table("SpiritShopGoods")
-        if target_kind == 1:  # CHARACTER
-            row = self._find_enabled_appearance(target_id_str)
-            if row is None or not getattr(row, "card_unlockable", 0):
-                return None
-            goods = shop.get(301) if shop is not None else None
-            return int(goods.price) if goods is not None else 100
-        if target_kind == 2:  # PET_COSMETIC
-            tbl = self._table("PetCosmetic")
-            row = tbl.get(target_id_u32) if tbl is not None else None
-            if row is None or not getattr(row, "enabled", 0) or not getattr(row, "spirit_shop_goods_id", 0):
-                return None
-            goods = shop.get(int(row.spirit_shop_goods_id)) if shop is not None else None
-            return int(goods.price) * max(1, int(getattr(row, "card_item_count", 1))) if goods is not None else None
-        if target_kind == 3:  # SKILL_VFX
-            tbl = self._table("SkillVfxCosmetic")
-            row = tbl.get(target_id_u32) if tbl is not None else None
-            if row is None or not getattr(row, "enabled", 0) or not getattr(row, "spirit_shop_goods_id", 0):
-                return None
-            goods = shop.get(int(row.spirit_shop_goods_id)) if shop is not None else None
-            return int(goods.price) * max(1, int(getattr(row, "card_item_count", 1))) if goods is not None else None
-        if target_kind == 4:  # TRAVEL_PASS
-            tbl = self._table("TravelPassSeason")
-            row = tbl.get(target_id_u32) if tbl is not None else None
-            if row is None or not getattr(row, "enabled", 0) or int(row.premium_price_diamond) <= 0:
-                return None
-            return int(row.premium_price_diamond)
-        if target_kind == 5:  # SHOWCASE
-            tbl = self._table("CosmeticShowcase")
-            row = tbl.get(target_id_u32) if tbl is not None else None
-            if row is None or not getattr(row, "enabled", 0) or not getattr(row, "spirit_shop_goods_id", 0):
-                return None
-            goods = shop.get(int(row.spirit_shop_goods_id)) if shop is not None else None
-            return int(goods.price) * max(1, int(getattr(row, "card_item_count", 1))) if goods is not None else None
-        return None
-
-    async def send_cosmetic_gift(self, _world, player, route, request):
-        now_sec = self.now_s()
-        if not request.client_request_id or not request.target_player_id or int(request.target_player_id) == player.player_id:
-            return self._reject(route, COSMETIC_GIFT_INVALID_TARGET)
-        data = self.scene.rows.assemble(player.snapshot)
-        ledger = data.client_request_ledger
-        error, fingerprint, prior = client_request.check(ledger, request, _SEND_COSMETIC_GIFT_KIND)
-        if error:
-            return self._reject(route, error)
-        if prior is not None:
-            return self.protocol.message(
-                route.response_type,
-                diamond_balance=balance(data, CURRENCY_DIAMOND),
-                weekly_limit=COSMETIC_GIFT_WEEKLY_LIMIT,
-                replayed=True,
-            )
-        if mut_tip := self._check_mutability(player):
-            return self._reject(route, mut_tip)
-
-        price = self._resolve_gift_price(int(request.target_kind), int(request.target_id_u32), str(request.target_id_str))
-        if price is None or price <= 0:
-            return self._reject(route, COSMETIC_GIFT_INVALID_TARGET)
-        if int(request.expected_price_diamond) != price:
-            return self._reject(route, COSMETIC_GIFT_PRICE_CHANGED)
-
-        if self.check_friend_7days is not None and not self.check_friend_7days(player.player_id, int(request.target_player_id)):
-            return self._reject(route, COSMETIC_GIFT_NOT_FRIEND_7_DAYS)
-
+    def initialize_on_load(self, data) -> None:
+        """离线期间到期的试用载入时就地清掉，不把过时的试用形象发给场景。"""
         profile = data.profile_component
-        week_start_ms = utc8_monday_05_week_start_ms(int(now_sec) * 1000)
-        if int(profile.cosmetic_gift_week_start_ms) < week_start_ms:
-            profile.cosmetic_gift_week_start_ms = week_start_ms
-            profile.cosmetic_gift_sent_count = 0
-        if int(profile.cosmetic_gift_sent_count) >= COSMETIC_GIFT_WEEKLY_LIMIT:
-            return self._reject(route, COSMETIC_GIFT_WEEKLY_LIMIT_REACHED)
+        if profile.trial_appearance_id and profile.trial_expires_at <= self.now_s():
+            profile.trial_appearance_id = ""
+            profile.trial_expires_at = 0
 
-        if balance(data, CURRENCY_DIAMOND) < price:
-            return self._reject(route, COSMETIC_GIFT_CURRENCY_NOT_ENOUGH)
-        before_data = clone(data) if self.assets.audit_enabled else None
-        if self.assets.deduct_currency(data, CURRENCY_DIAMOND, price) != 0:
-            return self._reject(route, COSMETIC_GIFT_CURRENCY_NOT_ENOUGH)
-        profile.cosmetic_gift_sent_count = int(profile.cosmetic_gift_sent_count) + 1
-        gift_order_id = self._next_gift_order_id
-        self._next_gift_order_id += 1
-        client_request.remember(ledger, request.client_request_id, _SEND_COSMETIC_GIFT_KIND, fingerprint)
-        audit = self.assets.make_audit_callback(
-            player, before_data, data, TX_COSMETIC_GIFT_SEND, correlation=request.client_request_id,
-        )
-        try:
-            await self.scene.commit_player_data(player, data, on_committed=audit)
-        except (StoreRejected, StoreUnavailable, OSError):
-            return self._reject(route, UNAVAILABLE)
+    def sync_directory(self, player_id: int, appearance_id: str, *, until_acked: bool = True) -> None:
+        """请角色目录按已提交的永久外观对一次；只在存盘提交之后调用。"""
+        if self._directory_sync is not None and appearance_id:
+            self._directory_sync.request(player_id, appearance_id, until_acked=until_acked)
 
-        if self.enqueue_gift_inbox is not None:
-            payload = self.protocol.message(
-                "player_inbox.CosmeticGiftCreditPayload",
-                gift_id=gift_order_id,
-                sender_player_id=player.player_id,
-                sender_name=str(getattr(profile, "name", "") or f"道友 {player.player_id}"),
-                target_kind=int(request.target_kind),
-                target_id_u32=int(request.target_id_u32),
-                target_id_str=str(request.target_id_str),
-                paid_diamond=price,
-            )
-            self.enqueue_gift_inbox(int(request.target_player_id), 7, payload.SerializeToString(deterministic=True))
-
-        return self.protocol.message(
-            route.response_type,
-            gift_order_id=gift_order_id,
-            spent_diamond=price,
-            diamond_balance=balance(data, CURRENCY_DIAMOND),
-            sent_this_week=int(profile.cosmetic_gift_sent_count),
-            weekly_limit=COSMETIC_GIFT_WEEKLY_LIMIT,
-            replayed=False,
-        )
-
-    def apply_cosmetic_gift_credit(self, data, payload, *, travel_pass=None) -> tuple[bool, bool]:
-        """受赠方收件箱入账：返回 (ok, already_owned)。若 already_owned=True 需给赠方发 REFUND。"""
-        profile = data.profile_component
-        kind = int(payload.target_kind)
-        if kind == 1:
-            row = self._find_enabled_appearance(str(payload.target_id_str))
-            if row is None:
-                return False, False
-            bit_idx = self._bit_index(int(row.id))
-            if bit_idx is None:
-                return False, False
-            if is_owned_appearance(bytes(profile.appearance_owned_bits), bit_idx, profile.appearance_id, str(row.appearance_id)):
-                return True, True
-            profile.appearance_owned_bits = set_packed_bit(bytes(profile.appearance_owned_bits), bit_idx)
-            return True, False
-        if kind == 2:
-            bit_idx = _cosmetic_bit_index(self.tables, "PetCosmetic", int(payload.target_id_u32))
-            if bit_idx is None:
-                return False, False
-            if test_packed_bit(bytes(profile.pet_cosmetic_owned_bits), bit_idx):
-                return True, True
-            profile.pet_cosmetic_owned_bits = set_packed_bit(bytes(profile.pet_cosmetic_owned_bits), bit_idx)
-            return True, False
-        if kind == 3:
-            bit_idx = _cosmetic_bit_index(self.tables, "SkillVfxCosmetic", int(payload.target_id_u32))
-            if bit_idx is None:
-                return False, False
-            if test_packed_bit(bytes(profile.skill_vfx_owned_bits), bit_idx):
-                return True, True
-            profile.skill_vfx_owned_bits = set_packed_bit(bytes(profile.skill_vfx_owned_bits), bit_idx)
-            return True, False
-        if kind == 4 and travel_pass is not None:
-            err, already = travel_pass.grant_premium_from_gift(data, int(payload.target_id_u32), int(self.now_s()) * 1000)
-            return err == 0, already
-        if kind == 5:
-            bit_idx = _cosmetic_bit_index(self.tables, "CosmeticShowcase", int(payload.target_id_u32))
-            if bit_idx is None:
-                return False, False
-            if test_packed_bit(bytes(profile.showcase_cosmetic_owned_bits), bit_idx):
-                return True, True
-            profile.showcase_cosmetic_owned_bits = set_packed_bit(bytes(profile.showcase_cosmetic_owned_bits), bit_idx)
-            return True, False
-        return False, False
-
-    def apply_cosmetic_gift_revoke(self, data, payload, *, travel_pass=None) -> bool:
-        """黑卡拒付撤销受赠方纯外观位图或手记典藏轨（M-4，同步脱下已穿戴槽位）。"""
-        profile = data.profile_component
-        kind = int(payload.target_kind)
-        if kind == 1:
-            cfg_id = int(payload.target_id_u32) or (self._find_config_id_any(str(payload.target_id_str)) or 0)
-            bit_idx = self._bit_index(cfg_id) if cfg_id else None
-            if bit_idx is not None:
-                profile.appearance_owned_bits = clear_packed_bit(bytes(profile.appearance_owned_bits), bit_idx)
-            target_str = str(payload.target_id_str)
-            if target_str and profile.appearance_id == target_str:
-                # 若当前正穿戴被撤单回收的形象，回落至首个仍拥有的已启用角色形象。
-                table = self._table("CharacterAppearance")
-                if table is not None:
-                    for row in table.rows():
-                        row_app_id = str(row.appearance_id)
-                        if int(row.enabled) != 0 and row_app_id != target_str:
-                            row_idx = self._bit_index(int(row.id))
-                            if row_idx is not None and test_packed_bit(bytes(profile.appearance_owned_bits), row_idx):
-                                profile.appearance_id = row_app_id
-                                break
-            return True
-        if kind == 2:
-            bit_idx = _cosmetic_bit_index(self.tables, "PetCosmetic", int(payload.target_id_u32))
-            if bit_idx is not None:
-                profile.pet_cosmetic_owned_bits = clear_packed_bit(bytes(profile.pet_cosmetic_owned_bits), bit_idx)
-            if data.HasField("pet_component"):
-                for pet in data.pet_component.pets:
-                    if int(pet.cosmetic_id) == int(payload.target_id_u32):
-                        pet.cosmetic_id = 0
-            return True
-        if kind == 3:
-            bit_idx = _cosmetic_bit_index(self.tables, "SkillVfxCosmetic", int(payload.target_id_u32))
-            if bit_idx is not None:
-                profile.skill_vfx_owned_bits = clear_packed_bit(bytes(profile.skill_vfx_owned_bits), bit_idx)
-            for k in [k for k, v in dict(profile.equipped_skill_vfx).items() if int(v) == int(payload.target_id_u32)]:
-                profile.equipped_skill_vfx.pop(k, None)
-            return True
-        if kind == 4 and travel_pass is not None:
-            return travel_pass.revoke_premium_from_chargeback(data, int(payload.target_id_u32), int(self.now_s()) * 1000)
-        if kind == 5:
-            bit_idx = _cosmetic_bit_index(self.tables, "CosmeticShowcase", int(payload.target_id_u32))
-            if bit_idx is not None:
-                profile.showcase_cosmetic_owned_bits = clear_packed_bit(bytes(profile.showcase_cosmetic_owned_bits), bit_idx)
-            for k in [k for k, v in dict(profile.equipped_showcase_cosmetics).items() if int(v) == int(payload.target_id_u32)]:
-                profile.equipped_showcase_cosmetics.pop(k, None)
-            return True
-        return False
-
-    def track_player(self, player, *, now_sec: int | None = None) -> None:
-        """玩家载入后登记在途试用时刻，供 ``expire_trials`` 定时回收。"""
-        data = self.scene.rows.assemble(player.snapshot)
-        profile = data.profile_component
+    def landed(self, player) -> None:
+        """玩家载入后登记在途试用时刻，供 ``expire_trials`` 定时回收；目录上一次没同步成的在这里补一次。"""
+        profile = self.scene.rows.assemble(player.snapshot).profile_component
+        self.sync_directory(player.player_id, profile.appearance_id, until_acked=False)
         if profile.trial_appearance_id:
             self._active_trials[player.player_id] = int(profile.trial_expires_at)
-        else:
-            self._active_trials.pop(player.player_id, None)
 
-    def departed(self, player_id: int) -> None:
-        self._active_trials.pop(player_id, None)
+    def departed(self, player) -> None:
+        self._active_trials.pop(player.player_id, None)
 
     @property
     def has_active_trials(self) -> bool:

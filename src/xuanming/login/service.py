@@ -11,6 +11,7 @@ import grpc
 
 from . import gate_commands
 from .account_deletion import AccountDeletionService, kick_account_players
+from .auth_providers import AuthProviders
 from .caller_auth import SESSION_DETAIL, AuthError, CallerVerifier, parse_details
 from .cellroute import CellRouteConfig, Router, build_router, build_static_router
 from .config import LoginConfig
@@ -37,6 +38,8 @@ from .tokens import TokenManager
 
 logger = logging.getLogger(__name__)
 _SHUTDOWN_DRAIN = 15
+# 同时停着等待的入场链上限，超出的不等、照旧立刻失败：按一台 scene（2,250 人）崩溃后分到两个 login 副本定。
+_MAX_PAUSED_CHAINS = 1200
 
 
 async def init_cell_router(cfg: CellRouteConfig, etcd_client=None):
@@ -63,12 +66,15 @@ class ServiceContext:
     publish: object  # async (gate_node_id, command, key) -> None
     directory: object  # 节点发现目录（查找本区 gate）
     tasks: set = field(default_factory=set)
+    paused_chains: int = 0  # 停着等待的入场链，不占入场池名额
+    stopping: asyncio.Event = field(default_factory=asyncio.Event)
     # 生产完整功能的可选注入组件（默认 None，保持旧调用方与基础单测零侵入兼容）
     control_redis: object = None
     login_queue: object = None
     password_provider: object = None
     anti_addiction: object = None
     account_deletion: object = None
+    auth_providers: AuthProviders = field(default_factory=AuthProviders)  # 第三方登录渠道，缺省一个都不开
     passport_sessions: object = None
     content_guard_call: object = None
     merged_zones: dict[int, int] = field(default_factory=dict)
@@ -94,7 +100,7 @@ class ServiceContext:
 
     def submit(self, coroutine) -> bool:
         """在受限并发池中异步执行 EnterGame 链；池满时关闭协程并返回 False。"""
-        if len(self.tasks) >= self.config.preload_pool_size:
+        if len(self.tasks) - self.paused_chains >= self.config.enter_chain_pool_size:
             coroutine.close()
             return False
         task = asyncio.create_task(coroutine)
@@ -102,7 +108,26 @@ class ServiceContext:
         task.add_done_callback(self.tasks.discard)
         return True
 
+    async def pause_chain(self, seconds: float) -> bool:
+        """让一条在跑的入场链停这么久再重做刚才那一步。
+
+        False = 不要再等，按手上那次拒绝收尾：login 在停机（坐等会被强退砍断，玩家连失败提示都收不到），
+        或者同时停着的链已满。
+        """
+        if self.stopping.is_set() or self.paused_chains >= _MAX_PAUSED_CHAINS:
+            return False
+        self.paused_chains += 1
+        try:
+            async with asyncio.timeout(seconds):
+                await self.stopping.wait()
+            return False
+        except TimeoutError:
+            return True
+        finally:
+            self.paused_chains -= 1
+
     async def close(self) -> None:
+        self.stopping.set()  # 最先叫醒停着等待的入场链：下面等它们收尾的时间有限
         if self._cell_route_stop is not None:
             stop = self._cell_route_stop
             self._cell_route_stop = None
@@ -114,6 +139,7 @@ class ServiceContext:
             for task in pending:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
+        await self.auth_providers.close()
 
     def push_tip(self, *args, **kwargs):
         return gate_commands.push_tip(self.protocol, *args, **kwargs)
@@ -124,7 +150,8 @@ class ServiceContext:
             return self.account_deletion
         if self.data is None:
             return None
-        return AccountDeletionService(self.protocol, self.data, self.tokens, self.locator, self.publish)
+        return AccountDeletionService(self.protocol, self.data, self.tokens, self.locator, self.publish,
+                                      self.auth_providers.apple_revoker, self.auth_providers.passport_admin)
 
     async def kick_account_players(self, account: str, reason_tip: int = 0) -> None:
         """将账号名下全部在线角色踢下线（供官方通行证会话吊销调用）。"""

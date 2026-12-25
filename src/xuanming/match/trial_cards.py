@@ -3,23 +3,21 @@
 职责：
 - 根据 Dungeon 与 TrialJournalEntry 配表映射常驻首领试炼上下文（journal_entry_id / trial_rule_version）与誓约支持判定；
 - CreateTrialChallengeCard (570)：核验本人有效通关的试炼志 PVE 战报，幂等复用未过期约战帖，每人最多 10 张 FIFO 淘汰，
-  14 天有效期，并与录像 ref_count 联动钉住/释放回放正文；
+  14 天有效期，并与录像 ref_count 联动钉住/释放回放正文；约战帖存在匹配库里（``rows.py``）；
 - GetTrialChallengeCard (571)：凭未过期 card_id 只读查询约战帖详情；
 - GetSharedTrialReplay (572)：仅凭有效未过期 card_id 受控开放试炼回放播放，不破坏既有 GetBattleReport 隐私边界。
 """
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import time
-from collections.abc import Callable
 from dataclasses import dataclass
 
-from google.protobuf.message import DecodeError, Message
+from google.protobuf.message import Message
 
 from ..protocol import Protocol
-from .errors import ERR_MATCH_BATTLE_REPORT_NOT_FOUND, MatchBusinessError, set_tip
+from .errors import ERR_MATCH_BATTLE_REPORT_NOT_FOUND, ERR_MATCH_INTERNAL, MatchBusinessError, set_tip
 from .model import (
     MODE_POLARITY_5V5,
     MODE_PVE_SOLO,
@@ -29,6 +27,7 @@ from .model import (
     is_permanent_boss_trial_kind,
 )
 from .ranked import _default_config_tables
+from .rows import MatchTx, TrialChallengeCardRow
 from .store import MatchStore
 
 logger = logging.getLogger(__name__)
@@ -212,209 +211,148 @@ def _is_trial_victory_for_player(event: Message, settlement: Message | None) -> 
     )
 
 
-@dataclass(slots=True)
-class _StoredCard:
-    card_id: int
-    owner_player_id: int
-    battle_id: int
-    created_ms: int
-    expires_ms: int
-    has_replay: bool
-    view_bytes: bytes
+def trial_card_eligible(event: Message, settlement: Message | None) -> bool:
+    """这名成员能不能凭这一局签发约战帖：PVE 单人或组队、他是没逃跑的胜方、带试炼志条目。
+
+    签发核验与终局原件的保留期清空共用这一组条件：可签发的局原件不清，最佳誓约纪录可以是很久以前的一局。
+    """
+    return (
+        int(event.match_mode) in (MODE_PVE_SOLO, MODE_PVE_TEAM)
+        and _is_trial_victory_for_player(event, settlement)
+        and int(settlement.trial_facts.journal_entry_id) != 0
+    )
 
 
 class TrialChallengeCardManager:
     """五行试炼志 V3 好友约战帖与受控录像分享管理器（570..572）。"""
 
-    def __init__(
-        self,
-        protocol: Protocol,
-        store: MatchStore,
-        *,
-        clock_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000,
-    ) -> None:
+    def __init__(self, protocol: Protocol, store: MatchStore) -> None:
         self.protocol = protocol
         self.store = store
-        self._clock_ms = clock_ms
-        self._lock = asyncio.Lock()
-        self._next_card_id = 770_000
-        self._cards: dict[int, _StoredCard] = {}
-
-    def _now(self) -> int:
-        return max(1, int(self._clock_ms()))
-
-    def _adjust_report_ref_count(self, battle_id: int, delta: int) -> bool:
-        """若底层存储为 MemoryMatchStore，则同步增减战报 ref_count 钉住/释放回放正文。"""
-        state = getattr(self.store, "_state", None)
-        if state is None:
-            return False
-        rep = state.reports.get(battle_id)
-        if rep is None or not rep.envelope:
-            return False
-        if delta > 0:
-            rep.ref_count += delta
-        elif delta < 0:
-            rep.ref_count = max(0, rep.ref_count + delta)
-            if rep.ref_count == 0:
-                state.reports.pop(battle_id, None)
-        return True
-
-    async def _has_replay(self, owner_player_id: int, battle_id: int) -> bool:
-        try:
-            await self.store.get_battle_report(owner_player_id, battle_id, allow_public=True)
-            return True
-        except MatchBusinessError:
-            return False
 
     async def create_card(self, caller: CallerIdentity, request: Message) -> Message:
         """570 CreateTrialChallengeCard：将本人有效通关的试炼志 PVE 战报签发为可分享约战帖。"""
         resp = self.protocol.message("match.CreateTrialChallengeCardResponse")
         battle_id = int(request.battle_id)
-        if battle_id <= 0:
-            return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND)
-
-        now_ms = self._now()
-
-        # 1. 核验本人参战列表包含该局
-        summaries = await self.store.list_battle_reports(caller.player_id)
-        if not any(int(s.battle_id) == battle_id for s in summaries):
-            return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND)
-
-        # 2. 幂等复用未过期约战帖
-        async with self._lock:
-            for card in self._cards.values():
-                if card.owner_player_id == caller.player_id and card.battle_id == battle_id and card.expires_ms > now_ms:
-                    resp.card.CopyFrom(self.protocol.parse("match.TrialChallengeCardView", card.view_bytes))
-                    return resp
-
-        # 3. 核验终局原件与建房原件为本人有效通关的试炼志 PVE 战报
-        decision, raw_completion = await self.store.get_battle_completion(battle_id)
-        if decision != OUTCOME_DECISION_COMPLETE or not raw_completion:
-            return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND)
         try:
-            event = self.protocol.parse("contracts.kafka.BattleResultEvent", raw_completion)
-        except DecodeError:
-            return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND)
-        if int(event.match_mode) not in (MODE_PVE_SOLO, MODE_PVE_TEAM):
-            return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND)
-        my_settlement = next((s for s in event.settlements if int(s.player_id) == caller.player_id), None)
-        if (
-            my_settlement is None
-            or not _is_trial_victory_for_player(event, my_settlement)
-            or not my_settlement.HasField("trial_facts")
-            or int(my_settlement.trial_facts.journal_entry_id) == 0
-        ):
-            return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND)
-
-        formation = await self.store.get_formation(battle_id)
-        if formation is None or not formation.create_request:
-            return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND)
-        try:
-            create_req = self.protocol.parse("CreateBattleRequest", bytes(formation.create_request))
-        except DecodeError:
-            return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND)
-        owner_name = ""
-        for p in create_req.players:
-            if int(p.player_id) == caller.player_id:
-                owner_name = str(p.player_name)
-                break
-
-        has_replay = await self._has_replay(caller.player_id, battle_id)
-        facts = my_settlement.trial_facts
-        artifacts = sorted(int(aid) for aid in facts.used_artifact_effect_ids)
-
-        async with self._lock:
-            # 锁内二次检查幂等复用
-            for card in self._cards.values():
-                if card.owner_player_id == caller.player_id and card.battle_id == battle_id and card.expires_ms > now_ms:
-                    resp.card.CopyFrom(self.protocol.parse("match.TrialChallengeCardView", card.view_bytes))
-                    return resp
-
-            owner_cards = sorted(
-                (c for c in self._cards.values() if c.owner_player_id == caller.player_id),
-                key=lambda c: (c.created_ms, c.card_id),
+            # 只认本人参战列表里的局，防止拿别人的对局来签
+            summaries = await self.store.list_battle_reports(caller.player_id)
+            if not any(int(s.battle_id) == battle_id for s in summaries):
+                return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND)
+            draft = await self._draft_card(caller.player_id, battle_id)
+            card_id = await self.store.next_id()  # 事务外发号；复用已有约战帖时这个号就不用了
+            view = await self.store.run_row_tx(lambda tx: self._issue(tx, caller, battle_id, card_id, draft))
+        except MatchBusinessError as exc:
+            return set_tip(resp, exc.code)
+        except Exception:
+            logger.error(
+                "trial card create failed player=%d battle_id=%d", caller.player_id, battle_id, exc_info=True
             )
-            evict: list[_StoredCard] = []
-            live: list[_StoredCard] = []
-            for c in owner_cards:
-                if c.expires_ms <= now_ms:
-                    evict.append(c)
-                else:
-                    live.append(c)
-            while len(live) >= MAX_TRIAL_CHALLENGE_CARDS_PER_PLAYER:
-                evict.append(live.pop(0))
-
-            for victim in evict:
-                self._cards.pop(victim.card_id, None)
-                if victim.has_replay:
-                    self._adjust_report_ref_count(victim.battle_id, -1)
-
-            self._next_card_id += 1
-            card_id = self._next_card_id
-            view = self.protocol.message(
-                "match.TrialChallengeCardView",
-                card_id=card_id,
-                owner_player_id=caller.player_id,
-                owner_name=owner_name,
-                battle_id=battle_id,
-                journal_entry_id=int(facts.journal_entry_id),
-                trial_rule_version=int(facts.trial_rule_version),
-                vow_mask=int(facts.challenge_vow_mask),
-                total_rounds=int(event.total_rounds),
-                party_size=int(facts.initial_human_count),
-                pet_table_id=int(facts.used_pet_table_id),
-                artifact_effect_ids=artifacts,
-                season_seal_id=int(facts.used_season_seal_id),
-                has_replay=has_replay,
-                created_ms=now_ms,
-                expires_ms=now_ms + TRIAL_CHALLENGE_CARD_TTL_MS,
-            )
-            view_bytes = view.SerializeToString(deterministic=True)
-            self._cards[card_id] = _StoredCard(
-                card_id=card_id,
-                owner_player_id=caller.player_id,
-                battle_id=battle_id,
-                created_ms=now_ms,
-                expires_ms=now_ms + TRIAL_CHALLENGE_CARD_TTL_MS,
-                has_replay=has_replay,
-                view_bytes=view_bytes,
-            )
-            if has_replay:
-                self._adjust_report_ref_count(battle_id, +1)
-
+            return set_tip(resp, ERR_MATCH_INTERNAL)
         resp.card.CopyFrom(view)
         return resp
+
+    async def _draft_card(self, player_id: int, battle_id: int) -> Message | None:
+        """按终局原件与建房原件拼出约战帖内容；不是本人有效通关的试炼局返回空。"""
+        decision, raw_completion = await self.store.get_battle_completion(battle_id)
+        formation = await self.store.get_formation(battle_id)
+        if decision != OUTCOME_DECISION_COMPLETE or not raw_completion or formation is None:
+            return None
+        event = self.protocol.parse("contracts.kafka.BattleResultEvent", raw_completion)
+        settlement = next((s for s in event.settlements if int(s.player_id) == player_id), None)
+        if not trial_card_eligible(event, settlement):
+            return None
+        original = self.protocol.parse("CreateBattleRequest", bytes(formation.create_request))
+        facts = settlement.trial_facts
+        return self.protocol.message(
+            "match.TrialChallengeCardView",
+            owner_player_id=player_id,
+            owner_name=next((p.player_name for p in original.players if int(p.player_id) == player_id), ""),
+            battle_id=battle_id,
+            journal_entry_id=facts.journal_entry_id,
+            trial_rule_version=facts.trial_rule_version,
+            vow_mask=facts.challenge_vow_mask,
+            total_rounds=event.total_rounds,
+            party_size=facts.initial_human_count,
+            pet_table_id=facts.used_pet_table_id,
+            artifact_effect_ids=sorted(facts.used_artifact_effect_ids),
+            season_seal_id=facts.used_season_seal_id,
+        )
+
+    async def _issue(
+        self, tx: MatchTx, caller: CallerIdentity, battle_id: int, card_id: int, view: Message | None
+    ) -> Message:
+        """同一局已有没过期的约战帖就复用；否则淘汰过期与超出上限的旧帖、签一张新的。"""
+        await tx.check_owner(caller.player_id, caller.account, caller.owner_revision)
+        now_ms = await tx.now_ms()
+        cards = await tx.select(
+            TrialChallengeCardRow, order=("created_ms", "card_id"), lock=True, owner_player_id=caller.player_id
+        )
+        live = [card for card in cards if card.expires_ms > now_ms]
+        for card in live:
+            if card.battle_id == battle_id:
+                return self.protocol.parse("match.TrialChallengeCardView", card.card_view)
+        if view is None:
+            raise MatchBusinessError(ERR_MATCH_BATTLE_REPORT_NOT_FOUND)
+        keep = live[max(0, len(live) - MAX_TRIAL_CHALLENGE_CARDS_PER_PLAYER + 1):]
+        evicted = [card for card in cards if card not in keep]
+        await tx.delete_where(TrialChallengeCardRow, card_id__in=[card.card_id for card in evicted])
+        report_refs = {battle_id: 1}
+        for card in evicted:
+            if self.protocol.parse("match.TrialChallengeCardView", card.card_view).has_replay:
+                report_refs[card.battle_id] = report_refs.get(card.battle_id, 0) - 1
+        # 先加引用再看正文在不在：加引用就锁住了那一行，看到的结果到提交前不会变
+        await tx.adjust_report_refs(report_refs)
+        view.card_id, view.created_ms, view.expires_ms = card_id, now_ms, now_ms + TRIAL_CHALLENGE_CARD_TTL_MS
+        view.has_replay = battle_id in await tx.reports_present([battle_id])
+        await tx.insert(
+            TrialChallengeCardRow(
+                card_id=card_id,
+                owner_player_id=caller.player_id,
+                battle_id=battle_id,
+                journal_entry_id=view.journal_entry_id,
+                vow_mask=view.vow_mask,
+                total_rounds=view.total_rounds,
+                created_ms=view.created_ms,
+                expires_ms=view.expires_ms,
+                card_view=view.SerializeToString(deterministic=True),
+            )
+        )
+        return view
+
+    async def _live_card(self, card_id: int) -> TrialChallengeCardRow:
+        async def read(tx: MatchTx) -> TrialChallengeCardRow:
+            card = await tx.get(TrialChallengeCardRow, card_id)
+            if card is None or card.expires_ms <= await tx.now_ms():
+                raise MatchBusinessError(ERR_MATCH_BATTLE_REPORT_NOT_FOUND)
+            return card
+
+        return await self.store.run_row_tx(read)
 
     async def get_card(self, request: Message) -> Message:
         """571 GetTrialChallengeCard：按约战帖 ID 只读查询未过期约战帖详情。"""
         resp = self.protocol.message("match.GetTrialChallengeCardResponse")
-        card_id = int(request.card_id)
-        if card_id <= 0:
-            return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND)
-        now_ms = self._now()
-        async with self._lock:
-            card = self._cards.get(card_id)
-            if card is None or card.expires_ms <= now_ms:
-                return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND)
-            view_bytes = card.view_bytes
-        resp.card.CopyFrom(self.protocol.parse("match.TrialChallengeCardView", view_bytes))
+        try:
+            card = await self._live_card(int(request.card_id))
+        except MatchBusinessError as exc:
+            return set_tip(resp, exc.code)
+        except Exception:
+            logger.error("trial card read failed card_id=%d", int(request.card_id), exc_info=True)
+            return set_tip(resp, ERR_MATCH_INTERNAL)
+        resp.card.CopyFrom(self.protocol.parse("match.TrialChallengeCardView", card.card_view))
         return resp
 
     async def get_shared_replay(self, caller: CallerIdentity, request: Message) -> Message:
         """572 GetSharedTrialReplay：仅凭有效未过期约战帖 card_id 读取对应试炼回放正文。"""
         resp = self.protocol.message("match.GetSharedTrialReplayResponse")
-        card_id = int(request.card_id)
-        if card_id <= 0:
-            return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND)
-        now_ms = self._now()
-        async with self._lock:
-            card = self._cards.get(card_id)
-            if card is None or card.expires_ms <= now_ms:
-                return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND)
-            battle_id = card.battle_id
         try:
-            env = await self.store.get_battle_report(caller.player_id, battle_id, allow_public=True)
+            card = await self._live_card(int(request.card_id))
+            resp.replay.CopyFrom(
+                await self.store.get_battle_report(caller.player_id, card.battle_id, allow_public=True)
+            )
         except MatchBusinessError:
             return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND)
-        resp.replay.CopyFrom(env)
+        except Exception:
+            logger.error("trial shared replay read failed card_id=%d", int(request.card_id), exc_info=True)
+            return set_tip(resp, ERR_MATCH_INTERNAL)
         return resp

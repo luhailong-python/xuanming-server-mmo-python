@@ -7,6 +7,7 @@ from dataclasses import dataclass, fields
 
 from ..settings import Settings
 from .model import DATABASE_NAME, FriendRules
+from .sweep import SWEEP_MODE_DELETE, SWEEP_MODE_REPORT_ONLY
 
 COORDINATOR_SECRET_ENV = "MMORPG_ROLE_FENCE_SECRET_COORDINATOR"
 ROLE_FENCE_SECRET_ENV = "MMORPG_ROLE_FENCE_SECRET_FRIEND"
@@ -34,7 +35,7 @@ def load_required_secret(environ, env_name: str) -> bytes:
 class FriendConfig:
     """friend 节点配置：由 ``[friend_node]`` 与环境变量组装。"""
 
-    node_id: int = 110
+    node_id: int = 0  # 0 = 登记到 etcd 时自动占号
     host: str = "0.0.0.0"
     grpc_port: int = DEFAULT_GRPC_PORT
     advertise_host: str = ""
@@ -53,10 +54,10 @@ class FriendConfig:
     data_service: str = ""
     control_redis: str = ""
     player_redis: str = ""
+    redis_cluster: bool = False  # 两处都是 Redis Cluster
     kafka: str = ""
     kafka_generation: int = 1
     kafka_partitions: int = 256
-    bootstrap_schema: bool = False
     coordinator_secret: bytes = b""
     role_fence_secret: bytes = b""
 
@@ -71,6 +72,12 @@ class FriendConfig:
     request_quota_per_minute: int = 10
     list_read_hard_limit: int = 1000
     cache_ttl_sec: int = 1800
+
+    # 后台清理：处理过的申请、零好友的容量行满保留期后删；report_only 只统计不删
+    sweep_mode: str = SWEEP_MODE_DELETE
+    sweep_interval_sec: float = 300.0
+    sweep_retention_days: int = 7
+    sweep_batch_limit: int = 1000
 
     @property
     def request_budget_sec(self) -> float:
@@ -110,13 +117,12 @@ class FriendConfig:
         raw.setdefault("data_service", settings.data_service)
         raw.setdefault("player_redis", settings.redis)
         raw.setdefault("control_redis", settings.redis)
+        raw.setdefault("redis_cluster", settings.redis_cluster)
         raw.setdefault("kafka", settings.kafka)
         raw.setdefault("kafka_generation", settings.kafka_generation)
         raw.setdefault("kafka_partitions", settings.kafka_partitions)
-        if not raw.get("advertise_host"):
-            pod_ip = environ.get("POD_IP", "").strip()
-            if pod_ip:
-                raw["advertise_host"] = pod_ip
+        if pod_ip := environ.get("POD_IP", "").strip():  # 副本各登记各的地址；advertise_host 写的是几个副本共用的服务名
+            raw["advertise_host"] = pod_ip
         config = cls(
             **raw,
             mysql_password=environ.get(MYSQL_PASSWORD_ENV, ""),
@@ -127,7 +133,7 @@ class FriendConfig:
         return config
 
     def validate(self, *, settings: Settings | None = None) -> None:
-        if not 0 < self.node_id < (1 << 17):
+        if not 0 <= self.node_id < (1 << 17):
             raise ValueError(f"friend node_id invalid: {self.node_id}")
         if not 0 <= self.grpc_port <= 65535:
             raise ValueError(f"friend grpc_port invalid: {self.grpc_port}")
@@ -155,6 +161,10 @@ class FriendConfig:
             raise ValueError(f"{COORDINATOR_SECRET_ENV} must be at least {MIN_HMAC_SECRET_BYTES} bytes")
         if len(self.role_fence_secret) < MIN_HMAC_SECRET_BYTES:
             raise ValueError(f"{ROLE_FENCE_SECRET_ENV} must be at least {MIN_HMAC_SECRET_BYTES} bytes")
+        if self.sweep_mode not in (SWEEP_MODE_REPORT_ONLY, SWEEP_MODE_DELETE):
+            raise ValueError(f"friend sweep_mode must be {SWEEP_MODE_REPORT_ONLY!r} or {SWEEP_MODE_DELETE!r}")
+        if self.sweep_interval_sec <= 0 or not 1 <= self.sweep_retention_days <= 36500 or self.sweep_batch_limit < 1:
+            raise ValueError("friend sweep interval, retention days (1..36500) and batch limit must be positive")
         self.to_rules().validate()
         if settings is not None and not settings.etcd:
             raise ValueError("friend requires etcd endpoint")

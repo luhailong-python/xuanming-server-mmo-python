@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -6,13 +7,17 @@ import os
 import re
 import secrets
 import time
+from collections import deque
+from collections.abc import Container
 
 import grpc
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from google.protobuf.message import Message
 
+from .metrics import Counter
 from .protocol import Protocol
+from .rpc_metrics import observe_reply, observe_transport_error, slow_rpc_ms
 
 _SIGNATURE_WINDOW_MS = 300_000
 
@@ -22,6 +27,9 @@ DEFAULT_GRPC_MAX_CONNECTION_AGE_GRACE_MS = 30 * 1000
 DEFAULT_GRPC_KEEPALIVE_TIME_MS = 5 * 60 * 1000
 DEFAULT_GRPC_KEEPALIVE_TIMEOUT_MS = 20 * 1000
 DEFAULT_GRPC_KEEPALIVE_PERMIT_WITHOUT_CALLS = 0
+
+# 带上它，所连的 etcd 成员失去 leader 时会取消这条 watch；不带就一直不给事件、也不报错。
+ETCD_REQUIRE_LEADER = (("hasleader", "true"),)
 
 
 def _resolve_int_option(explicit: int | None, env_key: str, default: int, environ=None) -> int:
@@ -197,6 +205,7 @@ class GrpcClient:
         keepalive_timeout_ms: int | None = None,
         keepalive_permit_without_calls: int | bool | None = None,
         environ=None,
+        tls: bool = False,
     ) -> None:
         self.options = grpc_client_options(
             receive_limit=receive_limit,
@@ -206,7 +215,8 @@ class GrpcClient:
             keepalive_permit_without_calls=keepalive_permit_without_calls,
             environ=environ,
         )
-        self.channel = grpc.aio.insecure_channel(endpoint, options=self.options)
+        self.channel = (grpc.aio.secure_channel(endpoint, grpc.ssl_channel_credentials(), options=self.options) if tls
+                        else grpc.aio.insecure_channel(endpoint, options=self.options))
         self.timeout = timeout
 
     def request(self, path: str, data: bytes, *, metadata: tuple = (), timeout: float | None = None):
@@ -219,6 +229,56 @@ class GrpcClient:
         await self.channel.close()
 
 
+DEPENDENCY_CONNECT_FAILURES = Counter(
+    "cpp_node_dependency_connect_failures_total",
+    "Failed attempts to make a connection to this dependency usable: reason=connect (transport) or handshake (node link identity).",
+    ("dependency", "reason"))
+
+
+class EtcdClient(GrpcClient):
+    """连 etcd 用：请求超时或不可用就换一条连接（对照 Go etcdwatch.WithFailover、C++ grpc-muduo-transport.md §13.10）。
+
+    ``endpoints`` 可以写多个端点（逗号分隔），换连接时轮到下一个。K8s 上通常只有一个 Service 地址：连着的成员失去 leader
+    或磁盘卡住时连接并不断开，不换连接就一直停在坏成员上，重新连一次会重新挑成员。keepalive 用来发现对端掉电留下的半开连接。
+    """
+
+    def __init__(self, endpoints: str, *, timeout: float = 4) -> None:
+        self.endpoints = deque(endpoint.strip() for endpoint in endpoints.split(","))
+        super().__init__(self.endpoints[0], timeout=timeout, keepalive_time_ms=10_000, keepalive_timeout_ms=5_000)
+        self._retired: set[asyncio.Task] = set()
+
+    async def call(self, path: str, data: bytes, *, metadata: tuple = (), timeout: float | None = None) -> bytes:
+        # 出错就在别的端点上接着发：刚起来的进程失败一次便退出，不接着试会永远停在第一个坏端点上。
+        # 重发是安全的：对 etcd 的写要么带比较，要么写同一个值，做两遍结果不变。
+        for untried in reversed(range(len(self.endpoints))):
+            channel = self.channel
+            try:
+                return await super().call(path, data, metadata=metadata, timeout=timeout)
+            except grpc.aio.AioRpcError as error:
+                if error.code() not in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED):
+                    raise
+                self.redial(channel)
+                if not untried:
+                    raise
+
+    def redial(self, failed) -> None:
+        """换掉出错的那条连接；它已经被别的请求换掉了就不再换。旧连接上在途的请求再给一个超时的时间。"""
+        if failed is not self.channel:
+            return
+        DEPENDENCY_CONNECT_FAILURES.inc(dependency="etcd", reason="connect")
+        self.endpoints.rotate(-1)
+        # 不用独立的子通道池的话，地址与选项相同的新通道会接着用同一条 TCP 连接。
+        self.channel = grpc.aio.insecure_channel(
+            self.endpoints[0], options=(*self.options, ("grpc.use_local_subchannel_pool", 1)))
+        closing = asyncio.create_task(failed.close(self.timeout))
+        self._retired.add(closing)
+        closing.add_done_callback(self._retired.discard)
+
+    async def close(self) -> None:
+        await super().close()
+        await asyncio.gather(*self._retired, return_exceptions=True)
+
+
 async def serve_grpc(
     protocol: Protocol,
     address: str,
@@ -226,6 +286,7 @@ async def serve_grpc(
     *,
     kill_switch=None,
     pass_context=False,
+    error_code_faults: Container[int] = (),
     max_receive_message_length: int | None = None,
     max_connection_age_ms: int | None = None,
     max_connection_age_grace_ms: int | None = None,
@@ -233,7 +294,10 @@ async def serve_grpc(
     keepalive_timeout_ms: int | None = None,
     environ=None,
 ):
-    """Serve unary handlers; with ``pass_context`` they are called as ``handler(request, context, path)``."""
+    """Serve unary handlers; with ``pass_context`` they are called as ``handler(request, context, path)``.
+
+    ``error_code_faults``：回包用自己的 ``error_code`` 码表的服务，把其中算服务端故障的码传进来（见 rpc_metrics）。
+    """
     options = grpc_server_options(
         max_receive_message_length=max_receive_message_length,
         max_connection_age_ms=max_connection_age_ms,
@@ -243,6 +307,7 @@ async def serve_grpc(
         environ=environ,
     )
     server = grpc.aio.server(options=options)
+    slow_ms = slow_rpc_ms(environ)
     for service_name, handlers in services.items():
         descriptor = protocol.pool.FindServiceByName(service_name)
         methods = {}
@@ -250,7 +315,7 @@ async def serve_grpc(
             method = descriptor.methods_by_name[name]
             methods[name] = grpc.unary_unary_rpc_method_handler(
                 _grpc_handler(handler, kill_switch=kill_switch, service=service_name, method=name,
-                              pass_context=pass_context),
+                              pass_context=pass_context, error_code_faults=error_code_faults, slow_ms=slow_ms),
                 request_deserializer=protocol.message_class(method.input_type.full_name).FromString,
                 response_serializer=lambda message: message.SerializeToString(),
             )
@@ -262,22 +327,30 @@ async def serve_grpc(
     return server, port
 
 
-def _grpc_handler(handler, *, kill_switch=None, service="", method="", pass_context=False):
+def _grpc_handler(handler, *, service: str, method: str, kill_switch, pass_context: bool,
+                  error_code_faults: Container[int], slow_ms: int):
+    label = f"{service.rpartition('.')[2]}/{method}"
+
     async def invoke(request, context):
+        rule = kill_switch.check(service, method) if kill_switch is not None else None
+        if rule is not None:  # 运维主动关的，不进成功率
+            code = next((item for item in grpc.StatusCode if item.value[0] == rule.grpc_code),
+                        grpc.StatusCode.UNAVAILABLE)
+            reason = f", reason: {rule.reason}" if rule.reason else ""
+            await context.abort(code, f"killswitch: method /{service}/{method} is disabled{reason}")
+        started = time.perf_counter()
         try:
-            rule = kill_switch.check(service, method) if kill_switch is not None else None
-            if rule is not None:
-                code = next((item for item in grpc.StatusCode if item.value[0] == rule.grpc_code),
-                            grpc.StatusCode.UNAVAILABLE)
-                reason = f", reason: {rule.reason}" if rule.reason else ""
-                await context.abort(code, f"killswitch: method /{service}/{method} is disabled{reason}")
             response = handler(request, context, f"/{service}/{method}") if pass_context else handler(request)
             if inspect.isawaitable(response):
                 response = await response
-            return response
-        except GrpcUnavailable as error:
-            await context.abort(grpc.StatusCode.UNAVAILABLE, str(error))
-        except (ValueError, PermissionError) as error:
-            await context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(error))
+        except BaseException as error:
+            observe_transport_error(label, time.perf_counter() - started)
+            if isinstance(error, GrpcUnavailable):
+                await context.abort(grpc.StatusCode.UNAVAILABLE, str(error))
+            if isinstance(error, (ValueError, PermissionError)):
+                await context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(error))
+            raise
+        observe_reply(label, response, time.perf_counter() - started, error_code_faults=error_code_faults, slow_ms=slow_ms)
+        return response
 
     return invoke

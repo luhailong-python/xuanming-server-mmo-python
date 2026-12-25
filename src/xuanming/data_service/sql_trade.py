@@ -1,11 +1,12 @@
-"""角色交易冻结、排空 ACK 与过户的 SQL 存储混入（对齐 Go ``account_role_trade_store.go`` / ``account_role_store_proof.go``）。"""
+"""角色交易冻结（两阶段）、排空 ACK 与过户的 SQL 存储混入（对齐 Go ``account_role_trade_store.go`` / ``account_role_store_proof.go``）。"""
 
 import hashlib
 import logging
-import random
 import struct
 
-from .errors import Conflict, Full, Invalid, Missing, RetryLater
+from .errors import Conflict, Invalid, Missing, RetryLater
+from .role_fence import BLOCKED, CLEAN, RETRY
+from .sql_refs import new_ref_nonce
 from .model import (
     EVIDENCE_INITIAL_COMMIT,
     EVIDENCE_SCENE,
@@ -45,8 +46,7 @@ _TRANSFER_COLUMNS = (
 )
 _DEAD_HOLDER_ACK_DIGEST = hashlib.sha256(b"account-role-dead-holder-v1").digest()
 _PLAYER_STORE_PROOF_MAX_BYTES = 16 << 20
-_REF_PENDING, _REF_ACTIVE = 1, 2
-_MAX_REF_ROWS = 100
+PREPARE_DEADLINE_MS = 30_000  # 准备期间参与方拒绝这名角色的业务写入，不能一直挂着
 
 
 def _write_proof_part(digest, part: bytes) -> None:
@@ -109,9 +109,9 @@ class _SqlTradeMixin:
             raise Missing(listing_id)
         return self._decode_trade_row(listing_id, row)
 
-    async def _read_trade(self, listing_id: int) -> dict | None:
+    async def _read_trade(self, listing_id: int, player_id: int) -> dict | None:
         _, rows = await self._one(
-            f"SELECT {_TRADE_COLUMNS} FROM account_role_trade WHERE listing_id=%s",
+            self.shards.player(player_id), f"SELECT {_TRADE_COLUMNS} FROM account_role_trade WHERE listing_id=%s",
             (listing_id,),
         )
         return self._decode_trade_row(listing_id, rows[0]) if rows else None
@@ -210,10 +210,48 @@ class _SqlTradeMixin:
         )
 
     async def begin_role_trade(self, request, digest: bytes) -> dict:
-        """发起角色寄售冻结（单库版直接校验无未完成改名并进入 FREEZING + 快照 holder）。"""
+        """两阶段发起寄售冻结：写准备令牌让六个参与方冻结，全部通过才进 FREEZING 并快照 holder。
+
+        有挂起抛 Conflict，不留痕；没问全抛 RetryLater，令牌留着，用同一 listing 重放接着做，超过时限就撤销。
+        """
+        if self.fences is None:
+            raise RetryLater("role fence coordinator is not assembled")
         if not valid_trade_tuple(request.listing_id, request.player_id, request.seller_account, request.expected_owner_revision):
             raise Invalid("trade tuple")
+        if await self._read_trade(request.listing_id, request.player_id) is None:
+            # 先试探：注定被拒的寄售不该写令牌，写了就要让全部参与方拦这名玩家的业务写入。
+            state = await self.role_fence_state(request.player_id)
+            self._require_tradable(state, request)
+            outcome, _ = await self.fences.ask({**state, "freeze_token": request.listing_id}, dry_run=True)
+            if outcome == BLOCKED:
+                raise Conflict("role has pending business")
+            if outcome == RETRY:
+                raise RetryLater("role fence participants did not all answer")
+        state, expired = await self._begin_preparing(request, digest)
+        if state is None:
+            return await self._replay_trade(request.listing_id, request.player_id)
+        outcome, _ = await self.fences.ask(state)
+        if outcome == CLEAN:
+            return await self._finish_preparing(request, digest, state)
+        if outcome == BLOCKED:
+            return await self._abort_preparing(request, digest, state, Conflict("role has pending business"))
+        retry = RetryLater("role fence participants did not all answer")
+        if expired:
+            logger.error("[account-role-trade] prepare exceeded its deadline, aborting: player=%d listing=%d version=%d",
+                         request.player_id, request.listing_id, state["version"])
+            return await self._abort_preparing(request, digest, state, retry)
+        raise retry
 
+    @staticmethod
+    def _require_tradable(state: dict | None, request) -> None:
+        if state is None:
+            raise Missing(request.player_id)
+        if ((state["account"], state["owner_revision"], state["freeze_token"])
+                != (request.seller_account, request.expected_owner_revision, 0)):
+            raise Conflict("role ownership changed or already frozen")
+
+    async def _begin_preparing(self, request, digest: bytes) -> tuple[dict | None, bool]:
+        """写收据与准备令牌，返回 (要拿去问参与方的状态, 这一轮准备超时没有)。收据已经离开 PREPARING 时状态是 None。"""
         async def work(cursor):
             await cursor.execute(
                 "INSERT INTO account_role_trade(listing_id,player_id,seller_account,seller_owner_revision,"
@@ -221,35 +259,207 @@ class _SqlTradeMixin:
                 f"VALUES (%s,%s,%s,%s,UNHEX(%s),%s,'',{_DB_NOW_MS},{_DB_NOW_MS}) "
                 "ON DUPLICATE KEY UPDATE listing_id=listing_id",
                 (request.listing_id, request.player_id, request.seller_account,
-                 request.expected_owner_revision, digest.hex(), TRADE_FREEZING),
+                 request.expected_owner_revision, digest.hex(), TRADE_PREPARING),
             )
             inserted = cursor.rowcount == 1
             trade = await self._lock_trade(cursor, request.listing_id)
+            if trade["request_digest"] != digest:
+                raise Conflict("listing_id already used by different request")
+            if trade["state"] != TRADE_PREPARING:
+                return None, False
+            state = await self._lock_fence(cursor, request.player_id)
             if not inserted:
-                if trade["request_digest"] != digest:
-                    raise Conflict("listing_id already used by different request")
-                holders = await self._read_trade_holders(cursor, request.listing_id)
-                return self._build_trade_receipt(trade, holders)
-            await cursor.execute(_LOCK_OWNERSHIP, (request.player_id,))
-            role_row = await cursor.fetchone()
-            if role_row is None:
-                raise Missing(request.player_id)
-            owned = self._decode(request.player_id, *role_row, self.role_type)
-            if (owned.account != request.seller_account or owned.owner_revision != request.expected_owner_revision
-                    or owned.trade_listing_id != 0 or owned.prepare_token != 0):
-                raise Conflict("role ownership changed or already frozen")
+                if state is None or state["freeze_token"] != request.listing_id:
+                    raise RuntimeError("the role freeze receipt does not match the role row")
+                await cursor.execute(f"SELECT {_DB_NOW_MS}")
+                return state, int((await cursor.fetchone())[0]) >= trade["created_ms"] + PREPARE_DEADLINE_MS
+            self._require_tradable(state, request)
             if await self._rename_open_tx(cursor, request.player_id):
                 raise RetryLater("role rename in progress")
+            return await self._set_prepare_token(cursor, state, request.listing_id), False
+
+        return await self._tx(self.shards.player(request.player_id), work)
+
+    async def _lock_preparing(self, cursor, request, digest: bytes, state: dict) -> dict | None:
+        """复核这一轮写下的 PREPARING 还在；收据已经离开 PREPARING 时返回 None。"""
+        try:
+            trade = await self._lock_trade(cursor, request.listing_id)
+        except Missing:
+            raise Conflict("another replay withdrew this listing") from None
+        if trade["request_digest"] != digest:
+            raise Conflict("listing_id already used by different request")
+        if trade["state"] != TRADE_PREPARING:
+            return None
+        current = await self._lock_fence(cursor, request.player_id)
+        if current is None:
+            raise Missing(request.player_id)
+        if (current["freeze_token"], current["version"]) != (request.listing_id, state["version"]):
+            raise RetryLater("another round of prepare has started")  # 这一轮问到的结论不算数
+        return trade
+
+    async def _finish_preparing(self, request, digest: bytes, state: dict) -> dict:
+        """准备令牌换成最终令牌，收据进 FREEZING，固定这一轮的 holder；之后 RegisterRoleAdmission 才被挡。"""
+        async def work(cursor):
+            trade = await self._lock_preparing(cursor, request, digest, state)
+            if trade is None:
+                return None
             await cursor.execute(
                 f"UPDATE account_role SET trade_listing_id=%s,prepare_token=0,fence_version=fence_version+1,"
-                f"updated_ms={_DB_NOW_MS} WHERE player_id=%s",
-                (request.listing_id, request.player_id),
-            )
+                f"updated_ms={_DB_NOW_MS} WHERE player_id=%s", (request.listing_id, request.player_id))
+            await cursor.execute(f"UPDATE account_role_trade SET state=%s,updated_ms={_DB_NOW_MS} WHERE listing_id=%s",
+                                 (TRADE_FREEZING, request.listing_id))
             await self._snapshot_trade_holders(cursor, trade)
-            holders = await self._read_trade_holders(cursor, request.listing_id)
-            return self._build_trade_receipt(trade, holders)
+            return {**state, "freeze_final": True, "version": state["version"] + 1}
 
-        return await self._tx(work)
+        try:
+            frozen = await self._tx(self.shards.player(request.player_id), work)
+        except Conflict as error:  # holder 全集不合规，这笔冻结做不了：令牌不能留着，否则重放永远停在这里
+            return await self._abort_preparing(request, digest, state, error)
+        self._push_fence(frozen)
+        try:
+            return await self._replay_trade(request.listing_id, request.player_id)
+        except (Conflict, Missing) as error:
+            if frozen is None:
+                raise
+            raise RetryLater(f"the trade is freezing, replay for its receipt: {error}") from error  # 冻结已经提交
+
+    async def _abort_preparing(self, request, digest: bytes, state: dict, outcome: Exception) -> dict:
+        """撤销还没进 FREEZING 的冻结并抛出 ``outcome``；别的路径已经把收据推走了就重放收据。"""
+        async def work(cursor):
+            if await self._lock_preparing(cursor, request, digest, state) is None:
+                return None
+            return await self._withdraw_preparing(cursor, state)
+
+        thawed = await self._tx(self.shards.player(request.player_id), work)
+        if thawed is None:
+            return await self._replay_trade(request.listing_id, request.player_id)
+        self._push_fence(thawed)
+        raise outcome
+
+    async def _withdraw_preparing(self, cursor, state: dict) -> dict:
+        """清准备令牌、删收据，和被拒的寄售一样不留痕。两行都已锁住。"""
+        await cursor.execute("DELETE FROM account_role_trade WHERE listing_id=%s", (state["freeze_token"],))
+        return await self._set_prepare_token(cursor, state, 0)
+
+    async def _replay_trade(self, listing_id: int, player_id: int) -> dict:
+        """回已经离开 PREPARING 的收据。trade 靠重放 Begin 拿它，封不到的死实例要在这里判掉，否则永远走不到 Confirm。"""
+        await self._fence_dead_holders(listing_id, player_id)
+
+        async def work(cursor):
+            trade = await self._lock_trade(cursor, listing_id)
+            return self._build_trade_receipt(trade, await self._read_trade_holders(cursor, listing_id))
+
+        return await self._tx(self.shards.player(player_id), work)
+
+    async def _fence_dead_holders(self, listing_id: int, player_id: int) -> None:
+        """把已经写不了存档的持有者判为排空（Go ``fenceDeadTradeHolders``）。
+
+        Scene 崩溃之后永远不会发 AckDrain，登记也不会关：不处理的话这笔寄售卡在 FREEZING、取消卡在 CANCEL_PENDING，这个角色
+        之后每一笔都会再次卡住。判据：持有者能提交存档的前提是写权行的 holder_instance 是它。只要有一个没排空的持有者还是现任
+        就什么都不做（释放不是终态，断线后短时间内重连会接着存）。否则它们只剩「认领在途」一种可能，认领带的是登记时的代次，
+        所以把写权行的代次抬到全部待判持有者之上，迟到的认领会被判过期。
+
+        顺序要严格：先读写权行，再在目录事务里确认角色还锁在这笔寄售上，然后写权行没变才抬代次，最后才记排空。这样挂住的一轮
+        不会踢掉解锁之后的新持有者；抬完之后崩溃，重跑看到写权行已经挡住全部持有者，不再抬，接着记。
+        """
+        shard = self.shards.player(player_id)
+        _, rows = await self._one(shard, "SELECT 1 FROM account_role_trade_holder WHERE listing_id=%s AND drained=0 LIMIT 1",
+                                  (listing_id,))
+        route = await self.route_detail(player_id) if rows else None
+        if route is None or route[1] not in self.storage_pools:
+            return  # 没有要等的就不碰存档库，它故障时取消照样能完成；找不到落点则判不了，照旧等 ACK
+        seen = await self.read_player_store_holder(player_id)
+        plan = None if seen is None else await self._tx(
+            shard, lambda cursor: self._dead_holder_plan(cursor, listing_id, player_id))
+        if plan is None or not plan[1]:
+            return
+        version, registered = plan
+        epoch, holder, _ = seen
+        if holder.decode("utf-8", "replace") in registered:
+            return  # 现任可能活着，内存里还有没落盘的进度，要等真实的 ACK
+        floor = max(epoch, *registered.values())
+        if holder or epoch <= max(registered.values()):
+            if floor == MAX_UINT64:
+                raise Conflict("owner epoch is exhausted")
+            try:
+                if not await self.release_dead_player_store_holder(player_id, floor, seen):
+                    return
+            except Conflict:
+                return  # 写权行变了：有人认领了，这一轮的结论不算数，下一次重放再判
+        try:
+            await self._tx(shard, lambda cursor: self._mark_holders_drained(
+                cursor, listing_id, player_id, version, registered))
+        except (Conflict, Missing) as error:  # 可能已经抬过代次，不能回确定的拒绝
+            raise RetryLater(f"dead holders are fenced off but not recorded yet: {error}") from error
+        logger.warning("[account-role-trade] dead scene instances drained: player=%d listing=%d instances=%s",
+                       player_id, listing_id, sorted(registered))
+
+    async def _dead_holder_plan(self, cursor, listing_id: int, player_id: int) -> tuple[int, dict[str, int]] | None:
+        """护栏版本，以及没排空的持有者各自登记的代次。寄售不是开着的、角色没锁在它上面都回 None。"""
+        try:
+            trade = await self._lock_trade(cursor, listing_id)
+        except Missing:
+            return None
+        fence = await self._lock_fence(cursor, player_id)
+        if (trade["player_id"] != player_id or trade["state"] not in (TRADE_FREEZING, TRADE_CANCEL_PENDING)
+                or fence is None or not fence["freeze_final"] or fence["freeze_token"] != listing_id):
+            return None
+        identity_type, registered = self.protocol.message_class("common.base.RoleAdmissionIdentity"), {}
+        for holder in await self._read_trade_holders(cursor, listing_id):
+            if not holder["drained"]:
+                instance = holder["seal"].scene_instance_id
+                admission = await self._read_admission(cursor, identity_type, player_id, instance)
+                if admission is None:
+                    raise Missing("admission")
+                registered[instance] = int(admission["identity"].owner_epoch)
+        return fence["version"], registered
+
+    async def _mark_holders_drained(self, cursor, listing_id: int, player_id: int, version: int, instances) -> None:
+        await self._lock_trade(cursor, listing_id)
+        fence = await self._lock_fence(cursor, player_id)
+        if (fence is None or not fence["freeze_final"]
+                or (fence["freeze_token"], fence["version"]) != (listing_id, version)):
+            return
+        for holder in await self._read_trade_holders(cursor, listing_id):
+            instance = holder["seal"].scene_instance_id
+            if holder["drained"] or instance not in instances:
+                continue  # 真实 ACK 抢先的不动
+            await cursor.execute(
+                f"UPDATE account_role_trade_holder SET drained=1,ack_digest=UNHEX(%s),updated_ms={_DB_NOW_MS} "
+                "WHERE listing_id=%s AND scene_instance_id=%s", (_DEAD_HOLDER_ACK_DIGEST.hex(), listing_id, instance))
+            # 登记也要关，不然下一笔寄售又会把这个死实例算成持有者。记判死标记，迟到的真实 Close 按成功重放
+            await cursor.execute(
+                f"UPDATE account_role_admission SET closed_through=highest_generation,close_digest=UNHEX(%s),"
+                f"updated_ms={_DB_NOW_MS} WHERE player_id=%s AND scene_instance_id=%s",
+                (_DEAD_HOLDER_ACK_DIGEST.hex(), player_id, instance))
+
+    async def abort_stale_preparing(self, limit: int) -> int:
+        """撤销没人重放的超时准备，返回撤销了几条。撤销总是安全的：版本加 1，在途的 Prepare 作废。"""
+        rows = await self._sweep_shards(
+            f"SELECT listing_id,player_id FROM account_role_trade WHERE state=%s AND created_ms<{_DB_NOW_MS}-%s "
+            "ORDER BY created_ms LIMIT %s", (TRADE_PREPARING, PREPARE_DEADLINE_MS), limit)
+        aborted = 0
+        for listing_id, player_id in rows:
+            async def work(cursor, listing_id=listing_id, player_id=player_id):
+                try:
+                    trade = await self._lock_trade(cursor, listing_id)
+                except Missing:
+                    return None
+                if trade["state"] != TRADE_PREPARING:
+                    return None
+                state = await self._lock_fence(cursor, player_id)
+                if state is None or state["freeze_token"] != listing_id:
+                    raise RuntimeError("the role freeze receipt does not match the role row")
+                return await self._withdraw_preparing(cursor, state)
+
+            try:
+                thawed = await self._tx(self.shards.player(player_id), work)
+            except Exception:
+                logger.exception("[account-role-trade] stale prepare is not aborted yet: listing=%d", listing_id)
+                continue
+            self._push_fence(thawed)
+            aborted += thawed is not None
+        return aborted
 
     async def _read_store_freeze_evidence(self, trade: dict, holder_count: int):
         """事务外强读 player_store 所有行并按 Go decideFrozenEvidence 构造证据。"""
@@ -261,10 +471,9 @@ class _SqlTradeMixin:
         if pool is None:
             raise RetryLater(f"storage pool unavailable: {storage_id}")
         _, rows = await self._one(
-            "SELECT kind,owner_epoch,save_seq,schema_gen,released,holder_instance,payload "
+            pool, "SELECT kind,owner_epoch,save_seq,schema_gen,released,holder_instance,payload "
             "FROM player_store WHERE player_id=%s ORDER BY kind",
             (trade["player_id"],),
-            pool=pool,
         )
         if not rows:
             raise Missing(trade["player_id"])
@@ -303,7 +512,7 @@ class _SqlTradeMixin:
         """核验全部 holder 已排空与 player_store 证据后推进到 FROZEN。"""
         if not valid_trade_tuple(request.listing_id, request.player_id, request.seller_account, request.expected_owner_revision):
             raise Invalid("trade tuple")
-        pre_trade = await self._read_trade(request.listing_id)
+        pre_trade = await self._read_trade(request.listing_id, request.player_id)
         if pre_trade is None:
             raise Missing(request.listing_id)
         if not _matches_trade(pre_trade, request.player_id, request.seller_account, request.expected_owner_revision):
@@ -313,6 +522,8 @@ class _SqlTradeMixin:
         evidence = None
         pre_holders = 0
         if pre_trade["state"] == TRADE_FREEZING:
+            await self._fence_dead_holders(request.listing_id, request.player_id)
+
             async def check_holders(cursor):
                 t = await self._lock_trade(cursor, request.listing_id)
                 holders = await self._read_trade_holders(cursor, request.listing_id)
@@ -321,7 +532,7 @@ class _SqlTradeMixin:
                         raise Conflict("trade holders not drained")
                 return t, len(holders)
 
-            pre_trade, pre_holders = await self._tx(check_holders)
+            pre_trade, pre_holders = await self._tx(self.shards.player(request.player_id), check_holders)
             evidence = await self._read_store_freeze_evidence(pre_trade, pre_holders)
         elif pre_trade["state"] != TRADE_FROZEN:
             raise Conflict("trade not freezing or frozen")
@@ -374,12 +585,13 @@ class _SqlTradeMixin:
             trade["freeze_evidence"] = raw_ev
             return self._build_trade_receipt(trade, holders)
 
-        return await self._tx(commit)
+        return await self._tx(self.shards.player(request.player_id), commit)
 
     async def cancel_role_trade(self, request, begin_digest: bytes) -> dict:
         """取消角色寄售；未排空则进 CANCEL_PENDING，全排空后解锁角色并进入 CANCELLED。"""
         if not valid_trade_tuple(request.listing_id, request.player_id, request.seller_account, request.expected_owner_revision):
             raise Invalid("trade tuple")
+        await self._fence_dead_holders(request.listing_id, request.player_id)
 
         async def work(cursor):
             await cursor.execute(
@@ -436,9 +648,14 @@ class _SqlTradeMixin:
                 (TRADE_CANCELLED, request.listing_id),
             )
             trade["state"] = TRADE_CANCELLED
+            nonlocal thawed
+            thawed = await self._lock_fence(cursor, request.player_id)
             return self._build_trade_receipt(trade, holders)
 
-        return await self._tx(work)
+        thawed = None
+        receipt = await self._tx(self.shards.player(request.player_id), work)
+        self._push_fence(thawed)
+        return receipt
 
     async def ack_role_trade_drain(self, request, digest: bytes) -> None:
         """scene 确认冻结期间本地实体与迟到回调已排空，关闭对应入场登记并置 holder drained=1。"""
@@ -503,7 +720,7 @@ class _SqlTradeMixin:
                 (digest.hex(), seal.listing_id, seal.scene_instance_id),
             )
 
-        await self._tx(work)
+        await self._tx(self.shards.player(seal.player_id), work)
 
     def _decode_transfer_row(self, tx_id: int, raw_row) -> dict:
         (req_digest, listing_id, player_id, seller_b, buyer_b,
@@ -541,7 +758,7 @@ class _SqlTradeMixin:
 
         # 重放先读收据
         _, prior_rows = await self._one(
-            f"SELECT {_TRANSFER_COLUMNS} FROM account_role_transfer_receipt WHERE tx_id=%s",
+            self.shards.player(request.player_id), f"SELECT {_TRANSFER_COLUMNS} FROM account_role_transfer_receipt WHERE tx_id=%s",
             (request.tx_id,),
         )
         if prior_rows:
@@ -551,7 +768,7 @@ class _SqlTradeMixin:
             await self._finish_transfer_refs(prior)
             return prior
 
-        listing = await self._read_trade(request.listing_id)
+        listing = await self._read_trade(request.listing_id, request.player_id)
         if listing is None:
             raise Missing(request.listing_id)
         if (not _matches_trade(listing, request.player_id, request.seller_account, request.expected_owner_revision)
@@ -559,25 +776,9 @@ class _SqlTradeMixin:
             raise Conflict("listing not frozen or tuple mismatch")
 
         # 第 1 步：买家账号预留 PENDING ref 并核角色上限与注销状态
-        nonce = random.getrandbits(63)
-        async def reserve_buyer(cursor):
-            deletion = await self._lock_directory(cursor, request.buyer_account, True)
-            await cursor.execute(
-                "SELECT player_id FROM account_role_ref WHERE account=%s ORDER BY player_id LIMIT %s",
-                (request.buyer_account, _MAX_REF_ROWS + 1),
-            )
-            refs = [int(r[0]) for r in await cursor.fetchall()]
-            if request.player_id not in refs and (len(refs) >= self.max_roles or deletion != 0):
-                raise Full(request.buyer_account)
-            await cursor.execute(
-                "INSERT INTO account_role_ref(account,player_id,state,tx_id,listing_id,home_zone,nonce,created_ms) "
-                f"VALUES (%s,%s,%s,%s,%s,0,%s,{_DB_NOW_MS}) ON DUPLICATE KEY UPDATE state=VALUES(state),"
-                "tx_id=VALUES(tx_id),listing_id=VALUES(listing_id),nonce=VALUES(nonce),created_ms=VALUES(created_ms),"
-                "held_ms=0,held_reason=''",
-                (request.buyer_account, request.player_id, _REF_PENDING, request.tx_id, request.listing_id, nonce),
-            )
-
-        await self._tx(reserve_buyer)
+        nonce = new_ref_nonce()
+        await self._reserve_ref(request.buyer_account, request.player_id, 0, nonce, tx_id=request.tx_id,
+                                listing_id=request.listing_id)
 
         # 第 2 步：提交点
         async def commit_transfer(cursor):
@@ -628,6 +829,8 @@ class _SqlTradeMixin:
                 "UPDATE account_role_transfer_receipt SET role_proto=UNHEX(%s) WHERE tx_id=%s",
                 (owned.role.hex(), request.tx_id),
             )
+            nonlocal transferred
+            transferred = await self._lock_fence(cursor, request.player_id)
             return {
                 "tx_id": int(request.tx_id),
                 "request_digest": digest,
@@ -641,30 +844,26 @@ class _SqlTradeMixin:
                 "role": self.role_type.FromString(owned.role),
             }
 
+        transferred = None
         try:
-            receipt = await self._tx(commit_transfer)
+            receipt = await self._tx(self.shards.player(request.player_id), commit_transfer)
         except (Conflict, Missing):
-            await self._release_own_ref(request.buyer_account, (request.player_id, 0, nonce))
+            await self._release_own_ref(request.buyer_account, request.player_id, nonce)
             raise
+        self._push_fence(transferred)
         await self._finish_transfer_refs(receipt)
         return receipt
 
     async def _finish_transfer_refs(self, receipt: dict) -> None:
-        owned = await self._read_owner(receipt["player_id"])
-        if owned is not None and owned.account == receipt["buyer_account"]:
-            await self._one(
-                "INSERT INTO account_role_ref(account,player_id,state,tx_id,listing_id,home_zone,nonce,created_ms) "
-                f"VALUES (%s,%s,%s,0,0,0,%s,{_DB_NOW_MS}) ON DUPLICATE KEY UPDATE "
-                "state=IF(tx_id IN (0,%s),VALUES(state),state),listing_id=IF(tx_id IN (0,%s),0,listing_id),"
-                "nonce=IF(tx_id IN (0,%s),VALUES(nonce),nonce),held_ms=IF(tx_id IN (0,%s),0,held_ms),"
-                "held_reason=IF(tx_id IN (0,%s),'',held_reason),tx_id=IF(tx_id IN (0,%s),0,tx_id)",
-                (receipt["buyer_account"], receipt["player_id"], _REF_ACTIVE, random.getrandbits(63),
-                 *[receipt["tx_id"]] * 6),
-            )
-        await self._one(
-            "DELETE FROM account_role_ref WHERE account=%s AND player_id=%s",
-            (receipt["seller_account"], receipt["player_id"]),
-        )
+        """第 3 步。两边都按现在的真相判：这笔之后角色可能又卖了，重放旧收据不能把陈旧的索引写回去，也不能删掉买回来的人的。"""
+        player, buyer = receipt["player_id"], receipt["buyer_account"]
+        try:
+            owned = await self._read_owner(player)
+            if owned is not None and owned.account == buyer:
+                await self._activate_ref(buyer, player, receipt["tx_id"])
+        except Exception as error:  # 过户已经提交，买家的列表靠这条索引：让 trade 用同一 tx_id 再来一次
+            raise RetryLater(f"activate the buyer's role index: {error}") from error
+        await self._reap_own_ref(receipt["seller_account"], player)
 
     async def check_role_slot(self, account: str) -> bool:
         """只读检查账号当前存活角色数是否已满（不计陈旧 ref）。"""

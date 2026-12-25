@@ -1,0 +1,42 @@
+name: Python 单测
+
+# 为什么有这个 workflow(2026-12-21 加):
+#   本仓之前没有任何 CI。12-13 那次配表同步漏拷了 tip_axis.json,portal 登录和排行奖励在导入时读不到它、
+#   直接报错,在仓里躺了 5 天才被人工复查发现(C++ 仓 docs/design/tip-code-axis.md §2.11 第 4 条)。
+#   tests/test_tip_axis.py 这类单测本来能当场抓住,缺的只是每次推送有人自动去跑。
+#
+# 跑在哪:Linux + Python 3.13,与 deploy/Dockerfile 的 python:3.13-slim 同版本,门禁验的是上线跑的环境;
+#   改 Dockerfile 的基础镜像时这里一起改。开发机(Windows + 3.14)上的回归照旧按 AGENTS.md §2 跑。
+#   只在 Linux 上红的(路径大小写之类)按上线环境的真问题修,不要把这里改回 Windows。
+# 不起外部服务:要 MySQL、Redis、etcd 的用例按 XUANMING_TEST_MYSQL、XUANMING_TEST_MYSQL_HOME、
+#   XUANMING_TEST_REDIS、XUANMING_ETCD_EXE 自动跳过,这里不设这些变量。
+# 不重建协议再比对:pyproject.toml 里 grpcio-tools 是版本区间,不同版本的 protoc 生成的
+#   contracts/schema.pb 可能逐字节不同,会误报。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: 安装依赖
+        run: python -m pip install --upgrade pip && python -m pip install -e ".[dev]"
+
+      - name: 执行单元测试
+        run: python -m pytest -q

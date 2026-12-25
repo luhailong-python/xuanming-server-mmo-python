@@ -8,9 +8,12 @@ from xuanming.data import ConfigTables, PlayerRowCodec, SqlitePlayerStore
 from xuanming.data.asset_inventory import INVALID, balance
 from xuanming.data.id_segments import IdSegments
 from xuanming.nodes.scene import SceneNode
+from xuanming.nodes.battle_settlement import BattleSettlement
 from xuanming.nodes.scene_activity import Activities
+from xuanming.nodes.scene_appearance import SceneAppearance
 from xuanming.nodes.scene_assets import SceneAssets
 from xuanming.nodes.scene_mission import Missions
+from xuanming.nodes.scene_spirit_shop import SceneSpiritShop
 from xuanming.nodes.scene_travel_pass import (
     ACTIVITY_ID_APPEARANCE_SHOWCASE,
     ACTIVITY_ID_SPIRIT_SHOP_SHOWCASE,
@@ -23,16 +26,21 @@ from xuanming.nodes.scene_travel_pass import (
     ENTRY_KIND_APPEARANCE_SHOWCASE,
     ENTRY_KIND_SPIRIT_SHOP_SHOWCASE,
     ENTRY_KIND_TRAVEL_PASS,
+    MAX_PASS_RECORDS,
     TRAVEL_PASS_ALREADY_UNLOCKED,
     TRAVEL_PASS_BAG_FULL,
     TRAVEL_PASS_COSMETIC_NOT_OWNED,
     TRAVEL_PASS_CURRENCY_NOT_ENOUGH,
     TRAVEL_PASS_NOT_REACHED,
     TRAVEL_PASS_PREMIUM_REQUIRED,
+    TRAVEL_PASS_NOT_OPEN,
     TRAVEL_PASS_PRICE_CHANGED,
+    TRAVEL_PASS_UNAVAILABLE,
     SceneTravelPass,
     evaluate_battle_points,
+    grant_bonus_cosmetic,
     is_valid_cosmetic_key,
+    validate_comp,
 )
 from xuanming.protocol import Protocol
 
@@ -76,6 +84,8 @@ async def _make_harness(tmp_path, *, diamond: int = 300, bind_diamond: int = 500
     tp = SceneTravelPass(scene, tables, assets, clock=lambda: clock_val[0])
     tp.register()
     scene.travel_pass = tp
+    scene.appearance = SceneAppearance(scene, tables, assets)
+    scene.spirit_shop = SceneSpiritShop(scene, tables, assets, now_ms=lambda: clock_val[0])
 
     missions = Missions(scene, tables, assets, clock=lambda: clock_val[0])
     activities = Activities(missions, clock=lambda: clock_val[0])
@@ -122,10 +132,10 @@ def test_travel_pass_tables_and_battle_rules(tmp_path):
         assert is_valid_cosmetic_key("frame_travel_qingyun_s1")
         assert is_valid_cosmetic_key("title_travel_qingyun_s1")
         assert not is_valid_cosmetic_key("bad_key")
+        assert not is_valid_cosmetic_key("frame_")
 
-        season = tp._active_season(_NOW_MS)
+        season, _ = tp._resolve_season(1)
         assert season is not None
-        assert season.pass_id == 1
         assert season.premium_price == 180
         assert season.max_points == 300
         assert len(season.tiers) == 10
@@ -137,14 +147,23 @@ def test_travel_pass_tables_and_battle_rules(tmp_path):
         assert evaluate_battle_points(season, s_hard) == 30
         s_pvp_qual = protocol.message(
             "BattleSettlementData", battle_id=12, player_id=2001, match_mode=3, outcome=2, player_team_index=0, total_rounds=4,
-            participated=True, manual_action_rounds=2, effective_combat_contribution=True,
+            manual_action_rounds=2, effective_combat_contribution=True,
         )
         assert evaluate_battle_points(season, s_pvp_qual) == 15
         s_pvp_afk = protocol.message(
             "BattleSettlementData", battle_id=13, player_id=2001, match_mode=3, outcome=2, player_team_index=0, total_rounds=4,
-            participated=True, manual_action_rounds=1, effective_combat_contribution=True,
+            manual_action_rounds=1, effective_combat_contribution=True,
         )
         assert evaluate_battle_points(season, s_pvp_afk) == 0
+        # participated 只有正式排位才填：易势、技能克隆、帮战胜局照给；帮战胜局与普通 PVE 同档；排位没有有效参与不给。
+        win = dict(battle_id=15, player_id=2001, outcome=1, player_team_index=0, total_rounds=4)
+        for mode, ranked, participated, points in (
+            (8, False, False, 30), (13, False, False, 30), (9, False, False, 20), (10, False, False, 20),
+            (7, True, True, 30), (7, True, False, 0),
+        ):
+            settled = protocol.message("BattleSettlementData", match_mode=mode, competitive_ranked=ranked,
+                                       participated=participated, **win)
+            assert evaluate_battle_points(season, settled) == points, mode
         s_fled = protocol.message("BattleSettlementData", battle_id=14, player_id=2001, match_mode=4, battle_difficulty=2, outcome=1, player_team_index=0, total_rounds=5, fled=True)
         assert evaluate_battle_points(season, s_fled) == 0
 
@@ -181,14 +200,20 @@ def test_play_first_buy_later_bound_rewards_and_never_expires(tmp_path):
         act = await _dispatch(scene, player, "GetActivityList", protocol.message("GetActivityListRequest"))
         by_id = {a.activity_id: a for a in act.activities}
         assert ACTIVITY_ID_TRAVEL_PASS in by_id
-        assert by_id[ACTIVITY_ID_TRAVEL_PASS].entry_kind == ENTRY_KIND_TRAVEL_PASS
-        assert by_id[ACTIVITY_ID_TRAVEL_PASS].has_claimable_reward is True
+        card = by_id[ACTIVITY_ID_TRAVEL_PASS]
+        assert card.entry_kind == ENTRY_KIND_TRAVEL_PASS
+        assert card.has_claimable_reward is True
+        # 名称、说明只发令牌：卡片跟着在研的第 2 期，可领档数是整个书架的合计。
+        assert card.name == "@@i18n:tbl:TravelPassSeason:2:name"
+        assert (card.description, card.definition_key) == ("@@i18n:202196|10", "activity.travel_pass.2")
+        assert [(r.item_config_id, r.count) for r in card.rewards] == [(3405, 1), (3402, 2)]
         assert ACTIVITY_ID_APPEARANCE_SHOWCASE in by_id
         assert by_id[ACTIVITY_ID_APPEARANCE_SHOWCASE].entry_kind == ENTRY_KIND_APPEARANCE_SHOWCASE
         assert by_id[ACTIVITY_ID_APPEARANCE_SHOWCASE].has_claimable_reward is False
         assert ACTIVITY_ID_SPIRIT_SHOP_SHOWCASE in by_id
         assert by_id[ACTIVITY_ID_SPIRIT_SHOP_SHOWCASE].entry_kind == ENTRY_KIND_SPIRIT_SHOP_SHOWCASE
         assert by_id[ACTIVITY_ID_SPIRIT_SHOP_SHOWCASE].has_claimable_reward is False
+        assert by_id[ACTIVITY_ID_SPIRIT_SHOP_SHOWCASE].completion_limit == 300
 
         # 未解锁领典藏档被拒
         bad_prem = await _dispatch(
@@ -359,5 +384,134 @@ def test_bookshelf_select_active_pass_and_single_active_credit(tmp_path):
         st1 = await _dispatch(scene, player, "GetTravelPassState", protocol.message("GetTravelPassStateRequest", pass_id=1))
         assert st3.snapshot.progress_points == 20
         assert st1.snapshot.progress_points == 0
+
+    asyncio.run(run())
+
+
+def test_table_rules_that_keep_player_records_bounded(tmp_path):
+    async def run():
+        _, tables, _, _, tp, _, _ = await _make_harness(tmp_path)
+        seasons, tiers = tables["TravelPassSeason"].rows(), tables["TravelPassTier"].rows()
+
+        class _Rows:
+            def __init__(self, rows):
+                self._rows = tuple(rows)
+
+            def rows(self):
+                return self._rows
+
+            def get(self, key):
+                return next((row for row in self._rows if row.id == key), None)
+
+        def patched(season_rows, tier_rows):
+            fake = {"TravelPassSeason": _Rows(season_rows), "TravelPassTier": _Rows(tier_rows)}
+            tp._table = lambda name: fake.get(name) or tables[name]
+            return tp.validate_tables()
+
+        def changed(row, **fields):
+            copy = type(row).FromString(row.SerializeToString())
+            for key, value in fields.items():
+                setattr(copy, key, value)
+            return copy
+
+        assert patched(seasons, tiers) is True
+        # 档位 id 固定为「期次 × 100 + 序号」；序号只到 32；点数要求严格递增；档位不能指向没有的期次。
+        assert patched(seasons, (changed(tiers[0], id=199), *tiers[1:])) is False
+        assert patched(seasons, (*tiers, changed(tiers[9], id=133, tier_index=33, required_points=300))) is False
+        assert patched(seasons, (tiers[0], changed(tiers[1], required_points=tiers[0].required_points), *tiers[2:])) is False
+        assert patched(seasons, (*tiers, changed(tiers[0], id=9901, pass_id=99))) is False
+        # 停用的期次也算进行数：每个玩家每期留一条进度，表里超过上限就会有人记不下。
+        extra_ids = range(100, 100 + MAX_PASS_RECORDS - len(seasons) + 1)
+        extra_seasons = [changed(seasons[0], id=pass_id, enabled=0) for pass_id in extra_ids]
+        extra_tiers = [changed(tiers[0], id=pass_id * 100 + 1, pass_id=pass_id) for pass_id in extra_ids]
+        assert patched((*seasons, *extra_seasons[:-1]), (*tiers, *extra_tiers[:-1])) is True
+        assert patched((*seasons, *extra_seasons), (*tiers, *extra_tiers)) is False
+
+    asyncio.run(run())
+
+
+def test_bonus_frame_is_granted_once_per_plan():
+    comp = Protocol().message("PlayerTravelPassComp")
+    assert grant_bonus_cosmetic(comp, 1, "frame_lightcard_s1")
+    first = comp.SerializeToString()
+    # 再开同一个套餐（哪怕策划给它换了框）不再送。
+    assert grant_bonus_cosmetic(comp, 1, "frame_lightcard_s2")
+    assert comp.SerializeToString() == first
+    # 别的套餐送同一个框：只置位，不多一个键。
+    assert grant_bonus_cosmetic(comp, 64, "frame_lightcard_s1")
+    assert list(comp.bonus_cosmetic_keys) == ["frame_lightcard_s1"]
+    assert comp.bonus_frame_granted_plan_mask == 1 | 1 << 63 and comp.pass_revision == 2
+    assert validate_comp(comp) is None
+    # 越界套餐、非法键：不改组件。
+    assert not grant_bonus_cosmetic(comp, 65, "frame_x") and not grant_bonus_cosmetic(comp, 2, "bad")
+    # 键比送过的套餐多，就是存档坏了。
+    comp.bonus_cosmetic_keys.extend(["frame_a", "frame_b"])
+    assert validate_comp(comp) is not None
+
+
+def test_broken_save_is_reported_and_defers_the_settlement(tmp_path):
+    async def run():
+        protocol, tables, scene, assets, tp, player, _ = await _make_harness(tmp_path, diamond=500)
+        data = scene.rows.assemble(player.snapshot)
+        data.travel_pass.bonus_cosmetic_keys.append("frame_ghost")
+        await scene.commit_player_data(player, data)
+
+        state = await _dispatch(scene, player, "GetTravelPassState", protocol.message("GetTravelPassStateRequest"))
+        assert state.error_message.id == TRAVEL_PASS_UNAVAILABLE
+        assert not state.snapshot.available and not state.snapshot.tiers
+
+        settlement = BattleSettlement(scene, tables, assets, Missions(scene, tables, assets))
+        win = protocol.message(
+            "BattleSettlementData", battle_id=31, player_id=2001, match_mode=4, outcome=1, player_team_index=0,
+            total_rounds=4, health=10, mana=10,
+        )
+        assert await settlement.apply(player, data, win) is False
+        # 不积点的对局（没打赢的 PVE）不看手记存档，照常结算。
+        win.battle_id, win.outcome = 32, 2
+        assert await settlement.apply(player, data, win) is True
+
+    asyncio.run(run())
+
+
+def test_gift_price_window_and_expired_season_keeps_unlocked_progress(tmp_path):
+    async def run():
+        protocol, tables, scene, _, tp, player, _ = await _make_harness(tmp_path, diamond=500)
+        assert tp.premium_gift_price_diamond(1, _NOW_MS) == 180
+        assert tp.premium_gift_price_diamond(99, _NOW_MS) == 0
+
+        data = scene.rows.assemble(player.snapshot)
+        assert tp.grant_premium_from_gift(data, 0, _NOW_MS) == (INVALID, False)
+        assert tp.grant_premium_from_gift(data, 99, _NOW_MS) == (TRAVEL_PASS_NOT_OPEN, False)
+        assert tp.grant_premium_from_gift(data, 1, _NOW_MS) == (0, False)
+        assert tp.grant_premium_from_gift(data, 1, _NOW_MS) == (0, True)
+
+        # 第 1 期停售之后：不能再送、不能再买，但已解锁的没满点仍可推点；别人的书架上就没有它了。
+        row = type(tables["TravelPassSeason"].get(1)).FromString(tables["TravelPassSeason"].get(1).SerializeToString())
+        row.ends_at_ms = _NOW_MS
+        rows = (row, *tables["TravelPassSeason"].rows()[1:])
+
+        class _Seasons:
+            @staticmethod
+            def rows():
+                return rows
+
+            @staticmethod
+            def get(key):
+                return next((item for item in rows if item.id == key), None)
+
+        tp._table = lambda name: _Seasons if name == "TravelPassSeason" else tables[name]
+        assert tp.premium_gift_price_diamond(1, _NOW_MS) == 0
+        win = protocol.message(
+            "BattleSettlementData", battle_id=41, player_id=2001, match_mode=4, outcome=1, player_team_index=0, total_rounds=4,
+        )
+        assert tp.apply_battle_credit(data, win, _NOW_MS) == 20
+        assert data.travel_pass.active_pass_id == 1
+        fresh = protocol.message("player_database")
+        assert tp.apply_battle_credit(fresh, win, _NOW_MS) == 20
+        assert fresh.travel_pass.active_pass_id == 2
+
+        assert tp.revoke_premium_from_chargeback(data, 1) is True
+        assert tp.revoke_premium_from_chargeback(data, 0) is False
+        assert not data.travel_pass.seasons[0].premium_unlocked
 
     asyncio.run(run())

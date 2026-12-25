@@ -10,7 +10,6 @@ from ..settings import Settings
 from .lexstore import DEFAULT_PREFIX, DEFAULT_RESYNC_SEC, DEFAULT_RETRY_BACKOFF_SEC
 
 CONTENT_GUARD_NODE_TYPE = 32  # common.base.eNodeType.ContentGuardNodeService
-DEFAULT_NODE_ID = 110
 DEFAULT_GRPC_PORT = 50250
 DEFAULT_LEASE_TTL_SEC = 60
 DEFAULT_MAX_TEXT_BYTES = 4096
@@ -27,7 +26,11 @@ MAX_WORLD_TIMEOUT_MS = 2000
 MAX_ASYNC_TIMEOUT_MS = 10000
 MAX_LOOKUP_TIMEOUT_MS = 2000
 
+IDENTITY_SECRET_ENV = "MMORPG_ACCOUNT_DIRECTORY_SECRET_CONTENT_GUARD"  # 查渠道身份的调用方证明，data_service 验同一把
+MIN_HMAC_SECRET_BYTES = 32
+
 _TOML_FORBIDDEN_FIELDS = frozenset((
+    "identity_secret",
     "platform_wechat_app_secret",
     "platform_douyin_app_secret",
 ))
@@ -37,7 +40,7 @@ _TOML_FORBIDDEN_FIELDS = frozenset((
 class ContentGuardConfig:
     """content_guard 无状态节点配置；词库、节点发现与热关停均走 etcd，外部平台密钥仅从环境变量加载。"""
 
-    node_id: int = DEFAULT_NODE_ID
+    node_id: int = 0  # 0 = 登记到 etcd 时自动占号
     host: str = "0.0.0.0"
     grpc_port: int = DEFAULT_GRPC_PORT
     advertise_host: str = "127.0.0.1"
@@ -51,6 +54,7 @@ class ContentGuardConfig:
     resync_sec: float = DEFAULT_RESYNC_SEC
     retry_backoff_sec: float = DEFAULT_RETRY_BACKOFF_SEC
     data_service: str = ""
+    identity_secret: bytes = field(default=b"", repr=False)
 
     # 可选外部平台审核配置（密钥字段仅由环境变量注入，严禁写入 TOML 或 repr）
     platform_wechat_app_id: str = ""
@@ -99,13 +103,11 @@ class ContentGuardConfig:
         raw.setdefault("release_track", settings.release_track)
         raw.setdefault("data_service", str(getattr(settings, "data_service", "") or "").strip())
 
-        advertise = str(raw.get("advertise_host", "") or "").strip()
+        # 副本各登记各的地址；advertise_host 写的是几个副本共用的服务名。
+        advertise = environ.get("POD_IP", "").strip() or str(raw.get("advertise_host", "") or "").strip()
         if not advertise:
-            pod_ip = environ.get("POD_IP", "").strip()
             host = str(raw.get("host", "0.0.0.0") or "").strip()
-            if pod_ip:
-                advertise = pod_ip
-            elif host and host not in ("0.0.0.0", "::"):
+            if host and host not in ("0.0.0.0", "::"):
                 advertise = host
             else:
                 advertise = "127.0.0.1"
@@ -137,13 +139,15 @@ class ContentGuardConfig:
             raw[f"{prefix}_app_secret_env"] = secret_env
             raw[f"{prefix}_app_secret"] = secret_val
 
+        raw["identity_secret"] = str(environ.get(IDENTITY_SECRET_ENV, "") or "").strip().encode()
+
         config = cls(**raw)
         config.validate(settings=settings)
         return config
 
     def validate(self, *, settings: Settings | None = None) -> None:
         """启动期整体校验，不通过则阻止起服。"""
-        if not 0 < self.node_id < (1 << 17):
+        if not 0 <= self.node_id < (1 << 17):
             raise ValueError(f"content_guard node_id invalid: {self.node_id}")
         if not 0 <= self.grpc_port <= 65535:
             raise ValueError(f"content_guard grpc_port invalid: {self.grpc_port}")
@@ -203,6 +207,11 @@ class ContentGuardConfig:
                 parts = urlsplit(base_url)
                 if "${" in base_url or parts.scheme not in ("http", "https") or not parts.hostname:
                     raise ValueError(f"content_guard {prefix}_base_url must be a valid http/https URL")
+
+        if self.has_platform and self.data_service and len(self.identity_secret) < MIN_HMAC_SECRET_BYTES:
+            # 没有这把密钥，每次平台审核都会被 data_service 拒掉，名字类场景一律不可用：起不来比带病起来好。
+            raise ValueError(f"content_guard {IDENTITY_SECRET_ENV} must be at least {MIN_HMAC_SECRET_BYTES} bytes "
+                             "when an external review platform is configured")
 
         if not 0 <= self.platform_sync_timeout_ms <= MAX_SYNC_TIMEOUT_MS:
             raise ValueError(

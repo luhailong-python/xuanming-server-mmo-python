@@ -6,6 +6,7 @@ import asyncio
 import functools
 import os
 import re
+import sqlite3
 import time
 from contextlib import AsyncExitStack
 from pathlib import Path
@@ -16,6 +17,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
+from xuanming import metrics
 from xuanming.cluster import KafkaCommands, LocalDirectory
 from xuanming.data import ConfigTables, PlayerRowCodec, PlayerRowKind, PlayerSnapshot
 from xuanming.data.asset_inventory import balance
@@ -81,6 +83,8 @@ from xuanming.mail.errors import (
 )
 from xuanming.mail.model import (
     MS_PER_DAY,
+    MailAssetOpRow,
+    MailCampaignRow,
     MailRow,
     OP_APPLIED,
     OP_MANUAL,
@@ -89,6 +93,8 @@ from xuanming.mail.model import (
     ROLE_BLOCKER_ASSET_OP,
 )
 from xuanming.mail.node import build_sweeper
+from xuanming.mail.sql_store import _MESSAGE_COLUMNS, _VISIBLE_PREDICATE, _SqlTx
+from xuanming.mail.store import MailStoreCore
 from xuanming.nodes.scene_assets import SceneAssets
 from xuanming.nodes.scene_mail_outbox import MailSender
 from xuanming.protocol import Protocol
@@ -435,8 +441,8 @@ async def test_attachments_validation_boundaries():
                 req.attachments.items.add(config_id=cid, count=cnt)
             return await _call_admin(env, "SendPersonalMail", req, "admin", SECRET_ADMIN)
 
-        # 未知币种 3
-        assert (await send_att(1, currencies=[(3, 10)])).error_message.id == ERR_MAIL_ATTACHMENT_INVALID
+        # 未知币种 4（3 是绑定银两，可以发）
+        assert (await send_att(1, currencies=[(4, 10)])).error_message.id == ERR_MAIL_ATTACHMENT_INVALID
         # 重复币种
         assert (await send_att(2, currencies=[(0, 10), (0, 20)])).error_message.id == ERR_MAIL_ATTACHMENT_INVALID
         # 零金额
@@ -983,7 +989,7 @@ async def test_asset_loop_rejected_retry_and_sticky_partial_manual():
         # 第 3 拍：写入 SQL 已提交账本（故意 partial=False 模拟 partial_seqs 被滑窗挤出），靠粘性 27007 仍转 MANUAL(4) + 17007
         op_row = env.store.state.ops[op_p_id]
         fake_ledger = PROTOCOL.message("PlayerAssetOpLedgerComp")
-        op_obj = await env.store.claim_op(op_p_id, clock() + 50_000, clock() + 60_000, clock() + 90_000, 999)
+        op_obj = await env.store.claim_op(op_p_id, 600, clock() + 50_000, clock() + 60_000, clock() + 90_000, 999)
         assert op_obj is not None
         req_for_ledger = build_asset_op_request(PROTOCOL, op_obj)
         assert record_ledger(fake_ledger, req_for_ledger, Outcome.APPLIED, 0, partial=False) is not None
@@ -1117,7 +1123,7 @@ async def test_role_fence_prepare_apply_purge_and_client_guard():
         assert env.store.state.role_fences[801].version == 1  # 回滚未冻结
 
         # 终结该资产指令为 APPLIED 后，PrepareRoleFreeze 成功提交冻结
-        op_obj = await env.store.claim_op(op_id, env.clock(), env.clock() + 10_000, env.clock() + 60_000, 777)
+        op_obj = await env.store.claim_op(op_id, 801, env.clock(), env.clock() + 10_000, env.clock() + 60_000, 777)
         assert await env.store.finalize_op(
             op_obj, "applied", int(Outcome.APPLIED), 0, partial=False, sql_committed=True, now_ms=env.clock()
         )
@@ -1303,6 +1309,7 @@ def test_mail_config_and_schema_ddl():
         release_track="canary",
         data_service="127.0.0.1:9000",
         redis="redis://127.0.0.1:6379/0",
+        redis_cluster=False,
         kafka="127.0.0.1:9092",
         kafka_generation=1,
         kafka_partitions=256,
@@ -1314,7 +1321,7 @@ def test_mail_config_and_schema_ddl():
     assert cfg.lease_ttl_sec == 60
     assert cfg.runs_background_work is False  # canary 停用后台循环与清理
 
-    # 校验 config/mail_schema.sql 覆盖全部 8 张 mail_* 表 + role_fence 及 4 列 idx_mail_asset_op_0
+    # 校验 config/mail_schema.sql 覆盖全部 9 张 mail_* 表 + role_fence 及 4 列 idx_mail_asset_op_0
     ddl = (Path(__file__).resolve().parents[1] / "config" / "mail_schema.sql").read_text("utf-8")
     for table in (
         "mail_message",
@@ -1325,6 +1332,7 @@ def test_mail_config_and_schema_ddl():
         "mail_state",
         "mail_player_op_seq",
         "mail_asset_op",
+        "mail_request_receipt",
         "role_fence",
     ):
         assert re.search(rf"CREATE TABLE IF NOT EXISTS `?{table}`?", ddl), f"missing table {table}"
@@ -1356,7 +1364,7 @@ async def test_asset_loop_offline_recovery_and_outcome_flip_alert():
 
         # 1) 离线恢复：resolver 返回 (None, True)，ledger_read_min_attempts=1；预先在 SQL 账本记 APPLIED
         ledger = PROTOCOL.message("PlayerAssetOpLedgerComp")
-        op_off = await env.store.claim_op(op_offline_id, clock(), clock() + 100, clock() + 1000, 111)
+        op_off = await env.store.claim_op(op_offline_id, 750, clock(), clock() + 100, clock() + 1000, 111)
         assert op_off is not None
         assert record_ledger(ledger, build_asset_op_request(PROTOCOL, op_off), Outcome.APPLIED, 0) is not None
         await env.store.reschedule_op(op_off, clock(), int(Outcome.NOT_HERE), 0, False, True, clock())  # attempts -> 1
@@ -1378,12 +1386,12 @@ async def test_asset_loop_offline_recovery_and_outcome_flip_alert():
             rnd=lambda: 0.5,
         )
         clock.advance(200)
-        assert await loop_offline.claim_and_process(op_offline_id) is True
+        assert await loop_offline.claim_and_process(op_offline_id, 750) is True
         assert env.store.state.ops[op_offline_id].status == OP_APPLIED
         assert env.store.state.states[(750, mids[0])].claim_state == CLAIM_CLAIMED
 
         # 2) 结局翻转：Scene 回 APPLIED，但 SQL 账本记的是 REJECTED -> Alert，绝不终结
-        op_flip = await env.store.claim_op(op_flip_id, clock(), clock() + 100, clock() + 1000, 222)
+        op_flip = await env.store.claim_op(op_flip_id, 750, clock(), clock() + 100, clock() + 1000, 222)
         assert op_flip is not None
         assert record_ledger(ledger, build_asset_op_request(PROTOCOL, op_flip), Outcome.REJECTED, 27005) is not None
         await env.store.reschedule_op(op_flip, clock(), 0, 0, False, False, clock())
@@ -1403,14 +1411,14 @@ async def test_asset_loop_offline_recovery_and_outcome_flip_alert():
             rnd=lambda: 0.5,
         )
         clock.advance(200)
-        assert await loop_flip.claim_and_process(op_flip_id) is True
+        assert await loop_flip.claim_and_process(op_flip_id, 750) is True
         assert env.store.state.ops[op_flip_id].status == OP_PENDING
         assert env.store.state.states[(750, mids[1])].claim_state == CLAIM_PENDING
 
 
 @_async_test
 async def test_sql_mail_store_isolation_unhex_and_schema_verify():
-    """验证 SqlMailStore 的 RR 列表事务、UNHEX(%s) 二进制绑定以及 verify_schema 门禁。"""
+    """验证 SqlMailStore 的 RR 列表事务、UNHEX(%s) 二进制绑定。"""
     executed: list[tuple[str, tuple]] = []
 
     class _FakeCursor:
@@ -1473,17 +1481,7 @@ async def test_sql_mail_store_isolation_unhex_and_schema_verify():
         def acquire(self):
             return _AcquireCtx(self.conn)
 
-    # 1) verify_schema 检查 9 张表 + role_fence.account VARBINARY(191) + 4 列 idx_mail_asset_op_0
-    responses_ok = [[]] * 9 + [
-        [("varbinary", 191)],
-        [
-            ("idx_mail_asset_op_0", "status"),
-            ("idx_mail_asset_op_0", "next_attempt_ms"),
-            ("idx_mail_asset_op_0", "op_id"),
-            ("idx_mail_asset_op_0", "player_id"),
-        ],
-    ]
-    pool = _FakePool(responses_ok)
+    pool = _FakePool([])
     ids_iter = iter(range(10, 100))
 
     async def next_id():
@@ -1497,9 +1495,8 @@ async def test_sql_mail_store_isolation_unhex_and_schema_verify():
         item_exists=lambda _: True,
         role_directory=FakeRoleDirectory(PROTOCOL),
     )
-    await store.verify_schema()
 
-    # 2) ApplyRoleFence 使用 UNHEX(%s) 绑定 account 字节
+    # 1) ApplyRoleFence 使用 UNHEX(%s) 绑定 account 字节
     executed.clear()
     st = PROTOCOL.message(
         "rolefence.RoleFenceState",
@@ -1512,7 +1509,7 @@ async def test_sql_mail_store_isolation_unhex_and_schema_verify():
     await store.apply_role_fence(st)
     assert any("UNHEX(%s)" in sql and "acct_utf8".encode("utf-8").hex() in args for sql, args in executed)
 
-    # 3) ListMails 事务必须显式切 REPEATABLE READ
+    # 2) ListMails 事务必须显式切 REPEATABLE READ
     executed.clear()
     pool.conn._responses = [
         [],  # SET TRANSACTION ISOLATION LEVEL REPEATABLE READ
@@ -1768,7 +1765,7 @@ async def test_mail_expiry_sweeper_report_only_and_delete_protection_invariants(
             1,
         )
         op_done_id = c_done.results[0].asset_op_id
-        op_done = await env.store.claim_op(op_done_id, clock(), clock() + 10_000, clock() + 60_000, 101)
+        op_done = await env.store.claim_op(op_done_id, 401, clock(), clock() + 10_000, clock() + 60_000, 101)
         assert await env.store.finalize_op(
             op_done, "applied", int(Outcome.APPLIED), 0, partial=False, sql_committed=True, now_ms=clock()
         )
@@ -1816,7 +1813,7 @@ async def test_mail_expiry_sweeper_report_only_and_delete_protection_invariants(
             1,
         )
         op_manual_id = c_man.results[0].asset_op_id
-        op_man = await env.store.claim_op(op_manual_id, clock(), clock() + 10_000, clock() + 60_000, 102)
+        op_man = await env.store.claim_op(op_manual_id, 401, clock(), clock() + 10_000, clock() + 60_000, 102)
         assert await env.store.finalize_op(
             op_man,
             "applied_partial",
@@ -1962,6 +1959,12 @@ async def test_mail_expiry_sweeper_report_only_and_delete_protection_invariants(
             interval_sec=300.0,
             clock_ms=clock,
         )
+
+        async def none_mine():
+            return frozenset()
+
+        idle = await MailExpirySweeper(env.store, owned=none_mine, clock_ms=clock).sweep_once()
+        assert idle.personal.candidates == idle.system.candidates == 0  # 别的副本的片不碰
         rep_only = await report_sweeper.sweep_once()
         assert rep_only is not None
         assert rep_only.personal.candidates == 2
@@ -2025,6 +2028,7 @@ async def test_mail_expiry_sweeper_run_loop_and_canary_disabled_wiring():
             release_track=track,
             data_service="127.0.0.1:9000",
             redis="redis://127.0.0.1:6379/0",
+            redis_cluster=False,
             kafka="127.0.0.1:9092",
             kafka_generation=1,
             kafka_partitions=256,
@@ -2066,6 +2070,9 @@ async def test_mail_expiry_sweeper_run_loop_and_canary_disabled_wiring():
             stop.set()
             return await store.sweep(cutoff_ms, limit, delete_rows, owned_shards=owned_shards)
 
+        async def sweep_terminal_asset_ops(self, cutoff_ms: int, limit: int, delete_rows: bool, *, owned_shards=None):
+            return await store.sweep_terminal_asset_ops(cutoff_ms, limit, delete_rows, owned_shards=owned_shards)
+
     sweeper = MailExpirySweeper(
         _FlakySweepStore(),
         mode=SWEEP_MODE_REPORT_ONLY,
@@ -2073,10 +2080,259 @@ async def test_mail_expiry_sweeper_run_loop_and_canary_disabled_wiring():
         rnd=lambda: 0.0,
     )
     assert await sweeper.sweep_once() is None
-    assert sweeper.last_run_unixtime > 0
+    running = []
+    stop.is_set = lambda check=stop.is_set: running.append("mail_sweep_last_run_unixtime 1" in metrics.render()) or check()
     await sweeper.run(stop_event=stop)
     assert calls["n"] == 2
-    assert sweeper.last_run_unixtime == 0.0
+    assert all(running) and "mail_sweep_last_run_unixtime 1" not in metrics.render()  # 停了就没有序列，不会误报停摆
 
 
 
+
+
+# ----------------------------------------------------------------------------------------------------
+# 10. 开信箱先收集候选、一键清空两条语句、删角分批、终态资产指令清理
+# ----------------------------------------------------------------------------------------------------
+
+
+class _SqliteCursor:
+    """拿 SQLite 真跑一遍收件箱的 SQL（占位符与 FOR UPDATE 换掉，其余原样），并记下语句条数。"""
+
+    def __init__(self, db: sqlite3.Connection) -> None:
+        self._cur = db.cursor()
+        self.statements = 0
+
+    async def execute(self, sql: str, args=()) -> None:
+        self.statements += 1
+        self._cur.execute(sql.replace("%s", "?").replace(" FOR UPDATE", ""), tuple(args))
+
+    async def fetchone(self):
+        return self._cur.fetchone()
+
+    async def fetchall(self):
+        return self._cur.fetchall()
+
+
+@_async_test
+async def test_inbox_candidates_cover_every_visible_mail():
+    now = 1_000
+    db = sqlite3.connect(":memory:")
+    db.execute(f"CREATE TABLE mail_message ({_MESSAGE_COLUMNS})")
+    db.execute(
+        "CREATE TABLE mail_campaign_recipient "
+        "(sender_kind,campaign_id,manifest_generation,player_id,shard_index,mail_id,expire_ms)"
+    )
+    db.execute(
+        "CREATE TABLE mail_state (player_id,mail_id,read_ms,deleted_ms,claim_state,"
+        "current_op_id DEFAULT 0,claim_version DEFAULT 0,reason_tip_id DEFAULT 0,updated_ms DEFAULT 0)"
+    )
+    tx = _SqlTx(_SqliteCursor(db))
+    live, dead = 2_000, 500
+    # (邮件号, 收件人, 帮会, 类型, 活动号, 到期)
+    for mail_id, owner, guild, kind, campaign, expire in (
+        (1, 10, 0, 1, 0, live),  # 10 的个人邮件
+        (2, 10, 0, 1, 0, dead),  # 过期的
+        (3, 10, 0, 1, 0, dead),  # 过期了，但领取还在途
+        (4, 11, 0, 1, 0, live),  # 别人的
+        (5, 0, 0, 2, 0, live),  # 系统邮件
+        (6, 0, 0, 2, 0, dead),
+        (7, 0, 77, 3, 0, live),  # 77 帮的
+        (8, 0, 78, 3, 0, live),
+        (9, 0, 0, 2, 5, live),  # 活动，名单里有 10
+        (10, 0, 77, 3, 6, live),  # 帮会活动，名单里有 11，名单冻结之后他退了帮
+        (11, 0, 0, 0, 7, live),  # 还没封存的活动，名单里有 10
+        (12, 0, 0, 2, 0, live),  # 系统邮件，10 删掉了
+        (13, 0, 0, 2, 8, dead),  # 过期的活动，10 那一份转了人工
+    ):
+        db.execute(
+            f"INSERT INTO mail_message ({_MESSAGE_COLUMNS}) VALUES (?,?,?,?,1,?,'','t','b',?,?,?,?,1)",
+            (mail_id, owner, guild, kind, mail_id, b"x" if mail_id in (1, 9) else b"", mail_id * 10, expire, campaign),
+        )
+    for mail_id, campaign, player, expire in ((9, 5, 10, live), (10, 6, 11, live), (11, 7, 10, live), (13, 8, 10, dead)):
+        await tx.insert_campaign_recipients(
+            MailCampaignRow(
+                sender_kind=1, campaign_id=campaign, manifest_generation=1, mail_id=mail_id, request_id=mail_id,
+                producer="admin", request_hash="", title="", body="", attachments=b"", expire_ms=expire,
+                expected_recipient_count=1, expected_shard_count=1, manifest_hash="", state=2, created_ms=0,
+                sealed_ms=0, kind=2, guild_id=0,
+            ),
+            0,
+            [player],
+        )
+    for player, mail_id, read_ms, deleted_ms, claim in (
+        (10, 3, 1, 0, 2),
+        (10, 12, 1, 900, 0),
+        (10, 13, 1, 0, 4),
+        (10, 5, 1, 0, 0),
+        (10, 1, 1, 0, 1),
+        (10, 2, 1, 0, 0),
+    ):
+        db.execute(
+            "INSERT INTO mail_state (player_id,mail_id,read_ms,deleted_ms,claim_state) VALUES (?,?,?,?,?)",
+            (player, mail_id, read_ms, deleted_ms, claim),
+        )
+
+    for player, guild, expected in ((10, 77, {1, 3, 5, 7, 9, 13}), (11, 0, {4, 5, 10, 12}), (12, 78, {5, 8, 12})):
+        page = await tx.list_visible_page(player, guild, now, None, None, 100)
+        assert [m.mail_id for m, _ in page] == sorted(expected, reverse=True)  # 新的在前
+        # 和不带候选、按可见条件扫整张表的结果逐封相同
+        whole = db.execute(
+            "SELECT m.mail_id FROM mail_message m LEFT JOIN mail_state s ON s.player_id=? AND s.mail_id=m.mail_id "
+            f"WHERE {_VISIBLE_PREDICATE.replace('%s', '?')} AND COALESCE(s.deleted_ms,0)=0 "
+            "AND (m.expire_ms>? OR s.claim_state NOT IN (0,1,3))",
+            (player, player, player, guild, now),
+        ).fetchall()
+        assert {row[0] for row in whole} == expected
+    # 10 没读过 7、9；还能领的是 1、9
+    assert await tx.list_visible_counts(10, 77, now) == (2, 2)
+
+    # 一键清空：读过的 1（附件没领）、3（领取在途）、13（转人工）留下，5 删掉；过期不再显示的 2 不碰。只有一读一写两条语句
+    cursor = tx._cur
+    cursor.statements = 0
+    assert await MailStoreCore._clear_read_mails(tx, 10, 77, now) == ([5], [1, 3, 13])
+    assert cursor.statements == 2
+    assert db.execute("SELECT deleted_ms FROM mail_state WHERE player_id=10 AND mail_id IN (2,5)").fetchall() == [
+        (now,),
+        (0,),
+    ]
+
+
+@_async_test
+async def test_resend_after_the_mail_row_is_swept_returns_the_original_mail():
+    """发件方重试多久都不会重复发物：邮件行过期清掉以后，判重收据还在。"""
+    async with AsyncExitStack() as stack:
+        clock = FakeClock(1_700_000_000_000)
+        env = await _start_mail_server(stack, clock=clock)
+        env.role_dir.register(402, "acc_402", 1)
+        expire_ms = clock() + MS_PER_DAY
+
+        async def send(amount: int):
+            request = PROTOCOL.message(
+                "mailpb.SendMailRequest", sender_kind=1, request_id=7, recipient_player_id=402, title="t", body="b",
+                expire_ms=expire_ms,
+            )
+            request.attachments.currencies.add(currency_type=0, amount=amount)
+            return await _call_admin(env, "SendPersonalMail", request, "admin", SECRET_ADMIN)
+
+        first = await send(10)
+        assert first.mail_id and not first.duplicated
+        clock.advance(60 * MS_PER_DAY)
+        swept = await MailExpirySweeper(env.store, mode=SWEEP_MODE_DELETE, clock_ms=clock).sweep_once()
+        assert swept.personal.deleted == 1
+
+        again = await send(10)
+        assert (again.mail_id, again.duplicated, again.error_message.id) == (first.mail_id, True, 0)
+        assert (await send(11)).error_message.id == ERR_MAIL_REQUEST_CONFLICT
+
+
+@_async_test
+async def test_role_purge_runs_in_batches_until_nothing_is_left(monkeypatch):
+    monkeypatch.setattr("xuanming.mail.store.PURGE_BATCH_STATEMENTS", 2)
+    async with AsyncExitStack() as stack:
+        env = await _start_mail_server(stack)
+        env.role_dir.register(811, "acc_811", 1)
+        for request_id in range(3):
+            sent = await _call_admin(
+                env,
+                "SendPersonalMail",
+                PROTOCOL.message(
+                    "mailpb.SendMailRequest", sender_kind=1, request_id=7100 + request_id, recipient_player_id=811,
+                    title="t", body="b",
+                ),
+                "admin",
+                SECRET_ADMIN,
+            )
+            assert sent.error_message.id == 0
+        tombstone = PROTOCOL.message(
+            "rolefence.RoleFenceState", player_id=811, owner_revision=1, version=9, home_zone=1
+        )
+        # 一批最多两行、只删一张表的：3 封信两批、3 条状态两批、信箱行一批，最后一次回「没有剩的」
+        left = [await env.store.purge_removed_role(tombstone) for _ in range(6)]
+        assert left == [True, True, True, True, True, False]
+        state = env.store.state
+        assert not state.messages and not state.states and 811 not in state.boxes
+        # 接口在预算内一直做到干净为止
+        purged = await _call_fence(
+            env, "PurgeRemovedRole", PROTOCOL.message("rolefence.PurgeRemovedRoleRequest", state=tombstone)
+        )
+        assert not purged.retry
+
+
+@_async_test
+async def test_terminal_asset_ops_are_swept_but_pending_and_manual_never():
+    clock = FakeClock(1_700_000_000_000)
+    store = MemoryMailStore(PROTOCOL, clock_ms=clock)
+    old = clock() - 31 * MS_PER_DAY
+    for op_id, status, final_ms in (
+        (1, OP_PENDING, old),
+        (2, 2, old),
+        (3, 3, old),
+        (4, 4, old),  # 等人工
+        (5, 5, old),
+        (6, 2, clock() - 29 * MS_PER_DAY),  # 还没满 30 天
+    ):
+        store.state.ops[op_id] = MailAssetOpRow(
+            op_id=op_id, player_id=400 + op_id, stream=5, seq=op_id, stream_epoch=1, mail_id=op_id, claim_version=1,
+            status=status, payload=b"", tx_type=1, attempts=0, next_attempt_ms=final_ms, lease_until_ms=0,
+            lease_token=0, last_outcome=0, last_reason=0, durable=1, reason_tip_id=0, created_ms=final_ms,
+            updated_ms=final_ms, last_send_ms=0,
+        )
+    report_only = MailExpirySweeper(store, mode=SWEEP_MODE_REPORT_ONLY, clock_ms=clock)
+    stats = await report_only.sweep_asset_ops_once()
+    assert (stats.candidates, stats.deleted) == (3, 0) and len(store.state.ops) == 6
+
+    async def owned():
+        return frozenset({402 % 64})  # 2 号指令那名玩家的片
+
+    # 缺省就是删；分了工就只删自己那几片
+    stats = await MailExpirySweeper(store, owned=owned, clock_ms=clock).sweep_asset_ops_once()
+    assert (stats.candidates, stats.deleted) == (1, 1) and sorted(store.state.ops) == [1, 3, 4, 5, 6]
+    stats = await MailExpirySweeper(store, clock_ms=clock).sweep_asset_ops_once()
+    assert (stats.candidates, stats.deleted) == (2, 2)
+    assert sorted(store.state.ops) == [1, 4, 6]
+
+
+@_async_test
+async def test_an_offline_players_attachments_are_retried_every_minute():
+    async with AsyncExitStack() as stack:
+        clock = FakeClock(time.time_ns() // 1_000_000)
+        env = await _start_mail_server(stack, clock=clock)
+        env.role_dir.register(751, "acc_751", 1)
+        req = PROTOCOL.message(
+            "mailpb.SendMailRequest", sender_kind=1, request_id=9711, recipient_player_id=751, title="late", body="b"
+        )
+        req.attachments.currencies.add(currency_type=0, amount=40)
+        sent = await _call_admin(env, "SendPersonalMail", req, "admin", SECRET_ADMIN)
+        claimed = await _call_client(
+            env, "ClaimMailAttachments", PROTOCOL.message("mailpb.ClaimMailAttachmentsRequest", mail_ids=[sent.mail_id]), 751, "acc_751", 1
+        )
+        op_id = claimed.results[0].asset_op_id
+        ledger = PROTOCOL.message("PlayerAssetOpLedgerComp")
+
+        class _Ledger:
+            async def read_sql_committed_ledger(self, player_id: int):
+                return ledger
+
+        async def scene_applies(path: str, raw: bytes, *, timeout=None) -> bytes:
+            assert record_ledger(ledger, PROTOCOL.parse("AssetOpRequest", raw), Outcome.APPLIED, 0) is not None
+            return PROTOCOL.message("AssetOpResponse", outcome=int(Outcome.APPLIED), durable=True).SerializeToString()
+
+        async def row():
+            return await env.store._driver.run_tx(lambda tx: tx.lock_asset_op(op_id, 751))
+
+        def loop(*shards: int) -> AssetDeliveryLoop:
+            async def owned() -> frozenset[int]:
+                return frozenset(shards)
+
+            return AssetDeliveryLoop(PROTOCOL, env.store, caller, _Ledger(), clock_ms=clock, owned=owned)
+
+        resolver = _StaticSceneResolver(None, absent=True)
+        caller = AssetOpCaller(PROTOCOL, resolver, SECRET_ASSET_MAIL, requery_delays_sec=(), clock_ms=clock)
+        clock.advance(72_000)
+        assert await loop(*(set(range(64)) - {751 % 64})).tick() == 0  # 不归本副本的片不扫
+        for _ in range(8):
+            clock.advance(72_000)
+            assert await loop(751 % 64).tick() == 1  # 投过几次仍不在线也不停放
+        resolver.target = SceneTarget("scene-1", scene_applies)
+        clock.advance(72_000)
+        assert await loop(751 % 64).tick() == 1 and (await row()).status == OP_APPLIED

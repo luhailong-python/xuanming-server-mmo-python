@@ -11,8 +11,7 @@ import logging
 import random
 import re
 import time
-from collections.abc import Awaitable, Callable
-from pathlib import Path
+from collections.abc import Awaitable, Callable, Sequence
 from typing import TypeVar
 
 import aiomysql
@@ -35,12 +34,12 @@ from .store import (
     ChatStoreCore,
     ContentReviewer,
     ProfileReader,
+    RecheckKey,
     _TxRollbackReturn,
 )
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_FILE = Path(__file__).resolve().parents[3] / "config" / "chat_schema.sql"
 DB_NOW_MS = "CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000 AS UNSIGNED)"
 LOCK_ERRORS = (1205, 1213, 9007)  # 锁等待超时、死锁、TiDB 写冲突
 DUP_ENTRY = 1062
@@ -55,7 +54,8 @@ _RECEIPT_SELECT_SQL = (
 )
 _CHAT_TABLES_IN = (
     "('chat_send_authority','chat_policy','chat_world_retraction',"
-    "'chat_report','chat_repeat_event','chat_private_daily_target')"
+    "'chat_report','chat_repeat_event','chat_private_daily_target',"
+    "'chat_platform_recheck','chat_platform_recheck_claim','chat_platform_recheck_done')"
 )
 
 _EXPECTED_INDEXES = {
@@ -69,6 +69,10 @@ _EXPECTED_INDEXES = {
     "chat_report/idx_chat_report_target": "target_sender_player_id,send_time_ms",
     "chat_repeat_event/PRIMARY": "content_hash,accepted_ms,sender_player_id",
     "chat_private_daily_target/PRIMARY": "sender_player_id,day_ymd,target_player_id",
+    "chat_platform_recheck/PRIMARY": "sender_player_id,accepted_ms",
+    "chat_platform_recheck/idx_chat_recheck_ms": "accepted_ms,sender_player_id",
+    "chat_platform_recheck_claim/PRIMARY": "sender_player_id,accepted_ms,attempt",
+    "chat_platform_recheck_done/PRIMARY": "sender_player_id,accepted_ms",
 }
 
 _EXPECTED_COLUMNS = {
@@ -107,6 +111,19 @@ _EXPECTED_COLUMNS = {
     "chat_private_daily_target/day_ymd": "int unsigned",
     "chat_private_daily_target/target_player_id": "bigint unsigned",
     "chat_private_daily_target/accepted_at": "datetime(3)",
+    "chat_platform_recheck/sender_player_id": "bigint unsigned",
+    "chat_platform_recheck/accepted_ms": "bigint unsigned",
+    "chat_platform_recheck/accepted_at": "datetime(3)",
+    "chat_platform_recheck_claim/sender_player_id": "bigint unsigned",
+    "chat_platform_recheck_claim/accepted_ms": "bigint unsigned",
+    "chat_platform_recheck_claim/attempt": "int unsigned",
+    "chat_platform_recheck_claim/claimed_ms": "bigint unsigned",
+    "chat_platform_recheck_claim/accepted_at": "datetime(3)",
+    "chat_platform_recheck_done/sender_player_id": "bigint unsigned",
+    "chat_platform_recheck_done/accepted_ms": "bigint unsigned",
+    "chat_platform_recheck_done/outcome": "tinyint unsigned",
+    "chat_platform_recheck_done/done_ms": "bigint unsigned",
+    "chat_platform_recheck_done/accepted_at": "datetime(3)",
 }
 
 T = TypeVar("T")
@@ -335,6 +352,93 @@ class _SqlTx:
             ),
         )
 
+    # -- 世界频道平台补审待办（对齐 Go authority/platform_recheck.go） --
+
+    async def enqueue_platform_recheck(self, sender_player_id: int, accepted_ms: int, accepted_at: str) -> None:
+        await self._cur.execute(
+            "INSERT INTO chat_platform_recheck(sender_player_id,accepted_ms,accepted_at) VALUES (%s,%s,%s)",
+            (sender_player_id, accepted_ms, accepted_at),
+        )
+
+    async def _recheck_keys(self, sql: str, args: tuple) -> list[RecheckKey]:
+        await self._cur.execute(sql, args)
+        return [(int(row[0]), int(row[1])) for row in await self._cur.fetchall()]
+
+    async def list_platform_rechecks(self, after: RecheckKey, limit: int) -> list[RecheckKey]:
+        return await self._recheck_keys(
+            "SELECT accepted_ms,sender_player_id FROM chat_platform_recheck "
+            "WHERE accepted_ms>=%s AND (accepted_ms>%s OR sender_player_id>%s) "
+            "ORDER BY accepted_ms,sender_player_id LIMIT %s",
+            (after[0], *after, limit),
+        )
+
+    async def finished_platform_rechecks(self, keys: Sequence[RecheckKey]) -> set[RecheckKey]:
+        in_page, args = _recheck_in(keys)
+        return set(
+            await self._recheck_keys(
+                f"SELECT accepted_ms,sender_player_id FROM chat_platform_recheck_done WHERE {in_page}", args
+            )
+        )
+
+    async def leased_platform_rechecks(self, keys: Sequence[RecheckKey], claimed_after_ms: int) -> set[RecheckKey]:
+        in_page, args = _recheck_in(keys)
+        return set(
+            await self._recheck_keys(
+                f"SELECT accepted_ms,sender_player_id FROM chat_platform_recheck_claim WHERE {in_page} AND claimed_ms>%s",
+                (*args, claimed_after_ms),
+            )
+        )
+
+    async def read_platform_recheck_claims(self, key: RecheckKey) -> tuple[int, int]:
+        await self._cur.execute(
+            "SELECT COUNT(*),COALESCE(MAX(claimed_ms),0) FROM chat_platform_recheck_claim "
+            "WHERE accepted_ms=%s AND sender_player_id=%s",
+            key,
+        )
+        row = await self._cur.fetchone()
+        return int(row[0]), int(row[1])
+
+    async def insert_platform_recheck_claim(
+        self, key: RecheckKey, attempt: int, claimed_ms: int, accepted_at: str
+    ) -> bool:
+        await self._cur.execute(
+            "INSERT IGNORE INTO chat_platform_recheck_claim"
+            "(accepted_ms,sender_player_id,attempt,claimed_ms,accepted_at) VALUES (%s,%s,%s,%s,%s)",
+            (*key, attempt, claimed_ms, accepted_at),
+        )
+        return int(self._cur.rowcount) > 0  # 0 行 = 别的副本先认领了这一次
+
+    async def is_world_retracted(self, key: RecheckKey) -> bool:
+        await self._cur.execute(
+            "SELECT 1 FROM chat_world_retraction WHERE accepted_ms=%s AND sender_player_id=%s LIMIT 1", key
+        )
+        return await self._cur.fetchone() is not None
+
+    async def read_accepted_request(self, key: RecheckKey, stream_key_bytes: bytes) -> bytes | None:
+        await self._cur.execute(
+            "SELECT request_payload FROM chat_send_authority "
+            "WHERE accepted_ms=%s AND player_id=%s AND state=%s AND stream_key=UNHEX(%s) LIMIT 1",
+            (*key, ACCEPTED_STATE, stream_key_bytes.hex()),
+        )
+        row = await self._cur.fetchone()
+        return None if row is None else _to_bytes(row[0])
+
+    async def insert_platform_recheck_done(
+        self, key: RecheckKey, outcome: int, done_ms: int, accepted_at: str
+    ) -> None:
+        # 记过就不再记：两个副本都判了「放弃」也只有一行
+        await self._cur.execute(
+            "INSERT IGNORE INTO chat_platform_recheck_done"
+            "(accepted_ms,sender_player_id,outcome,done_ms,accepted_at) VALUES (%s,%s,%s,%s,%s)",
+            (*key, outcome, done_ms, accepted_at),
+        )
+
+
+def _recheck_in(keys: Sequence[RecheckKey]) -> tuple[str, tuple[int, ...]]:
+    marks = ",".join(["(%s,%s)"] * len(keys))
+    args = tuple(value for accepted_ms, sender in keys for value in (sender, accepted_ms))
+    return f"(sender_player_id,accepted_ms) IN ({marks})", args
+
 
 class _SqlDriver:
     """基于 aiomysql 连接池的聊天存储驱动。"""
@@ -413,17 +517,8 @@ class SqlChatStore(ChatStoreCore):
             monotonic_clock=monotonic_clock,
         )
 
-    async def bootstrap(self, schema: Path = SCHEMA_FILE) -> None:
-        """幂等执行 config/chat_schema.sql 中的 6 张权威表 DDL。"""
-        text = "\n".join(line for line in schema.read_text("utf-8").splitlines() if not line.startswith("--"))
-        async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:
-            for statement in re.split(r";\s*\n", text):
-                sql = statement.strip().rstrip(";")
-                if sql:
-                    await cursor.execute(sql)
-
     async def verify_schema(self) -> None:
-        """启动前核对 6 张表的列集合、索引、非空约束与列类型（与 Go CheckSchema 对齐）。"""
+        """启动前核对 9 张表的列集合、索引、非空约束与列类型（与 Go CheckSchema 对齐）。"""
         async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:
             for probe in (
                 "SELECT player_id,request_id,owner_account,owner_revision,request_digest,request_payload,"
@@ -435,6 +530,10 @@ class SqlChatStore(ChatStoreCore):
                 "reported_ms,accepted_at FROM chat_report LIMIT 0",
                 "SELECT content_hash,accepted_ms,sender_player_id,accepted_at FROM chat_repeat_event LIMIT 0",
                 "SELECT sender_player_id,day_ymd,target_player_id,accepted_at FROM chat_private_daily_target LIMIT 0",
+                "SELECT sender_player_id,accepted_ms,accepted_at FROM chat_platform_recheck LIMIT 0",
+                "SELECT sender_player_id,accepted_ms,attempt,claimed_ms,accepted_at "
+                "FROM chat_platform_recheck_claim LIMIT 0",
+                "SELECT sender_player_id,accepted_ms,outcome,done_ms,accepted_at FROM chat_platform_recheck_done LIMIT 0",
             ):
                 await cursor.execute(probe)
 
@@ -534,7 +633,7 @@ async def open_pool(
     minsize: int = 1,
 ):
     """创建 READ-COMMITTED / autocommit / utf8mb4 连接池。"""
-    return await aiomysql.create_pool(
+    return portal_sql.track_pool("chat", await aiomysql.create_pool(
         host=host,
         port=port,
         user=user,
@@ -545,5 +644,5 @@ async def open_pool(
         connect_timeout=3,
         autocommit=True,
         charset="utf8mb4",
-        init_command="SET SESSION transaction_isolation='READ-COMMITTED'",
-    )
+        init_command=f"SET SESSION transaction_isolation='READ-COMMITTED', {portal_sql.STRICT_MODE}",
+    ))

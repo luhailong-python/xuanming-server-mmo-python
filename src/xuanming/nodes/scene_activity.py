@@ -1,9 +1,26 @@
 """从任务完成事实计算周期活跃度和幂等阈值奖励。"""
 
+from ..localization import encode, encode_table
 from .scene_mission import now_ms, reward_items
 
 MAX_LEDGER = 4096
 MAX_UINT64 = (1 << 64) - 1
+
+# 发给客户端的多语言文本号（ServerText.xlsx），注释是中文原文。
+_TEXT_VITALITY_UNCONFIGURED = 202122  # 活跃规则与阈值奖励尚未配置
+_TEXT_VITALITY_INVALID = 202123  # 活跃配置异常或尚未开放
+_TEXT_REWARD_CLAIMED = 202124  # 已领取
+_TEXT_POINTS_NOT_ENOUGH = 202126  # 活跃积分尚未达到门槛
+_TEXT_CANNOT_CLAIM_NOW = 202127  # 当前状态暂不可领取
+_TEXT_CONFIG_INVALID = 202128  # 活动配置异常，暂不可参与
+_TEXT_UNSCHEDULED = 202129  # 活动尚未排期，敬请期待
+_TEXT_UPCOMING = 202130  # 活动尚未开始
+_TEXT_ENDED = 202131  # 活动已结束
+_TEXT_PERIOD_ONCE_PER_CHAR = 202140  # 每角色一次
+_TEXT_REWARD_CONFIG_INVALID = 202141  # 活动奖励配置异常，暂不可参与
+_TEXT_CHECK_MISSION_PAGE = 202142  # 请在任务页查看活动进度
+_TEXT_FINISH_SAME_TYPE = 202143  # 请先完成同类型活动任务
+_TEXT_CONDITION_NOT_MET = 202144  # 活动所需玩法或当前状态暂不满足参与条件
 
 
 def schedule(protocol, tables, mission, stamp: int):
@@ -15,23 +32,26 @@ def schedule(protocol, tables, mission, stamp: int):
         and (not row.baseline_start_at_ms or row.baseline_end_at_ms <= row.baseline_start_at_ms)
         or row.enabled and not row.baseline_start_at_ms
     ):
-        info.unavailable_reason = "活动配置异常，暂不可参与"
+        info.unavailable_reason = encode(_TEXT_CONFIG_INVALID)
         return 1002, info
     info.activity_id = info.mission_id = mission.id
     info.reward_id = mission.reward_id
     info.entry_kind = 1
     if row:
-        for key in ("definition_key", "configuration_revision", "category", "name", "description",
-                    "icon_key", "vitality_points"):
+        for key in ("definition_key", "configuration_revision", "category", "icon_key", "vitality_points"):
             setattr(info, key, getattr(row, key))
+        # 活动名与说明是混源字段（还有节日兽、通行证条目），下发配置表令牌；表里留空则不下发。
+        for key in ("name", "description"):
+            if getattr(row, key):
+                setattr(info, key, encode_table("ActivitySchedule", row.id, key))
     if not row or not row.enabled:
-        info.unavailable_reason = "活动尚未排期，敬请期待"
+        info.unavailable_reason = encode(_TEXT_UNSCHEDULED)
         return 0, info
     info.starts_at_ms, info.ends_at_ms = row.baseline_start_at_ms, row.baseline_end_at_ms
     if stamp < info.starts_at_ms:
-        info.status, info.unavailable_reason = 1, "活动尚未开始"
+        info.status, info.unavailable_reason = 1, encode(_TEXT_UPCOMING)
     elif stamp >= info.ends_at_ms:
-        info.status, info.unavailable_reason = 3, "活动已结束"
+        info.status, info.unavailable_reason = 3, encode(_TEXT_ENDED)
     else:
         info.status = 2
     return 0, info
@@ -125,7 +145,7 @@ class Activities:
         types = set()
         for key, amount in sorted(counts.items()):
             item = self.tables["Item"].get(key)
-            destination.add(item_config_id=key, count=amount, name=item.name, icon_key=item.icon_key)
+            destination.add(item_config_id=key, count=amount, icon_key=item.icon_key)
             types.add(4 if item.equip_kind else 3)
         return types
 
@@ -134,11 +154,11 @@ class Activities:
             return 1002
         rule = self._rule()
         if rule is None:
-            out.unavailable_reason = "活跃规则与阈值奖励尚未配置"
+            out.unavailable_reason = encode(_TEXT_VITALITY_UNCONFIGURED)
             return 0
         period, thresholds = _period(rule, stamp), self._thresholds(rule)
         if not period or thresholds is None:
-            out.unavailable_reason = "活跃配置异常或尚未开放"
+            out.unavailable_reason = encode(_TEXT_VITALITY_INVALID)
             return 0
         out.available = True
         out.rule_id, out.configuration_revision = rule.id, rule.configuration_revision
@@ -154,11 +174,11 @@ class Activities:
                                and len(ledger.claims) < MAX_LEDGER and self._can_claim(player))
             self._display(reward_items(self.tables, row.reward_id), shown.items)
             if shown.claimed:
-                shown.unavailable_reason = "已领取"
+                shown.unavailable_reason = encode(_TEXT_REWARD_CLAIMED)
             elif out.points < row.required_points:
-                shown.unavailable_reason = "活跃积分尚未达到门槛"
+                shown.unavailable_reason = encode(_TEXT_POINTS_NOT_ENOUGH)
             elif not shown.can_claim:
-                shown.unavailable_reason = "当前状态暂不可领取"
+                shown.unavailable_reason = encode(_TEXT_CANNOT_CLAIM_NOW)
         return 0
 
     def get(self, world, player, route, request):
@@ -180,20 +200,20 @@ class Activities:
                 continue
             info.completion_count_known = True
             info.completed_count = int(self.missions.is_completed(scope, mission.id))
-            info.completion_limit, info.completion_period = 1, "每角色一次"
+            info.completion_limit, info.completion_period = 1, encode(_TEXT_PERIOD_ONCE_PER_CHAR)
             counts = reward_items(self.tables, mission.reward_id)
             if counts is None:
-                info.unavailable_reason = "活动奖励配置异常，暂不可参与"
+                info.unavailable_reason = encode(_TEXT_REWARD_CONFIG_INVALID)
             else:
                 info.reward_types.extend(sorted(self._display(counts, info.rewards)))
                 if info.status == 2:
                     error = self.missions._accept_error(scope, mission, stamp)
                     info.can_participate = not error and self.scene.mutable(player)
                     if not info.can_participate:
-                        info.unavailable_reason = {
-                            5004: "请在任务页查看活动进度", 5001: "请在任务页查看活动进度",
-                            5000: "请先完成同类型活动任务",
-                        }.get(error, "活动所需玩法或当前状态暂不满足参与条件")
+                        info.unavailable_reason = encode({
+                            5004: _TEXT_CHECK_MISSION_PAGE, 5001: _TEXT_CHECK_MISSION_PAGE,
+                            5000: _TEXT_FINISH_SAME_TYPE,
+                        }.get(error, _TEXT_CONDITION_NOT_MET))
             response.activities.append(info)
         festival_beast = getattr(self.scene, "festival_beast", None)
         if festival_beast is not None and hasattr(festival_beast, "append_activity_catalog_entry"):

@@ -18,6 +18,7 @@ from xuanming.login import (
     anti_addiction,
     gate_drain,
     keys,
+    nppa,
     password_auth,
     queue,
     tips,
@@ -31,6 +32,8 @@ from xuanming.login.logic import (
     enter_game,
     login,
 )
+from xuanming.login.metrics import GATE_PICK_EXCLUDED, GATE_PICK_FALLBACK
+from xuanming.login.queue import GateCandidate, pick_gate
 from xuanming.login.service import LoginService, ServiceContext
 from xuanming.login.sessions import PlayerLocator
 from xuanming.login.tokens import AccessRejected, TokenManager
@@ -409,6 +412,18 @@ def test_login_queue_enqueue_admit_poll_retake_and_full():
 # ── 2. Gate Drain 监控与 RequestGateMigration ───────────────────────────────────────────────────
 
 
+def test_gate_picks_are_counted_by_the_reason_a_gate_was_left_out():
+    def gate(node_id, **state):
+        return GateCandidate(node_id=node_id, ip="g", port=1, zone_id=1, **state)
+
+    stale, draining, full = gate(2, stale=True), gate(3, draining=True), gate(4, player_count=90, max_connections=100)
+    assert pick_gate([gate(1), stale, draining]).node_id == 1
+    assert pick_gate([stale, draining, full]).node_id in (3, 4)  # 只剩还在写登记的
+    assert pick_gate([stale]).node_id == 2
+    assert [GATE_PICK_EXCLUDED.value(reason=reason) for reason in ("stale", "draining", "full")] == [2, 1, 0]
+    assert [GATE_PICK_FALLBACK.value(reason=reason) for reason in ("stale", "draining", "full", "mixed")] == [1, 0, 0, 1]
+
+
 def test_gate_drain_monitor_and_migration():
     async def exercise():
         protocol = Protocol()
@@ -498,7 +513,7 @@ def test_zone_role_count_and_real_name_anti_addiction():
             rdb, anti_addiction.SandboxNppaVerifier(), ctx.data, daily_limit=3, clock=lambda: clock_now[0],
         )
         aa = anti_addiction.AntiAddictionService(
-            protocol, real_name_svc,
+            protocol, real_name_svc, nppa.SessionLedger(rdb, ctx.config.session_ttl_ms),
             calendar=anti_addiction.PlayCalendar(["2026-10-01"]),
             clock=lambda: clock_now[0],
         )

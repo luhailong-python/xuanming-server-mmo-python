@@ -9,6 +9,7 @@ import json
 import logging
 from pathlib import Path
 import random
+import time
 from types import SimpleNamespace
 
 import aiohttp
@@ -73,7 +74,6 @@ from xuanming.content_guard import (
     marshal_lexicon,
     mode_name,
     parse_category,
-    parse_channel_account,
     parse_lexicon,
     parse_mode,
     parse_pointer,
@@ -84,8 +84,10 @@ from xuanming.content_guard import (
     wechat_label_category,
     wechat_scene_code,
 )
+from xuanming.content_guard.metrics import CHECKS
 from xuanming.content_guard.textnorm import _T2S
-from xuanming.grpc_runtime import GrpcClient, serve_grpc
+from xuanming.grpc_runtime import GrpcClient, serve_grpc, verify_service_call
+from xuanming.metrics import render
 from xuanming.protocol import Protocol
 from xuanming.settings import Settings
 
@@ -802,6 +804,10 @@ def test_grpc_loopback_check_text_boundaries_require_lexicon_and_platform(caplog
             with pytest.raises(grpc.aio.AioRpcError) as exc_ext:
                 await call("CheckText", scene=1, text="逍遥剑仙", account="wx_openid_1")
             assert exc_ext.value.code() == grpc.StatusCode.UNAVAILABLE
+            counted = CHECKS._series
+            assert sum(n for (_, verdict, _), n in counted.items() if verdict == "unavailable") == 2  # 没词库那次和平台这次
+            assert counted["unknown", "invalid", "none"] == 2
+            assert "content_guard_lexicon_version 7\n" in render()
 
             # 10. 无平台审核器时的打码回归
             service._reviewer = None
@@ -1088,13 +1094,11 @@ def test_douyin_adapter_pass_reject_prob_and_401_retry(caplog):
 
 
 def test_platform_router_identity_cache_and_end_to_end_grpc(caplog):
-    assert parse_channel_account("wx_open1") == (PROVIDER_WECHAT, "open1")
-    assert parse_channel_account("dy_open2") == (PROVIDER_DOUYIN, "open2")
-    assert parse_channel_account("wx_") == ("", "")
-    assert parse_channel_account("guest_1") == ("", "")
     assert provider_from_identity(Identity("wechat_minigame", "oid-w", "acc")) == (PROVIDER_WECHAT, "oid-w")
     assert provider_from_identity(Identity("douyin_minigame", "oid-d", "acc")) == (PROVIDER_DOUYIN, "oid-d")
-    assert provider_from_identity(Identity("", "", "wx_fallback_oid")) == (PROVIDER_WECHAT, "fallback_oid")
+    # 账号名后缀是 unionid，App 端微信登录的 openid 属于另一个 AppID：都不能拿去审核
+    assert provider_from_identity(Identity("", "", "wx_unionid")) == ("", "")
+    assert provider_from_identity(Identity("wechat", "oid-app", "wx_unionid")) == ("", "")
     assert is_platform_skipped_scene(6) is True
     assert is_platform_skipped_scene(7) is True
     assert is_platform_skipped_scene(8) is True
@@ -1102,12 +1106,15 @@ def test_platform_router_identity_cache_and_end_to_end_grpc(caplog):
 
     async def exercise():
         protocol = Protocol()
-        ds_calls: list[int] = []
+        ds_calls: list[int | str] = []
+        secret = b"content-guard-directory-secret-01"
         now = [100.0]
 
         async def handle_get_identity(request, context, path):
+            assert verify_service_call(path, request, "content_guard", time.time_ns() // 1_000_000, secret)
             pid = int(request.player_id)
-            ds_calls.append(pid)
+            assert not (pid and request.account)
+            ds_calls.append(pid or request.account)
             if pid == 99:
                 return protocol.message("data_service.GetPlayerChannelIdentityResponse", retry=True)
             if pid == 88:
@@ -1165,7 +1172,7 @@ def test_platform_router_identity_cache_and_end_to_end_grpc(caplog):
             ("POST", "/api/v2/tags/text/antidirt", dy_check),
         ])
 
-        lookup = GrpcIdentityLookup(protocol, f"127.0.0.1:{ds_port}", timeout_sec=0.15)
+        lookup = GrpcIdentityLookup(protocol, f"127.0.0.1:{ds_port}", secret, timeout_sec=0.15)
         wx_adapter = WeChatAdapter("wx-app", "wx-sec", base_url=base_url)
         dy_adapter = DouyinAdapter("dy-app", "dy-sec", base_url=base_url)
         router = PlatformRouter(
@@ -1203,14 +1210,15 @@ def test_platform_router_identity_cache_and_end_to_end_grpc(caplog):
                 assert resp.pending_platform_review is False
             assert ds_calls == []
 
-            # 2. 直传 wx_ 前缀账号（建角无 player_id）：直接命中微信，不查 DataService
-            resp = await call("CheckText", scene=1, player_id=0, account="wx_direct_1", text="绝密建角名")
+            # 2. 建角时角色还没发号：按账号查目录里记的渠道，不从账号名猜
+            resp = await call("CheckText", scene=1, player_id=0, account="acc_direct_1", text="绝密建角名")
             assert resp.verdict == int(Verdict.REJECT)
             assert resp.category == int(Category.AD)
-            assert ds_calls == []
+            assert ds_calls == ["acc_direct_1"]
+            ds_calls.clear()
 
-            # 3. 仅传 player_id 走 DataService.GetPlayerChannelIdentity 且命中 5 分钟 TTL 缓存
-            resp1 = await call("CheckText", scene=1, player_id=12, text="角色名一")
+            # 3. 传 player_id 走 DataService.GetPlayerChannelIdentity 且命中 5 分钟 TTL 缓存
+            resp1 = await call("CheckText", scene=1, player_id=12, account="acc_12", text="角色名一")
             resp2 = await call("CheckText", scene=1, player_id=12, text="角色名二")
             assert resp1.verdict == int(Verdict.REJECT)
             assert resp2.verdict == int(Verdict.REJECT)
@@ -1272,7 +1280,7 @@ def test_platform_router_identity_cache_and_end_to_end_grpc(caplog):
             # 10. 名字类超过 sync_timeout_ms(300ms < 450ms) -> fail-closed gRPC UNAVAILABLE
             wx_state["delay"] = 0.45
             with pytest.raises(grpc.aio.AioRpcError) as exc_timeout:
-                await call("CheckText", scene=1, player_id=0, account="wx_direct_1", text="绝密起名超时")
+                await call("CheckText", scene=1, player_id=0, account="acc_direct_1", text="绝密起名超时")
             assert exc_timeout.value.code() == grpc.StatusCode.UNAVAILABLE
         finally:
             await cg_client.close()
@@ -1358,10 +1366,12 @@ def test_platform_config_env_only_secrets_and_build_platform_router():
             "platform_lookup_timeout_ms": 120,
         },
     )
-    cfg = ContentGuardConfig.from_settings(
-        full_settings,
-        environ={"CG_WX_SECRET": "secret-wechat-val", "CG_DY_SECRET": "secret-douyin-val"},
-    )
+    environ = {"CG_WX_SECRET": "secret-wechat-val", "CG_DY_SECRET": "secret-douyin-val"}
+    with pytest.raises(ValueError, match="MMORPG_ACCOUNT_DIRECTORY_SECRET_CONTENT_GUARD"):  # 查不了渠道身份就别起来
+        ContentGuardConfig.from_settings(full_settings, environ=environ)
+    environ["MMORPG_ACCOUNT_DIRECTORY_SECRET_CONTENT_GUARD"] = "content-guard-directory-secret-01"
+    cfg = ContentGuardConfig.from_settings(full_settings, environ=environ)
+    assert "content-guard-directory-secret-01" not in repr(cfg)
     assert cfg.has_platform is True
     assert "secret-wechat-val" not in repr(cfg)
     assert "secret-douyin-val" not in repr(cfg)

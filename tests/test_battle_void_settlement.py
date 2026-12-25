@@ -1,11 +1,17 @@
+"""战斗结算入账：作废局、缺配置延后、币种版本差、捉宠入栏，以及满血入场的玩法战后不动场外血蓝。"""
+
 import asyncio
+import time
 
 import pytest
 
 from test_scene_assets import _scene
+from test_scene_battle_admission import _enter, _scene as _battle_scene
+from xuanming.data import ConfigTables
 from xuanming.nodes.battle_settlement import BattleSettlement
 from xuanming.nodes.player_inbox import BATTLE, LocalInbox, SceneInbox
 from xuanming.nodes.scene_mission import Missions
+from xuanming.nodes.scene_pets import ScenePets
 
 
 @pytest.mark.parametrize("effect", ({}, {"health": 1}, {"gold_gain": 1},
@@ -129,6 +135,94 @@ def test_currency_version_skew_defers_malformed_before_unknown(tmp_path, lines, 
             assert ((1, BATTLE) in inbox._halted) == halted
             assert await asyncio.to_thread(peer._fetch, 1)
             assert not scene.rows.assemble(scene.locations[1].players[1].snapshot).battle_results.entries
+        finally:
+            await scene.close()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(("caught", "free_slots", "joined"), [
+    ((6, 12), 2, True), ((6, 12), 1, False), ((6, 0xffffffff), 2, False),
+])
+def test_captured_pets_join_as_a_group_or_defer_the_settlement(tmp_path, caught, free_slots, joined):
+    """捉到的灵宠要么整组入栏、重投不重复，要么整笔延后；不会只进一只。"""
+    async def exercise():
+        protocol, scene, assets, _ = await _scene(tmp_path)
+        player = scene.locations[1].players[1]
+        scene.assets = assets
+        scene.pets = ScenePets(scene, assets.tables)
+        scene.pets.max_pets = free_slots
+        service = BattleSettlement(scene, assets.tables, assets, Missions(scene, assets.tables, assets))
+        settlement = protocol.message(
+            "BattleSettlementData", player_id=1, battle_id=40, outcome=1, match_mode=4, health=100,
+            captured_pet_table_ids=caught,
+        )
+        try:
+            data = scene.rows.assemble(player.snapshot)
+            data.pet_component.SetInParent()
+            data.level_component.level = 10
+            assert await service.apply(player, data, settlement) is joined
+            assert [pet.pet_table_id for pet in data.pet_component.pets] == (list(caught) if joined else [])
+            if joined:
+                assert await service.apply(player, data, settlement)
+                assert len(data.pet_component.pets) == len(caught)
+        finally:
+            await scene.close()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(("battle", "written_back"), [
+    ({"match_mode": 4, "boss_trial_kind": 1}, False),  # 首领试炼
+    ({"match_mode": 4, "boss_trial_kind": 5}, False),  # 护卫救援
+    ({"match_mode": 6}, False),  # 切磋
+    ({"match_mode": 4}, True),
+])
+def test_battles_entered_at_full_health_leave_field_vitals_alone(tmp_path, battle, written_back):
+    """满血入场的玩法战后不改场外血蓝与宝宝，否则残血进去就能满血出来；普通 PVE 照常写回。"""
+    async def exercise():
+        protocol, scene, assets, _ = await _scene(tmp_path)
+        player = scene.locations[1].players[1]
+        service = BattleSettlement(scene, assets.tables, assets, Missions(scene, assets.tables, assets))
+        try:
+            data = scene.rows.assemble(player.snapshot)
+            vitals = data.derived_attributes_component
+            vitals.health, vitals.mana = 50, 20
+            pet = data.pet_component.pets.add(pet_id=100, pet_table_id=6, health=20)
+            assert await service.apply(player, data, protocol.message(
+                "BattleSettlementData", player_id=1, battle_id=40, outcome=1, health=1, mana=1,
+                pets=[{"pet_id": 100, "health": 1}], **battle,
+            ))
+            assert (vitals.health, vitals.mana, pet.health) == ((1, 1, 1) if written_back else (50, 20, 20))
+        finally:
+            await scene.close()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(("match_mode", "isolated"), [(6, True), (4, False)])
+def test_challenge_enters_at_full_health_without_items(tmp_path, match_mode, isolated):
+    """切磋满血满蓝、不带药入场；普通 PVE 带着场外的血量和药。"""
+    async def exercise():
+        tables = ConfigTables()
+        scene = _battle_scene(tmp_path, tables)
+        try:
+            player = await _enter(scene)
+            data = scene.rows.assemble(player.snapshot)
+            medicine = next(row.id for row in tables["Item"].rows() if row.battle_usable)
+            data.bag_component.items.add(instance={"item_id": 1, "config_id": medicine, "size": 2})
+            data.derived_attributes_component.health = data.derived_attributes_component.mana = 1
+            await scene.commit_player_data(player, data)
+            reply = await scene.battle.prepare(scene.protocol.message(
+                "PrepareBattleRequest", player_id=1, battle_id=40, match_mode=match_mode,
+                deadline_ms=time.time_ns() // 1_000_000 + 60_000,
+            ))
+            snapshot = reply.snapshot
+            assert not reply.error_message.id
+            assert (snapshot.base_attributes.health, snapshot.base_attributes.mana) == (
+                (snapshot.max_health, snapshot.max_mana) if isolated else (1, 1)
+            )
+            assert [(item.item_table_id, item.count) for item in snapshot.items] == ([] if isolated else [(medicine, 2)])
         finally:
             await scene.close()
 

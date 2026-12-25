@@ -12,7 +12,7 @@ import asyncio
 import logging
 import time
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 
 import grpc
 from google.protobuf.message import DecodeError, Message
@@ -20,7 +20,7 @@ from google.protobuf.message import DecodeError, Message
 from ..grpc_runtime import verify_service_call
 from ..login.caller_auth import AuthError, CallerVerifier, SESSION_DETAIL, parse_details
 from ..protocol import Protocol
-from .asset_loop import GuildAssetOpLoop
+from .asset_loop import GuildAssetOpLoop, is_sync_delivery, sync_delivery
 from .errors import (
     ERR_ASSET_CURRENCY_INSUFFICIENT,
     ERR_GUILD_ACTIVITY_NOT_OPEN,
@@ -31,7 +31,6 @@ from .errors import (
     ERR_GUILD_ASSET_REJECTED,
     ERR_GUILD_CANNOT_TARGET_SELF,
     ERR_GUILD_CURRENCY_INSUFFICIENT,
-    ERR_GUILD_EMBLEM_ALREADY_UNLOCKED,
     ERR_GUILD_EMBLEM_INVALID,
     ERR_GUILD_EMBLEM_NOT_UNLOCKED,
     ERR_GUILD_EMBLEM_PRICE_CHANGED,
@@ -54,6 +53,8 @@ from .errors import (
     ERR_RATE_LIMIT_EXCEEDED,
     GuildActivityNotOpenError,
     GuildClientRequestReplayedError,
+    GuildEmblemAlreadyUnlockedError,
+    GuildEmblemUnlockPendingError,
     GuildError,
     GuildNotFoundError,
     GuildNotInGuildError,
@@ -63,6 +64,7 @@ from .errors import (
     GuildZoneMismatchError,
     InvalidRoleFenceStateError,
     StoreUnavailableError,
+    TrialMatchUnavailableError,
     tip_for_error,
 )
 from .model import (
@@ -78,6 +80,7 @@ from .model import (
     ActivityRewardStatus,
     ActivityRuleRow,
     AssetOpRow,
+    BATTLE_ACTIVITY_KIND_GUILD_TRIAL,
     COUNTER_KIND_ACTIVITY,
     COUNTER_KIND_DONATE,
     COUNTER_KIND_SHOP,
@@ -90,10 +93,16 @@ from .model import (
     MAX_GUILD_EMBLEM_ID,
     MAX_RANK_PAGE_SIZE,
     MY_APPLICATIONS_LIMIT,
+    OP_KIND_ACTIVITY_REWARD,
+    OP_KIND_BOUNTY_ESCROW,
+    OP_KIND_BOUNTY_PAYOUT,
     OP_KIND_DONATE,
+    OP_KIND_EMBLEM_REFUND,
     OP_KIND_EMBLEM_UNLOCK,
     OP_KIND_SHOP,
+    OP_KIND_WAR_REWARD,
     OP_STATUS_APPLIED,
+    OP_STATUS_APPLIED_PARTIAL,
     ORDER_STATUS_REJECTED,
     RANK_OFFICER,
     RECENT_RESULT_LIMIT,
@@ -102,6 +111,11 @@ from .model import (
     RETENTION_REJECTED_PREFIX,
     ROLE_OFFICER,
     RoleOriginal,
+    RolePurgeResult,
+    SYNC_DOMAIN_GUILD,
+    SYNC_DOMAIN_GUILD_ACTIVITY,
+    SYNC_DOMAIN_GUILD_APPLICATION,
+    SYNC_DOMAIN_GUILD_ECONOMY,
     TEXT_SCENE_GUILD_ANNOUNCEMENT,
     TEXT_SCENE_GUILD_NAME,
     TEXT_VERDICT_PASS,
@@ -128,6 +142,7 @@ from .model import (
     select_visible_activities,
     week_key,
 )
+from .notify import GuildSyncDigest
 from .rank_store import GuildRankStore, MemoryGuildRankStore
 from .store import (
     ContentGuardChecker,
@@ -143,6 +158,7 @@ from .store import (
 )
 from .trials import GuildTrialCoordinator
 from .war import GuildWarManager
+from .war_rules import RESULT_REPLAY_WINDOW_MS
 
 logger = logging.getLogger(__name__)
 
@@ -169,6 +185,58 @@ CHANGE_DELIVERY_DONE = 13
 CHANGE_RENAMED = 14
 CHANGE_WAR_UPDATED = 15
 CHANGE_EMBLEM_CHANGED = 16
+CHANGE_EMBLEM_UNLOCK_NOT_CHARGED = 17
+CHANGE_WAR_BOUNTY_ACTIVATED = 18
+CHANGE_WAR_BOUNTY_ESCROW_FAILED = 19
+CHANGE_WAR_CREDIT_NOT_DELIVERED = 20
+CHANGE_EMBLEM_UNLOCK_REFUNDING = 21
+
+
+def _finalized_change_kind(ev: FinalizedAssetOp) -> int:
+    """后台终结的资产指令推给本人的提示种类；0 表示不推。"""
+    applied = ev.status == OP_STATUS_APPLIED
+    if ev.kind == OP_KIND_DONATE:
+        return CHANGE_FUNDS_CHANGED  # 没扣成也推：客户端据此重拉捐献页，看到次数已退回
+    if ev.kind in (OP_KIND_SHOP, OP_KIND_ACTIVITY_REWARD):
+        return CHANGE_DELIVERY_DONE  # 没进成也推：重拉的页面会列出这一笔的结局与原因
+    if ev.kind in (OP_KIND_WAR_REWARD, OP_KIND_BOUNTY_PAYOUT):
+        return CHANGE_DELIVERY_DONE if applied else CHANGE_WAR_CREDIT_NOT_DELIVERED
+    if ev.kind == OP_KIND_BOUNTY_ESCROW:
+        return CHANGE_WAR_BOUNTY_ACTIVATED if applied else CHANGE_WAR_BOUNTY_ESCROW_FAILED
+    if ev.kind == OP_KIND_EMBLEM_UNLOCK:
+        if ev.emblem_refund_owed:
+            return CHANGE_EMBLEM_UNLOCK_REFUNDING
+        # 只扣到一部分不推：「没扣成」对它不成立，由人工联系玩家。
+        return 0 if ev.status == OP_STATUS_APPLIED_PARTIAL else CHANGE_EMBLEM_UNLOCK_NOT_CHARGED
+    if ev.kind == OP_KIND_EMBLEM_REFUND:
+        # 没送到的灵石没有回到背包，推「到账」是假话；存储层已打 ERROR 转人工。
+        return CHANGE_DELIVERY_DONE if ev.status in (OP_STATUS_APPLIED, OP_STATUS_APPLIED_PARTIAL) else 0
+    logger.error("guild asset op of unknown kind finalized, no push kind=%d op_id=%d", ev.kind, ev.op_id)
+    return 0
+
+
+_ASSET_SYNC_DOMAINS = (SYNC_DOMAIN_GUILD_ECONOMY, SYNC_DOMAIN_GUILD_ACTIVITY, SYNC_DOMAIN_GUILD)
+# 一笔资产指令终结之后，本人哪些页面拉到的结果会变；没列出的（兑换、以后新加的）三页都算：多拉一次无害，漏拉才会一直显示旧数。
+_FINALIZED_SYNC_DOMAINS = {
+    OP_KIND_DONATE: (SYNC_DOMAIN_GUILD_ECONOMY, SYNC_DOMAIN_GUILD),
+    # 活动页的「最近被拒」读的是本人入账流的最近几条，这几种里任何一条被拒都会挪动它。
+    OP_KIND_ACTIVITY_REWARD: (SYNC_DOMAIN_GUILD_ACTIVITY,),
+    OP_KIND_WAR_REWARD: (SYNC_DOMAIN_GUILD_ACTIVITY,),
+    OP_KIND_BOUNTY_PAYOUT: (SYNC_DOMAIN_GUILD_ACTIVITY,),
+    OP_KIND_EMBLEM_REFUND: (SYNC_DOMAIN_GUILD_ACTIVITY,),
+    OP_KIND_EMBLEM_UNLOCK: (SYNC_DOMAIN_GUILD,),
+    OP_KIND_BOUNTY_ESCROW: (),  # 只改帮战总览，那一页换连接就整页重拉
+}
+
+
+def _member_ids(guild: GuildData) -> list[int]:
+    return [member.player_id for member in guild.members]
+
+
+def _reviewer_ids(guild: GuildData | None) -> list[int]:
+    """看得到待审数的人：长老与帮主。"""
+    members = guild.members if guild is not None else ()
+    return [member.player_id for member in members if role_rank(member.role) >= RANK_OFFICER]
 
 
 def _has_session_metadata(context) -> bool:
@@ -214,6 +282,7 @@ class GuildService:
         online_resolver: OnlineStatusResolver | None = None,
         content_guard: ContentGuardChecker | None = None,
         notifier: GuildNotifier | None = None,
+        sync_digest: GuildSyncDigest | None = None,
         asset_loop: GuildAssetOpLoop | None = None,
         trials: GuildTrialCoordinator | None = None,
         war: GuildWarManager | None = None,
@@ -237,6 +306,7 @@ class GuildService:
         self._online: OnlineStatusResolver = online_resolver or NullOnlineStatusResolver()
         self._content_guard: ContentGuardChecker = content_guard or NullContentGuardChecker()
         self._notifier: GuildNotifier = notifier or NullGuildNotifier()
+        self._digest = sync_digest or GuildSyncDigest()
         self._asset_loop = asset_loop
         self._trials = trials
         self._asset_op_enabled = bool(asset_op_enabled)
@@ -251,25 +321,54 @@ class GuildService:
             store,
             player_names=self._player_names,
             online_resolver=self._online,
+            asset_loop=asset_loop,
+            notifier=self._notifier,
+            asset_op_lease_ms=self._asset_op_lease_ms,
             clock_ms=clock_ms,
         )
         if self.store.on_asset_finalized is None:
             self.store.on_asset_finalized = self._on_asset_finalized
 
     async def _on_asset_finalized(self, ev: FinalizedAssetOp) -> None:
-        await self._notify_best_effort(CHANGE_DELIVERY_DONE, ev.guild_id, ev.player_id, 0, [ev.player_id])
-        if ev.kind == OP_KIND_DONATE and ev.status == OP_STATUS_APPLIED and ev.guild_id != 0:
+        """一笔资产指令终结并提交之后的提示，全部从这里出。
+
+        玩家 RPC 里当场投递终结的不推本人：结局在他手上的回包里。其余只推本人，不向全帮广播；
+        例外是帮徽买断到账，它改的是帮会的徽记，全帮都要知道。
+        """
+        # 摘要不分当场还是后台：手上的回包同样可能在断线时丢。
+        self._digest.bump((ev.player_id,), *_FINALIZED_SYNC_DOMAINS.get(ev.kind, _ASSET_SYNC_DOMAINS))
+        sync = is_sync_delivery()
+        if ev.kind == OP_KIND_EMBLEM_UNLOCK and ev.status == OP_STATUS_APPLIED and not ev.emblem_refund_owed:
             guild = await self.store.get_guild(ev.guild_id)
             if guild is not None:
-                others = [m.player_id for m in guild.members if m.player_id != ev.player_id]
-                if others:
-                    await self._notify_best_effort(CHANGE_FUNDS_CHANGED, ev.guild_id, ev.player_id, 0, others)
-        elif ev.kind == OP_KIND_EMBLEM_UNLOCK and ev.status == OP_STATUS_APPLIED and ev.guild_id != 0:
-            guild = await self.store.get_guild(ev.guild_id)
-            if guild is not None:
-                others = [m.player_id for m in guild.members if m.player_id != ev.player_id]
-                if others:
-                    await self._notify_best_effort(CHANGE_EMBLEM_CHANGED, ev.guild_id, ev.player_id, 0, others)
+                actor_id, target_id = (ev.player_id, 0) if sync else (0, ev.player_id)
+                recipients = [m.player_id for m in guild.members if not (sync and m.player_id == ev.player_id)]
+                await self._notify_best_effort(CHANGE_EMBLEM_CHANGED, ev.guild_id, actor_id, target_id, recipients)
+                self._digest.bump(_member_ids(guild), SYNC_DOMAIN_GUILD)
+            return
+        if sync:
+            return
+        change_kind = _finalized_change_kind(ev)
+        if change_kind:
+            await self._notify_best_effort(change_kind, ev.guild_id, 0, ev.player_id, [ev.player_id])
+
+    async def _deliver_now(self, op: AssetOpRow) -> None:
+        """玩家 RPC 里的同步首投。投不成只记日志，后台循环会接着投。"""
+        if self._asset_loop is None:
+            return
+        try:
+            with sync_delivery():
+                await self._asset_loop.process_one(self.store.op_to_pending(op))
+        except Exception as exc:
+            logger.warning("guild sync asset delivery failed op_id=%d kind=%d err=%s", op.op_id, op.kind, exc)
+
+    async def _settled_op(self, op: AssetOpRow) -> AssetOpRow:
+        """首投之后回读这笔指令；读不到就按刚下单时的「正在结算」回，不能把已经写下的一单报成失败。"""
+        try:
+            return await self.store.get_asset_op(op.op_id, op.player_id) or op
+        except Exception as exc:
+            logger.warning("guild asset op reload failed op_id=%d err=%s", op.op_id, exc)
+            return op
 
     def services(self) -> dict[str, dict[str, Callable]]:
         return {
@@ -375,8 +474,10 @@ class GuildService:
                 return await coro
         return await coro
 
-    def _tip(self, tip_id: int, *params: str) -> Message:
-        return self.protocol.message("TipInfoMessage", id=tip_id, parameters=list(params))
+    def _tip(self, tip_id: int, reason: str = "", *, params: Sequence[str] = ()) -> Message:
+        """`reason` 是给运维看的英文说明，只进日志；玩家看到的只有提示码和文案要用的数字 `params`。"""
+        logger.debug("guild request rejected tip=%d reason=%s", tip_id, reason)
+        return self.protocol.message("TipInfoMessage", id=tip_id, parameters=params)
 
     async def _resolve_home_zone(self, player_id: int) -> tuple[int, Message | None]:
         if self._home_zones is None:
@@ -567,6 +668,8 @@ class GuildService:
         except Exception as exc:
             logger.error("guild add new guild to rank failed guild=%d zone=%d err=%s", guild.guild_id, zone_id, exc)
 
+        # 建帮同时清掉了他的全部申请。
+        self._digest.bump((actor.player_id,), SYNC_DOMAIN_GUILD, SYNC_DOMAIN_GUILD_APPLICATION)
         return self.protocol.message(
             "guildpb.CreateGuildResponse", guild=await self._guild_info_for(guild, actor.player_id)
         )
@@ -643,7 +746,6 @@ class GuildService:
                 "guildpb.LeaveGuildResponse", error_message=tip_for_error(self.protocol, exc)
             )
 
-        await self.war.on_member_removed(guild_id, actor.player_id)
         await self._notify_best_effort(
             CHANGE_MEMBER_LEFT,
             guild_id,
@@ -651,6 +753,7 @@ class GuildService:
             actor.player_id,
             [m.player_id for m in res.guild.members if m.player_id != actor.player_id],
         )
+        self._digest.bump((*_member_ids(res.guild), actor.player_id), SYNC_DOMAIN_GUILD)
         return self.protocol.message("guildpb.LeaveGuildResponse")
 
     async def disband_guild(self, request: Message, context, path: str) -> Message:
@@ -689,13 +792,7 @@ class GuildService:
                 "guildpb.DisbandGuildResponse", error_message=tip_for_error(self.protocol, exc)
             )
 
-        try:
-            known_zones = await self.store.list_guild_zones()
-            await self.rank_store.bury_guild(guild_id, res.zone_id, known_zones)
-        except Exception as exc:
-            logger.error("guild bury rank failed guild=%d zone=%d err=%s", guild_id, res.zone_id, exc)
-
-        await self.war.on_guild_disbanded(guild_id)
+        await self._bury_rank(guild_id, res.zone_id)
         await self._notify_best_effort(
             CHANGE_DISBANDED,
             guild_id,
@@ -703,7 +800,20 @@ class GuildService:
             0,
             [pid for pid in res.member_ids if pid != actor.player_id],
         )
+        await self.war.announce_feud_ended(res.forfeited_feud)
+        self._digest.bump(res.member_ids, SYNC_DOMAIN_GUILD)
         return self.protocol.message("guildpb.DisbandGuildResponse")
+
+    async def _bury_rank(self, guild_id: int, zone_id: int) -> None:
+        """解散之后从所有榜上摘掉，失败只记日志。
+
+        先摘它自己那一组：玩家看得见的就是这几张，墓碑也立在这里；后面那段没跑完，剩下的只是没人看的旧榜。
+        """
+        try:
+            await self.rank_store.bury_guild(guild_id, zone_id)
+            await self.rank_store.remove_guild(guild_id, await self.store.list_guild_zones())
+        except Exception as exc:
+            logger.error("guild bury rank failed guild=%d zone=%d err=%s", guild_id, zone_id, exc)
 
     async def set_announcement(self, request: Message, context, path: str) -> Message:
         actor = await self._admit_client(context, path)
@@ -737,6 +847,7 @@ class GuildService:
             0,
             [m.player_id for m in snap.members if m.player_id != actor.player_id],
         )
+        self._digest.bump(_member_ids(snap), SYNC_DOMAIN_GUILD)
         return self.protocol.message(
             "guildpb.SetAnnouncementResponse", guild=await self._guild_info_for(snap, actor.player_id)
         )
@@ -795,6 +906,7 @@ class GuildService:
             0,
             [m.player_id for m in snap.members if m.player_id != actor.player_id],
         )
+        self._digest.bump(_member_ids(snap), SYNC_DOMAIN_GUILD)
         return self.protocol.message(
             "guildpb.RenameGuildResponse",
             guild=await self._guild_info_for(snap, actor.player_id),
@@ -863,6 +975,7 @@ class GuildService:
                 target_id,
                 [m.player_id for m in res.guild.members if m.player_id != actor.player_id],
             )
+            self._digest.bump(_member_ids(res.guild), SYNC_DOMAIN_GUILD)
         return self.protocol.message(
             "guildpb.SetGuildMemberRoleResponse", guild=await self._guild_info_for(res.guild, actor.player_id)
         )
@@ -906,9 +1019,9 @@ class GuildService:
                 "guildpb.KickGuildMemberResponse", error_message=tip_for_error(self.protocol, exc)
             )
 
-        await self.war.on_member_removed(guild_id, target_id)
         recipients = [m.player_id for m in res.guild.members if m.player_id != actor.player_id] + [target_id]
         await self._notify_best_effort(CHANGE_MEMBER_KICKED, guild_id, actor.player_id, target_id, recipients)
+        self._digest.bump((*_member_ids(res.guild), target_id), SYNC_DOMAIN_GUILD)
         return self.protocol.message(
             "guildpb.KickGuildMemberResponse", guild=await self._guild_info_for(res.guild, actor.player_id)
         )
@@ -959,6 +1072,7 @@ class GuildService:
             target_id,
             [m.player_id for m in res.guild.members if m.player_id != actor.player_id],
         )
+        self._digest.bump(_member_ids(res.guild), SYNC_DOMAIN_GUILD)
         return self.protocol.message(
             "guildpb.TransferGuildLeaderResponse", guild=await self._guild_info_for(res.guild, actor.player_id)
         )
@@ -991,6 +1105,9 @@ class GuildService:
             await self._notify_best_effort(
                 CHANGE_APPLICATION_RECEIVED, guild_id, actor.player_id, actor.player_id, res.reviewer_ids
             )
+        self._digest.bump((actor.player_id,), SYNC_DOMAIN_GUILD_APPLICATION)
+        if res.inserted:
+            self._digest.bump(res.reviewer_ids, SYNC_DOMAIN_GUILD)  # 他们看得到待审数
         return self.protocol.message("guildpb.ApplyJoinGuildResponse")
 
     async def cancel_guild_application(self, request: Message, context, path: str) -> Message:
@@ -1010,6 +1127,11 @@ class GuildService:
             return self.protocol.message(
                 "guildpb.CancelGuildApplicationResponse", error_message=tip_for_error(self.protocol, exc)
             )
+        self._digest.bump((actor.player_id,), SYNC_DOMAIN_GUILD_APPLICATION)
+        try:
+            self._digest.bump(_reviewer_ids(await self.store.get_guild(guild_id)), SYNC_DOMAIN_GUILD)
+        except Exception as exc:
+            logger.warning("guild reviewers not told about a cancelled application guild=%d err=%s", guild_id, exc)
         return self.protocol.message("guildpb.CancelGuildApplicationResponse")
 
     async def list_my_guild_applications(self, request: Message, context, path: str) -> Message:
@@ -1141,6 +1263,8 @@ class GuildService:
                 "guildpb.ReviewGuildApplicationResponse", error_message=tip_for_error(self.protocol, exc)
             )
 
+        self._digest.bump((applicant_id,), SYNC_DOMAIN_GUILD_APPLICATION)
+        self._digest.bump(_member_ids(res.guild) if res.approved else _reviewer_ids(res.guild), SYNC_DOMAIN_GUILD)
         if res.approved:
             await self._notify_best_effort(
                 CHANGE_MEMBER_JOINED,
@@ -1294,6 +1418,10 @@ class GuildService:
                 0,
                 [pid for pid in res.member_ids if pid != actor.player_id],
             )
+            # 捐献档位、商品和活动的解锁都看帮会等级。
+            self._digest.bump(
+                res.member_ids, SYNC_DOMAIN_GUILD, SYNC_DOMAIN_GUILD_ECONOMY, SYNC_DOMAIN_GUILD_ACTIVITY
+            )
         return self.protocol.message(
             "guildpb.UpgradeGuildResponse", guild=await self._current_guild_info(actor.player_id)
         )
@@ -1333,7 +1461,6 @@ class GuildService:
         for cfg in self.store.catalog.sorted_donates():
             resp.options.add(
                 donate_id=cfg.donate_id,
-                name=cfg.name,
                 currency_type=cfg.currency_type,
                 cost_amount=cfg.cost_amount,
                 contribution_gain=cfg.contribution_gain,
@@ -1360,6 +1487,47 @@ class GuildService:
                 resp.recent_results.add().CopyFrom(self._donation_view(op))
                 recent_added += 1
         return resp
+
+    async def _at_most_once(
+        self,
+        request: Message,
+        context,
+        *,
+        replay: Callable[[], Awaitable[Message | None]],
+        execute: Callable[[], Awaitable[Message]],
+        wrote: Callable[[Message], bool],
+    ) -> Message:
+        """同一个 `client_request_id` 至多写成一笔指令，重发的回首次那笔此刻的结果；键为 0 不去重。
+
+        三道：执行之前查一次；并发的重发由预留事务在锁内认出来；这次没写成指令就再查一次——首次恰在第一道之后提交时，
+        重发会先撞上次数、余额这些预判，照着回「没成」，客户端就作废这个键，玩家以为没扣。
+        """
+        if not request.client_request_id:
+            return await execute()
+        try:
+            replayed = await replay()
+        except Exception as exc:
+            logger.warning("guild client request lookup failed, relying on the transaction check err=%r", exc)
+            replayed = None
+        if replayed is not None:
+            return replayed
+        response = None
+        try:
+            response = await execute()
+            if wrote(response):
+                return response
+        except GuildClientRequestReplayedError:
+            pass  # 锁内认出首次已提交，下面取它的结果
+        try:
+            replayed = await replay()
+        except Exception:
+            logger.exception("guild client request lookup failed after a rejection")
+            response = None  # 不知道首次成没成，不能回「没成」
+        if replayed is not None:
+            return replayed
+        if response is None:
+            await context.abort(CODE.UNAVAILABLE, "client request outcome unknown, retry with the same key")
+        return response
 
     async def _replay_donation(self, player_id: int, request: Message) -> Message | None:
         key = int(request.client_request_id)
@@ -1398,11 +1566,17 @@ class GuildService:
 
     async def donate_to_guild(self, request: Message, context, path: str) -> Message:
         actor = await self._admit_client(context, path)
+        return await self._at_most_once(
+            request,
+            context,
+            replay=lambda: self._replay_donation(actor.player_id, request),
+            execute=lambda: self._donate(actor, request),
+            wrote=lambda response: response.HasField("donation"),
+        )
+
+    async def _donate(self, actor: RoleOriginal, request: Message) -> Message:
         now_ms = self._clock_ms()
         try:
-            replayed = await self._replay_donation(actor.player_id, request)
-            if replayed is not None:
-                return replayed
             guild = await self.store.get_player_guild(actor.player_id)
             if guild is None:
                 return self.protocol.message(
@@ -1453,27 +1627,15 @@ class GuildService:
                 )
             )
         except GuildClientRequestReplayedError:
-            replayed = await self._replay_donation(actor.player_id, request)
-            if replayed is not None:
-                return replayed
-            return self.protocol.message(
-                "guildpb.DonateToGuildResponse",
-                error_message=self._tip(ERR_GUILD_ASSET_PENDING, "client request replay pending"),
-            )
+            raise
         except Exception as exc:
             return self.protocol.message(
                 "guildpb.DonateToGuildResponse", error_message=tip_for_error(self.protocol, exc)
             )
 
-        if self._asset_loop is not None:
-            try:
-                await self._asset_loop.process_one(self.store.op_to_pending(op))
-            except Exception as exc:
-                logger.warning("guild donate sync asset delivery failed op_id=%d err=%s", op.op_id, exc)
-            refreshed = await self.store.get_asset_op(op.op_id)
-            if refreshed is not None:
-                op = refreshed
-
+        self._digest.bump((actor.player_id,), SYNC_DOMAIN_GUILD_ECONOMY)
+        await self._deliver_now(op)
+        op = await self._settled_op(op)
         view = self._donation_view(op)
         err_tip = None
         if int(view.status) == ORDER_STATUS_REJECTED:
@@ -1530,7 +1692,6 @@ class GuildService:
             max_stack = self.store.catalog.item_max_stacks.get(cfg.item_id, 0)
             resp.goods.add(
                 goods_id=cfg.goods_id,
-                name=cfg.name,
                 category=cfg.category,
                 item_id=cfg.item_id,
                 item_count=cfg.item_count,
@@ -1591,12 +1752,18 @@ class GuildService:
 
     async def buy_guild_shop_goods(self, request: Message, context, path: str) -> Message:
         actor = await self._admit_client(context, path)
-        now_ms = self._clock_ms()
         count = int(request.count) or 1
+        return await self._at_most_once(
+            request,
+            context,
+            replay=lambda: self._replay_shop_order(actor.player_id, request, count),
+            execute=lambda: self._buy_shop_goods(actor, request, count),
+            wrote=lambda response: response.HasField("order"),
+        )
+
+    async def _buy_shop_goods(self, actor: RoleOriginal, request: Message, count: int) -> Message:
+        now_ms = self._clock_ms()
         try:
-            replayed = await self._replay_shop_order(actor.player_id, request, count)
-            if replayed is not None:
-                return replayed
             guild = await self.store.get_player_guild(actor.player_id)
             if guild is None:
                 return self.protocol.message(
@@ -1658,26 +1825,16 @@ class GuildService:
                 )
             )
         except GuildClientRequestReplayedError:
-            replayed = await self._replay_shop_order(actor.player_id, request, count)
-            if replayed is not None:
-                return replayed
-            return self.protocol.message(
-                "guildpb.BuyGuildShopGoodsResponse",
-                error_message=self._tip(ERR_GUILD_ASSET_PENDING, "client request replay pending"),
-            )
+            raise
         except Exception as exc:
             return self.protocol.message(
                 "guildpb.BuyGuildShopGoodsResponse", error_message=tip_for_error(self.protocol, exc)
             )
 
+        self._digest.bump((actor.player_id,), SYNC_DOMAIN_GUILD_ECONOMY, SYNC_DOMAIN_GUILD)  # 帮贡已在预留里扣掉
+        await self._deliver_now(op)
+        op = await self._settled_op(op)
         if self._asset_loop is not None:
-            try:
-                await self._asset_loop.process_one(self.store.op_to_pending(op))
-            except Exception as exc:
-                logger.warning("guild shop sync asset delivery failed op_id=%d err=%s", op.op_id, exc)
-            refreshed = await self.store.get_asset_op(op.op_id)
-            if refreshed is not None:
-                op = refreshed
             contrib_after = await self.store.get_member_contribution(guild.guild_id, actor.player_id)
             if contrib_after is not None:
                 balance_after = contrib_after[1]
@@ -1748,7 +1905,6 @@ class GuildService:
             "guildpb.GuildActivityView",
             activity_id=row.activity_id,
             type=row.activity_type,
-            name=row.name,
             state=state,
             start_at_ms=row.start_at_ms,
             end_at_ms=row.end_at_ms,
@@ -1888,7 +2044,7 @@ class GuildService:
             )
             if blocked_tip_id != 0:
                 return self.protocol.message(
-                    resp_type, error_message=self._tip(blocked_tip_id, *(params or ("guild activity blocked",)))
+                    resp_type, error_message=self._tip(blocked_tip_id, "guild activity blocked", params=params)
                 )
 
             observed = False
@@ -1915,7 +2071,7 @@ class GuildService:
                             progress=online,
                             threshold=threshold,
                         )
-                        return self.protocol.message(resp_type, error_message=self._tip(b_tip, *b_params))
+                        return self.protocol.message(resp_type, error_message=self._tip(b_tip, params=b_params))
 
             reward_items = self.store.catalog.reward_items(row.reward_id)
             reward_payload = b""
@@ -1945,20 +2101,17 @@ class GuildService:
         except Exception as exc:
             return self.protocol.message(resp_type, error_message=tip_for_error(self.protocol, exc))
 
-        if res.op is not None and self._asset_loop is not None:
-            try:
-                await self._asset_loop.process_one(self.store.op_to_pending(res.op))
-            except Exception as exc:
-                logger.warning("guild activity reward sync delivery failed op_id=%d err=%s", res.op.op_id, exc)
+        self._digest.bump((actor.player_id,), SYNC_DOMAIN_GUILD_ACTIVITY, SYNC_DOMAIN_GUILD)
+        others = [player_id for player_id in _member_ids(guild) if player_id != actor.player_id]
+        if res.reached_now:
+            self._digest.bump(others, SYNC_DOMAIN_GUILD_ACTIVITY)
+        if res.funds_granted:
+            self._digest.bump(others, SYNC_DOMAIN_GUILD)
+        if res.op is not None:
+            await self._deliver_now(res.op)
 
         if res.reached_now:
-            await self._notify_best_effort(
-                CHANGE_ACTIVITY_CHANGED,
-                guild.guild_id,
-                actor.player_id,
-                0,
-                [m.player_id for m in guild.members if m.player_id != actor.player_id],
-            )
+            await self._notify_best_effort(CHANGE_ACTIVITY_CHANGED, guild.guild_id, actor.player_id, 0, others)
         usage_after = await self.store.get_counter_usage(actor.player_id, COUNTER_KIND_ACTIVITY, (res.day_key_val,))
         reward_after = await self.store.get_activity_reward_statuses(actor.player_id, now_ms)
         owed_after = await self.store.count_trial_rewards_owed_by_player(actor.player_id)
@@ -2053,7 +2206,7 @@ class GuildService:
             if tip_id != 0:
                 return self.protocol.message(
                     "guildpb.StartGuildTrialResponse",
-                    error_message=self._tip(tip_id, *(tip_params or ("guild trial failed",))),
+                    error_message=self._tip(tip_id, "guild trial failed", params=tip_params),
                 )
             view = await self._build_trial_activity_view(actor, guild, int(request.activity_id), now_ms)
             return self.protocol.message("guildpb.StartGuildTrialResponse", activity=view)
@@ -2086,7 +2239,7 @@ class GuildService:
             if tip_id != 0:
                 return self.protocol.message(
                     "guildpb.RespondGuildTrialInviteResponse",
-                    error_message=self._tip(tip_id, *(tip_params or ("guild trial respond failed",))),
+                    error_message=self._tip(tip_id, "guild trial respond failed", params=tip_params),
                 )
             view = (
                 await self._build_trial_activity_view(actor, guild, activity_id, now_ms)
@@ -2119,11 +2272,17 @@ class GuildService:
 
     async def claim_guild_war_milestone(self, request: Message, context, path: str) -> Message:
         actor = await self._admit_client(context, path)
-        return await self._with_budget(self.war.claim_milestone(actor, request))
+        response = await self._with_budget(self.war.claim_milestone(actor, request))
+        if not response.error_message.id:
+            self._digest.bump((actor.player_id,), SYNC_DOMAIN_GUILD)  # 领取会记帮贡
+        return response
 
     async def claim_guild_war_dividend(self, request: Message, context, path: str) -> Message:
         actor = await self._admit_client(context, path)
-        return await self._with_budget(self.war.claim_dividend(actor, request))
+        response = await self._with_budget(self.war.claim_dividend(actor, request))
+        if not response.error_message.id:
+            self._digest.bump((actor.player_id,), SYNC_DOMAIN_GUILD)  # 分红按份记帮贡
+        return response
 
     async def post_guild_war_bounty(self, request: Message, context, path: str) -> Message:
         actor = await self._admit_client(context, path)
@@ -2163,17 +2322,27 @@ class GuildService:
 
     async def handle_battle_result_event(self, event: Message):
         """消费战斗结果事件：按 match_mode / activity_context.kind 分派至生死状恩怨墙、全天帮战或同道历练结算。"""
+        finished_at_ms = int(event.finished_at_ms)
+        if finished_at_ms and finished_at_ms + RESULT_REPLAY_WINDOW_MS < self._clock_ms():
+            # 太旧的结果不再入账：它的去重行可能已经按保留期清掉，分不清是不是重复的一份。
+            logger.error(
+                "guild battle result dropped, past replay window battle=%d finished_at_ms=%d",
+                event.battle_id,
+                finished_at_ms,
+            )
+            return None
         if int(getattr(event, "match_mode", 0)) == 12:
             return await self.war.record_jianghu_duel_result(event)
         if event.HasField("activity_context") and int(event.activity_context.kind) == 3:
-            return await self.war.settle_battle(
-                int(event.battle_id),
-                outcome=int(event.outcome),
-                rounds=int(event.total_rounds),
-                finished_at_ms=int(event.finished_at_ms) or self._clock_ms(),
-            )
-        if self._trials is None:
+            settled = await self.war.settle_battle_result(event)
+            if settled is not None:
+                self._digest.bump(settled.facts.player_ids, SYNC_DOMAIN_GUILD)  # 结算给参战的人记帮贡
+            return settled
+        if event.activity_context.kind != BATTLE_ACTIVITY_KIND_GUILD_TRIAL:
             return None
+        if self._trials is None:
+            # 抛出去由消费方重试、转死信：悄悄越过，这一局的奖励就永远不发了。
+            raise TrialMatchUnavailableError("guild trial settlement is not wired")
         return await self._trials.handle_battle_result_event(event)
 
     # -- GuildInternal.ListAppliedAssetOpsSince -------------------------------------------------
@@ -2279,35 +2448,39 @@ class GuildService:
 
     async def purge_removed_role(self, request: Message, context, path: str) -> Message:
         await self._admit_coordinator(context, request, path)
+
+        async def _purge_all() -> bool:
+            while True:
+                res = await self.store.purge_removed_role(request.state)
+                if res is None:
+                    return False
+                # 离帮那一批的提交后动作只有这一次机会，预算用完或协调者断开也要做完。
+                await asyncio.shield(self._after_role_purge(res))
+                if not res.more:
+                    return True
+
         try:
-            res = await self._with_budget(self.store.purge_removed_role(request.state))
+            # 预算内清不完就回 retry，协调者下一轮接着清；已提交的批次不会重来。
+            done = await self._with_budget(_purge_all())
         except InvalidRoleFenceStateError as exc:
             await context.abort(CODE.INVALID_ARGUMENT, str(exc))
         except Exception as exc:
-            logger.error("guild PurgeRemovedRole failed player=%d err=%s", request.state.player_id, exc)
-            return self.protocol.message("rolefence.PurgeRemovedRoleResponse", retry=True)
-        if res is None:
-            return self.protocol.message("rolefence.PurgeRemovedRoleResponse", retry=True)
+            logger.error("guild PurgeRemovedRole failed player=%d err=%r", request.state.player_id, exc)
+            done = False
+        return self.protocol.message("rolefence.PurgeRemovedRoleResponse", retry=not done)
 
-        await self.war.purge_player_war_data(res.player_id)
-        if res.guild_id != 0:
-            if res.disbanded:
-                try:
-                    known_zones = await self.store.list_guild_zones()
-                    await self.rank_store.bury_guild(res.guild_id, res.zone_id, known_zones)
-                except Exception as exc:
-                    logger.error(
-                        "guild role purge bury rank failed guild=%d zone=%d err=%s", res.guild_id, res.zone_id, exc
-                    )
-                # 解散了就与 DisbandGuild 一样释放占领的灵脉，防止已解散帮会永久占旗。
-                await self.war.on_guild_disbanded(res.guild_id)
-            elif res.successor != 0:
-                await self._notify_best_effort(
-                    CHANGE_LEADER_TRANSFERRED, res.guild_id, 0, res.successor, res.members
-                )
-            else:
-                await self._notify_best_effort(CHANGE_MEMBER_LEFT, res.guild_id, 0, res.player_id, res.members)
-        return self.protocol.message("rolefence.PurgeRemovedRoleResponse", retry=False)
+    async def _after_role_purge(self, res: RolePurgeResult) -> None:
+        if res.guild_id == 0:
+            return
+        self._digest.bump(res.members, SYNC_DOMAIN_GUILD)
+        if res.disbanded:
+            await self._bury_rank(res.guild_id, res.zone_id)
+        elif res.successor != 0:
+            await self._notify_best_effort(
+                CHANGE_LEADER_TRANSFERRED, res.guild_id, res.player_id, res.successor, res.members
+            )
+        else:
+            await self._notify_best_effort(CHANGE_MEMBER_LEFT, res.guild_id, res.player_id, res.player_id, res.members)
 
     # -- 帮会定制徽记（598 UnlockGuildEmblem / 599 EquipGuildEmblem） --------------------------------
 
@@ -2348,16 +2521,22 @@ class GuildService:
     async def unlock_guild_emblem(self, request: Message, context, path: str) -> Message:
         """598 帮主自愿以个人真实灵石买断本帮永久定制徽记（绝不扣帮会资金）。"""
         actor = await self._admit_client(context, path)
-        now_ms = self._clock_ms()
         if int(request.client_request_id) == 0:
             return self.protocol.message(
                 "guildpb.UnlockGuildEmblemResponse",
                 error_message=self._tip(ERR_INVALID_PARAMETER, "client_request_id required"),
             )
+        return await self._at_most_once(
+            request,
+            context,
+            replay=lambda: self._replay_emblem_unlock(actor.player_id, request),
+            execute=lambda: self._buy_emblem(actor, request),
+            wrote=lambda response: response.op_id != 0,
+        )
+
+    async def _buy_emblem(self, actor: RoleOriginal, request: Message) -> Message:
+        now_ms = self._clock_ms()
         try:
-            replayed = await self._replay_emblem_unlock(actor.player_id, request)
-            if replayed is not None:
-                return replayed
             guild = await self.store.get_player_guild(actor.player_id)
             if guild is None:
                 return self.protocol.message(
@@ -2388,13 +2567,7 @@ class GuildService:
                     "guildpb.UnlockGuildEmblemResponse",
                     error_message=self._tip(ERR_GUILD_NOT_LEADER, "only leader can unlock guild emblem"),
                 )
-            if (guild.unlocked_emblem_bits & (1 << (emblem_id - 1))) != 0:
-                return self.protocol.message(
-                    "guildpb.UnlockGuildEmblemResponse",
-                    error_message=self._tip(ERR_GUILD_EMBLEM_ALREADY_UNLOCKED, "guild emblem already unlocked"),
-                    emblem_id=emblem_id,
-                    guild=await self._guild_info_for(guild, actor.player_id),
-                )
+            # 「已解锁」留给预留事务判：它先认重放。在这里先判，并发重发的同一单会被告知「已解锁」而不是它自己的结局。
             bundle = self.protocol.message("AssetBundle")
             bundle.currencies.add(currency_type=1, amount=price)  # CURRENCY_TYPE_DIAMOND=1
             payload = bundle.SerializeToString(deterministic=True)
@@ -2412,27 +2585,28 @@ class GuildService:
                 )
             )
         except GuildClientRequestReplayedError:
-            replayed = await self._replay_emblem_unlock(actor.player_id, request)
-            if replayed is not None:
-                return replayed
+            raise
+        except GuildEmblemAlreadyUnlockedError as exc:
             return self.protocol.message(
                 "guildpb.UnlockGuildEmblemResponse",
-                error_message=self._tip(ERR_GUILD_ASSET_PENDING, "client request replay pending"),
+                error_message=tip_for_error(self.protocol, exc),
+                emblem_id=emblem_id,
+                guild=await self._current_guild_info(actor.player_id),
+            )
+        except GuildEmblemUnlockPendingError as exc:
+            return self.protocol.message(
+                "guildpb.UnlockGuildEmblemResponse",
+                error_message=tip_for_error(self.protocol, exc),
+                emblem_id=emblem_id,
+                cost_diamond=price,
             )
         except Exception as exc:
             return self.protocol.message(
                 "guildpb.UnlockGuildEmblemResponse", error_message=tip_for_error(self.protocol, exc)
             )
 
-        if self._asset_loop is not None:
-            try:
-                await self._asset_loop.process_one(self.store.op_to_pending(op))
-            except Exception as exc:
-                logger.warning("guild emblem unlock sync asset delivery failed op_id=%d err=%s", op.op_id, exc)
-            refreshed = await self.store.get_asset_op(op.op_id)
-            if refreshed is not None:
-                op = refreshed
-
+        await self._deliver_now(op)
+        op = await self._settled_op(op)
         order_status, reason = order_status_view(op.status, op.last_reason, op.reason_tip_id)
         err_tip = None
         if order_status == ORDER_STATUS_REJECTED:
@@ -2477,6 +2651,7 @@ class GuildService:
         others = [m.player_id for m in updated.members if m.player_id != actor.player_id]
         if others:
             await self._notify_best_effort(CHANGE_EMBLEM_CHANGED, guild_id, actor.player_id, 0, others)
+        self._digest.bump(_member_ids(updated), SYNC_DOMAIN_GUILD)
         return self.protocol.message(
             "guildpb.EquipGuildEmblemResponse",
             guild=await self._guild_info_for(updated, actor.player_id),

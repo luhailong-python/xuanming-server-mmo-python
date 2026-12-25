@@ -20,7 +20,7 @@ def test_settlement_consumes_own_hold_and_keeps_other_hold(tmp_path):
         inbox = scene.inbox = SceneInbox(scene, peer, settlement, assets, clock=lambda: 100)
         try:
             data = scene.rows.assemble(player.snapshot)
-            data.bag_component.items.add(bag_type=0, pos=1, item_uuid=99, config_id=config, stack_size=10)
+            data.bag_component.items.add(pos=1, instance={"item_id": 99, "config_id": config, "size": 10})
             assert not assets.place_item_hold(data, 40, {config: 6}, created_at_ms=1, review_after_ms=2)
             assert not assets.place_item_hold(data, 41, {config: 2}, created_at_ms=1, review_after_ms=2)
             await scene.commit_player_data(player, data)
@@ -47,7 +47,7 @@ def test_prepare_does_not_freeze_after_hold_save_passes_deadline():
         config = next(row.id for row in tables["Item"].rows() if row.battle_usable)
         data = protocol.message("player_database", player_id=1,
                                 derived_attributes_component={"health": 100}, level_component={"level": 1})
-        data.bag_component.items.add(item_uuid=1, config_id=config, stack_size=2)
+        data.bag_component.items.add(instance={"item_id": 1, "config_id": config, "size": 2})
         player = SimpleNamespace(player_id=1, snapshot=data, gate_uuid="gate", session_id=1 << 17,
                                  disconnect_at=None, motion=SimpleNamespace(velocity=(1., 0., 0.)))
         writes = []
@@ -82,7 +82,7 @@ def test_prepare_releases_item_hold_when_redis_lock_write_fails():
         for failure in ("conflict", "error"):
             data = protocol.message("player_database", player_id=1,
                                     derived_attributes_component={"health": 100}, level_component={"level": 1})
-            data.bag_component.items.add(item_uuid=1, config_id=config, stack_size=2)
+            data.bag_component.items.add(instance={"item_id": 1, "config_id": config, "size": 2})
             player = SimpleNamespace(player_id=1, snapshot=data, gate_uuid="gate", session_id=1 << 17,
                                      disconnect_at=None, motion=SimpleNamespace(velocity=(1., 0., 0.)))
             writes = []

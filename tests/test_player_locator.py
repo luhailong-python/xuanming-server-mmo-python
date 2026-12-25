@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from dataclasses import dataclass
+from uuid import uuid4
 
 import grpc
 import pytest
 
-from xuanming.cluster import GATE, LocalDirectory
+from xuanming.cluster import GATE, EtcdDirectory, LocalDirectory
+from xuanming.grpc_retry import retry_info_trailer
 from xuanming.grpc_runtime import GrpcClient, serve_grpc
 from xuanming.login.keys import crc16
 from xuanming.login.sessions import PlayerLocator as LoginPlayerLocatorClient, SessionChanged
@@ -31,22 +34,30 @@ from xuanming.player_locator import (
     RearmLeaseResult,
     RedisSessionStore,
     ReplaceSessionResult,
+    open_player_redis,
     parse_hosted_return_record,
     resume_hosted_if_lost,
 )
-from xuanming.player_locator import keys, lua
+from xuanming.player_locator import keys, lua, metrics, slot_share
+from xuanming.player_locator.gate_sweep import SessionIndexAuditor
+from xuanming.player_locator.lease_monitor import notify_scene_manager_leave
+from xuanming.player_locator.slot_share import SlotShare
 from xuanming.protocol import Protocol
 
 
 class FakeRpcError(RuntimeError):
     """模拟带 gRPC StatusCode 的下游 RPC 错误。"""
 
-    def __init__(self, code: grpc.StatusCode, detail: str) -> None:
+    def __init__(self, code: grpc.StatusCode, detail: str, retry_after_sec: float = 0.0) -> None:
         super().__init__(detail)
         self._code = code
+        self._trailer = retry_info_trailer(code, detail, retry_after_sec) if retry_after_sec else ()
 
     def code(self) -> grpc.StatusCode:
         return self._code
+
+    def trailing_metadata(self):
+        return self._trailer
 
 
 @dataclass(frozen=True)
@@ -386,13 +397,14 @@ def test_grpc_set_session_inheritance_replay_generation_fence_and_aborted_cas():
             )
             await locator.set(replay)
 
-            # 2. 代次不前进（版本对得上但 generation <= current）必须回 FAILED_PRECONDITION，绝不回 ABORTED
+            # 2. 代次不前进（版本对得上但 generation <= current）：既不能回 ABORTED（会被立刻重做），
+            #    也不能回 FAILED_PRECONDITION（会被当成「清理未完」白等）
             regressed = _make_session(
                 protocol, pid, session_id=11, version=2, login_generation=100,
             )
             with pytest.raises(grpc.aio.AioRpcError) as reg_err:
                 await locator.set(regressed)
-            assert reg_err.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+            assert reg_err.value.code() == grpc.StatusCode.UNKNOWN
 
             # 3. 合法顶号换 gate：仅继承 scene_id/scene_node_id，不继承 incarnation/gate_zone_id/login_generation
             replace = _make_session(
@@ -467,9 +479,9 @@ def test_grpc_set_session_inheritance_replay_generation_fence_and_aborted_cas():
             pending_pid = 16199
             lease = keys.lease_keys_for_player(pending_pid)
             store.zsets[lease.processing] = {str(pending_pid): now[0] + 30}
-            with pytest.raises(grpc.aio.AioRpcError) as pending_err:
+            with pytest.raises(Exception) as pending_err:
                 await locator.set(_make_session(protocol, pending_pid, version=1))
-            assert pending_err.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+            assert _rpc_code(pending_err.value.__cause__ or pending_err.value) == grpc.StatusCode.FAILED_PRECONDITION
         finally:
             await grpc_client.close()
             await server.stop(0)
@@ -728,9 +740,9 @@ def test_grpc_mark_offline_fences_fallback_location_and_cleanup_retry_without_ga
             assert str(pid) in store.zsets[lease.processing]
             assert len(gate_publisher.messages) == 0  # 正常登出重试绝不发 Gate 踢线事件
 
-            with pytest.raises(grpc.aio.AioRpcError) as blocked_login:
+            with pytest.raises(Exception) as blocked_login:
                 await locator.set(_make_session(protocol, pid, version=1))
-            assert blocked_login.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+            assert _rpc_code(blocked_login.value.__cause__ or blocked_login.value) == grpc.StatusCode.FAILED_PRECONDITION
 
             # 过 claim TTL 且 SceneManager 放行后，重试成功并 ack，且不发任何 GateCommand
             scene_manager.next_error = None
@@ -757,6 +769,204 @@ def test_grpc_mark_offline_fences_fallback_location_and_cleanup_retry_without_ga
         finally:
             await grpc_client.close()
             await server.stop(0)
+
+    asyncio.run(exercise())
+
+
+async def _disconnect(protocol, service, player_id: int, session_id: int, lease_sec: int = 30, **fields) -> None:
+    session = _make_session(protocol, player_id, session_id=session_id, gate_instance_id="gate-7", scene_id=600)
+    for name, value in fields.items():
+        setattr(session, name, value)
+    await service.set_session(protocol.message("playerlocator.SetSessionRequest", session=session), None)
+    await service.set_disconnecting(
+        protocol.message(
+            "playerlocator.SetDisconnectingRequest",
+            player_id=player_id, session_id=session_id, lease_ttl_seconds=lease_sec, gate_instance_id="gate-7",
+        ),
+        None,
+    )
+
+
+def test_grpc_reconnect_reports_a_changed_record_as_aborted_and_carries_the_minor_deadline():
+    async def exercise():
+        protocol = Protocol()
+        store = MemorySessionStore()
+        service = PlayerLocatorService(protocol, store, clock=lambda: 1_700_000_000.0)
+        server, port = await serve_grpc(protocol, "127.0.0.1:0", service.services(), pass_context=True)
+        client = GrpcClient(f"127.0.0.1:{port}", timeout=3)
+
+        async def reconnect(player_id: int, **fields):
+            request = protocol.message(
+                "playerlocator.ReconnectRequest", player_id=player_id, new_session_id=9, gate_id="8",
+                gate_instance_id="gate-8", account="acc-1", request_id="r9", login_generation=101, **fields,
+            )
+            raw = await client.call("/playerlocator.PlayerLocator/Reconnect", request.SerializeToString())
+            return protocol.parse("playerlocator.ReconnectResponse", raw)
+
+        async def rejected_code(player_id: int):
+            with pytest.raises(grpc.aio.AioRpcError) as err:
+                await reconnect(player_id)
+            return err.value.code()
+
+        try:
+            assert await rejected_code(18001) == grpc.StatusCode.ABORTED  # 没有会话记录
+
+            online = _make_session(protocol, 18002)
+            await service.set_session(protocol.message("playerlocator.SetSessionRequest", session=online), None)
+            assert await rejected_code(18002) == grpc.StatusCode.ABORTED  # 已不在断线态
+
+            await _disconnect(protocol, service, 18003, 7, minor_play_deadline_ms=1)
+            key = keys.session_key(18003)
+
+            def tamper(_operation, _player_id):
+                store.on_before_cas = None
+                changed = protocol.parse("playerlocator.PlayerSession", store.strings[key])
+                changed.session_version += 1
+                store.strings[key] = changed.SerializeToString()
+
+            store.on_before_cas = tamper
+            assert await rejected_code(18003) == grpc.StatusCode.ABORTED  # 读写之间被改过
+            assert protocol.parse("playerlocator.PlayerSession", store.strings[key]).session_id == 7
+
+            # 截止时刻属于这一次登录：按请求如实写，不留上一次登录的
+            assert (await reconnect(18003, minor_play_deadline_ms=1_700_000_600_000)).success
+            written = protocol.parse("playerlocator.PlayerSession", store.strings[key])
+            assert written.session_id == 9 and written.minor_play_deadline_ms == 1_700_000_600_000
+        finally:
+            await client.close()
+            await server.stop(0)
+
+    asyncio.run(exercise())
+
+
+def test_cleanup_retry_follows_the_hint_and_is_not_overwritten_while_the_batch_is_still_running():
+    async def exercise():
+        protocol = Protocol()
+        store = MemorySessionStore()
+        now = [1_700_000_000.0]
+        slow_started, release_slow = asyncio.Event(), asyncio.Event()
+        waiting, slow, broken = 19001, 19002, 19003
+
+        class SceneManager(FakeSceneManager):
+            async def leave_scene(self, *, player_id, **fields):
+                await super().leave_scene(player_id=player_id, **fields)
+                if player_id == slow:
+                    slow_started.set()
+                    await release_slow.wait()
+                if player_id == waiting:
+                    raise FakeRpcError(grpc.StatusCode.FAILED_PRECONDITION, "holder_release_pending", retry_after_sec=7)
+                if player_id == broken:
+                    raise FakeRpcError(grpc.StatusCode.UNAVAILABLE, "scene manager down")
+
+        config = PlayerLocatorConfig(claim_ttl_sec=30.0, claim_heartbeat_sec=0.05)
+        monitor = LeaseMonitor(
+            protocol, store, config, scene_manager=SceneManager(), gate_publisher=FakeGatePublisher(),
+            clock=lambda: now[0],
+        )
+        service = PlayerLocatorService(protocol, store, config, clock=lambda: now[0])
+        for index, player_id in enumerate((slow, waiting, broken)):
+            await _disconnect(protocol, service, player_id, 50 + index)
+        now[0] += 30.0
+
+        def deadline(player_id: int) -> float:
+            return store.zsets[keys.lease_keys_for_player(player_id).processing][str(player_id)]
+
+        woken: list[tuple[int, float]] = []
+        monitor.wake = lambda slot, ready_at=None: woken.append((slot, ready_at))
+        batch = asyncio.create_task(monitor.process_slots([keys.player_slot(p) for p in (slow, waiting, broken)]))
+        await asyncio.wait_for(slow_started.wait(), 3)
+        while len(woken) < 2:
+            await asyncio.sleep(0.01)
+        # 慢的那条还在处理（心跳照常给它续），另两条已按各自的间隔排好，几轮心跳之后也没被续回认领超时
+        now[0] += 1.0
+        await asyncio.sleep(0.2)
+        assert not batch.done()
+        assert deadline(slow) == int(now[0] + 30)
+        assert deadline(waiting) == int(now[0] - 1 + 7)
+        assert deadline(broken) == int(now[0] - 1 + 10)
+        assert sorted(woken) == sorted([
+            (keys.player_slot(waiting), now[0] - 1 + 7), (keys.player_slot(broken), now[0] - 1 + 10),
+        ])
+        release_slow.set()
+        await batch
+        assert str(slow) not in store.zsets.get(keys.lease_keys_for_player(slow).processing, {})
+
+    asyncio.run(exercise())
+
+
+def test_scene_manager_retry_hint_is_clamped_to_the_claim_timeout():
+    async def exercise():
+        protocol = Protocol()
+        store = MemorySessionStore()
+        scene_manager = FakeSceneManager()
+        session = _make_session(protocol, 19100)
+        for hint, expected in ((3600.0, 30.0), (2.5, 2.5), (0.0, 0.0)):
+            scene_manager.next_error = FakeRpcError(grpc.StatusCode.FAILED_PRECONDITION, "pending", hint)
+            with pytest.raises(HolderReleasePendingError) as pending:
+                await notify_scene_manager_leave(protocol, store, scene_manager, session)
+            assert pending.value.retry_after_sec == expected
+
+    asyncio.run(exercise())
+
+
+def test_wake_processing_continues_past_the_claim_budget():
+    async def exercise():
+        protocol = Protocol()
+        store = MemorySessionStore()
+        scene_manager = FakeSceneManager()
+        now = [1_700_000_000.0]
+        config = PlayerLocatorConfig(batch_size=1, poll_interval_sec=3600.0, scan_round_sec=3600.0)
+        monitor = LeaseMonitor(
+            protocol, store, config, scene_manager=scene_manager, gate_publisher=FakeGatePublisher(),
+            clock=lambda: now[0],
+        )
+        service = PlayerLocatorService(protocol, store, config, clock=lambda: now[0])
+        # 同一个 slot 里两名玩家到期，只叫醒一次；一批的名额只有 1
+        first = 19201
+        slot = keys.player_slot(first)
+        second = next(p for p in range(first + 1, first + 200_000) if keys.player_slot(p) == slot)
+        for index, player_id in enumerate((first, second)):
+            await _disconnect(protocol, service, player_id, 60 + index)
+        now[0] += 30.0
+        stop = asyncio.Event()
+        runner = asyncio.create_task(monitor.run(stop))
+        monitor.wake(slot)
+        async with asyncio.timeout(3):
+            while len(scene_manager.calls) < 2:
+                await asyncio.sleep(0.01)
+        runner.cancel()
+        await asyncio.gather(runner, return_exceptions=True)
+        assert {call.player_id for call in scene_manager.calls} == {first, second}
+
+    asyncio.run(exercise())
+
+
+def test_afk_hosting_of_a_minor_stops_at_the_play_deadline():
+    async def exercise():
+        protocol = Protocol()
+        store = MemorySessionStore()
+        scene_manager = FakeSceneManager()
+        now = [1_700_000_000.0]
+        config = PlayerLocatorConfig()
+        monitor = LeaseMonitor(
+            protocol, store, config, scene_manager=scene_manager, gate_publisher=FakeGatePublisher(),
+            clock=lambda: now[0],
+        )
+        service = PlayerLocatorService(protocol, store, config, clock=lambda: now[0])
+        pid = 19301
+        await _disconnect(protocol, service, pid, 70, minor_play_deadline_ms=int((now[0] + 130) * 1000))
+        store.set_afk_pass(pid, int(now[0] + 86_400))
+        lease = keys.lease_keys_for_player(pid)
+
+        now[0] += 30.0
+        await monitor.process_slots([keys.player_slot(pid)])
+        assert store.zsets[lease.ready][str(pid)] == int(now[0] + 100)  # 只托管到截止时刻，不是整 300 秒
+        assert scene_manager.calls == []
+
+        now[0] += 100.0
+        await monitor.process_slots([keys.player_slot(pid)])
+        assert keys.session_key(pid) not in store.strings  # 到点按普通断线收尾，月卡也不续
+        assert [call.player_id for call in scene_manager.calls] == [pid]
 
     asyncio.run(exercise())
 
@@ -1162,6 +1372,262 @@ def test_gate_sweeper_two_tick_debounce_live_sessions_safe_and_stale_pruned():
     asyncio.run(exercise())
 
 
+def test_session_index_audit_repairs_lost_members_so_the_dead_gate_sweep_can_see_them():
+    async def exercise():
+        protocol = Protocol()
+        store = MemorySessionStore()
+        now = [1_700_000_000.0]
+        service = PlayerLocatorService(protocol, store, clock=lambda: now[0])
+
+        class LiveView:
+            live = {"gate-7", "gate-live"}
+
+            async def live_gate_instances(self):
+                return self.live
+
+        lost, stale = 33001, 33002
+        for player_id, gate in ((lost, "gate-7"), (stale, "gate-live")):
+            session = _make_session(protocol, player_id, gate_instance_id=gate)
+            await service.set_session(protocol.message("playerlocator.SetSessionRequest", session=session), None)
+        lost_slot, stale_slot = keys.player_slot(lost), keys.player_slot(stale)
+        # 会话还在、索引丢了；另一人的旧 gate 索引里留着脏成员
+        del store.sets[keys.gate_session_index_key(lost_slot, "gate-7")]
+        del store.sets[keys.gate_registry_key(lost_slot)]
+        store.sets[keys.gate_session_index_key(stale_slot, "gate-7")] = {str(stale)}
+        store.sets[keys.gate_registry_key(stale_slot)].add("gate-7")
+
+        view = LiveView()
+        sweeper = GateSweeper(protocol, store, view, slot_owner=lambda: sorted({lost_slot, stale_slot}), clock=lambda: now[0])
+        auditor = SessionIndexAuditor(sweeper)
+        assert await auditor.audit_if_due() == {"repaired": 1, "pruned_stale": 1}
+        assert [metrics.SESSIONS.value(action=action) for action in ("audit_repaired", "pruned_stale")] == [1, 1]
+        assert metrics.LAST_SUCCESS.value(loop="audit") > 0
+        assert store.sets[keys.gate_session_index_key(lost_slot, "gate-7")] == {str(lost)}
+        assert store.audit_claim_ttl_sec == 86_400  # 下一遍在一个周期之后；期间谁都占不到
+        assert await auditor.audit_if_due() is None
+        # 审计只补索引，不转换会话
+        state = protocol.parse("playerlocator.PlayerSession", store.strings[keys.session_key(lost)]).state
+        assert state == keys.SESSION_STATE_ONLINE
+
+        # 补进来之后，它的 gate 崩溃时清扫才看得到它
+        view.live = {"gate-live"}
+        await sweeper.sweep_round()
+        report = await sweeper.sweep_round()
+        assert report.actions.get("to_disconnecting") == 1
+        state = protocol.parse("playerlocator.PlayerSession", store.strings[keys.session_key(lost)]).state
+        assert state == keys.SESSION_STATE_DISCONNECTING
+
+        # 扫描之后会话又被改写：不拿旧结论补索引
+        assert await store.repair_gate_index_member(stale, "gate-7", b"older bytes") is False
+        # 失败的一遍留着短占用当冷却，不每拍重开全键扫描
+        store.audit_claim_ttl_sec = None
+
+        async def broken(_player_ids):
+            raise ConnectionError("redis down")
+
+        store.mget_sessions_bytes = broken
+        with pytest.raises(ConnectionError):
+            await auditor.audit_if_due()
+        assert store.audit_claim_ttl_sec == 3600
+
+    asyncio.run(exercise())
+
+
+def test_live_gate_view_keeps_gates_whose_registration_cannot_be_parsed():
+    async def exercise():
+        protocol = Protocol()
+        directory = EtcdDirectory(protocol, "127.0.0.1:1")
+        info = protocol.message("NodeInfo", node_id=1, node_type=GATE, zone_id=1, node_uuid="gate-a")
+        prefix = b"GateNodeService.rpc/"
+
+        async def rpc(_service, _method, **fields):
+            assert fields["key"] == prefix
+            return protocol.message("etcdserverpb.RangeResponse", kvs=[
+                {"key": prefix + b"allocated/node_type/4/node_id/1", "value": b"gate-a"},
+                {"key": prefix + b"allocated/node_type/4/node_id/2", "value": b"gate-b"},
+                {"key": directory._service_key(info), "value": directory._serialized(info)},
+                {"key": prefix + b"zone/1/node_type/4/node_id/2", "value": b'{"node_uuid": "gate-b", "admission": "FROM_A_NEWER_BUILD"}'},
+            ])
+
+        directory._rpc = rpc
+        try:
+            assert {"gate-a", "gate-b"} <= await DirectoryLiveGateView(directory).live_gate_instances()
+        finally:
+            await directory.client.close()
+
+    asyncio.run(exercise())
+
+
+def test_scan_slots_are_split_between_replicas_and_handed_over():
+    async def exercise():
+        store, now_ms = MemorySessionStore(), 0
+        store.clock_ms = lambda: now_ms
+        shares = {name: SlotShare(store, "lease_monitor", name) for name in "abc"}
+
+        async def renew(names: str) -> None:
+            for name in names:
+                await shares[name].refresh(True)
+
+        def split_exactly(names: str) -> bool:
+            return sorted(slot for name in names for slot in shares[name].slots()) == list(range(keys.SLOT_COUNT))
+
+        await renew("a")
+        assert split_exactly("a") and metrics.SHARD_SEGMENTS.value(role="lease_monitor") == 256
+        await renew("abcab")  # 后来的登记了，先来的下一次续登记就让出
+        assert split_exactly("abc") and all(share.slots() for share in shares.values())
+        kept = set(shares["a"].slots())
+
+        now_ms = 20_000
+        await renew("ab")
+        assert split_exactly("abc")  # c 漏续一两次不算退出
+        now_ms = 30_000
+        await renew("ab")
+        assert split_exactly("ab") and kept < set(shares["a"].slots())  # c 的段归了剩下的两个，a 原来的一段没换
+
+        await shares["b"].refresh(False)  # 扫描自己停了：当场让出
+        await renew("a")
+        assert shares["b"].slots() == () and split_exactly("a")
+
+        # b 有主节点连不上：撤掉登记让 a 全接过去；手里这几段照扫，扫得到多少算多少。
+        await renew("ba")
+        mine, join = shares["b"].slots(), store.join_scan
+
+        async def unreachable(*_args):
+            raise ConnectionError("one primary is out of reach")
+
+        store.join_scan = unreachable
+        with pytest.raises(ConnectionError):
+            await shares["b"].refresh(True)
+        store.join_scan = join
+        await renew("a")
+        assert mine and shares["b"].slots() == mine and split_exactly("a")
+
+    asyncio.run(exercise())
+
+
+def test_a_stopping_replica_hands_its_slots_over_at_once(monkeypatch):
+    monkeypatch.setattr(slot_share, "_CYCLE_SEC", .01)
+
+    async def exercise():
+        store = MemorySessionStore()
+        leaving, staying = (SlotShare(store, "gate_sweep", name) for name in "ab")
+        stop, stop_last = asyncio.Event(), asyncio.Event()
+        first = asyncio.create_task(leaving.run(stop, lambda: True))
+        last = asyncio.create_task(staying.run(stop_last, lambda: True))
+
+        async def until(done) -> None:
+            async with asyncio.timeout(5):
+                while not done():
+                    await asyncio.sleep(.01)
+
+        await until(lambda: leaving.slots() and len(leaving.slots()) + len(staying.slots()) == keys.SLOT_COUNT)
+        stop.set()
+        await first
+        assert leaving.slots() == ()
+        await until(lambda: len(staying.slots()) == keys.SLOT_COUNT)  # 登记还没到期，别的副本就接过去了
+        stop_last.set()
+        await last
+
+    asyncio.run(exercise())
+
+
+def test_scan_registration_checks_every_primary():
+    async def exercise():
+        calls = []
+
+        class StubRedis:
+            PRIMARIES = "primaries"
+
+            def register_script(self, script: str):
+                async def run(*, keys, args):
+                    calls.append((script, keys, args))
+                    return [b"a", b"b"]
+
+                return run
+
+            async def ping(self, *, target_nodes: str):
+                assert target_nodes == self.PRIMARIES
+                raise ConnectionError("one primary is out of reach")
+
+            async def zrem(self, key: str, member: str):
+                calls.append(("ZREM", key, member))
+
+        store, key = RedisSessionStore(StubRedis()), keys.scanners_key("gate_sweep")
+        assert await store.join_scan("gate_sweep", "a", 30_000) == ["a", "b"]
+        assert calls == [(lua.JOIN_SCAN_LUA, [key], ["a", 30_000])]
+        store.redis.get_primaries = lambda: ["node-a", "node-b"]  # Cluster
+        with pytest.raises(ConnectionError):
+            await store.join_scan("gate_sweep", "a", 30_000)
+        assert len(calls) == 1  # 连不全就不登记
+        await store.leave_scan("gate_sweep", "a")
+        assert calls[-1] == ("ZREM", key, "a")
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.skipif(not os.getenv("XUANMING_TEST_REDIS"), reason="XUANMING_TEST_REDIS not set")
+def test_scan_registration_expires_on_a_real_redis():
+    async def exercise():
+        store, role = RedisSessionStore(open_player_redis(os.environ["XUANMING_TEST_REDIS"])), f"test-{uuid4().hex}"
+        try:
+            assert await store.join_scan(role, "a", 200) == ["a"]
+            assert await store.join_scan(role, "b", 60_000) == ["a", "b"]
+            await asyncio.sleep(.4)
+            assert await store.join_scan(role, "b", 60_000) == ["b"]
+            assert 0 < await store.redis.pttl(keys.scanners_key(role)) <= 60_000
+            await store.leave_scan(role, "b")
+            assert not await store.redis.exists(keys.scanners_key(role))
+        finally:
+            await store.redis.delete(keys.scanners_key(role))
+            await store.redis.aclose()
+
+    asyncio.run(exercise())
+
+
+def test_a_scan_that_stalls_or_cannot_see_gives_up_its_slots():
+    async def exercise():
+        protocol, store, now = Protocol(), MemorySessionStore(), 1_700_000_000.0
+        monitor = LeaseMonitor(protocol, store, PlayerLocatorConfig(), clock=lambda: now)
+        await monitor.tick()
+        now += 30
+        assert monitor.scan_fresh()
+        now += 1
+        assert not monitor.scan_fresh()  # 卡在一拍里太久
+        await monitor.tick()
+        assert monitor.scan_fresh()
+
+        class LiveView:
+            live = {"gate-live"}
+
+            async def live_gate_instances(self):
+                if self.live is None:
+                    raise ConnectionError("etcd down")
+                return self.live
+
+        slot, view = 7, LiveView()
+        store.sets[keys.gate_registry_key(slot)] = {"gate-dead"}
+        slots = [slot]
+        sweeper = GateSweeper(protocol, store, view, slot_owner=lambda: slots, clock=lambda: now)
+        await sweeper.sweep_round()  # gate-dead 缺席一拍
+
+        view.live = None
+        seen = []
+        for _ in range(3):
+            await sweeper.sweep_round()
+            seen.append(sweeper.sees_clearly())
+        assert seen == [True, True, False]
+        slots = []  # 段让出去了，照常试读
+        assert (await sweeper.sweep_round()).stage == "etcd" and not sweeper.sees_clearly()
+        view.live = {"gate-live"}
+        assert (await sweeper.sweep_round()).stage == "ok" and sweeper.sees_clearly()
+
+        slots = [slot]
+        assert (await sweeper.sweep_round()).dead_gates == []  # 中间没看着它，缺席从头数
+        assert (await sweeper.sweep_round()).dead_gates == ["gate-dead"]
+
+    asyncio.run(exercise())
+
+
 def test_gate_sweeper_live_view_gate_and_fail_closed_protection():
     async def exercise():
         protocol = Protocol()
@@ -1205,6 +1671,7 @@ def test_gate_sweeper_live_view_gate_and_fail_closed_protection():
         for _ in range(3):
             r_held = await sweeper.sweep_round()
             assert r_held.stage == "view_held"
+            assert metrics.LIVE_VIEW_HOLDING.value() == 1 and metrics.ROUNDS.value(loop="index", result="view_held") >= 1
             assert r_held.held is True
             now[0] += 1800.0
         assert protocol.parse("playerlocator.PlayerSession", store.strings[keys.session_key(pid)]).state == keys.SESSION_STATE_ONLINE
@@ -1259,6 +1726,16 @@ def test_redis_session_store_hosted_resume_and_gate_sweep_scripts():
             async def srem(self, key: str, member: str):
                 return 1
 
+            async def scan(self, cursor: int, *, match: str, count: int, target_nodes: str = ""):
+                assert match == "player:session:{*}" and count == 2
+                pages = {0: (7, [b"player:session:{42}", b"player:session:{007}"]), 7: (9, []), 9: (0, [b"player:session:{43}"])}
+                next_cursor, page = pages[cursor]
+                return ({target_nodes: next_cursor}, page) if target_nodes else (next_cursor, page)
+
+            async def set(self, key: str, value: str, *, nx: bool = False, ex: int):
+                invocations.append(("SET", [key], [nx, ex]))
+                return None if nx else True
+
             def pipeline(self, *, transaction: bool = True):
                 return StubPipeline(transaction)
 
@@ -1292,6 +1769,18 @@ def test_redis_session_store_hosted_resume_and_gate_sweep_scripts():
             list(keys.prune_gate_index_member_keys(42, "gate-dead")),
             ["present", b"expected", "42"],
         )
+
+        assert await store.repair_gate_index_member(42, "gate-dead", b"expected") is True
+        assert invocations[-1] == (
+            lua.REPAIR_GATE_INDEX_MEMBER_LUA,
+            [keys.session_key(42), keys.gate_session_index_key(slot, "gate-dead"), keys.gate_registry_key(slot)],
+            [b"expected", "42", "gate-dead"],
+        )
+        assert [page async for page in store.scan_session_player_ids(2)] == [[42], [], [43]]
+        store.redis.get_primaries = lambda: ["node-a", "node-b"]  # Cluster：逐个主节点扫，游标按节点名回
+        assert [page async for page in store.scan_session_player_ids(2)] == [[42], [], [43]] * 2
+        assert await store.claim_index_audit(3600) is False
+        assert invocations[-1] == ("SET", ["player:gate_index:audit:{pl:gix}"], [True, 3600])
 
         assert await store.release_gate_index_if_empty(slot, "gate-dead") is True
         assert invocations[-1] == (

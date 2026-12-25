@@ -6,6 +6,7 @@ from inspect import isawaitable
 
 from ..data import StoreRejected, StoreUnavailable, client_request
 from ..data.asset_inventory import balance, clone
+from ..localization import encode
 from .battle_tables import rounds_from_seconds
 from .scene_skill_casts import SceneSkillCasts
 from .scene_stats import (
@@ -28,7 +29,6 @@ from .scene_stats import (
     default_loadout_scheme_name,
     effective_level,
     free_loadout_schemes_for_level,
-    is_class_skill,
     is_free_skill_for,
     is_passive_skill,
     is_skill_active_for,
@@ -65,6 +65,7 @@ _LOADOUT_RENT_SLOTS_INVALID = 7033
 _LOADOUT_ATTRIBUTE_INVALID = 7034
 _LOADOUT_ATTRIBUTE_RESET_REQUIRED = 7035
 _SEASON_NO_UPGRADE = 34010
+_TEXT_LINKED_SKILL_UNAVAILABLE, _TEXT_LINKED_SKILL_LOCKED = 202119, 202120  # ServerText 文本号
 _REQUEST_ID_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
 
 
@@ -106,7 +107,7 @@ def _find_or_create_loadout_scheme(skill_list_comp, scheme_id: int):
 
 
 def initialize_skill_list(tables, data) -> None:
-    """C++ InitializeOnLoad: keep unknown entries and seed only the current class."""
+    """整理存档里的技能列表并补初始技能：不认识的条目原样留着；种子只能是本职业用得上的技能，配错的不发。"""
     data.skill_list.SetInParent()
     skills = data.skill_list.skill_list
     seen = {}
@@ -126,14 +127,15 @@ def initialize_skill_list(tables, data) -> None:
     by_id = {entry.skill_table_id: entry for entry in skills}
     for skill_id in class_row.skill:
         row = tables["Skill"].get(skill_id) if skill_id else None
-        if row is None or row.class_id and (row.class_id != cls or not rank_limit(level, row)):
-            continue
         entry = by_id.get(skill_id)
+        if row is None or (entry is not None and entry.rank):
+            continue
+        if not is_skill_active_for(row, cls) or not rank_limit(level, row):
+            logger.warning("Class seed skill cannot be learned: class=%s skill=%s level=%s", cls, skill_id, level)
+            continue
         if entry is None:
-            entry = skills.add(skill_table_id=skill_id)
-            by_id[skill_id] = entry
-        if row.class_id and not entry.rank:
-            entry.rank = 1
+            entry = by_id[skill_id] = skills.add(skill_table_id=skill_id)
+        entry.rank = 1  # 0 重的条目与没学过同义，原地补到 1 重
 
 
 def _upgrade_cost(next_rank: int, unlock_level: int) -> int:
@@ -215,7 +217,7 @@ class SceneSkills:
 
     def _craft_gate_enabled(self) -> bool:
         skill_craft = getattr(self.scene, "skill_craft", None)
-        return bool(getattr(skill_craft, "_craft_unlock_gate", False)) if skill_craft is not None else False
+        return bool(getattr(skill_craft, "_craft_unlock_gate", True)) if skill_craft is not None else True
 
     def _is_light_card_active(self, data, now_unix_sec: int) -> bool:
         afk_pass = getattr(self.scene, "afk_pass", None)
@@ -236,20 +238,17 @@ class SceneSkills:
     def try_switch_linked_loadout(self, data, scheme_id: int) -> tuple[bool, str]:
         """供装备流派一键联动切换战法方案（原地修改 data，不改写独立 request_id 幂等回执）。"""
         if not self._present(data):
-            return False, "技能数据尚未就绪"
+            return False, encode(_TEXT_LINKED_SKILL_UNAVAILABLE)
         unlocked = self.unlocked_loadout_scheme_count(data)
         if not _valid_loadout_scheme_id(scheme_id, unlocked):
-            return False, f"战法方案 {scheme_id} 未解锁或编号无效"
+            return False, encode(_TEXT_LINKED_SKILL_LOCKED)
         skill_list = data.skill_list
-        current_ver = _loadout_version(int(skill_list.loadout_state_version))
-        if current_ver >= UINT64_MAX:
-            return False, "战法方案版本号已饱和"
         if int(skill_list.active_loadout_scheme_id) == scheme_id:
             return True, ""
         old_stats = player_stats(self.protocol, self.tables, data)
         _find_or_create_loadout_scheme(skill_list, scheme_id)
         skill_list.active_loadout_scheme_id = scheme_id
-        skill_list.loadout_state_version = current_ver + 1
+        skill_list.loadout_state_version = min(_loadout_version(int(skill_list.loadout_state_version)) + 1, UINT64_MAX)
         stats = player_stats(self.protocol, self.tables, data)
         attrs = data.derived_attributes_component
         attrs.health = _rescale(attrs.health, old_stats.max_health, stats.max_health)
@@ -262,7 +261,7 @@ class SceneSkills:
         entry = next((item for item in data.skill_list.skill_list if item.skill_table_id == row.id), None)
         if entry is None:
             return False
-        return is_skill_usable(row, entry, cls, bool(self.catalogs.get(cls)), effective_level(data))
+        return is_skill_usable(row, entry, cls, effective_level(data))
 
     def is_skill_equipped(self, player, skill_table_id: int) -> bool:
         """判断指定技能在玩家当前战法构筑方案中是否处于已装配生效态。"""
@@ -281,17 +280,16 @@ class SceneSkills:
                 and is_free_skill_for(row, 1)
                 and rank_limit(level, row) > 0
             )
-        has_class = bool(self.catalogs.get(cls))
         entry = next((item for item in data.skill_list.skill_list if item.skill_table_id == skill_table_id), None)
-        if entry is None or not is_skill_usable(row, entry, cls, has_class, level):
+        if entry is None or not is_skill_usable(row, entry, cls, level):
             return False
         if getattr(row, "battle_model", 0) != 1 or getattr(row, "ability_kind", 0) <= 1:
             return True
-        equipped = collect_equipped_non_active_skills(self.tables, data.skill_list, cls, has_class, level)
+        equipped = collect_equipped_non_active_skills(self.tables, data.skill_list, cls, level)
         return skill_table_id in equipped
 
     def _fill_loadout_snapshot(
-        self, data, cls: int, has_class: bool, level: int, now_unix_sec: int, out,
+        self, data, cls: int, level: int, now_unix_sec: int, out,
     ) -> None:
         """填充 7 套战法·加点一体化流派方案快照（到期只锁不删）；未自定义前为方案 1 生成建议初始装配。"""
         out.Clear()
@@ -363,7 +361,7 @@ class SceneSkills:
                         and getattr(row, "battle_model", 0) == 1
                         and getattr(row, "season_id", 0) == 0
                         and getattr(row, "ability_kind", 0) > 1
-                        and is_skill_usable(row, entry, cls, has_class, level)
+                        and is_skill_usable(row, entry, cls, level)
                     }
                 )
                 groups: set[int] = set()
@@ -401,7 +399,6 @@ class SceneSkills:
             return response
         now_sec = self._now_sec() if now_unix_sec is None else int(now_unix_sec)
         cls, level, gold = class_id(data), effective_level(data), self._spendable_gold(data)
-        has_class = bool(self.catalogs.get(cls))
         active_season = self._active_season_id()
         response.class_id, response.player_level, response.currency_balance = cls, level, gold
         response.skill_list.SetInParent()
@@ -413,11 +410,9 @@ class SceneSkills:
             row = self.skills.get(entry.skill_table_id)
             if row is None or getattr(row, "season_id", 0) != 0:
                 continue
-            if not is_skill_usable(row, entry, cls, has_class, level):
+            if not is_skill_usable(row, entry, cls, level):
                 continue
-            response.skill_list.skill_list.add(
-                skill_table_id=row.id, rank=entry.rank if is_class_skill(row) else 0,
-            )
+            response.skill_list.skill_list.add(skill_table_id=row.id, rank=entry.rank)
 
         def _active_in_season(row) -> bool:
             sid = int(getattr(row, "season_id", 0))
@@ -447,12 +442,8 @@ class SceneSkills:
             set(data.craft_component.book_unlocked_skill_ids)
             if data.HasField("craft_component") else set()
         )
-        equipped_non_active = collect_equipped_non_active_skills(
-            self.tables, data.skill_list, cls, has_class, level,
-        )
-        self._fill_loadout_snapshot(
-            data, cls, has_class, level, now_sec, response.loadout,
-        )
+        equipped_non_active = collect_equipped_non_active_skills(self.tables, data.skill_list, cls, level)
+        self._fill_loadout_snapshot(data, cls, level, now_sec, response.loadout)
 
         for row in rows:
             is_seasonal = int(getattr(row, "season_id", 0)) != 0
@@ -476,8 +467,8 @@ class SceneSkills:
                 block_tip = _blocked(row, level, rank, gold)
             duration = next((self.buff_duration[buff_id] for buff_id in row.effect if buff_id in self.buff_duration), 0)
             response.catalog.add(
-                skill_table_id=row.id, name=row.name, description=row.description, icon_key=row.icon_key,
-                class_id=row.class_id, category=row.category, passive=is_passive_skill(row),
+                skill_table_id=row.id, icon_key=row.icon_key,
+                class_id=row.class_id, passive=is_passive_skill(row),
                 target_team=row.target_team, max_targets=row.max_targets, unlock_level=row.unlock_level,
                 max_rank=row.max_rank, rank=rank, rank_limit=rank_limit(level, row),
                 mana_percent=row.mana_percent, cooldown_rounds=row.cooldown_rounds, duration_rounds=duration,
@@ -520,7 +511,7 @@ class SceneSkills:
         if getattr(row, "season_id", 0) != 0:
             return finish(_SEASON_NO_UPGRADE)
         cls = class_id(data)
-        if not is_class_skill(row) or not is_skill_active_for(row, cls, False):
+        if not is_skill_active_for(row, cls):
             return finish(_NOT_IN_CLASS)
         if self._busy(player):
             return finish(_BUSY)
@@ -596,7 +587,6 @@ class SceneSkills:
         self,
         skill_list_comp,
         cls: int,
-        has_class: bool,
         level: int,
         scheme_id: int,
         role_tag: int,
@@ -635,7 +625,7 @@ class SceneSkills:
                 ):
                     return _INVALID_PARAM
                 entry = by_id.get(sid)
-                if entry is None or not is_skill_usable(row, entry, cls, has_class, level):
+                if entry is None or not is_skill_usable(row, entry, cls, level):
                     return _LOADOUT_NOT_LEARNED
                 group = int(getattr(row, "exclusive_group", 0))
                 if group:
@@ -691,13 +681,12 @@ class SceneSkills:
 
         now_sec = self._now_sec()
         cls, level = class_id(data), effective_level(data)
-        has_class = bool(self.catalogs.get(cls))
         passive_ids = list(request.passive_skill_ids)
         pursuit_ids = list(request.pursuit_skill_ids)
         opening_ids = list(request.opening_skill_ids)
         unlocked = self.unlocked_loadout_scheme_count(data, now_sec)
         if err := self._validate_loadout_scheme(
-            skill_list, cls, has_class, level,
+            skill_list, cls, level,
             request.scheme_id, request.role_tag, passive_ids, pursuit_ids, opening_ids,
             unlocked_schemes=unlocked,
         ):

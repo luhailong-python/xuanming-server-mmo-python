@@ -9,8 +9,9 @@ from google.protobuf.message import DecodeError
 
 from ..transport import (
     DEFAULT_GATE_FRAME_SIZE, FrameError, Packet, WebSocketPacketReader, WebSocketPacketWriter,
-    encode_packet, read_packet, write_packet,
+    encode_packet, read_packet, read_packet_before, write_packet,
 )
+from ..transport.accept_admission import PRE_AUTH_MAX_MESSAGE_BYTES, AdmissionLimits, ClientAdmission
 from ..transport.client_limits import illegal_packet_threshold
 from .battle import CLIENT_REQUESTS, BattleError
 
@@ -22,7 +23,6 @@ _MAX_BUFFERED_OUTPUT = 2 * 1024 * 1024
 _SHUTDOWN_DRAIN_SECONDS = 5
 HEARTBEAT_INTERVAL = 10
 HEARTBEAT_TIMEOUT = 30
-_LIVENESS_CHECK_PERIOD = 1
 _PROBE_START = "match.NetworkProbeStart"
 _PROBE_ECHO = "match.NetworkProbeEcho"
 _PROBE_GRANT_DOMAIN = b"xuanming.match.probe.grant.v1\0"
@@ -34,10 +34,10 @@ class BattleClients:
         self.protocol = protocol
         self.battle = battle
         self._probe_secret = probe_secret
+        self.admission = ClientAdmission("battle", AdmissionLimits.from_env("battle", battle.max_connections))
         self._writers = set()
         self._draining_writers = set()
         self._connections = set()
-        self._stopping = False
         self._illegal_threshold = illegal_packet_threshold()
         self._limits = {}
         if battle.tables is not None:
@@ -48,8 +48,14 @@ class BattleClients:
                     self._limits[message_id] = (row.max_requests, row.time_window)
 
     async def serve(self, reader, writer) -> None:
-        if self._stopping or len(self._writers) >= self.battle.max_connections:
-            writer.close()
+        await self._serve(reader, writer, self.admission.open(writer.transport))
+
+    async def serve_websocket(self, websocket) -> None:
+        await self._serve(WebSocketPacketReader(websocket, max_size=_MAX_FRAME_SIZE), WebSocketPacketWriter(websocket),
+                          self.admission.open_websocket(websocket))
+
+    async def _serve(self, reader, writer, admission_key: int | None) -> None:
+        if admission_key is None:
             return
         self._writers.add(writer)
         self._connections.add(asyncio.current_task())
@@ -70,25 +76,6 @@ class BattleClients:
                 heartbeat_interval_ms=int(HEARTBEAT_INTERVAL * 1000),
                 heartbeat_timeout_ms=int(HEARTBEAT_TIMEOUT * 1000),
             )
-
-        async def read_live_packet():
-            due = loop.time() + HEARTBEAT_TIMEOUT
-            read_task = asyncio.create_task(read_packet(reader, max_size=_MAX_FRAME_SIZE))
-            try:
-                while True:
-                    try:
-                        async with asyncio.timeout_at(due):
-                            return await asyncio.shield(read_task)
-                    except TimeoutError:
-                        now = loop.time()
-                        if now - due <= 2 * _LIVENESS_CHECK_PERIOD:
-                            raise
-                        # A blocked event loop may have left client input unread.
-                        due = now + _LIVENESS_CHECK_PERIOD
-            finally:
-                if not read_task.done():
-                    read_task.cancel()
-                await asyncio.gather(read_task, return_exceptions=True)
 
         def enqueue(message):
             nonlocal queued_bytes
@@ -136,29 +123,37 @@ class BattleClients:
                 writer.close()
 
         try:
-            async with asyncio.timeout(10):
-                packet = await read_packet(reader, max_size=_MAX_FRAME_SIZE)
-                if packet is not None and packet.type_name == _PROBE_START:
+            due = self.admission.handshake_deadline(admission_key)
+            try:
+                packet = await read_packet_before(reader, due, max_size=PRE_AUTH_MAX_MESSAGE_BYTES)
+                if packet is None or not self.admission.is_waiting(admission_key):
+                    return
+                if packet.type_name == _PROBE_START:
                     if self._probe_secret:
-                        await self._probe(packet, reader, writer)
+                        async with asyncio.timeout_at(due):
+                            await self._probe(packet, reader, writer, admission_key)
                     return
-                if packet is None or packet.type_name != "BattleTokenVerifyRequest":
-                    return
-                verify = self.protocol.parse(packet.type_name, packet.payload)
-                try:
-                    ticket = self.battle.authorize(verify.payload, verify.signature)
-                    self.battle.attach(ticket, emit, close, is_live=is_live)
-                    response = verify_response()
-                except BattleError:
-                    response = self.protocol.message("BattleTokenVerifyResponse", error="invalid battle token")
-                await write_packet(writer, Packet.from_message(response))
-                if not response.success:
-                    return
+            except TimeoutError:
+                self.admission.timed_out()
+                return
+            if packet.type_name != "BattleTokenVerifyRequest":
+                return
+            verify = self.protocol.parse(packet.type_name, packet.payload)
+            try:
+                ticket = self.battle.authorize(verify.payload, verify.signature)
+                self.battle.attach(ticket, emit, close, is_live=is_live)
+                self.admission.authenticated(admission_key)
+                response = verify_response()
+            except BattleError:
+                response = self.protocol.message("BattleTokenVerifyResponse", error="invalid battle token")
+            await write_packet(writer, Packet.from_message(response))
+            if not response.success:
+                return
             send_task = asyncio.create_task(send())
             if self.battle.owns_connection(ticket, close):
                 self.battle.on_verified(ticket)
             while not closing and self.battle.owns_connection(ticket, close):
-                packet = await read_live_packet()
+                packet = await read_packet_before(reader, loop.time() + HEARTBEAT_TIMEOUT, max_size=_MAX_FRAME_SIZE)
                 if packet is None or not self.battle.owns_connection(ticket, close):
                     return
                 if packet.type_name == "BattleTokenVerifyRequest":
@@ -190,6 +185,7 @@ class BattleClients:
         except (OSError, FrameError, DecodeError, TimeoutError):
             logger.debug("Battle 连接结束", exc_info=True)
         finally:
+            self.admission.closed(admission_key)
             if ticket is not None:
                 self.battle.detach(ticket, close)
             if send_task is not None:
@@ -205,12 +201,7 @@ class BattleClients:
             self._draining_writers.discard(writer)
             self._connections.discard(asyncio.current_task())
 
-    async def serve_websocket(self, websocket) -> None:
-        reader = WebSocketPacketReader(websocket, max_size=_MAX_FRAME_SIZE)
-        writer = WebSocketPacketWriter(websocket)
-        await self.serve(reader, writer)
-
-    async def _probe(self, packet, reader, writer) -> None:
+    async def _probe(self, packet, reader, writer, admission_key: int) -> None:
         signed = self.protocol.parse(_PROBE_START, packet.payload).grant
         expected = hmac.digest(self._probe_secret, _PROBE_GRANT_DOMAIN + signed.payload, "sha256")
         if not hmac.compare_digest(signed.signature, expected):
@@ -221,6 +212,7 @@ class BattleClients:
                 != (self.battle.physical_region, self.battle.node_id, self.battle.instance_id)
                 or grant.expires_at_ms <= time.time_ns() // 1_000_000):
             return
+        self.admission.authenticated(admission_key, handshake=False)
 
         rtt_ms = 1
         for index in range(3):
@@ -229,7 +221,7 @@ class BattleClients:
             sent = time.monotonic_ns()
             async with asyncio.timeout(3):
                 await write_packet(writer, Packet.from_message(challenge))
-                packet = await read_packet(reader, max_size=_MAX_FRAME_SIZE)
+                packet = await read_packet(reader, max_size=PRE_AUTH_MAX_MESSAGE_BYTES)
             elapsed = time.monotonic_ns() - sent
             measured_at_ms = time.time_ns() // 1_000_000
             if (packet is None or packet.type_name != _PROBE_ECHO or elapsed > 3_000_000_000
@@ -273,7 +265,7 @@ class BattleClients:
         return self.protocol.content(message_id, call_id, body=response.SerializeToString())
 
     async def close(self) -> None:
-        self._stopping = True
+        self.admission.stop()
         for writer in self._writers - self._draining_writers:
             writer.close()
         if self._connections:

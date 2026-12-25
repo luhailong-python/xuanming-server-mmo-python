@@ -18,9 +18,11 @@ import asyncio
 from collections import Counter
 from contextlib import asynccontextmanager
 
+import pymysql
 import pytest
 
 from login_fakes import FakeRedis
+from test_schemamigrate import FakeDb
 from xuanming.login import keys as login_keys, login_session, session_fence, tips
 from xuanming.login.cellroute import (
     LOGICAL_CELL_COUNT,
@@ -86,6 +88,10 @@ from xuanming.scene_manager import (
     keys as sm_keys,
     resolve_resume,
 )
+from xuanming.ops.schemamigrate import SchemaNotReadyError
+from xuanming.scene_manager import node as scene_manager_node
+from xuanming.scene_manager.owner_authority import DDL_MYSQL, DDL_TIDB
+from xuanming.scene_manager.registry_recheck import RegistryEntry, RegistryObservations
 
 
 # ── 测试替身 ───────────────────────────────────────────────────────────────────
@@ -127,10 +133,20 @@ class FakeSqlPool:
         self.records: dict[int, tuple] = {}
         self.leases: dict[str, tuple[str, int, int, int]] = {}
         self.logs: list[tuple] = []
+        # 另一个副本在本事务的 SELECT 与 INSERT 之间抢先提交的行：(表, 主键) → 行；本事务回滚不影响它
+        self.inserted_by_other: dict[tuple[str, object], tuple] = {}
 
     @asynccontextmanager
     async def acquire(self):
         yield _FakeSqlConn(self)
+
+    def insert(self, table: str, key, row: tuple, sql: str) -> None:
+        rows = getattr(self, table)
+        if (table, key) in self.inserted_by_other:
+            rows.setdefault(key, self.inserted_by_other[table, key])
+        if key in rows and "ON DUPLICATE KEY UPDATE" not in sql:
+            raise pymysql.err.IntegrityError(1062, f"Duplicate entry '{key}' for key 'PRIMARY'")
+        rows[key] = row
 
 
 class _FakeSqlConn:
@@ -154,6 +170,8 @@ class _FakeSqlConn:
             self._pool.leases = self._snap_leases
             self._pool.logs = self._snap_logs
             self._snap_records = None
+            for (table, key), row in self._pool.inserted_by_other.items():
+                getattr(self._pool, table).setdefault(key, row)
 
     @asynccontextmanager
     async def cursor(self):
@@ -174,7 +192,7 @@ class _FakeSqlCursor:
             lease = self._pool.leases.get(str(args[0]))
             self._row = lease[:3] if lease is not None else None
         elif q.startswith("INSERT INTO owner_record"):
-            self._pool.records[int(args[0])] = tuple(args)
+            self._pool.insert("records", int(args[0]), tuple(args), q)
         elif q.startswith("UPDATE owner_record SET phase ="):
             pid = int(args[2])
             rec = list(self._pool.records[pid])
@@ -190,7 +208,7 @@ class _FakeSqlCursor:
             rec[12] = int(args[2])
             self._pool.records[pid] = tuple(rec)
         elif q.startswith("INSERT INTO owner_instance_lease"):
-            self._pool.leases[str(args[0])] = (str(args[1]), int(args[2]), int(args[3]), int(args[4]))
+            self._pool.insert("leases", str(args[0]), (str(args[1]), int(args[2]), int(args[3]), int(args[4])), q)
         elif q.startswith("INSERT INTO owner_transition_log"):
             self._pool.logs.append(tuple(args))
         else:
@@ -664,6 +682,30 @@ def test_sql_owner_authority_store_transaction_parity():
     asyncio.run(exercise())
 
 
+def test_sql_owner_authority_first_insert_race_is_judged_against_the_winner():
+    async def exercise():
+        clock = FakeClock(1_700_000_000_000)
+        pool = FakeSqlPool()
+        store = SqlOwnerAuthorityStore(pool, clock_ms=clock)
+        ours, theirs = OwnerTarget("scene-0", "uid-a", 1, "z1:s10", "scene"), OwnerTarget("scene-1", "uid-b", 1, "z1:s11", "scene")
+
+        # 首次定归属：两个副本都看到「没有」，对方先提交。不能把它静默盖掉，要按它的代次判冲突
+        winner = (2002, 1, int(OwnerType.INSTANCE), int(Phase.PENDING), theirs.pod_name, theirs.instance_uid,
+                  theirs.instance_epoch, theirs.assignment_id, theirs.release_track, "op-other", 0, 1, clock.now_ms)
+        pool.inserted_by_other["records", 2002] = winner
+        with pytest.raises(EpochConflictError) as conflict:
+            await store.begin_transition(BeginRequest(2002, 0, OwnerType.INSTANCE, ours, source_revision=1))
+        assert conflict.value.current.target == theirs and pool.records[2002] == winner and pool.logs == []
+
+        # 首次续租：对方是更新的一代，不能被旧一代的首插盖掉
+        pool.inserted_by_other["leases", "scene-0"] = ("uid-new", 5, clock.now_ms + 9_000, clock.now_ms)
+        with pytest.raises(LeaseRegressedError):
+            await store.renew_instance_lease(RenewLeaseRequest("scene-0", "uid-a", 4, 10))
+        assert pool.leases["scene-0"][0] == "uid-new"
+
+    asyncio.run(exercise())
+
+
 # ── 四、OwnerAuthority 配置校验与 Bridge（对照 ownerauthority_test / bridge_test） ──
 
 def test_owner_authority_config_validation_and_resolve_dsn():
@@ -712,6 +754,46 @@ def test_owner_authority_config_validation_and_resolve_dsn():
     # SceneManagerConfig.validate 同步校验非法 owner_authority 配置
     with pytest.raises(ValueError):
         SceneManagerConfig(owner_authority=OwnerAuthorityConfig(dsn="dsn", mode="bad")).validate()
+
+
+@pytest.mark.parametrize("backend,ddl", [("tidb", DDL_TIDB), ("mysql", DDL_MYSQL)])
+def test_owner_authority_configured_means_connected(monkeypatch, backend, ddl):
+    """配了就真的连上那个库：以前解析、校验都做了，装配时却没有接，配了等于没配。"""
+    db, opened, closed = FakeDb(ddl, tidb=backend == "tidb"), [], []
+
+    @asynccontextmanager
+    async def create_pool(**options):
+        opened.append(options)
+        yield db
+        closed.append(options["db"])
+
+    monkeypatch.setattr(scene_manager_node.aiomysql, "create_pool", create_pool)
+    monkeypatch.setattr(scene_manager_node.portal_sql, "track_pool", lambda _name, pool: pool)
+    dsn = "mysql://oa:p%40ss@db.internal:4000/owner"
+
+    async def scenario():
+        async with scene_manager_node.open_owner_authority(OwnerAuthorityConfig()) as store:
+            assert store is None and not opened
+        config = OwnerAuthorityConfig(dsn=dsn, database="owner", backend=backend, max_open_conns=4, skew_margin_ms=500)
+        async with scene_manager_node.open_owner_authority(config) as store:
+            assert isinstance(store, SqlOwnerAuthorityStore) and store.skew_margin_ms == 500 and not closed
+        (options,) = opened
+        assert closed == ["owner"] and options["maxsize"] == 4
+        assert (options["host"], options["port"], options["user"], options["password"]) == ("db.internal", 4000, "oa", "p@ss")
+
+        db.tables.pop("owner_instance_lease")
+        for bad, error in (
+            (config, "missing table owner_instance_lease"),
+            (OwnerAuthorityConfig(dsn=dsn, database="game", backend=backend), "must point at database game"),
+            (OwnerAuthorityConfig(dsn="mysql://oa:se/cret@db.internal:4000/owner", backend=backend), "must look like"),
+            (OwnerAuthorityConfig(dsn=dsn, mode="enforce", backend=backend), "enforce is refused"),
+        ):
+            with pytest.raises((ValueError, SchemaNotReadyError), match=error) as refused:
+                async with scene_manager_node.open_owner_authority(bad):
+                    pass
+            assert "cret" not in str(refused.value)  # 连接串里有口令，不进日志
+
+    asyncio.run(scenario())
 
 
 def test_owner_authority_bridge_shadow_and_enforce():
@@ -790,6 +872,8 @@ class _StubNodeRegistry:
             )
             for nid in node_ids
         ]
+        self.observations = RegistryObservations()
+        self.observations.replace([RegistryEntry(str(nid), f"uuid-{nid}", nid) for nid in node_ids], 0)
 
     async def list_scene_nodes(self, zone_id: int):
         return list(self._nodes)

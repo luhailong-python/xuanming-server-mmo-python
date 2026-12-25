@@ -10,6 +10,7 @@ import logging
 from google.protobuf.message import DecodeError, Message
 
 from .cluster import GATE, SCENE
+from .grpc_runtime import DEPENDENCY_CONNECT_FAILURES
 from .protocol import Protocol
 from .transport import FrameError, RpcChannel, RpcDisconnected, RpcError, RpcErrorCode, RpcLinkHeartbeat
 
@@ -108,6 +109,11 @@ class GateLinks:
             raise ValueError("Scene 节点号无效")
         await self._link(node_id, None)
         return self._links[node_id].info.node_uuid
+
+    async def registered(self, node_id: int, uuid: str) -> bool:
+        """这个 Scene 实例此刻是否还登记着。查不了抛异常，不能当成没了。"""
+        remote = await self._directory.lookup(SCENE, self._info.zone_id, node_id)
+        return remote is not None and remote.node_uuid == uuid
 
     async def prepare_entry(self, node_id: int) -> _SceneConnection:
         if not 0 < node_id < (1 << 17):
@@ -217,8 +223,12 @@ class GateLinks:
         if self._on_broadcast is not None:
             handlers.update({self._protocol.message_ids["Gate" + method]: partial(broadcast, method)
                              for method in GATE_BROADCAST_METHODS})
-        async with asyncio.timeout(_HANDSHAKE_TIMEOUT):
-            reader, writer = await asyncio.open_connection(remote.endpoint.ip, remote.endpoint.port)
+        try:
+            async with asyncio.timeout(_HANDSHAKE_TIMEOUT):
+                reader, writer = await asyncio.open_connection(remote.endpoint.ip, remote.endpoint.port)
+        except (OSError, TimeoutError):
+            DEPENDENCY_CONNECT_FAILURES.inc(dependency="node_link", reason="connect")
+            raise
         channel = RpcChannel(reader, writer, self._envelope, handlers, heartbeat=_HEARTBEAT,
                              deny=lambda mid: bool(getattr(self, "kill_switch", None)
                                                    and self.kill_switch.check_id(mid)))
@@ -239,6 +249,8 @@ class GateLinks:
             return channel
         finally:
             if not ready:
+                if not self._closing:
+                    DEPENDENCY_CONNECT_FAILURES.inc(dependency="node_link", reason="handshake")
                 await channel.aclose()
                 self._channels.discard(channel)
 
@@ -376,6 +388,8 @@ class SceneLinks:
         peer.info = gate
         self._peers[gate.node_uuid] = peer
         if previous is not None and previous is not peer:
+            # 会话接管（muduo-rpc-channel.md §22）：旧连接上没读完的不再派发，见 _gate。正常重连时旧连接早已断开，走到这里说明链路卡过。
+            _LOG.warning("同一 Gate 进程的新连接握手成功，关闭它还开着的旧入站连接 gate_uuid=%s", gate.node_uuid)
             previous.channel.abort()
         reply.error_message.id = 0
         return reply.SerializeToString()

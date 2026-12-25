@@ -15,18 +15,21 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from typing import TYPE_CHECKING
 
 from google.protobuf.message import Message
 
-from .battle_effects import FREEZE, SILENCE, STUN, U64_MAX, landed_damage, landed_heal, rank_factor
+from ..localization import encode, encode_table
+from .battle_effects import FREEZE, SILENCE, STUN, U64_MAX, landed_heal, rank_factor, scaled
 from .battle_skills import active as _active
+from .battle_skills import mana_cost as _mana_cost
+from .battle_tables import BattleSkill
 
 if TYPE_CHECKING:
     from .battle import TurnEngine
-    from .battle_tables import BattleBuff, BattleSkill
+    from .battle_tables import BattleBuff
 
 _LOG = logging.getLogger(__name__)
 
@@ -39,21 +42,28 @@ _ACTION_ATTACK = 1
 _ACTION_SKILL = 2
 _ACTION_DEFEND = 3
 
+_EVENT_ATTACK = 1
+_EVENT_SKILL = 2
+_EVENT_DAMAGE = 3
 _EVENT_HEAL = 4
 _EVENT_BUFF_ADD = 5
 _EVENT_BUFF_REMOVE = 6
 _EVENT_MANA = 14
 _EVENT_RESIST = 15
+_EVENT_REVIVE = 17
+_EVENT_MAX_HEALTH = 18
+_EVENT_PET_RETREAT = 19
 _EVENT_SHIELD = 20
 _EVENT_ARTIFACT = 21
 EVENT_BOSS_MECHANIC = 22
 EVENT_WUXING_SYNERGY = 23
 EVENT_SUMMON_PET = 24
 
+_HIT_COMBO = 1
 _HIT_COUNTER = 2
 _HIT_REFLECT = 3
+_HIT_PURSUIT = 4
 _HIT_MIRROR = 5
-_DAMAGE_ORIGIN_MIRROR = 6
 _DAMAGE_MAGIC = 0
 _DAMAGE_PHYSICAL = 1
 
@@ -121,10 +131,20 @@ TOURNAMENT_LEYLINE_EARTH = 5
 
 PVP_PRIMARY_FOCUS_NUM = 120
 PVP_PRIMARY_FOCUS_DEN = 100
+# 对人战伤害缩放（对照 kPvpDamageScale）：直接伤害与按属性折算的持续伤害共用，持续伤害表里写死的固定值不乘。
+PVP_DAMAGE_SCALE = 0.25
+# 对人战行动控制（状态 1～6）的目标上限与命中系数；每侧都有 3 名及以上玩家时放宽到 2 个目标。打怪不受影响。
+PVP_ACTION_CONTROL_TARGET_CAP = 1
+PVP_TEAM_ACTION_CONTROL_TARGET_CAP = 2
+PVP_TEAM_ACTION_CONTROL_MIN_PLAYERS_PER_SIDE = 3
+PVP_ACTION_CONTROL_CHANCE_FACTOR = 0.8
+# 控制递减（对照 kControlDiminishFactors）：窗口内已中控 0/1/2/3 次后，下一次行动控制的命中倍率；怪物不记。
+CONTROL_DIMINISH_FACTORS = (1.0, 0.5, 0.25, 0.0)
+CONTROL_DIMINISH_RESET_ROUNDS = 3
+BUFF_TYPE_INVINCIBILITY = 32
 PVP_ESCALATION_MIN_MAX_ROUNDS = 10
 PVP_ESCALATION_LEAD_ROUNDS = 7
-PVP_ESCALATION_DAMAGE_STEP_PCT = 10
-PVP_ESCALATION_SUPPORT_STEP_PCT = 10
+PVP_ESCALATION_STEP_PCT = 10
 PVP_ESCALATION_SUPPORT_FLOOR_PCT = 20
 PVP_SURRENDER_UNLOCK_ROUND = 5
 PVP_SURRENDER_REJECT_COOLDOWN_ROUNDS = 3
@@ -199,6 +219,11 @@ def skill_clone_vote_slots(rule: int) -> int:
 BOSS_STANCE_NONE = 0
 BOSS_STANCE_PHYSICAL = 1
 BOSS_STANCE_MAGIC = 2
+
+# 物法易势当前强势的一系（对应 BattleStateS2C.active_polarity：0=无，1=物势，2=法势；取值与护势联防阵相同，
+# 不能存伤害类型 _DAMAGE_MAGIC=0，否则法势回合等于没有易势）。
+POLARITY_PHYSICAL = BOSS_STANCE_PHYSICAL
+POLARITY_MAGIC = BOSS_STANCE_MAGIC
 
 BOSS_TRIAL_MONSTER_GUARD_REJUV = 102
 BOSS_TRIAL_MONSTER_GUARD_STANCE = 103
@@ -325,10 +350,56 @@ TELEGRAPH_STATUS_EXECUTED = 3
 TELEGRAPH_STATUS_CANCELLED_BY_CONTROL = 4
 TELEGRAPH_STATUS_CANCELLED_TARGET_INVALID = 5
 
+
+class BattleText(IntEnum):
+    """战斗里发给客户端的系统文字号（ServerText 表，对照 C++ `server_text_ids.h`），客户端按当前语种拼字。"""
+
+    STATUS_FALLBACK_NAME = 202001
+    MODIFIER_STRONGER_OVERRIDE = 202002
+    MODIFIER_REQUIRE_LIVING_CASTER = 202003
+    ARTIFACT_CONDITION_UNMET = 202004
+    ARTIFACT_SHIELD = 202005  # 往后依次是「每回合」「每场」「两者都有」
+    ARTIFACT_HEAL = 202009  # 同上
+    TELEGRAPH_HEAL_GUARD_DIED = 202017
+    TELEGRAPH_SPRING_HEAVY_CHARGE = 202018
+    TELEGRAPH_BARRIER_HEAVY = 202019
+    TELEGRAPH_VENOM_SURGE = 202020
+    TELEGRAPH_GALE_EYE = 202021
+    TELEGRAPH_DUAL_CLEAVE = 202022
+    TELEGRAPH_CHARGED_CLEAVE = 202023
+    TELEGRAPH_REJUVENATE_ADV = 202024
+    TELEGRAPH_REJUVENATE = 202025
+    TELEGRAPH_STANCE_PHYS = 202026
+    TELEGRAPH_STANCE_MAGIC = 202027
+    TELEGRAPH_BARRIER_WARD = 202028
+    TELEGRAPH_SOUL_SHACKLE = 202029
+    TELEGRAPH_SPRING_BOSS_DOWN = 202030
+    TELEGRAPH_SPRING_CC_CANCEL = 202031
+    TELEGRAPH_GALE_CC_CANCEL = 202032
+    TELEGRAPH_HEAVY_CC_CANCEL = 202033
+    TELEGRAPH_REJUVENATE_CC_CANCEL = 202034
+    TELEGRAPH_STANCE_CC_CANCEL = 202035
+    TELEGRAPH_BARRIER_CC_CANCEL = 202036
+    TELEGRAPH_SHACKLE_CC_CANCEL = 202037
+    TELEGRAPH_SPRING_TARGET_INVALID = 202038
+    TELEGRAPH_SPRING_EXECUTED = 202039
+    TELEGRAPH_CLEAVE_TARGET_INVALID = 202040
+    TELEGRAPH_CLEAVE_EXECUTED = 202041
+    TELEGRAPH_VENOM_EXECUTED = 202042
+    TELEGRAPH_REJUVENATE_EXECUTED = 202043
+    TELEGRAPH_STANCE_PHYS_EXECUTED = 202044
+    TELEGRAPH_STANCE_MAGIC_EXECUTED = 202045
+    TELEGRAPH_BARRIER_EXECUTED = 202046
+    TELEGRAPH_SHACKLE_RESISTED = 202047
+    TELEGRAPH_SHACKLE_EXECUTED = 202048
+
+
 POLARITY_DEFAULT_MAX_ROUNDS = 16
 POLARITY_DAMAGE_NUM = 115
 POLARITY_DAMAGE_DEN = 100
 RANKED_DEFAULT_MAX_ROUNDS = 20
+GUILD_WAR_DEFAULT_MAX_ROUNDS = 20
+GUILD_WAR_ESCALATION_STEP_PCT = 15
 
 # 五行试炼志 V3 自选试炼誓约位图（bit 0..3，对齐 trial_journal_rules.h）。
 VOW_NONE = 0
@@ -428,14 +499,6 @@ _MAXIMUM_SOURCE_BPS: dict[int, int] = {
     13: 1200,
 }
 
-# 旧版 BuffType 到异常分型（1..7）的映射
-_BUFF_TYPE_TO_AILMENT_KIND: dict[int, int] = {
-    30: 5,  # 眩晕/昏睡
-    31: 1,  # 沉默/封灵
-    50: 7,  # 中毒
-    52: 6,  # 冰冻
-}
-
 # 怪物效用 AI 常量（对照 dungeon_monster_ai.h / monster_utility_ai.h）
 UTILITY_SCALE = 10_000
 MONSTER_FEATURE_COUNT = 6
@@ -454,16 +517,16 @@ class BattleEffectOp(IntEnum):
     NONE = 0
     DAMAGE = 1
     HEAL = 2
-    SHIELD = 3
-    DISPEL_ALLY = 4
-    DISPEL_ENEMY = 5
+    RESTORE_MANA = 3
+    DISPEL_DEBUFF = 4
+    DISPEL_BUFF = 5
     MODIFIER = 6
     PERIODIC_DAMAGE = 7
-    PERIODIC_HEAL = 8
-    DAMAGE_REDUCE = 9
-    REFLECT = 10
-    DAMAGE_SHARE = 11
-    MANA_SHIELD = 12
+    REVIVE_MARK = 8
+    SHIELD = 9
+    MANA_SHIELD = 10
+    SHARE_DAMAGE = 11
+    REFLECT_DAMAGE = 12
     CONTROL = 13
     CONSUME_PERIODIC = 14
     EXTEND_PERIODIC = 15
@@ -493,8 +556,8 @@ class BattleModifier(IntEnum):
     SPEED = 4
     OUTGOING_DAMAGE = 5
     INCOMING_HEAL = 6
-    OUTGOING_HEAL = 7
-    CRIT_CHANCE = 8
+    EVASION = 7
+    OUTGOING_HEAL = 8
     MANA_COST = 9
     MAGIC_REDUCTION = 10
     RETREAT_RESIST = 11
@@ -534,29 +597,70 @@ class BattleStateKind(IntEnum):
     """配置化控制与异常分型（与 C++ `BattleStateKind` 逐值一致）。"""
 
     NONE = 0
-    SEAL_PHYSICAL = 1
+    SEAL_ACTIVE = 1
     SEAL_MAGIC = 2
-    SEAL_ACTIVE = 3
+    SEAL_PHYSICAL = 3
     CONFUSION = 4
     SLEEP = 5
     FREEZE = 6
     POISON = 7
     BURN = 8
+    RETREAT = 9
+
+
+class SkillBlockReason(IntEnum):
+    """技能此刻放不出来的原因（与 C++ `eBattleSkillBlockReason` 逐值一致），客户端据此把技能置灰并说明缘由。"""
+
+    NONE = 0
+    ACTION_LOCKED = 1
+    SEALED_ACTIVE = 2
+    SEALED_PHYSICAL = 3
+    SEALED_MAGIC = 4
+    SILENCED = 5
+    MANA = 6
+    HEALTH = 7
+    COOLDOWN = 8
+    USES_EXHAUSTED = 9
+    CHARGING = 10
+    BANNED = 11
+    DUEL_RULE_NO_CONTROL = 12
+    TRIAL_VOW_NO_CONTROL = 13
+    NO_TARGET = 14
+    UNAVAILABLE = 15
 
 
 class BattleTrigger(IntEnum):
     """配置化被动触发时机（与 C++ `BattleTrigger` 逐值一致）。"""
 
-    NONE = 0
+    START = 0
     AFTER_BASIC = 1
     AFTER_SKILL = 2
-    BEFORE_DIRECT_DAMAGE = 3
-    AFTER_DIRECT_DAMAGE = 4
-    AFTER_PERIODIC = 5
+    AFTER_TAKE = 3
+    AFTER_PERIODIC = 4
+    AFTER_DODGE = 5
     ROUND_START = 6
     AFTER_DIRECT_ATTACK = 7
     AFTER_CONTROL_ATTEMPT = 8
     AFTER_SUPPORT_CAST = 9
+
+
+class BattleDamageOrigin(IntEnum):
+    """一段伤害的来源（与 C++ `BattleDamageOrigin` 逐值一致），决定吃哪些修正、护盾与触发。"""
+
+    DIRECT = 0
+    PERIODIC = 1
+    REFLECT = 2
+    REDIRECT = 3
+    RESOURCE_COST = 4
+    PURSUIT = 5
+    MIRROR = 6
+    CONFUSION = 7
+
+
+# 吃闪避、增减伤、护盾与吸血的来源；持续伤害、反伤、转伤直接落血。
+DIRECT_DAMAGE_ORIGINS = frozenset({
+    BattleDamageOrigin.DIRECT, BattleDamageOrigin.PURSUIT, BattleDamageOrigin.MIRROR, BattleDamageOrigin.CONFUSION,
+})
 
 
 class BossPhaseId(IntEnum):
@@ -691,22 +795,22 @@ def received_ratio(armor: int, defense: int, resistance_bps: float, level: int) 
 
 
 def skill_mana_category(skill: BattleSkill, buffs: Mapping[int, BattleBuff]) -> int:
-    """确定技能归属的减耗类别（1..12，0 表示不适用，对照 `equipbattle::ManaCategory`）。"""
-    if skill.base_damage > 0 or skill.damage_per_level > 0 or skill.damage_formula is not None:
-        if skill.target_team in (0, 1):
-            return 1 if skill.damage_kind == _DAMAGE_PHYSICAL else 2
-    if skill.heal_multiplier > 0 or skill.heal_per_level > 0:
-        return 3
-    for buff_id in skill.effects:
-        buff = buffs.get(buff_id)
-        if buff is None:
-            continue
-        ailment_kind = _BUFF_TYPE_TO_AILMENT_KIND.get(buff.buff_type)
-        if ailment_kind is not None:
-            return 11 if ailment_kind == 7 else ailment_kind + 4
-    if skill.restore_mana_percent > 0:
-        return 0
-    return 12
+    """确定配置化技能归属的减耗类别（1..12，0 表示不适用，对照 `equipbattle::ManaCategory`）。"""
+    rows = [row for buff_id in skill.effects if (row := buffs.get(buff_id)) is not None]
+    if any(row.battle_op == BattleEffectOp.DAMAGE for row in rows):
+        return 1 if skill.damage_kind == _DAMAGE_PHYSICAL else 2
+    for row in rows:
+        if row.battle_op in (BattleEffectOp.HEAL, BattleEffectOp.REVIVE_MARK):
+            return 3
+        if row.battle_op == BattleEffectOp.SHIELD:
+            return 4
+        if row.battle_op == BattleEffectOp.CONTROL and 1 <= row.state_kind <= 7:
+            return row.state_kind + 4
+        if row.battle_op in (BattleEffectOp.CONSUME_PERIODIC, BattleEffectOp.EXTEND_PERIODIC) or (
+            row.battle_op == BattleEffectOp.PERIODIC_DAMAGE and row.state_kind == BattleStateKind.POISON
+        ):
+            return 11
+    return 0 if any(row.battle_op == BattleEffectOp.RESTORE_MANA for row in rows) else 12
 
 
 # ---------------------------------------------------------------------------
@@ -979,24 +1083,6 @@ class SeasonBattleRules:
             return None
         return buy, price_per_point * buy
 
-    @classmethod
-    def apply_init_bonuses(cls, actor: Message) -> tuple[int, int]:
-        """在角色入战初始化阶段应用赛季印轻属性加成（气血与防御，严格封顶 500 bps）。"""
-        if not actor.HasField("equipment_effects"):
-            return 0, 0
-        effects = actor.equipment_effects
-        hp_bps = min(max(0, effects.season_max_health_bps), cls.HARD_STAT_CAP_BPS)
-        def_bps = min(max(0, effects.season_defense_bps), cls.HARD_STAT_CAP_BPS)
-        hp_delta = floor_bps(actor.max_health, hp_bps) if hp_bps else 0
-        def_delta = floor_bps(actor.defense, def_bps) if def_bps else 0
-        if hp_delta:
-            actor.max_health = min(U64_MAX, actor.max_health + hp_delta)
-            if actor.attributes.health > 0:
-                actor.attributes.health = min(actor.max_health, actor.attributes.health + hp_delta)
-        if def_delta:
-            actor.defense = min(U64_MAX, actor.defense + def_delta)
-        return hp_delta, def_delta
-
     @staticmethod
     def seal_available(actor: Message, effect_id: int, round_index: int) -> bool:
         """判断玩家佩戴的赛季印当前回合是否可触发指定效果。"""
@@ -1089,6 +1175,10 @@ class ModifierSelection:
                 source = breakdown.sources[index]
                 source.effective_bonus_bps = source.raw_bonus_bps
                 source.ClearField("reason")
+
+
+# 首测删掉的技能：旧档、旧快照里还留着它们，不算来源缺失（C++ `retired_skill_ids.inc`）。
+RETIRED_SKILLS = frozenset({10007, 10017, 10028, 10032, 10037, 12010, 13002, 13003})
 
 
 class PetAndSupportEffects:
@@ -1275,74 +1365,107 @@ class PetAndSupportEffects:
                 healing += source.effective_bonus_bps
         return healing == float(equipment.outgoing_heal_bps) and shield == float(equipment.shield_capacity_bps)
 
-    def build_support_summary(self, actor: Message, round_index: int) -> Message:
-        """构建只读 `SupportEffectSummary` 投影（对照 `supportrules::Begin` + `BuildSupportEffects`）。"""
-        summary = self.engine.protocol.message("SupportEffectSummary", in_battle=True, round_index=round_index)
-        has_equip = actor.HasField("equipment_effects")
-        equipment = actor.equipment_effects if has_equip else None
-        complete = bool(equipment.support_sources_complete) if equipment is not None else True
-
-        for is_shield in (False, True):
-            part = summary.shield if is_shield else summary.healing
-            part.complete = complete
-            part.equipment_cap_bps = maximum_source_bps(6 if is_shield else 5)
-            equip_bps = (equipment.shield_capacity_bps if is_shield else equipment.outgoing_heal_bps) if equipment else 0
-            pet_bps = (
-                self.pet_shield_bonus(actor) * 10_000.0
-                if is_shield
-                else self.pet_heal_bonus(actor) * 10_000.0
-            )
-            passive_bps = 0.0
-            if not is_shield:
-                for skill_id, passive_rank in sorted(actor.skill_ranks.items()):
-                    passive = self.engine.skills.rules.get(skill_id)
-                    if passive is not None and passive.passive_stat == "outgoingHeal":
-                        delta_bps = passive.passive_percent * rank_factor(passive_rank, 0.05) * 10_000.0
-                        passive_bps += delta_bps
-                        part.sources.add(
-                            kind=2,
-                            skill_table_id=skill_id,
-                            raw_bonus_bps=delta_bps,
-                            effective_bonus_bps=delta_bps,
-                            effect_kind=1,
-                        )
-            part.total_bonus_bps = float(equip_bps) + passive_bps + pet_bps
-
-            if equipment is not None:
-                effect_kind = 2 if is_shield else 1
-                max_eff_cap = maximum_effective_source_bps(6 if is_shield else 5)
-                has_explicit_cap = False
-                for source in equipment.support_sources:
-                    if source.effect_kind != effect_kind:
-                        continue
+    @staticmethod
+    def fill_equipment_sources(equipment: Message, summary: Message) -> None:
+        """写装备词缀与条件法宝两类来源（对照 `supportrules::Begin`），战斗快照与属性面板共用。"""
+        for part, effect_kind, stat, artifact_effect in ((summary.healing, 1, 5, 4), (summary.shield, 2, 6, 5)):
+            caps = []
+            for source in equipment.support_sources:
+                if source.effect_kind == effect_kind:
                     part.sources.add().CopyFrom(source)
-                    if source.source_cap_bps > 0:
-                        bounded_cap = min(source.source_cap_bps, max_eff_cap)
-                        part.equipment_cap_bps = (
-                            min(part.equipment_cap_bps, bounded_cap) if has_explicit_cap else bounded_cap
-                        )
-                        has_explicit_cap = True
+                    if source.source_cap_bps:
+                        caps.append(min(source.source_cap_bps, maximum_effective_source_bps(stat)))
+            part.equipment_cap_bps = min(caps, default=maximum_source_bps(stat))
+            for artifact in equipment.artifacts:
+                if artifact.effect_id != artifact_effect:
+                    continue
+                limits = [limit for limit in (artifact.per_round_limit, artifact.battle_limit) if limit]
+                args = limits if effect_kind == 2 else [f"{artifact.health_threshold_bps / 100:g}", *limits]
+                text = BattleText.ARTIFACT_SHIELD if effect_kind == 2 else BattleText.ARTIFACT_HEAL
+                part.sources.add(
+                    kind=4, item_id=artifact.item_id, name=encode_table("EquipArtifact", artifact.effect_id, "name"),
+                    raw_bonus_bps=artifact.bonus_bps, conditional=True, effect_kind=effect_kind,
+                    reason=encode(text + bool(artifact.per_round_limit) + 2 * bool(artifact.battle_limit), *args),
+                )
 
-                artifact_effect_id = 5 if is_shield else 4
-                available = set(self.engine.equipment_effects.available_artifacts(actor, artifact_effect_id, round_index))
-                for idx, artifact in enumerate(equipment.artifacts):
-                    if artifact.effect_id != artifact_effect_id:
-                        continue
-                    cond_src = part.sources.add(
-                        kind=4,
-                        item_id=artifact.item_id,
-                        name=artifact.name,
-                        raw_bonus_bps=float(artifact.bonus_bps),
-                        conditional=True,
-                        effect_kind=effect_kind,
-                    )
-                    if idx not in available:
-                        cond_src.reason = "当前次数/回合或角色状态不满足法宝条件，不计常驻总计"
-                    elif is_shield:
-                        cond_src.reason = "主目标首个独立容量盾；不计常驻总计"
-                    else:
-                        pct = artifact.health_threshold_bps / 100.0
-                        cond_src.reason = f"主目标首段即时治疗且气血≤{pct:g}%；不计常驻总计"
+    @classmethod
+    def add_skill_preview(
+        cls, summary: Message, skill_id: int, skill: BattleSkill, buffs: Mapping[int, BattleBuff],
+        equipment: Message, *, caster: Message, level: int, rank: int, heal_bonus: float, shield_bonus: float,
+        mana_modifier: float, complete: bool,
+    ) -> None:
+        """取技能里第一个算得出无目标基础值的治疗或护盾效果，加一条参考值（对照 `supportrules::FillPreview`）。"""
+        for buff_id in skill.effects:
+            buff = buffs.get(buff_id)
+            if buff is None or buff.value_basis:  # 依赖受益者、资源实付或伤害结果的效果没有无目标的基础值
+                continue
+            if buff.battle_op == BattleEffectOp.SHIELD:
+                kind = 0 if buff.hit_limit else 2
+            else:
+                kind = {BattleEffectOp.HEAL: 1, BattleEffectOp.REVIVE_MARK: 3}.get(buff.battle_op, 0)
+            if not kind:
+                continue
+            bonus = shield_bonus if kind == 2 else heal_bonus
+            base = cls.support_base_value(buff.flat_value, buff.per_level, level, 0, buff.ratio, max(1, rank))
+            original = _mana_cost(caster, skill)
+            reduction = equipment.mana_reduction_bps.get(skill_mana_category(skill, buffs), 0) - mana_modifier * 10_000
+            summary.previews.add(
+                skill_table_id=skill_id, effect_kind=kind, reference_rank=max(1, rank), learned=rank > 0,
+                complete=complete, base_value=base, outgoing_bonus_bps=bonus * 10_000,
+                reference_value=cls.whole(cls.apply_bonus(base, bonus)),
+                original_mana_cost=original, mana_cost=discount_mana(original, reduction),
+            )
+            return
+
+    def build_support_summary(self, actor: Message, round_index: int) -> Message:
+        """本人看的治疗 / 护盾加成明细与技能参考值，只读（对照 `BuildSupportEffects`）。"""
+        engine = self.engine
+        rules, buffs = engine.skills.rules, engine.effects.rules
+        equipment = actor.equipment_effects
+        summary = engine.protocol.message("SupportEffectSummary", in_battle=True, round_index=round_index)
+        healing, shield = summary.healing, summary.shield
+        self.fill_equipment_sources(equipment, summary)
+        heal_bonus = (
+            engine.skills.outgoing_heal_bonus(actor, healing)
+            + engine.configured.modifier(actor, BattleModifier.OUTGOING_HEAL, healing)
+            + equipment.outgoing_heal_bps / 10_000
+        )
+        shield_bonus = (
+            equipment.shield_capacity_bps / 10_000
+            + engine.configured.modifier(actor, BattleModifier.OUTGOING_SHIELD, shield)
+        )
+        healing.total_bonus_bps, shield.total_bonus_bps = heal_bonus * 10_000, shield_bonus * 10_000
+
+        learned = [(skill_id, rank) for skill_id, rank in sorted(actor.skill_ranks.items()) if rank and skill_id in rules]
+        # 上阵时会滤掉本服查不到的技能，缺没缺要看入场原件。
+        entered = next((player.skill_ranks for player in engine.create_request.players
+                        if player.player_id == actor.actor_id), {})
+        complete = (
+            equipment.support_sources_complete
+            and all(not rank or skill_id in rules or skill_id in RETIRED_SKILLS for skill_id, rank in entered.items())
+            and all(entry.buff_table_id in buffs for entry in actor.buffs)
+            and all(
+                buff_id in buffs for skill_id, _ in learned if rules[skill_id].battle_model == 1
+                for buff_id in (*rules[skill_id].effects, *rules[skill_id].init_effects)
+            )
+        )
+        for part, artifact_effect in ((healing, 4), (shield, 5)):
+            part.complete = complete
+            usable = {
+                equipment.artifacts[index].item_id
+                for index in engine.equipment_effects.available_artifacts(actor, artifact_effect, round_index)
+            }
+            for source in part.sources:
+                if source.conditional and source.item_id not in usable:
+                    source.reason = encode(BattleText.ARTIFACT_CONDITION_UNMET)
+
+        mana_modifier = engine.configured.modifier(actor, BattleModifier.MANA_COST)
+        for skill_id, rank in learned:
+            if rules[skill_id].battle_model == 1:
+                self.add_skill_preview(
+                    summary, skill_id, rules[skill_id], buffs, equipment, caster=actor, level=actor.level, rank=rank,
+                    heal_bonus=heal_bonus, shield_bonus=shield_bonus, mana_modifier=mana_modifier, complete=complete,
+                )
         return summary
 
 
@@ -1371,6 +1494,16 @@ class SeasonSealRuntimeState:
     contribution_value: int = 0
     trigger_count: int = 0
     resonance_count: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class ShieldGrant:
+    """一次授盾的最终容量，以及条目挂上之后才提交的法宝、赛季印与次轮共鸣贡献。"""
+
+    value: float
+    artifact_indexes: tuple[int, ...] = ()
+    seal_gain: int = 0
+    next_round_gain: int = 0
 
 
 class EquipmentBattleEffects:
@@ -1408,15 +1541,26 @@ class EquipmentBattleEffects:
         rt.trigger_count += 1
         rt.contribution_value = min(U64_MAX, rt.contribution_value + max(0, int(value)))
 
+    def is_shield_entry(self, entry: Message) -> bool:
+        """仍有余量的护盾。法力盾、分担等配置化条目同样写 `remaining_capacity`，不能只看余量。"""
+        if entry.remaining_capacity <= 0:
+            return False
+        row = self.engine.effects.rules.get(entry.buff_table_id)
+        return row is None or row.battle_op in (BattleEffectOp.NONE, BattleEffectOp.SHIELD)
+
     def has_any_regular_shield(self, target: Message) -> bool:
         rules = self.engine.effects.rules
-        for entry in target.buffs:
-            if entry.remaining_capacity <= 0:
-                continue
-            row = rules.get(entry.buff_table_id)
-            if row is None or row.hit_limit == 0:
-                return True
-        return False
+        return any(
+            self.is_shield_entry(entry)
+            and ((row := rules.get(entry.buff_table_id)) is None or row.hit_limit == 0)
+            for entry in target.buffs
+        )
+
+    def clear_pending_mystic_extend(self) -> None:
+        self.pending_mystic_extend_caster_id = 0
+        self.pending_mystic_extend_target_id = 0
+        self.pending_mystic_extend_skill_id = 0
+        self.pending_mystic_extend_bonus_rounds = 0
 
     def defend_mana_discount_resonance_pct(self, actor: Message, skill_id: int, round_index: int) -> int:
         if (
@@ -1504,7 +1648,7 @@ class EquipmentBattleEffects:
         return None
 
     def initialize_equipment(self, actor: Message, effects: Message) -> bool:
-        """校验并初始化角色装备快照、法宝次数状态及赛季印轻属性（对照 `InitializeEquipment`）。"""
+        """校验并初始化角色装备快照与法宝次数状态（对照 `InitializeEquipment`）。"""
         if (
             effects.physical_attack_bps > maximum_effective_source_bps(1)
             or effects.magic_attack_bps > maximum_effective_source_bps(2)
@@ -1587,40 +1731,7 @@ class EquipmentBattleEffects:
             actor.artifact_states.add(item_id=source.item_id)
         actor.ClearField("season_seal_state")
 
-        # 应用装备四项被动万分比与赛季印轻属性加成（全 0 时保持面板零变化）
-        base_max_hp = actor.max_health
-        hp_delta = floor_bps(base_max_hp, actor.equipment_effects.max_health_bps)
-        if actor.equipment_effects.physical_attack_bps:
-            actor.physical_attack = min(
-                U64_MAX,
-                actor.physical_attack + floor_bps(actor.physical_attack, actor.equipment_effects.physical_attack_bps),
-            )
-        if actor.equipment_effects.magic_attack_bps:
-            actor.magic_attack = min(
-                U64_MAX,
-                actor.magic_attack + floor_bps(actor.magic_attack, actor.equipment_effects.magic_attack_bps),
-            )
-        if actor.equipment_effects.speed_bps:
-            actor.attributes.speed = min(
-                U64_MAX,
-                actor.attributes.speed + floor_bps(actor.attributes.speed, actor.equipment_effects.speed_bps),
-            )
-        if hp_delta:
-            actor.max_health = min(U64_MAX, actor.max_health + hp_delta)
-            if actor.attributes.health > 0:
-                actor.attributes.health = min(actor.max_health, actor.attributes.health + hp_delta)
-
-        # 应用赛季印轻属性（气血 / 防御，均基于原始基础值计算）
-        season_hp_bps = min(actor.equipment_effects.season_max_health_bps, SeasonBattleRules.HARD_STAT_CAP_BPS)
-        season_def_bps = min(actor.equipment_effects.season_defense_bps, SeasonBattleRules.HARD_STAT_CAP_BPS)
-        if season_hp_bps:
-            season_hp_delta = floor_bps(base_max_hp, season_hp_bps)
-            actor.max_health = min(U64_MAX, actor.max_health + season_hp_delta)
-            if actor.attributes.health > 0:
-                actor.attributes.health = min(actor.max_health, actor.attributes.health + season_hp_delta)
-        if season_def_bps:
-            actor.defense = min(U64_MAX, actor.defense + floor_bps(actor.defense, season_def_bps))
-
+        # 气血、攻击、速度、防御的万分比在人物面板里已经乘过，这里只冻结开局上限。
         actor.entry_max_health = actor.max_health
         actor.entry_max_mana = actor.max_mana
         return True
@@ -1640,9 +1751,10 @@ class EquipmentBattleEffects:
         target: Message,
         damage: float,
         damage_kind: int,
+        effective_armor: int,
         effective_defense: int,
     ) -> float:
-        """按 C++ `DamageBeforeCriticalRoll` 口径叠加装备物理/法术抗性万分比。"""
+        """按 C++ `DamageBeforeCriticalRoll` 口径叠加装备物理/法术抗性万分比；护甲与防御都是穿透后的值。"""
         if damage <= 0.0 or not target.HasField("equipment_effects"):
             return damage
         equip_resist = (
@@ -1662,11 +1774,11 @@ class EquipmentBattleEffects:
             else 0
         )
         legacy_resist = min(U64_MAX, target.attributes.resistance + resist_bonus)
-        orig_ratio = received_ratio(target.attributes.armor, effective_defense, float(legacy_resist) * 100.0, target.level)
+        orig_ratio = received_ratio(effective_armor, effective_defense, float(legacy_resist) * 100.0, target.level)
         if orig_ratio <= 0.0:
             return damage
         new_ratio = received_ratio(
-            target.attributes.armor,
+            effective_armor,
             effective_defense,
             float(legacy_resist) * 100.0 + float(equip_resist),
             target.level,
@@ -1674,15 +1786,14 @@ class EquipmentBattleEffects:
         return damage * (new_ratio / orig_ratio)
 
     def discount_skill_mana(self, actor: Message, skill: BattleSkill, original_cost: int) -> int:
-        """按技能类别查询装备减耗万分比并返回折后法力消耗。"""
-        if original_cost <= 0 or not actor.HasField("equipment_effects"):
+        """配置化技能按类别的装备减耗与耗蓝修正；旧技能与职业技能两样都不吃，原价返回（对照 `SkillManaCost`）。"""
+        if skill.battle_model != 1:
             return original_cost
-        reduction_map = actor.equipment_effects.mana_reduction_bps
-        if not reduction_map:
-            return original_cost
-        category = skill_mana_category(skill, self.engine.effects.rules)
-        reduction = reduction_map.get(category, 0)
-        return discount_mana(original_cost, float(reduction)) if reduction else original_cost
+        reduction = -10_000.0 * self.engine.configured.modifier(actor, BattleModifier.MANA_COST)
+        if actor.HasField("equipment_effects"):
+            category = skill_mana_category(skill, self.engine.effects.rules)
+            reduction += float(actor.equipment_effects.mana_reduction_bps.get(category, 0))
+        return discount_mana(original_cost, reduction)
 
     def available_artifacts(self, actor: Message, effect_id: int, round_index: int) -> list[int]:
         """返回当前回合可用且匹配效果编号的法宝索引列表（按 item_id 升序）。"""
@@ -1747,14 +1858,18 @@ class EquipmentBattleEffects:
         total = 0
         for idx in self.available_artifacts(actor, 7, round_index):
             source = actor.equipment_effects.artifacts[idx]
-            gain = min(missing - total, floor_bps(entry_max_mana, source.bonus_bps))
+            gain = min(missing - total, self.engine.water_resonance_mana_regen(
+                actor, floor_bps(entry_max_mana, source.bonus_bps),
+            ))
             if gain <= 0:
                 continue
             total += gain
             self.use_artifact(actor, idx, actor.actor_id, gain, round_index, turn, group)
         if SeasonBattleRules.seal_available(actor, 7, round_index) and missing > total:
             seal = actor.equipment_effects.season_seal
-            gain = min(missing - total, floor_bps(entry_max_mana, seal.bonus_bps))
+            gain = min(missing - total, self.engine.water_resonance_mana_regen(
+                actor, floor_bps(entry_max_mana, seal.bonus_bps),
+            ))
             if gain > 0:
                 total += gain
                 SeasonBattleRules.use_seal(actor, actor.actor_id, gain, round_index, turn, group)
@@ -1830,6 +1945,133 @@ class EquipmentBattleEffects:
                             rt.guard_resonance_ready_round = round_index + 1
         return max(0, damage - reduction)
 
+    def compute_shield(
+        self,
+        caster: Message,
+        base: float,
+        round_index: int,
+        *,
+        use_artifacts: bool,
+        caster_bonus: bool = True,
+        allow_next_round_boost: bool = True,
+    ) -> ShieldGrant:
+        """算出护盾最终容量，不改状态；法宝、赛季印与次轮共鸣的贡献留给 `commit_shield` 提交。"""
+        value = base
+        artifact_indexes: list[int] = []
+        seal_gain = 0
+        if caster_bonus and caster.actor_type in (_ACTOR_PLAYER, _ACTOR_PET):
+            bonus = self.engine.configured.modifier(caster, BattleModifier.OUTGOING_SHIELD)
+            if caster.actor_type == _ACTOR_PET:
+                bonus += PetAndSupportEffects.pet_shield_bonus(caster)
+            elif caster.HasField("equipment_effects"):
+                bonus += caster.equipment_effects.shield_capacity_bps / 10_000.0
+                if use_artifacts:
+                    for idx in self.available_artifacts(caster, 5, round_index):
+                        step = caster.equipment_effects.artifacts[idx].bonus_bps / 10_000.0
+                        if math.floor(base * (1.0 + bonus + step)) > math.floor(base * (1.0 + bonus)):
+                            artifact_indexes.append(idx)
+                        bonus += step
+                    if SeasonBattleRules.seal_available(caster, 5, round_index):
+                        before = math.floor(max(0.0, base * (1.0 + bonus)))
+                        bonus += caster.equipment_effects.season_seal.bonus_bps / 10_000.0
+                        seal_gain = max(0, math.floor(max(0.0, base * (1.0 + bonus))) - before)
+            value = PetAndSupportEffects.apply_bonus(base, bonus)
+        if getattr(self.engine, "active_leyline", 0) == TOURNAMENT_LEYLINE_WOOD:
+            value *= 110.0 / 100.0
+        season_shield_pct = SeasonBattleRules.shield_overload_bonus_pct(
+            getattr(self.engine, "active_season_weekly_affix_id", 0),
+        )
+        if season_shield_pct > 0:
+            value *= (100.0 + season_shield_pct) / 100.0
+        support_bonus_pct = getattr(self.engine, "wuxing_support_bonus_pct", lambda _a: 0)(caster)
+        if support_bonus_pct > 0:
+            value *= (100.0 + support_bonus_pct) / 100.0
+        if getattr(self.engine, "escalation_stacks", 0) > 0:
+            value *= self.engine.escalation_support_pct / 100.0
+        next_round_gain = 0
+        if (
+            allow_next_round_boost
+            and self.active_next_round_boost_caster_id == caster.actor_id
+            and self.active_next_round_boost_kind in (
+                SeasonBattleRules.RESONANCE_GUARD_SHIELD_BOOST,
+                SeasonBattleRules.RESONANCE_DEFEND_SHIELD_BOOST,
+            )
+            and self.active_next_round_boost_pct > 0
+        ):
+            before = PetAndSupportEffects.whole(value)
+            value *= (100.0 + self.active_next_round_boost_pct) / 100.0
+            next_round_gain = max(0, PetAndSupportEffects.whole(value) - before)
+        return ShieldGrant(value, tuple(artifact_indexes), seal_gain, next_round_gain)
+
+    def commit_shield(
+        self,
+        caster: Message,
+        receiver: Message,
+        grant: ShieldGrant,
+        skill_id: int,
+        round_index: int,
+        turn: Message | None,
+        group: int,
+    ) -> None:
+        """护盾条目挂上之后，提交授盾统计、法宝 5 / 赛季印次数与首盾回蓝共鸣。"""
+        self.active_next_round_boost_extra = min(U64_MAX, self.active_next_round_boost_extra + grant.next_round_gain)
+        owner_id = (
+            caster.actor_id if caster.actor_type == _ACTOR_PLAYER
+            else (caster.owner_player_id if caster.actor_type == _ACTOR_PET else 0)
+        )
+        if owner_id and hasattr(self.engine, "total_shield_granted_by_player"):
+            self.engine.total_shield_granted_by_player[owner_id] = min(
+                U64_MAX,
+                self.engine.total_shield_granted_by_player.get(owner_id, 0) + PetAndSupportEffects.whole(grant.value),
+            )
+        mark_empowered = getattr(self.engine, "mark_wuxing_heal_shield_empowered", None)
+        if callable(mark_empowered):
+            mark_empowered(receiver)
+        if turn is None:
+            return
+        for idx in grant.artifact_indexes:
+            self.use_artifact(
+                caster, idx, receiver.actor_id, caster.equipment_effects.artifacts[idx].bonus_bps,
+                round_index, turn, group,
+            )
+        if grant.seal_gain <= 0 or not SeasonBattleRules.seal_available(caster, 5, round_index):
+            return
+        seal = caster.equipment_effects.season_seal
+        SeasonBattleRules.use_seal(caster, receiver.actor_id, grant.seal_gain, round_index, turn, group)
+        self.record_season_seal_use(caster.actor_id, grant.seal_gain)
+        if (
+            int(getattr(seal, "resonance_kind", 0)) == SeasonBattleRules.RESONANCE_FIRST_SHIELD_MANA
+            and int(getattr(seal, "resonance_skill_id", 0)) == skill_id
+            and int(getattr(seal, "resonance_param", 0)) > 0
+        ):
+            mana_before = caster.attributes.mana
+            missing_mana = max(0, caster.max_mana - mana_before)
+            entry_max_mana = caster.entry_max_mana or caster.max_mana
+            gain = min(missing_mana, self.engine.water_resonance_mana_regen(
+                caster, floor_bps(entry_max_mana, int(seal.resonance_param)),
+            ))
+            if gain > 0:
+                caster.attributes.mana = mana_before + gain
+                turn.events.add(
+                    event_type=_EVENT_MANA,
+                    source_id=caster.actor_id,
+                    target_id=caster.actor_id,
+                    group_id=group,
+                    skill_table_id=skill_id,
+                    value=gain,
+                    mana_delta=min(gain, _I64_MAX),
+                    target_health_after=caster.attributes.health,
+                    target_mana_after=caster.attributes.mana,
+                )
+                self.emit_season_resonance(
+                    caster,
+                    caster.actor_id,
+                    SeasonBattleRules.RESONANCE_EVENT_FIRST_SHIELD_MANA,
+                    gain,
+                    turn,
+                    group,
+                )
+
     def grant_shield(
         self,
         actor: Message,
@@ -1843,66 +2085,15 @@ class EquipmentBattleEffects:
         group: int = 0,
         commit_artifacts: bool = False,
         skill_id: int = 0,
-        is_mirror: bool = False,
     ) -> int:
-        """为目标附加独立容量护盾，自动结算施放方护盾容量词条/宠物修炼/法宝 5。"""
+        """不经技能效果直接附加一枚独立容量护盾（开局盾与外部授盾），返回最终容量。"""
         caster = source if source is not None else actor
-        capacity_float = base_capacity
-        contributions: list[int] = []
-        season_seal_shield_gain = 0
-        if caster.actor_type == _ACTOR_PET:
-            capacity_float = PetAndSupportEffects.apply_bonus(base_capacity, PetAndSupportEffects.pet_shield_bonus(caster))
-        elif caster.actor_type == _ACTOR_PLAYER and caster.HasField("equipment_effects"):
-            bonus = caster.equipment_effects.shield_capacity_bps / 10_000.0
-            if commit_artifacts and turn is not None:
-                for idx in self.available_artifacts(caster, 5, round_index):
-                    bps = caster.equipment_effects.artifacts[idx].bonus_bps
-                    after = base_capacity * (1.0 + bonus + bps / 10_000.0)
-                    if math.floor(after) > math.floor(base_capacity * (1.0 + bonus)):
-                        contributions.append(idx)
-                    bonus += bps / 10_000.0
-                if SeasonBattleRules.seal_available(caster, 5, round_index):
-                    seal = caster.equipment_effects.season_seal
-                    before_floor = math.floor(max(0.0, base_capacity * (1.0 + bonus)))
-                    bonus += seal.bonus_bps / 10_000.0
-                    after_floor = math.floor(max(0.0, base_capacity * (1.0 + bonus)))
-                    if after_floor > before_floor:
-                        season_seal_shield_gain = after_floor - before_floor
-            capacity_float = PetAndSupportEffects.apply_bonus(base_capacity, bonus)
-        if getattr(self.engine, "active_leyline", 0) == TOURNAMENT_LEYLINE_WOOD:
-            capacity_float *= 110.0 / 100.0
-        season_shield_pct = SeasonBattleRules.shield_overload_bonus_pct(
-            getattr(self.engine, "active_season_weekly_affix_id", 0),
+        grant = self.compute_shield(
+            caster, base_capacity, round_index, use_artifacts=commit_artifacts and turn is not None,
         )
-        if season_shield_pct > 0:
-            capacity_float *= (100.0 + season_shield_pct) / 100.0
-        support_bonus_pct = getattr(self.engine, "wuxing_support_bonus_pct", lambda _a: 0)(caster)
-        if support_bonus_pct > 0:
-            capacity_float *= (100.0 + support_bonus_pct) / 100.0
-        if getattr(self.engine, "escalation_stacks", 0) > 0:
-            capacity_float *= self.engine.escalation_support_pct / 100.0
-        next_round_shield_gain = 0
-        if (
-            not is_mirror
-            and self.active_next_round_boost_caster_id == caster.actor_id
-            and self.active_next_round_boost_kind in (
-                SeasonBattleRules.RESONANCE_GUARD_SHIELD_BOOST,
-                SeasonBattleRules.RESONANCE_DEFEND_SHIELD_BOOST,
-            )
-            and self.active_next_round_boost_pct > 0
-        ):
-            before_shield = PetAndSupportEffects.whole(capacity_float)
-            capacity_float *= (100.0 + self.active_next_round_boost_pct) / 100.0
-            after_shield = PetAndSupportEffects.whole(capacity_float)
-            if after_shield > before_shield:
-                next_round_shield_gain = after_shield - before_shield
-        capacity = PetAndSupportEffects.whole(capacity_float)
+        capacity = PetAndSupportEffects.whole(grant.value)
         if capacity <= 0:
             return 0
-        if next_round_shield_gain > 0:
-            self.active_next_round_boost_extra = min(
-                U64_MAX, self.active_next_round_boost_extra + next_round_shield_gain,
-            )
         buff_id = self._next_shield_buff_id
         self._next_shield_buff_id += 1
         actor.buffs.add(
@@ -1912,63 +2103,9 @@ class EquipmentBattleEffects:
             layer=1,
             remain_rounds=remain_rounds,
             remaining_capacity=capacity,
+            snapshot_value=capacity,
         )
-        owner_id = (
-            caster.actor_id if caster.actor_type == _ACTOR_PLAYER
-            else (caster.owner_player_id if caster.actor_type == _ACTOR_PET else 0)
-        )
-        if owner_id and hasattr(self.engine, "total_shield_granted_by_player"):
-            self.engine.total_shield_granted_by_player[owner_id] = min(
-                U64_MAX, self.engine.total_shield_granted_by_player.get(owner_id, 0) + capacity,
-            )
-        mark_empowered = getattr(self.engine, "mark_wuxing_heal_shield_empowered", None)
-        if callable(mark_empowered):
-            mark_empowered(actor)
-        if commit_artifacts and turn is not None:
-            for idx in contributions:
-                self.use_artifact(
-                    caster,
-                    idx,
-                    actor.actor_id,
-                    caster.equipment_effects.artifacts[idx].bonus_bps,
-                    round_index,
-                    turn,
-                    group,
-                )
-            if season_seal_shield_gain > 0 and SeasonBattleRules.seal_available(caster, 5, round_index):
-                seal = caster.equipment_effects.season_seal
-                SeasonBattleRules.use_seal(caster, actor.actor_id, season_seal_shield_gain, round_index, turn, group)
-                self.record_season_seal_use(caster.actor_id, season_seal_shield_gain)
-                if (
-                    int(getattr(seal, "resonance_kind", 0)) == SeasonBattleRules.RESONANCE_FIRST_SHIELD_MANA
-                    and int(getattr(seal, "resonance_skill_id", 0)) == skill_id
-                    and int(getattr(seal, "resonance_param", 0)) > 0
-                ):
-                    mana_before = caster.attributes.mana
-                    missing_mana = max(0, caster.max_mana - mana_before)
-                    entry_max_mana = caster.entry_max_mana or caster.max_mana
-                    gain = min(missing_mana, floor_bps(entry_max_mana, int(seal.resonance_param)))
-                    if gain > 0:
-                        caster.attributes.mana = mana_before + gain
-                        turn.events.add(
-                            event_type=_EVENT_MANA,
-                            source_id=caster.actor_id,
-                            target_id=caster.actor_id,
-                            group_id=group,
-                            skill_table_id=skill_id,
-                            value=gain,
-                            mana_delta=min(gain, _I64_MAX),
-                            target_health_after=caster.attributes.health,
-                            target_mana_after=caster.attributes.mana,
-                        )
-                        self.emit_season_resonance(
-                            caster,
-                            caster.actor_id,
-                            SeasonBattleRules.RESONANCE_EVENT_FIRST_SHIELD_MANA,
-                            gain,
-                            turn,
-                            group,
-                        )
+        self.commit_shield(caster, actor, grant, skill_id, round_index, turn, group)
         return capacity
 
     @staticmethod
@@ -1977,60 +2114,6 @@ class EquipmentBattleEffects:
             if entry.buff_id == buff_id:
                 return idx
         return -1
-
-    def absorb_shields(
-        self,
-        source: Message,
-        target: Message,
-        damage: int,
-        turn: Message,
-        group: int,
-    ) -> tuple[int, int]:
-        """按顺序消耗目标护盾容量吸收伤害并产出 `BATTLE_EVENT_SHIELD` 事件。"""
-        if damage <= 0:
-            return 0, 0
-        shield_ids = [entry.buff_id for entry in target.buffs if entry.remaining_capacity > 0]
-        if not shield_ids:
-            return damage, 0
-        remaining = damage
-        absorbed_total = 0
-        for buff_id in shield_ids:
-            if remaining <= 0:
-                break
-            idx = self._find_buff_index(target, buff_id)
-            if idx < 0:
-                continue
-            entry = target.buffs[idx]
-            part = min(remaining, entry.remaining_capacity)
-            if part <= 0:
-                continue
-            remaining -= part
-            absorbed_total += part
-            entry.remaining_capacity -= part
-            after = entry.remaining_capacity
-            turn.events.add(
-                event_type=_EVENT_SHIELD,
-                source_id=source.actor_id,
-                target_id=target.actor_id,
-                group_id=group,
-                buff_table_id=entry.buff_table_id,
-                buff_instance_id=buff_id,
-                absorbed=part,
-                shield_after=after,
-            )
-            if after == 0:
-                buff_table_id = entry.buff_table_id
-                caster_id = entry.caster_id
-                del target.buffs[idx]
-                turn.events.add(
-                    event_type=_EVENT_BUFF_REMOVE,
-                    source_id=caster_id,
-                    target_id=target.actor_id,
-                    buff_table_id=buff_table_id,
-                    buff_instance_id=buff_id,
-                    group_id=group,
-                )
-        return remaining, absorbed_total
 
     def break_shields(
         self,
@@ -2158,57 +2241,6 @@ class EquipmentBattleEffects:
 
         return total_removed
 
-    def amplify_heal_event(
-        self,
-        source: Message,
-        target: Message,
-        event: Message,
-        round_index: int,
-        turn: Message,
-        group: int,
-        *,
-        is_primary_first_hit: bool = True,
-    ) -> int:
-        """为已结算的治疗事件叠加装备治疗词条、宠物修炼及急救法宝（`effect_id == 4`）。"""
-        if event.value <= 0 or target.is_dead:
-            return 0
-        base_bonus = 0.0
-        if source.actor_type == _ACTOR_PLAYER and source.HasField("equipment_effects"):
-            base_bonus += source.equipment_effects.outgoing_heal_bps / 10_000.0
-        elif source.actor_type == _ACTOR_PET:
-            base_bonus += PetAndSupportEffects.pet_heal_bonus(source)
-
-        extra_bonus = base_bonus
-        contributions: list[tuple[int, int]] = []
-        hp_before = max(0, target.attributes.health - event.value)
-        if (
-            is_primary_first_hit
-            and source.actor_type == _ACTOR_PLAYER
-            and source.HasField("equipment_effects")
-            and target.max_health > 0
-        ):
-            for idx in self.available_artifacts(source, 4, round_index):
-                artifact = source.equipment_effects.artifacts[idx]
-                if hp_before * 10_000 > target.max_health * artifact.health_threshold_bps:
-                    continue
-                before_extra = floor_bps(event.value, int(round(extra_bonus * 10_000)))
-                extra_bonus += artifact.bonus_bps / 10_000.0
-                after_extra = floor_bps(event.value, int(round(extra_bonus * 10_000)))
-                if after_extra > before_extra:
-                    contributions.append((idx, after_extra - before_extra))
-
-        if extra_bonus <= 0.0:
-            return 0
-        added = landed_heal(target, float(event.value) * extra_bonus)
-        if added <= 0:
-            return 0
-        target.attributes.health += added
-        event.value += added
-        event.target_health_after = target.attributes.health
-        for idx, part in contributions:
-            self.use_artifact(source, idx, target.actor_id, min(part, added), round_index, turn, group)
-        return added
-
     def apply_lifesteal(self, source: Message, dealt: int, turn: Message, group: int) -> int:
         """按已注册的吸血万分比对出手方进行气血回复并产出 `BATTLE_EVENT_HEAL`。"""
         if dealt <= 0 or not _active(source):
@@ -2243,8 +2275,15 @@ class EquipmentBattleEffects:
         group: int,
         *,
         is_primary: bool = True,
+        is_normal: bool = True,
+        chance_factor: float = 1.0,
+        hit_index: int = 0,
     ) -> bool:
-        """执行含装备命中/抗性、法宝 3（控场回响）与法宝 8（清心防控制）的异常命中判定。"""
+        """执行含装备命中/抗性、法宝 3（控场回响）与法宝 8（清心防控制）的异常命中判定。
+
+        `is_normal` 为假表示不是技能直接施加（追击、触发、复制等），不消耗清心；
+        `chance_factor` 是控制递减与对人战控制的倍率，乘在命中率上下限之后。
+        """
         if not 1 <= ailment_kind <= 7 or not math.isfinite(base_chance) or base_chance <= 0.0:
             return False
         hit = PetAndSupportEffects.pet_hit_bps(caster, ailment_kind)
@@ -2290,7 +2329,7 @@ class EquipmentBattleEffects:
                     state.ClearField("pending_round")
                     consumed_echo = True
 
-        if ailment_kind <= 6 and target.HasField("equipment_effects"):
+        if is_normal and ailment_kind <= 6 and target.HasField("equipment_effects"):
             for idx in self.available_artifacts(target, 8, round_index):
                 bonus = target.equipment_effects.artifacts[idx].bonus_bps
                 resist += float(bonus)
@@ -2304,7 +2343,7 @@ class EquipmentBattleEffects:
             100.0 * combat.resist_all_ailment,
             100.0 * caster.combat.ignore_ailment_resist,
             poison=(ailment_kind == 7),
-        )
+        ) * chance_factor
         success = chance > 0.0 and self.engine.rng.unit() < chance
         if not success:
             turn.events.add(
@@ -2313,6 +2352,7 @@ class EquipmentBattleEffects:
                 target_id=target.actor_id,
                 buff_table_id=buff_table_id,
                 group_id=group,
+                hit_index=hit_index,
             )
             if is_primary and not consumed_echo and caster.HasField("equipment_effects"):
                 for idx in self.available_artifacts(caster, 3, round_index):
@@ -3218,8 +3258,6 @@ class MonsterAiRuntime:
         enc = self.engine.encounter
         if enc.is_festival_beast:
             return False
-        if enc.protected_guard_actor_id != 0 and actor.actor_id == enc.protected_guard_actor_id:
-            return False
         if BOSS_TRIAL_KIND_PRACTICE_DUMMY <= enc.boss_trial_kind <= BOSS_TRIAL_KIND_CHARACTER_TALE:
             return False
         if self.engine.tactical_puzzle_context is not None:
@@ -3238,8 +3276,9 @@ class MonsterAiRuntime:
         if not self.profiles and not self.auto_human_like:
             return
         fallback = self.profiles.get(0)
+        guard_id = self.engine.encounter.protected_guard_actor_id
         for actor in self.engine.actors.values():
-            if actor.actor_type != _ACTOR_MONSTER:
+            if actor.actor_type != _ACTOR_MONSTER or actor.actor_id == guard_id:  # 受保护护卫不走敌方 AI
                 continue
             profile = self.profiles.get(actor.monster_table_id, fallback)
             if profile is None and self._is_auto_eligible(actor):
@@ -3640,6 +3679,10 @@ class TrialFactTracker:
         self.season_resonance_mask_by_player: dict[int, int] = {}
         self.manual_action_rounds: dict[int, set[int]] = {}
         self.effective_contribution_players: set[int] = set()
+        # 参与事实：人到过房里、主动开过自动、轮到过能行动的回合；亲手下过令的就是 manual_action_rounds 里有记录的
+        self.entered_players: set[int] = set()
+        self.explicit_auto_players: set[int] = set()
+        self.had_operable_turn_players: set[int] = set()
 
         self._initial_human_counts: dict[int, int] = {0: 0, 1: 0}
         self._teammates_by_player: dict[int, list[str]] = {}
@@ -3753,9 +3796,33 @@ class TrialFactTracker:
         """记录玩家在指定回合提交了有效手动指令。"""
         if player_id > 0:
             self.manual_action_rounds.setdefault(player_id, set()).add(round_index)
+            self.entered_players.add(player_id)
+
+    def participation_fact(self, player_id: int) -> Message:
+        """这名玩家的到场与行动事实，随战斗结果交给匹配服判有效参与（对照 `BuildParticipationFact`）。"""
+        entered = player_id in self.entered_players
+        return self.engine.protocol.message(
+            "BattleParticipationFact", player_id=player_id, entered_room=entered,
+            manual_action_accepted=player_id in self.manual_action_rounds,
+            explicit_auto_enabled=player_id in self.explicit_auto_players,
+            no_action_opportunity=entered and player_id not in self.had_operable_turn_players,
+        )
+
+    def did_participate(self, player_id: int) -> bool:
+        """排位里算不算有效参与（对照 `DidPlayerParticipate`）。
+
+        至少打完一回合且没逃跑；亲手下过令就算，没下过令的要人在房里，并且主动开了自动，或整局都没轮到过能行动的回合。
+        """
+        actor = self.engine.actors.get(player_id)
+        if self.engine.completed_rounds() == 0 or actor is None or actor.fled:
+            return False
+        fact = self.participation_fact(player_id)
+        return fact.manual_action_accepted or (
+            fact.entered_room and (fact.explicit_auto_enabled or fact.no_action_opportunity)
+        )
 
     def record_effective_contribution(self, actor: Message) -> None:
-        """记录玩家或己方宠物产生了有效战斗贡献。"""
+        """记录玩家或其宝宝做出了有效战斗贡献：有效伤害、治疗、护盾吸收、控制、驱散任一项（PVP 负平局保底按它判）。"""
         owner_id = self._owner_player_id(actor)
         if owner_id > 0:
             self.effective_contribution_players.add(owner_id)
@@ -3811,27 +3878,23 @@ class TrialFactTracker:
         owner_id = self._owner_player_id(source)
         if owner_id > 0:
             self.shield_break_players.add(owner_id)
-            self.effective_contribution_players.add(owner_id)
 
     def record_anti_control_or_season_skill(self, actor: Message) -> None:
         """记录玩家触发清心防控制、净化或当季免费赛季技能。"""
         if actor.actor_type == _ACTOR_PLAYER:
             self.anti_control_or_season_skill_players.add(actor.actor_id)
-            self.effective_contribution_players.add(actor.actor_id)
 
     def record_season_skill_cast(self, actor: Message) -> None:
         """记录玩家主动施放了当季免费赛季技能（同时计入 anti_control_or_season_skill）。"""
         if actor.actor_type == _ACTOR_PLAYER:
             self.cast_season_skill_players.add(actor.actor_id)
             self.anti_control_or_season_skill_players.add(actor.actor_id)
-            self.effective_contribution_players.add(actor.actor_id)
 
     def record_season_resonance(self, actor: Message, resonance_kind: int) -> None:
         """记录玩家触发技印共鸣 R1..R8（bit = resonance_kind - 1）。"""
         if actor.actor_type == _ACTOR_PLAYER and 1 <= resonance_kind <= 31:
             mask = self.season_resonance_mask_by_player.get(actor.actor_id, 0) | (1 << (resonance_kind - 1))
             self.season_resonance_mask_by_player[actor.actor_id] = mask
-            self.effective_contribution_players.add(actor.actor_id)
 
     def record_death(self, target: Message) -> None:
         """记录单位阵亡事实（复活不清除）并更新玩家死亡计数与最低血线。"""
@@ -3875,13 +3938,15 @@ class TrialFactTracker:
         facts.initial_human_count = self._initial_human_counts.get(actor.team_index, 1)
 
         self_or_pet_died = player_id in self.ever_died_actors
-        guard_survived = False
+        protected_guard = self.engine.actors.get(self.engine.encounter.protected_guard_actor_id)
+        guard_survived = protected_guard is not None and not protected_guard.is_dead
         guard_id = self.context.guard_monster_table_id
         for other in self.engine.actors.values():
             if other.actor_type == _ACTOR_PET and other.owner_player_id == player_id and other.actor_id in self.ever_died_actors:
                 self_or_pet_died = True
             if (
-                other.actor_type == _ACTOR_MONSTER
+                protected_guard is None
+                and other.actor_type == _ACTOR_MONSTER
                 and other.team_index != actor.team_index
                 and not other.is_boss
                 and not other.is_dead
@@ -3934,9 +3999,6 @@ class TrialFactTracker:
         resonance_mask = self.season_resonance_mask_by_player.get(player_id, 0)
         facts.self_triggered_season_resonance = resonance_mask != 0
         facts.self_season_resonance_mask = resonance_mask
-
-        settlement.manual_action_rounds = len(self.manual_action_rounds.get(player_id, ()))
-        settlement.effective_combat_contribution = player_id in self.effective_contribution_players
         return facts
 
 
@@ -3968,6 +4030,7 @@ class EncounterV2Controller:
         self.boss_stance_remain_rounds: int = 0
         self.last_chosen_stance_type: int = BOSS_STANCE_NONE
         self.boss_barrier_shield: int = 0
+        self.boss_barrier_shield_capacity: int = 0  # 每次加厚后等于当时的余额，击碎时按它算碎盾上限
         self.boss_phase: int = 1 if is_boss_trial_kind(boss_trial_kind) else 0
         self.next_phase2_cleave_telegraph_round: int = 0
         self.boss_momentum_stacks: int = 0
@@ -4002,10 +4065,6 @@ class EncounterV2Controller:
     def is_boss_trial(self) -> bool:
         return is_boss_trial_kind(self.boss_trial_kind)
 
-    @property
-    def has_active_damage_modifiers(self) -> bool:
-        return self.active_polarity != 0 or self.is_boss_trial
-
     def _find_alive_boss(self) -> Message | None:
         for actor in self.engine.actors.values():
             if actor.actor_type == _ACTOR_MONSTER and actor.team_index == 1 and actor.is_boss and _active(actor):
@@ -4023,22 +4082,17 @@ class EncounterV2Controller:
         return 0 if bound <= 1 else int(self.engine.rng.next() % bound)
 
     def init_special_encounter_state(self) -> None:
-        """开局初始化物法易势极性、护卫救援目标或首领试炼/瑞兽首轮预告。"""
+        """开局初始化物法易势极性或首领试炼/瑞兽首轮预告。"""
         if (
             self.boss_trial_kind == BOSS_TRIAL_KIND_POLARITY_5V5
             or self.request.match_mode == MATCH_MODE_POLARITY_5V5
             or getattr(self.engine, "custom_duel_polarity_enabled", False)
         ):
-            self.initial_polarity = _DAMAGE_PHYSICAL if self._rand_index(2) == 0 else _DAMAGE_MAGIC
+            self.initial_polarity = POLARITY_PHYSICAL if self._rand_index(2) == 0 else POLARITY_MAGIC
             self.update_polarity_for_round()
             return
         if self.boss_trial_kind == BOSS_TRIAL_KIND_NONE:
             return
-        if self.boss_trial_kind == BOSS_TRIAL_KIND_GUARDIAN_RESCUE:
-            for actor in self.engine.actors.values():
-                if actor.actor_type == _ACTOR_MONSTER and actor.team_index == 0 and not actor.is_boss:
-                    self.protected_guard_actor_id = actor.actor_id
-                    break
         self.refresh_encounter_telegraphs()
 
     def update_polarity_for_round(self) -> None:
@@ -4050,12 +4104,12 @@ class EncounterV2Controller:
             self.active_polarity = 0
             return
         if self.initial_polarity == 0:
-            self.initial_polarity = _DAMAGE_PHYSICAL
+            self.initial_polarity = POLARITY_PHYSICAL
         block = max(0, self.engine.round_index - 1) // 2
         if block % 2 == 0:
             self.active_polarity = self.initial_polarity
         else:
-            self.active_polarity = _DAMAGE_MAGIC if self.initial_polarity == _DAMAGE_PHYSICAL else _DAMAGE_PHYSICAL
+            self.active_polarity = POLARITY_MAGIC if self.initial_polarity == POLARITY_PHYSICAL else POLARITY_PHYSICAL
 
     def next_polarity_switch_round(self) -> int:
         if self.active_polarity == 0:
@@ -4073,15 +4127,6 @@ class EncounterV2Controller:
             if rule is not None and rule.battle_op == 13 and rule.state_kind in (1, 2, 3, 4, 5, 6):
                 return True
         return False
-
-    def incoming_heal_modifier(self, actor: Message) -> float:
-        """汇总目标身上的受疗修正比例（用于识别断脉咒压制回春）。"""
-        total = 0.0
-        for entry in actor.buffs:
-            rule = self.engine.effects.rules.get(entry.buff_table_id)
-            if rule is not None and rule.battle_op == 6 and rule.modifier_stat == 6:
-                total += entry.stat_percent if entry.stat_percent != 0.0 else rule.ratio
-        return total
 
     def is_slow_phase_actor(self, actor_id: int) -> bool:
         return any(
@@ -4111,12 +4156,12 @@ class EncounterV2Controller:
     def actor_has_boss_cleave_parry_protection(self, target: Message, damage_type: int) -> bool:
         """判定目标是否持有合法重劈化解保护（无敌/护盾/分摊/反震）。"""
         for entry in target.buffs:
-            if entry.remaining_capacity > 0:
-                return True
             rule = self.engine.effects.rules.get(entry.buff_table_id)
             if rule is None:
+                if entry.remaining_capacity > 0:  # 表外直接授予的护盾
+                    return True
                 continue
-            if rule.buff_type == 34 or "Invincibility" in rule.tags:
+            if rule.buff_type == BUFF_TYPE_INVINCIBILITY or "Invincibility" in rule.tags:
                 return True
             if rule.battle_op in (9, 10, 11, 12):
                 flt = rule.damage_filter
@@ -4174,8 +4219,11 @@ class EncounterV2Controller:
         *,
         is_multi_target_skill: bool = False,
         is_primary_target: bool = True,
+        is_charged_or_periodic: bool = False,
+        is_pursuit: bool = False,
+        hit_index: int = 0,
     ) -> tuple[int, bool]:
-        """按 C++ `ApplyEncounterDamageModifiers` 依次结算易势、溅射、联防、破绽/破釜易伤与灵障盾。"""
+        """按 C++ `ApplyEncounterDamageModifiers` 依次结算易势、402 单体加成、溅射、联防、破绽 / 二阶段易伤、周常词缀与灵障。"""
         splash_reduced = False
         if damage <= 0:
             return 0, False
@@ -4184,8 +4232,16 @@ class EncounterV2Controller:
             else (BOSS_STANCE_MAGIC if damage_type == _DAMAGE_MAGIC else BOSS_STANCE_NONE)
         )
         # 1. 物法易势 5V5 同系直伤 ×1.15
-        if is_direct_primary and self.active_polarity != 0 and self.active_polarity == damage_type:
+        if is_direct_primary and self.active_polarity != 0 and self.active_polarity == dmg_stance_polarity:
             damage = (damage * POLARITY_DAMAGE_NUM) // POLARITY_DAMAGE_DEN
+        # 1.5 幻境 402 焚心：单体直伤 +12%
+        if (
+            is_direct_primary
+            and not is_multi_target_skill
+            and source.team_index == 0
+            and self.engine.tower_context is not None
+        ):
+            damage = (damage * (100 + self.engine.tower_sigil_bonuses.single_target_damage_pct)) // 100
         # 1.8 卷四·三境明雷野外首领机制（碧渊水宫·阳钟阴鼓 / 月汐湾·涨退潮，纯整数定点数倍率）。
         if (
             is_direct_primary
@@ -4268,12 +4324,17 @@ class EncounterV2Controller:
                     and self.weekly_affix_wood_team_boost_until_round >= self.engine.round_index
                 ):
                     damage = (damage * (100 + BOSS_AFFIX_WOOD_TEAM_DAMAGE_BONUS_PCT)) // 100
-                elif (
-                    self.boss_weekly_affix_id == BOSS_AFFIX_FIRE
-                    and is_direct_primary
-                    and source.actor_type == _ACTOR_PET
-                ):
-                    damage = (damage * (100 + BOSS_AFFIX_FIRE_PET_OR_FOLLOWUP_DAMAGE_BONUS_PCT)) // 100
+                elif self.boss_weekly_affix_id == BOSS_AFFIX_WATER and is_charged_or_periodic:
+                    damage = (damage * (100 + BOSS_AFFIX_WATER_CHARGE_OR_PERIODIC_DAMAGE_BONUS_PCT)) // 100
+                elif self.boss_weekly_affix_id == BOSS_AFFIX_FIRE:
+                    if is_pursuit or (is_direct_primary and source.actor_type == _ACTOR_PET):
+                        damage = (damage * (100 + BOSS_AFFIX_FIRE_PET_OR_FOLLOWUP_DAMAGE_BONUS_PCT)) // 100
+                    if is_direct_primary and target_exposed and target.max_health > 0:
+                        # 破绽灼伤并进这一下，一起过灵障与护盾，不单独发事件
+                        damage += min(
+                            BOSS_AFFIX_FIRE_EXPOSED_BURN_CAP,
+                            max(1, (target.max_health * BOSS_AFFIX_FIRE_EXPOSED_BURN_MAX_HP_PCT) // 100),
+                        )
                 elif (
                     self.boss_weekly_affix_id == BOSS_AFFIX_EARTH
                     and self.weekly_affix_earth_team_boost_until_round >= self.engine.round_index
@@ -4284,11 +4345,15 @@ class EncounterV2Controller:
             absorbed = min(damage, self.boss_barrier_shield)
             self.boss_barrier_shield -= absorbed
             damage -= absorbed
+            self.engine.trial_tracker.record_direct_damage(source, target, damage_type, absorbed)
+            self.record_player_direct_damage(source, target, damage_type, absorbed)
+            self.engine.trial_tracker.record_effective_contribution(source)
             turn.events.add(
                 event_type=_EVENT_SHIELD,
-                source_id=source.actor_id,
+                source_id=target.actor_id,
                 target_id=target.actor_id,
                 group_id=group,
+                hit_index=hit_index,
                 absorbed=absorbed,
                 shield_after=self.boss_barrier_shield,
             )
@@ -4317,13 +4382,12 @@ class EncounterV2Controller:
             self.sunder_until_round[target.actor_id] = self.engine.round_index + 2
             self.emit_boss_mechanic_event(turn, group, BOSS_MECHANIC_BREAKER_SUNDER, attacker.actor_id, target.actor_id, 20)
 
-    def clear_sunder_on_ally_dispel(
-        self, caster: Message, target: Message, turn: Message | None = None, group: int = 0,
-    ) -> None:
-        if self.sunder_until_round.pop(target.actor_id, None) is not None:
-            self.engine.trial_tracker.record_effective_contribution(caster)
-            if turn is not None:
-                self.on_boss_weekly_affix_dispel_triggered(caster.actor_id, turn, group)
+    def clear_sunder_on_ally_dispel(self, caster: Message, target: Message) -> bool:
+        """摘掉目标身上的「重劈破防」；木周回蓝由调用方在整次驱散结算完之后统一触发。"""
+        if self.sunder_until_round.pop(target.actor_id, None) is None:
+            return False
+        self.engine.trial_tracker.record_effective_contribution(caster)
+        return True
 
     def is_actor_exposed(self, actor_id: int) -> bool:
         """判定指定单位当前回合是否处于首领试炼破绽状态。"""
@@ -4394,8 +4458,7 @@ class EncounterV2Controller:
             if actor.team_index != 0 or not _active(actor) or actor.max_health <= 0:
                 continue
             gain = max(1, (actor.max_health * BOSS_AFFIX_EARTH_PARRY_TEAM_SHIELD_PCT) // 100)
-            pool = min(U64_MAX, self.engine.opening_shield_by_actor.get(actor.actor_id, 0) + gain)
-            self.engine.opening_shield_by_actor[actor.actor_id] = pool
+            pool = self.engine.add_opening_shield(actor.actor_id, gain)
             turn.events.add(
                 event_type=_EVENT_SHIELD,
                 source_id=actor.actor_id,
@@ -4463,7 +4526,7 @@ class EncounterV2Controller:
                 resolved.status = TELEGRAPH_STATUS_CANCELLED_BY_CONTROL
                 self.telegraph_state_version += 1
                 resolved.state_version = self.telegraph_state_version
-                resolved.label = "回春护卫阵亡，治疗中断触发灵力反噬"
+                resolved.label = encode(BattleText.TELEGRAPH_HEAL_GUARD_DIED)
                 turn.resolved_telegraphs.add().CopyFrom(resolved)
                 self.last_resolved_telegraphs.append(resolved)
                 cancelled_pending_heal = True
@@ -4533,25 +4596,14 @@ class EncounterV2Controller:
             if self.boss_stance_remain_rounds == 0:
                 self.boss_stance_type = BOSS_STANCE_NONE
 
-        # 3. 二阶段决战姿态（破釜）：全部特殊护卫阵亡或首领气血 <= 50%（火周提前至 <= 60%），仅触发一次
-        phase_two_hp_pct = BOSS_AFFIX_FIRE_BOSS_PHASE_TWO_HP_PCT if self.boss_weekly_affix_id == BOSS_AFFIX_FIRE else 50
-        if self.boss_phase < 2 and (not any_special_guard_alive or is_health_at_or_below_pct(boss.attributes.health, boss.max_health, phase_two_hp_pct)):
-            self.boss_phase = 2
-            has_next_round_cleave = any(
-                e.source_actor_id == boss.actor_id and e.execute_round == self.engine.round_index + 1
-                for e in self.active_telegraphs
-            )
-            self.next_phase2_cleave_telegraph_round = (
-                self.engine.round_index + 2 if has_next_round_cleave else self.engine.round_index + 1
-            )
-            self.emit_boss_mechanic_event(turn, group, BOSS_MECHANIC_PHASE_TWO_ENRAGE, boss.actor_id, boss.actor_id, 2)
-
-        # 4. 首领试炼周常五行词缀回合末首领压迫（木周 R2/5/8 回 4% 血；水周偶数回合 +1 层蓄势）
+        # 3. 首领试炼周常五行词缀回合末首领压迫（木周 R2/5/8 回 4% 血；水周偶数回合 +1 层蓄势），控住首领就落空
+        boss_locked = self.is_actor_control_locked(boss)
         if (
             self.boss_weekly_affix_id == BOSS_AFFIX_WOOD
             and is_wood_regen_round(self.engine.round_index)
-            and boss.max_health > 0
-            and boss.attributes.health < boss.max_health
+            and not boss_locked
+            and self.engine.configured.modifier(boss, BattleModifier.INCOMING_HEAL) >= 0.0
+            and 0 < boss.attributes.health < boss.max_health
         ):
             raw_regen = max(1, (boss.max_health * BOSS_AFFIX_WOOD_BOSS_REGEN_HP_PCT) // 100)
             healed = landed_heal(boss, float(raw_regen))
@@ -4570,12 +4622,27 @@ class EncounterV2Controller:
         elif (
             self.boss_weekly_affix_id == BOSS_AFFIX_WATER
             and is_water_momentum_round(self.engine.round_index)
+            and not boss_locked
             and self.boss_momentum_stacks < BOSS_MOMENTUM_MAX_STACKS
         ):
             self.boss_momentum_stacks += 1
             self.emit_boss_mechanic_event(
                 turn, group, BOSS_MECHANIC_MOMENTUM_GAIN, boss.actor_id, boss.actor_id, self.boss_momentum_stacks,
             )
+
+        # 4. 二阶段决战姿态（破釜）：全部特殊护卫阵亡或首领气血 <= 50%（火周提前至 <= 60%），仅触发一次；
+        #    按木周回完血的气血判定
+        phase_two_hp_pct = BOSS_AFFIX_FIRE_BOSS_PHASE_TWO_HP_PCT if self.boss_weekly_affix_id == BOSS_AFFIX_FIRE else 50
+        if self.boss_phase < 2 and (not any_special_guard_alive or is_health_at_or_below_pct(boss.attributes.health, boss.max_health, phase_two_hp_pct)):
+            self.boss_phase = 2
+            has_next_round_cleave = any(
+                e.source_actor_id == boss.actor_id and e.execute_round == self.engine.round_index + 1
+                for e in self.active_telegraphs
+            )
+            self.next_phase2_cleave_telegraph_round = (
+                self.engine.round_index + 2 if has_next_round_cleave else self.engine.round_index + 1
+            )
+            self.emit_boss_mechanic_event(turn, group, BOSS_MECHANIC_PHASE_TWO_ENRAGE, boss.actor_id, boss.actor_id, 2)
 
     def refresh_encounter_telegraphs(self) -> None:
         round_idx = self.engine.round_index
@@ -4629,6 +4696,8 @@ class EncounterV2Controller:
 
         def pick_enemy_target(caster: Message) -> int:
             targets = self._collect_alive_enemies(caster)
+            if self.protected_guard_actor_id in targets:  # 护卫救援：蓄力直指护卫，逼玩家保护或打断
+                return self.protected_guard_actor_id
             return targets[self._rand_index(len(targets))] if targets else 0
 
         def owner_of(aid: int) -> int:
@@ -4679,7 +4748,7 @@ class EncounterV2Controller:
                             execute_round=exec_round,
                             intent_kind=TELEGRAPH_KIND_FESTIVAL_HEAVY_STRIKE,
                             status=TELEGRAPH_STATUS_UPCOMING,
-                            label="春禧重击蓄力：下回合慢速物理重击锁定目标，防御可减半、控场可打断",
+                            label=encode(BattleText.TELEGRAPH_SPRING_HEAVY_CHARGE),
                         )
                     )
             return
@@ -4702,7 +4771,7 @@ class EncounterV2Controller:
                         execute_round=round_idx + 1,
                         intent_kind=TELEGRAPH_KIND_BOSS_MAGIC_STRIKE,
                         status=TELEGRAPH_STATUS_UPCOMING,
-                        label="灵障重击：下回合慢速法术重击，防御或护罩化解可触发首领破绽",
+                        label=encode(BattleText.TELEGRAPH_BARRIER_HEAVY),
                     )
                 )
             elif self.boss_trial_kind == BOSS_TRIAL_KIND_VENOM:
@@ -4714,7 +4783,7 @@ class EncounterV2Controller:
                         execute_round=round_idx + 1,
                         intent_kind=TELEGRAPH_KIND_BOSS_VENOM_AOE,
                         status=TELEGRAPH_STATUS_UPCOMING,
-                        label="玄毒冲击：下回合慢速群体法术伤害，防御可减半、控场打断触发破绽",
+                        label=encode(BattleText.TELEGRAPH_VENOM_SURGE),
                     )
                 )
             elif self.boss_trial_kind == BOSS_TRIAL_KIND_WILD_WIND:
@@ -4729,7 +4798,7 @@ class EncounterV2Controller:
                         execute_round=round_idx + 1,
                         intent_kind=TELEGRAPH_KIND_WILD_WIND_GUST,
                         status=TELEGRAPH_STATUS_UPCOMING,
-                        label="风眼引风：下回合慢速风袭锁定目标，防御或护盾化解可免折损并触发首领破绽",
+                        label=encode(BattleText.TELEGRAPH_GALE_EYE),
                     )
                 )
             else:
@@ -4744,10 +4813,8 @@ class EncounterV2Controller:
                         execute_round=round_idx + 1,
                         intent_kind=TELEGRAPH_KIND_SLOW_CLEAVE,
                         status=TELEGRAPH_STATUS_UPCOMING,
-                        label=(
-                            "裂地双劈：下回合慢速重劈双目标，全员防御/护盾化解触发完整破绽"
-                            if len(targets) >= 2
-                            else "蓄力重劈：下回合慢速物理重劈，防御/护盾/反震化解触发首领破绽"
+                        label=encode(
+                            BattleText.TELEGRAPH_DUAL_CLEAVE if len(targets) >= 2 else BattleText.TELEGRAPH_CHARGED_CLEAVE
                         ),
                     )
                 )
@@ -4769,10 +4836,9 @@ class EncounterV2Controller:
                         execute_round=round_idx + 1,
                         intent_kind=TELEGRAPH_KIND_GUARD_HEAL,
                         status=TELEGRAPH_STATUS_UPCOMING,
-                        label=(
-                            "回春祈愈（进阶）：下回合为首领回复10%血并净1减益；打断或击杀触发反噬破绽"
-                            if self.battle_difficulty >= 2
-                            else "回春祈愈：下回合为首领回复8%最大生命；控断或击杀触发反噬破绽"
+                        label=encode(
+                            BattleText.TELEGRAPH_REJUVENATE_ADV if self.battle_difficulty >= 2
+                            else BattleText.TELEGRAPH_REJUVENATE
                         ),
                     )
                 )
@@ -4789,10 +4855,8 @@ class EncounterV2Controller:
                         execute_round=round_idx,
                         intent_kind=TELEGRAPH_KIND_GUARD_STANCE_PHYS if is_phys else TELEGRAPH_KIND_GUARD_STANCE_MAGIC,
                         status=TELEGRAPH_STATUS_EXECUTING,
-                        label=(
-                            "物防联防阵：本回合展开全体物理减伤阵（可驱散崩势，物理直伤叠蓄势）"
-                            if is_phys
-                            else "法防联防阵：本回合展开全体法术减伤阵（可驱散崩势，法术直伤叠蓄势）"
+                        label=encode(
+                            BattleText.TELEGRAPH_STANCE_PHYS if is_phys else BattleText.TELEGRAPH_STANCE_MAGIC
                         ),
                     )
                 )
@@ -4807,7 +4871,7 @@ class EncounterV2Controller:
                         execute_round=round_idx,
                         intent_kind=TELEGRAPH_KIND_GUARD_SHIELD,
                         status=TELEGRAPH_STATUS_EXECUTING,
-                        label="灵障护佑：本回合为首领附加灵障护盾",
+                        label=encode(BattleText.TELEGRAPH_BARRIER_WARD),
                     )
                 )
         elif other_guard is not None and self.boss_trial_kind == BOSS_TRIAL_KIND_VENOM:
@@ -4822,26 +4886,23 @@ class EncounterV2Controller:
                         execute_round=round_idx + 1,
                         intent_kind=TELEGRAPH_KIND_GUARD_BIND,
                         status=TELEGRAPH_STATUS_UPCOMING,
-                        label="缚灵锁脉：下回合封控目标并消耗法力",
+                        label=encode(BattleText.TELEGRAPH_SOUL_SHACKLE),
                     )
                 )
 
     def execute_slow_and_guardian_actions(self, turn: Message) -> None:
         if not self.active_telegraphs:
             return
-        from .battle_tables import BattleSkill
-
         due = list(self.active_telegraphs)
         round_resolved: list[Message] = []
 
-        def record_resolved(base: Message, status: int, label: str) -> None:
+        def record_resolved(base: Message, status: int, text: BattleText) -> None:
             res = type(base)()
             res.CopyFrom(base)
             res.status = status
             self.telegraph_state_version += 1
             res.state_version = self.telegraph_state_version
-            if label:
-                res.label = label
+            res.label = encode(text)
             turn.resolved_telegraphs.add().CopyFrom(res)
             round_resolved.append(res)
 
@@ -4852,7 +4913,14 @@ class EncounterV2Controller:
                 damage_type=dmg_type,
                 attack_multiplier=scale,
             )
-            self.engine._damage(turn, group, source, target, rule, hit_kind=0, base=10.0 * scale)
+            attack = None
+            if dmg_type == _DAMAGE_MAGIC:
+                configured = self.engine.configured
+                attack = max(configured.effective_magic_attack(source), configured.effective_physical_attack(source))
+            self.engine._damage(
+                turn, group, source, target, rule, base=10.0 * scale,
+                primary_target_id=target.actor_id, attack=attack,
+            )
 
         for entry in due:
             if entry.execute_round != self.engine.round_index:
@@ -4860,12 +4928,12 @@ class EncounterV2Controller:
             source = self.engine.actors.get(entry.source_actor_id)
             if source is None or not _active(source):
                 if entry.intent_kind == TELEGRAPH_KIND_FESTIVAL_HEAVY_STRIKE:
-                    record_resolved(entry, TELEGRAPH_STATUS_CANCELLED_BY_CONTROL, "首领已倒地，春禧重击取消")
+                    record_resolved(entry, TELEGRAPH_STATUS_CANCELLED_BY_CONTROL, BattleText.TELEGRAPH_SPRING_BOSS_DOWN)
                 continue
 
             if self.is_actor_control_locked(source):
                 if entry.intent_kind == TELEGRAPH_KIND_FESTIVAL_HEAVY_STRIKE:
-                    record_resolved(entry, TELEGRAPH_STATUS_CANCELLED_BY_CONTROL, "春禧重击受控取消")
+                    record_resolved(entry, TELEGRAPH_STATUS_CANCELLED_BY_CONTROL, BattleText.TELEGRAPH_SPRING_CC_CANCEL)
                 elif self.is_boss_trial:
                     self.engine._group += 1
                     grp = self.engine._group
@@ -4883,15 +4951,15 @@ class EncounterV2Controller:
                         record_resolved(
                             entry,
                             TELEGRAPH_STATUS_CANCELLED_BY_CONTROL,
-                            "风眼强袭受控取消，首领陷入破绽"
+                            BattleText.TELEGRAPH_GALE_CC_CANCEL
                             if entry.intent_kind == TELEGRAPH_KIND_WILD_WIND_GUST
-                            else "重击受控取消，首领陷入破绽",
+                            else BattleText.TELEGRAPH_HEAVY_CC_CANCEL,
                         )
                     elif entry.intent_kind == TELEGRAPH_KIND_GUARD_HEAL:
                         boss = self._find_alive_boss()
                         if boss is not None:
                             self.trigger_rejuv_backlash(source.actor_id, boss, turn, grp)
-                        record_resolved(entry, TELEGRAPH_STATUS_CANCELLED_BY_CONTROL, "回春被控打断，触发灵力反噬")
+                        record_resolved(entry, TELEGRAPH_STATUS_CANCELLED_BY_CONTROL, BattleText.TELEGRAPH_REJUVENATE_CC_CANCEL)
                     elif entry.intent_kind in (TELEGRAPH_KIND_GUARD_STANCE_PHYS, TELEGRAPH_KIND_GUARD_STANCE_MAGIC):
                         self.engine.trial_tracker.stance_break_count += 1
                         self.apply_boss_exposed(source.actor_id, BOSS_EXPOSED_FULL_PCT, self.engine.round_index + 1)
@@ -4901,7 +4969,7 @@ class EncounterV2Controller:
                             self.emit_boss_mechanic_event(
                                 turn, grp, BOSS_MECHANIC_STANCE_BREAK, source.actor_id, boss.actor_id, BOSS_EXPOSED_FULL_PCT,
                             )
-                        record_resolved(entry, TELEGRAPH_STATUS_CANCELLED_BY_CONTROL, "切阵被控打断，触发崩势破绽")
+                        record_resolved(entry, TELEGRAPH_STATUS_CANCELLED_BY_CONTROL, BattleText.TELEGRAPH_STANCE_CC_CANCEL)
                     elif entry.intent_kind in (TELEGRAPH_KIND_GUARD_SHIELD, TELEGRAPH_KIND_GUARD_BIND):
                         self.engine.trial_tracker.stance_break_count += 1
                         boss = self._find_alive_boss()
@@ -4913,9 +4981,9 @@ class EncounterV2Controller:
                         record_resolved(
                             entry,
                             TELEGRAPH_STATUS_CANCELLED_BY_CONTROL,
-                            "灵障护佑被控打断，首领陷入破绽"
+                            BattleText.TELEGRAPH_BARRIER_CC_CANCEL
                             if entry.intent_kind == TELEGRAPH_KIND_GUARD_SHIELD
-                            else "缚灵锁脉被控打断，首领陷入破绽",
+                            else BattleText.TELEGRAPH_SHACKLE_CC_CANCEL,
                         )
                 continue
 
@@ -4923,7 +4991,7 @@ class EncounterV2Controller:
             if kind == TELEGRAPH_KIND_FESTIVAL_HEAVY_STRIKE:
                 target = self.engine.actors.get(entry.target_actor_id)
                 if target is None or not _active(target):
-                    record_resolved(entry, TELEGRAPH_STATUS_CANCELLED_TARGET_INVALID, "目标已失效，春禧重击取消")
+                    record_resolved(entry, TELEGRAPH_STATUS_CANCELLED_TARGET_INVALID, BattleText.TELEGRAPH_SPRING_TARGET_INVALID)
                     continue
                 self.engine._group += 1
                 grp = self.engine._group
@@ -4934,7 +5002,7 @@ class EncounterV2Controller:
                     else 1.8
                 )
                 deal_boss_strike(source, target, _DAMAGE_PHYSICAL, scale, grp)
-                record_resolved(entry, TELEGRAPH_STATUS_EXECUTED, "春禧重击已发动")
+                record_resolved(entry, TELEGRAPH_STATUS_EXECUTED, BattleText.TELEGRAPH_SPRING_EXECUTED)
             elif kind in (TELEGRAPH_KIND_SLOW_CLEAVE, TELEGRAPH_KIND_BOSS_MAGIC_STRIKE, TELEGRAPH_KIND_WILD_WIND_GUST):
                 target_ids = list(entry.target_actor_ids) or ([entry.target_actor_id] if entry.target_actor_id else [])
                 if not target_ids:
@@ -4996,7 +5064,7 @@ class EncounterV2Controller:
                 if self.is_boss_trial:
                     self.boss_momentum_stacks = 0
                     if valid_targets == 0:
-                        record_resolved(entry, TELEGRAPH_STATUS_CANCELLED_TARGET_INVALID, "目标已失效，重劈取消")
+                        record_resolved(entry, TELEGRAPH_STATUS_CANCELLED_TARGET_INVALID, BattleText.TELEGRAPH_CLEAVE_TARGET_INVALID)
                     else:
                         self.engine._group += 1
                         grp = self.engine._group
@@ -5014,7 +5082,7 @@ class EncounterV2Controller:
                                 turn, grp, BOSS_MECHANIC_CLEAVE_PARRY_EXPOSE, source.actor_id, source.actor_id, BOSS_EXPOSED_PARTIAL_PCT,
                             )
                             self.on_boss_weekly_affix_parry_triggered(source.actor_id, turn, grp)
-                        record_resolved(entry, TELEGRAPH_STATUS_EXECUTED, "慢速重劈已发动")
+                        record_resolved(entry, TELEGRAPH_STATUS_EXECUTED, BattleText.TELEGRAPH_CLEAVE_EXECUTED)
             elif kind == TELEGRAPH_KIND_BOSS_VENOM_AOE:
                 targets = self._collect_alive_enemies(source)
                 if not targets:
@@ -5075,12 +5143,12 @@ class EncounterV2Controller:
                             turn, grp, BOSS_MECHANIC_CLEAVE_PARRY_EXPOSE, source.actor_id, source.actor_id, BOSS_EXPOSED_PARTIAL_PCT,
                         )
                         self.on_boss_weekly_affix_parry_triggered(source.actor_id, turn, grp)
-                record_resolved(entry, TELEGRAPH_STATUS_EXECUTED, "玄毒冲击已发动")
+                record_resolved(entry, TELEGRAPH_STATUS_EXECUTED, BattleText.TELEGRAPH_VENOM_EXECUTED)
             elif kind == TELEGRAPH_KIND_GUARD_HEAL:
                 boss = self._find_alive_boss()
                 if boss is None or not _active(boss):
                     continue
-                inc_mod = self.incoming_heal_modifier(boss)
+                inc_mod = self.engine.configured.modifier(boss, BattleModifier.INCOMING_HEAL)
                 anti_heal_suppressed = inc_mod < 0.0
                 received = max(0.0, 1.0 + inc_mod)
                 self.engine._group += 1
@@ -5105,12 +5173,18 @@ class EncounterV2Controller:
                     self.boss_disheartened_until_round = self.engine.round_index + 1
                     self.emit_boss_mechanic_event(turn, grp, BOSS_MECHANIC_ANTI_HEAL_DISHEARTEN, source.actor_id, boss.actor_id, 15)
                 elif self.battle_difficulty >= 2 and healed > 0:
-                    for idx, b in enumerate(boss.buffs):
-                        if self.engine.effects.is_debuff(b):
-                            self.engine.effects._remove(boss, idx, turn, grp, 0)
-                            self.emit_boss_mechanic_event(turn, grp, BOSS_MECHANIC_REJUV_CLEANSE, source.actor_id, boss.actor_id, 1)
-                            break
-                record_resolved(entry, TELEGRAPH_STATUS_EXECUTED, "回春祈愈已发动")
+                    effects = self.engine.effects
+                    debuffs = [
+                        idx for idx, b in enumerate(boss.buffs) if effects.is_debuff(b) and not effects.is_listener(b)
+                    ]
+                    if debuffs:  # 净化一项：先摘配置化减益，没有再摘旧式减益
+                        configured = (
+                            idx for idx in debuffs
+                            if (rule := effects.rules.get(boss.buffs[idx].buff_table_id)) is not None and rule.battle_op
+                        )
+                        effects._remove(boss, next(configured, debuffs[0]), turn, grp, 0)
+                        self.emit_boss_mechanic_event(turn, grp, BOSS_MECHANIC_REJUV_CLEANSE, source.actor_id, boss.actor_id, 1)
+                record_resolved(entry, TELEGRAPH_STATUS_EXECUTED, BattleText.TELEGRAPH_REJUVENATE_EXECUTED)
             elif kind in (TELEGRAPH_KIND_GUARD_STANCE_PHYS, TELEGRAPH_KIND_GUARD_STANCE_MAGIC):
                 boss = self._find_alive_boss()
                 if boss is None or not _active(boss):
@@ -5139,7 +5213,9 @@ class EncounterV2Controller:
                 record_resolved(
                     entry,
                     TELEGRAPH_STATUS_EXECUTED,
-                    "物防联防阵已展开" if self.boss_stance_type == BOSS_STANCE_PHYSICAL else "法防联防阵已展开",
+                    BattleText.TELEGRAPH_STANCE_PHYS_EXECUTED
+                    if self.boss_stance_type == BOSS_STANCE_PHYSICAL
+                    else BattleText.TELEGRAPH_STANCE_MAGIC_EXECUTED,
                 )
             elif kind == TELEGRAPH_KIND_GUARD_SHIELD:
                 boss = self._find_alive_boss()
@@ -5150,6 +5226,7 @@ class EncounterV2Controller:
                 pct = 18 if self.battle_difficulty >= 2 else 12
                 add_shield = max(1, (boss.max_health * pct) // 100)
                 self.boss_barrier_shield = min(U64_MAX, self.boss_barrier_shield + add_shield)
+                self.boss_barrier_shield_capacity = self.boss_barrier_shield
                 turn.events.add(
                     event_type=_EVENT_SHIELD,
                     source_id=source.actor_id,
@@ -5158,28 +5235,34 @@ class EncounterV2Controller:
                     value=add_shield,
                     shield_after=self.boss_barrier_shield,
                 )
-                record_resolved(entry, TELEGRAPH_STATUS_EXECUTED, "灵障护盾已附加")
+                record_resolved(entry, TELEGRAPH_STATUS_EXECUTED, BattleText.TELEGRAPH_BARRIER_EXECUTED)
             elif kind == TELEGRAPH_KIND_GUARD_BIND:
                 target = self.engine.actors.get(entry.target_actor_id)
                 if target is None or not _active(target):
                     continue
                 self.engine._group += 1
                 grp = self.engine._group
-                drain = max(1, (target.max_mana * 15) // 100) if target.max_mana else 0
-                actual = min(target.attributes.mana, drain)
-                if actual > 0:
-                    target.attributes.mana -= actual
+                if self.engine.rng.percent(min(100, target.combat.resist_forget + target.combat.resist_all_ailment)):
+                    self.engine._event(turn, grp, _EVENT_RESIST, source, target)
+                    tracker = self.engine.trial_tracker
+                    if owner_id := tracker._owner_player_id(target):  # 宝宝抗住也算主人的
+                        tracker.anti_control_or_season_skill_players.add(owner_id)
+                    record_resolved(entry, TELEGRAPH_STATUS_EXECUTED, BattleText.TELEGRAPH_SHACKLE_RESISTED)
+                    continue
+                drain = min(target.attributes.mana, max(1, (target.max_mana * 15) // 100))
+                if drain > 0:
+                    target.attributes.mana -= drain
                     turn.events.add(
                         event_type=_EVENT_MANA,
                         source_id=source.actor_id,
                         target_id=target.actor_id,
                         group_id=grp,
-                        value=actual,
-                        mana_delta=-actual,
+                        value=drain,
+                        mana_delta=-drain,
                         target_health_after=target.attributes.health,
                         target_mana_after=target.attributes.mana,
                     )
-                record_resolved(entry, TELEGRAPH_STATUS_EXECUTED, "缚灵锁脉已发动")
+                record_resolved(entry, TELEGRAPH_STATUS_EXECUTED, BattleText.TELEGRAPH_SHACKLE_EXECUTED)
 
         if round_resolved:
             self.last_resolved_telegraphs = round_resolved
@@ -5257,11 +5340,64 @@ class EncounterV2Controller:
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True, slots=True)
+class EffectContext:
+    """一条技能效果或一段伤害的施放上下文（对照 C++ `EffectContext`）。"""
+
+    skill_id: int = 0
+    rank: int = 1
+    origin: int = BattleDamageOrigin.DIRECT
+    scale: float = 1.0
+    primary_target_id: int = 0
+    paid_health: int = 0
+    paid_mana: int = 0
+    actual_damage: int = 0
+    instigator_id: int = 0
+    periodic_state: int = 0
+    hit_index: int = 0
+    # 同一目标上本次施放已结算的伤害 / 治疗 / 护盾段数：后段减伤与「只加首段」的法宝看它。
+    hit_ordinal: int = 0
+    heal_ordinal: int = 0
+    shield_ordinal: int = 0
+    critical: bool = False
+    equipment_heal: bool = False
+    healing_snapshot: bool = False
+    is_multi_target: bool = False
+    is_prepared_cast: bool = False
+    primary_focus_bonus: bool = False
+    is_primary_focus: bool = False
+
+
+# 当场结算、不挂条目的操作（对照 C++ `Persistent` 的反面）。
+_INSTANT_EFFECT_OPS = frozenset({
+    BattleEffectOp.DAMAGE,
+    BattleEffectOp.HEAL,
+    BattleEffectOp.RESTORE_MANA,
+    BattleEffectOp.DISPEL_DEBUFF,
+    BattleEffectOp.DISPEL_BUFF,
+    BattleEffectOp.CONSUME_PERIODIC,
+    BattleEffectOp.EXTEND_PERIODIC,
+    BattleEffectOp.DRAIN_MANA,
+    BattleEffectOp.RETREAT_PET,
+    BattleEffectOp.COPY_TARGET_SKILL,
+})
+
+
+def _matches_damage(row: BattleBuff, damage_kind: int) -> bool:
+    return row.damage_filter == 0 or row.damage_filter == (1 if damage_kind == _DAMAGE_PHYSICAL else 2)
+
+
+def _basic_attack_rule(damage_kind: int) -> BattleSkill:
+    return BattleSkill(10.0, physical=damage_kind == _DAMAGE_PHYSICAL)
+
+
 class ConfiguredAbilitiesController:
     """承载 `battle_model == 1` 战法、策略副目标、蓄力释放、受击易伤、免控与专修禁攻规则。"""
 
     def __init__(self, engine: TurnEngine):
         self.engine = engine
+        # 控制递减：单位 → (窗口内已中的行动控制次数, 最近一次中控的回合)
+        self._control_landed: dict[int, tuple[int, int]] = {}
 
     @staticmethod
     def subject_allowed(actor: Message, rule: BattleSkill) -> bool:
@@ -5269,10 +5405,22 @@ class ConfiguredAbilitiesController:
         mask = 2 if actor.actor_type == _ACTOR_PET else 1
         return rule.battle_model == 1 and (rule.caster_mask & mask) != 0 and actor.level >= rule.unlock_level
 
-    def configured_rank(self, actor: Message, rule: BattleSkill) -> int:
-        if not self.subject_allowed(actor, rule):
-            return 0
-        return actor.skill_ranks.get(rule.id if hasattr(rule, "id") else 0, 0)
+    def configured_rank(self, actor: Message, rule: BattleSkill, skill_id: int) -> int:
+        return actor.skill_ranks.get(skill_id, 0) if self.subject_allowed(actor, rule) else 0
+
+    def has_configured_buffs(self, actor: Message) -> bool:
+        rules = self.engine.effects.rules
+        return any(
+            (row := rules.get(entry.buff_table_id)) is not None and row.battle_op != BattleEffectOp.NONE
+            for entry in actor.buffs
+        )
+
+    def has_tag(self, actor: Message, tag: str) -> bool:
+        """单位身上是否有带该标签的条目；空标签视为满足（对照 `HasBuffTag`）。"""
+        rules = self.engine.effects.rules
+        return not tag or any(
+            (row := rules.get(entry.buff_table_id)) is not None and tag in row.tags for entry in actor.buffs
+        )
 
     def has_state(self, actor: Message, state_kind: int) -> bool:
         """判定单位是否带有指定 `BattleStateKind` 配置化控制状态。"""
@@ -5283,8 +5431,8 @@ class ConfiguredAbilitiesController:
                 return True
         return False
 
-    def modifier(self, actor: Message, kind: int) -> float:
-        """按最强正项与最强负项之和汇总配置化属性/伤害修正（对照 `ConfiguredModifier`）。"""
+    def modifier(self, actor: Message, kind: int, breakdown: Message | None = None) -> float:
+        """按最强正项与最强负项之和汇总配置化属性/伤害修正，要明细时逐条写进 `breakdown`（对照 `ConfiguredModifier`）。"""
         selected = ModifierSelection()
         rules = self.engine.effects.rules
         for entry in actor.buffs:
@@ -5295,13 +5443,27 @@ class ConfiguredAbilitiesController:
                 or row.modifier_stat != kind
             ):
                 continue
-            if row.require_living_caster:
-                caster = self.engine.actors.get(entry.caster_id)
-                if caster is None or not _active(caster):
-                    continue
+            caster = self.engine.actors.get(entry.caster_id) if row.require_living_caster else None
+            available = not row.require_living_caster or (caster is not None and _active(caster))
             stacks = entry.stacks if row.battle_op == BattleEffectOp.GROWING_AURA else 1
             value = row.ratio * stacks
-            selected.consider(value)
+            index = -1
+            if breakdown is not None:
+                index, skill_id = len(breakdown.sources), entry.source_skill_id
+                breakdown.sources.add(
+                    kind=2 if self.engine.effects.is_listener(entry) else 3,
+                    effect_kind=2 if kind == BattleModifier.OUTGOING_SHIELD else 1,
+                    buff_instance_id=entry.buff_id, skill_table_id=skill_id,
+                    name=(encode_table("Skill", skill_id, "name") if skill_id in self.engine.skills.rules
+                          else encode(BattleText.STATUS_FALLBACK_NAME, entry.buff_table_id)),
+                    raw_bonus_bps=value * 10_000, remain_rounds=entry.remain_rounds, infinite=row.infinite,
+                    reason=encode(BattleText.MODIFIER_STRONGER_OVERRIDE if available
+                                  else BattleText.MODIFIER_REQUIRE_LIVING_CASTER),
+                )
+            if available:
+                selected.consider(value, index)
+        if breakdown is not None:
+            selected.project(breakdown)
         return selected.total()
 
     def is_physical_forbidden(self, actor: Message) -> bool:
@@ -5309,6 +5471,25 @@ class ConfiguredAbilitiesController:
 
     def is_magic_forbidden(self, actor: Message) -> bool:
         return self.modifier(actor, BattleModifier.FORBID_MAGIC) > 0.0
+
+    def is_basic_attack_blocked(self, actor: Message) -> bool:
+        return self.has_state(actor, BattleStateKind.SEAL_PHYSICAL) or self.is_physical_forbidden(actor)
+
+    def seal_block(self, actor: Message, rule: BattleSkill) -> SkillBlockReason:
+        """被封灵、封物、封法或专修禁攻中的哪一种挡住，没被封是 NONE；三种技能模型同一口径（对照 `CheckSkillCastable`）。"""
+        if self.has_state(actor, BattleStateKind.SEAL_ACTIVE):
+            return SkillBlockReason.SEALED_ACTIVE
+        tags = rule.action_tags
+        if rule.battle_model != 1 and (not rule.class_id or rule.target_team == 1):
+            # 职业技能与旧技能没有标签：对敌的按伤害类型折算，治疗与增益只受封灵影响。
+            tags = ACTION_TAG_PHYSICAL if rule.damage_kind == _DAMAGE_PHYSICAL else ACTION_TAG_MAGIC
+        if tags & ACTION_TAG_PHYSICAL and self.is_basic_attack_blocked(actor):
+            return SkillBlockReason.SEALED_PHYSICAL
+        if tags & ACTION_TAG_MAGIC and (
+            self.has_state(actor, BattleStateKind.SEAL_MAGIC) or self.is_magic_forbidden(actor)
+        ):
+            return SkillBlockReason.SEALED_MAGIC
+        return SkillBlockReason.NONE
 
     def effective_physical_attack(self, actor: Message) -> int:
         base = self.engine._effective_stat(actor, 10)
@@ -5321,7 +5502,9 @@ class ConfiguredAbilitiesController:
 
     def effective_defense(self, actor: Message) -> int:
         base = self.engine._effective_stat(actor, 11)
-        mult = max(0.1, 1.0 + self.modifier(actor, BattleModifier.DEFENSE))
+        mult = max(0.1, 1.0 + (
+            self.modifier(actor, BattleModifier.DEFENSE) + self.modifier(actor, BattleModifier.SELF_GROWING_DEFENSE)
+        ))
         return PetAndSupportEffects.whole(float(base) * mult)
 
     def effective_speed(self, actor: Message) -> int:
@@ -5360,27 +5543,32 @@ class ConfiguredAbilitiesController:
                 break
         actor.charging_skill_id = charging_id
 
-    def remove_buff(self, actor: Message, buff_id: int, turn: Message, group: int) -> bool:
-        """按实例号移除 Buff、发出移除事件并在需要时刷新 `charging_skill_id`。"""
-        for idx, entry in enumerate(actor.buffs):
-            if entry.buff_id != buff_id:
-                continue
-            row = self.engine.effects.rules.get(entry.buff_table_id)
-            caster_id = entry.caster_id
-            table_id = entry.buff_table_id
-            del actor.buffs[idx]
-            if row is not None and row.battle_op == BattleEffectOp.PREPARE_CAST:
-                self.sync_charging_skill_id(actor)
-            turn.events.add(
-                event_type=_EVENT_BUFF_REMOVE,
-                source_id=caster_id,
-                target_id=actor.actor_id,
-                buff_table_id=table_id,
-                buff_instance_id=buff_id,
-                group_id=group,
-            )
-            return True
-        return False
+    def remove_buff(self, actor: Message, buff_id: int, turn: Message, group: int, hit: int = 0) -> bool:
+        """按实例号移除条目；退临时气血、刷新蓄力标记与移除事件都在 `BattleEffects._remove` 里。"""
+        index = self.engine.effects._index(actor, buff_id)
+        if index is None:
+            return False
+        self.engine.effects._remove(actor, index, turn, group, hit)
+        return True
+
+    def _resist(self, caster: Message, target: Message, buff_id: int, turn: Message, group: int, hit: int) -> None:
+        self.engine._event(turn, group, _EVENT_RESIST, caster, target, buff_table_id=buff_id, hit_index=hit)
+
+    def control_diminish_factor(self, target: Message) -> float:
+        """目标下一次行动控制的命中倍率；最近一次中控满重置回合后从头算（对照 `ControlDiminishFactor`）。"""
+        landed, last_round = self._control_landed.get(target.actor_id, (0, 0))
+        if not landed or self.engine.round_index - last_round >= CONTROL_DIMINISH_RESET_ROUNDS:
+            return CONTROL_DIMINISH_FACTORS[0]
+        return CONTROL_DIMINISH_FACTORS[min(landed, len(CONTROL_DIMINISH_FACTORS) - 1)]
+
+    def _record_control_landed(self, target: Message) -> None:
+        if target.actor_type == _ACTOR_MONSTER:
+            return
+        round_index = self.engine.round_index
+        landed, last_round = self._control_landed.get(target.actor_id, (0, 0))
+        if round_index - last_round >= CONTROL_DIMINISH_RESET_ROUNDS:
+            landed = 0
+        self._control_landed[target.actor_id] = (landed + 1, round_index)
 
     def try_consume_control_immunity(
         self, caster: Message, target: Message, incoming_buff_id: int, turn: Message, group: int, hit: int = 0,
@@ -5528,63 +5716,100 @@ class ConfiguredAbilitiesController:
         pick = 0 if len(candidates) == 1 else int(self.engine.rng.next() % len(candidates))
         return candidates[pick]
 
-    def check_skill(self, actor: Message, action: Message, rule: BattleSkill) -> int:
-        """校验配置化战法的禁招、封印/专修禁攻、蓄力防重、冷却、次数、耗蓝与目标合法性。"""
-        if not self.subject_allowed(actor, rule) or not rule.castable:
-            return 7004
-        if self.engine.is_skill_banned(action.skill_table_id):
-            return ERR_SKILL_BANNED_IN_BATTLE
-        control_banned_fn = getattr(self.engine, "is_control_banned_for_actor", None)
-        if (
-            (control_banned_fn(actor) if callable(control_banned_fn) else getattr(self.engine, "ban_control_skills", False))
-            and self.engine.is_control_skill(rule)
+    def auto_action(self, actor: Message) -> Message | None:
+        """宝宝与挂机玩家自动选配置化主动技能，选不出返回 `None`（对照 `SelectAutoConfiguredSkill`）。
+
+        按技能栏顺序、目标按阵容顺序取第一个放得出且用得上的，不掷随机数。
+        """
+        engine = self.engine
+        for skill_id in actor.skill_table_ids:
+            rule = engine.skills.rules.get(skill_id)
+            if rule is None or rule.battle_model != 1 or rule.ability_kind != 1 or engine.is_skill_banned(skill_id):
+                continue
+            for target in engine.actors.values():
+                if not self.target_allowed(actor, target, rule) or not self._worth_casting(actor, target, rule):
+                    continue
+                action = engine.protocol.message(
+                    "BattleAction", action_type=_ACTION_SKILL, skill_table_id=skill_id, target_id=target.actor_id,
+                )
+                if not engine.validate(actor, action):
+                    return action
+        return None
+
+    def _worth_casting(self, actor: Message, target: Message, rule: BattleSkill) -> bool:
+        """自动出招时这个目标用得上吗：治疗看缺血、回蓝看缺蓝、复制看有没有可复制的，持续效果看是否已挂着。"""
+        effects = self.engine.effects
+        useful = rule.target_team == 1
+        for effect_id in rule.effects:
+            effect = effects.rules.get(effect_id)
+            if effect is None:
+                continue
+            if effect.battle_op == BattleEffectOp.HEAL:
+                useful = target.attributes.health < target.max_health * 0.7
+            elif effect.battle_op == BattleEffectOp.RESTORE_MANA:
+                useful = target.attributes.mana < target.max_mana * 0.4
+            elif effect.battle_op == BattleEffectOp.COPY_TARGET_SKILL:
+                useful = not effects.immune(target, effect) and self.has_copyable_skill_for(actor, target)
+            elif effect.battle_op not in _INSTANT_EFFECT_OPS:
+                useful = useful or all(entry.buff_table_id != effect_id for entry in target.buffs)
+        return useful
+
+    def cast_verdict(self, actor: Message, rule: BattleSkill, skill_id: int) -> tuple[SkillBlockReason, int]:
+        """这个技能此刻放不放得出来，不看目标；返回（灰显原因, tip），放得出来是 (NONE, 0)。
+
+        提交校验、出手前复查、混乱时选技能与客户端灰显都走这一条链，三种技能模型共用，
+        判定顺序对照 C++ `CheckSkillCastable`；目标另由 `BattleSkills._validate_target` 判。
+        """
+        engine, configured = self.engine, rule.battle_model == 1
+        if not rule.castable:
+            return SkillBlockReason.UNAVAILABLE, 7004
+        if engine.is_control_banned_for_actor(actor) and engine.is_control_skill(rule):
+            if engine.ban_control_skills:
+                return SkillBlockReason.DUEL_RULE_NO_CONTROL, 7004
+            return SkillBlockReason.TRIAL_VOW_NO_CONTROL, 7004
+        if engine.is_skill_banned(skill_id):
+            return SkillBlockReason.BANNED, ERR_SKILL_BANNED_IN_BATTLE
+        if configured and self.configured_rank(actor, rule, skill_id) == 0:
+            return SkillBlockReason.UNAVAILABLE, 7004
+        if not configured and rule.class_id and not actor.skill_ranks.get(skill_id):
+            return SkillBlockReason.UNAVAILABLE, 1005
+        silenced = engine.skills.silence_error(actor, rule)
+        if silenced:
+            return SkillBlockReason.SILENCED, silenced
+        sealed = self.seal_block(actor, rule)
+        if sealed:
+            return sealed, 7004
+        if configured and actor.charging_skill_id != 0 and any(
+            (effect := engine.effects.rules.get(effect_id)) is not None
+            and effect.battle_op == BattleEffectOp.PREPARE_CAST
+            for effect_id in rule.effects
         ):
-            return 7004
-        if (
-            self.has_state(actor, BattleStateKind.SEAL_ACTIVE)
-            or ((self.has_state(actor, BattleStateKind.SEAL_PHYSICAL) or self.is_physical_forbidden(actor))
-                and (rule.action_tags & ACTION_TAG_PHYSICAL))
-            or ((self.has_state(actor, BattleStateKind.SEAL_MAGIC) or self.is_magic_forbidden(actor))
-                and (rule.action_tags & ACTION_TAG_MAGIC))
-        ):
-            return 7004
-        if actor.charging_skill_id != 0:
-            for eff_id in rule.effects:
-                eff = self.engine.effects.rules.get(eff_id)
-                if eff is not None and eff.battle_op == BattleEffectOp.PREPARE_CAST:
-                    return 7004
-        if actor.skill_cooldown_rounds.get(action.skill_table_id, 0) > 0:
-            return 7003
-        if rule.max_battle_uses > 0 and actor.ability_use_counts.get(action.skill_table_id, 0) >= rule.max_battle_uses:
-            return 7004
-        if rule.health_cost_mode == 1 and actor.attributes.health <= 1:
-            return 7004
-        from .battle_skills import mana_cost as _mana_cost
-        cost = _mana_cost(actor, rule)
-        if actor.HasField("equipment_effects") and actor.equipment_effects.mana_reduction_bps:
-            cost = self.engine.equipment_effects.discount_skill_mana(actor, rule, cost)
-        if (
-            actor.team_index == 0
-            and self.engine.encounter.boss_weekly_affix_id == BOSS_AFFIX_WATER
-            and self.engine.encounter.is_weekly_water_discount_skill(rule)
-        ):
-            cost = discount_water_mana_cost(cost)
-        discount_pct = self.engine.equipment_effects.defend_mana_discount_resonance_pct(
-            actor, action.skill_table_id, self.engine.round_index
-        )
-        if discount_pct > 0:
-            cost = SeasonBattleRules.compute_mana_discounted(cost, discount_pct)
-        free_cast_fn = getattr(self.engine, "is_wuxing_free_first_cast", None)
-        if callable(free_cast_fn) and free_cast_fn(actor):
-            cost = 0
-        if getattr(self.engine, "is_skill_clone_single_skill_rapid_rhythm", False):
-            cost //= 2
-        if cost > actor.attributes.mana:
-            return 7004
-        if action.target_id != 0:
-            target = self.engine.actors.get(action.target_id)
-            return 0 if (target is not None and self.target_allowed(actor, target, rule)) else 7002
-        return 0 if self.has_valid_target(actor, rule) else 7002
+            return SkillBlockReason.CHARGING, 7004
+        if engine.skills.is_cooling(actor, rule, skill_id):
+            return SkillBlockReason.COOLDOWN, 7003
+        if configured and 0 < rule.max_battle_uses <= actor.ability_use_counts.get(skill_id, 0):
+            return SkillBlockReason.USES_EXHAUSTED, 7004
+        if configured and rule.health_cost_mode == 1 and actor.attributes.health <= 1:
+            return SkillBlockReason.HEALTH, 7004
+        if self.skill_mana_cost(actor, rule, skill_id)[0] > actor.attributes.mana:
+            return SkillBlockReason.MANA, 7004
+        return SkillBlockReason.NONE, 0
+
+    def skill_block_reasons(self, actor: Message) -> dict[int, SkillBlockReason]:
+        """单位的技能里此刻放不出来的那些和各自的原因，放得出来的不在结果里（对照 `FillSkillCastStateForViewer`）。"""
+        engine = self.engine
+        if engine.is_action_locked(actor):
+            return dict.fromkeys(actor.skill_table_ids, SkillBlockReason.ACTION_LOCKED)
+        reasons: dict[int, SkillBlockReason] = {}
+        for skill_id in actor.skill_table_ids:
+            rule = engine.skills.rules.get(skill_id)
+            reason = SkillBlockReason.UNAVAILABLE if rule is None else self.cast_verdict(actor, rule, skill_id)[0]
+            # 战法（如复苏、驱散）可能全场找不到合法目标；职业技能与旧技能出手时会另选目标，不因此置灰。
+            if not reason and rule.battle_model == 1 and not self.has_valid_target(actor, rule):
+                reason = SkillBlockReason.NO_TARGET
+            if reason:
+                reasons[skill_id] = reason
+        return reasons
 
     def _compare_secondary(self, policy: int, lhs: Message, rhs: Message) -> int:
         if policy == SecondaryTargetPolicy.HIGHEST_PHYSICAL_ATTACK:
@@ -5621,10 +5846,30 @@ class ConfiguredAbilitiesController:
             return 1 if a < b else (-1 if a > b else 0)
         return 0
 
+    def _carries_action_control(self, rule: BattleSkill) -> bool:
+        """技能效果里有没有行动控制（状态 1～6）；中毒等持续伤害不算。"""
+        rules = self.engine.effects.rules
+        return any(
+            (effect := rules.get(effect_id)) is not None
+            and effect.battle_op == BattleEffectOp.CONTROL
+            and 1 <= effect.state_kind <= 6
+            for effect_id in rule.effects
+        )
+
+    def _pvp_action_control_target_cap(self) -> int:
+        players = [0, 0]
+        for actor in self.engine.actors.values():
+            if actor.actor_type == _ACTOR_PLAYER and actor.team_index < 2:
+                players[actor.team_index] += 1
+        if min(players) >= PVP_TEAM_ACTION_CONTROL_MIN_PLAYERS_PER_SIDE:
+            return PVP_TEAM_ACTION_CONTROL_TARGET_CAP
+        return PVP_ACTION_CONTROL_TARGET_CAP
+
     def select_targets(self, actor: Message, rule: BattleSkill, primary_id: int) -> list[Message]:
         """按策略模式选择配置化战法主目标与确定性副目标（并列用确定性 RNG 打破平局）。"""
-        subject_max = (rule.pet_max_targets or rule.max_targets) if actor.actor_type == _ACTOR_PET else rule.max_targets
-        count = max(1, subject_max)
+        count = max(1, self._subject_max_targets(actor, rule))
+        if not self.engine.pve and self._carries_action_control(rule):
+            count = min(count, self._pvp_action_control_target_cap())
         targets: list[Message] = []
         candidates: list[Message] = []
         for candidate in self.engine.actors.values():
@@ -5673,19 +5918,15 @@ class ConfiguredAbilitiesController:
                 actor.runtime_skills.append(skill_id)
             if not rule.init_effects:
                 continue
-            rank = max(1, actor.skill_ranks.get(skill_id, 1))
+            ctx = EffectContext(skill_id=skill_id, rank=self.configured_rank(actor, rule, skill_id))
             if rule.ability_kind == 4:
                 primary = actor.owner_player_id if actor.actor_type == _ACTOR_PET else actor.actor_id
                 targets = self.select_targets(actor, rule, primary)
             else:
                 targets = [actor]
-            primary_id = targets[0].actor_id if targets else 0
             for target in targets:
                 for effect_id in rule.init_effects:
-                    self.apply_effect(
-                        actor, target, effect_id, rule=rule, skill_id=skill_id, rank=rank,
-                        primary_target_id=primary_id, turn=turn, group=group, hit=0,
-                    )
+                    self.apply_effect(actor, target, effect_id, ctx, turn, group)
 
     def initialize_abilities(self) -> None:
         """在阵容最终锁定后初始化全部配置化被动、触发器与开场光环（对照 `InitializeConfiguredAbilities`）。"""
@@ -5706,368 +5947,911 @@ class ConfiguredAbilitiesController:
             ):
                 entry.stacks = 0
 
+    def effect_value(self, caster: Message, target: Message, row: BattleBuff, ctx: EffectContext) -> float:
+        """按数值基准折算效果值（对照 `ConfiguredValue`）。"""
+        if row.value_basis == 1:
+            base = float(self.effective_physical_attack(caster))
+        elif row.value_basis == 2:
+            base = float(caster.magic_attack) * max(0.1, 1.0 + self.modifier(caster, BattleModifier.MAGIC_ATTACK))
+        elif row.value_basis == 3:
+            base = float(target.max_health)
+        elif row.value_basis == 4:
+            base = float(target.max_mana)
+        else:
+            base = float({5: ctx.paid_health, 6: ctx.paid_mana, 7: ctx.actual_damage}.get(row.value_basis, 0))
+        value = PetAndSupportEffects.support_base_value(
+            row.flat_value, row.per_level, caster.level, base, row.ratio, ctx.rank,
+        )
+        # 人宠共用的原型，对人战里宝宝施放可以按表另配数值。
+        if not self.engine.pve and caster.actor_type == _ACTOR_PET:
+            rule = self.engine.skills.rules.get(ctx.skill_id)
+            if rule is not None and rule.pet_pvp_value_pct:
+                value *= rule.pet_pvp_value_pct / 100.0
+        return value
+
     def apply_effect(
         self,
         caster: Message,
         target: Message,
         buff_id: int,
-        *,
-        rule: BattleSkill | None,
-        skill_id: int,
-        rank: int,
-        primary_target_id: int,
+        ctx: EffectContext,
         turn: Message,
         group: int,
-        hit: int,
-        is_multi_target: bool = False,
-        primary_focus_bonus: bool = False,
-        scale: float = 1.0,
-        is_mirror: bool = False,
         depth: int = 0,
-        paid_mana: int = 0,
     ) -> None:
-        """执行单条配置化 Buff/技能子效果（对照 `ApplyConfiguredEffect` 核心分支）。"""
+        """结算单条配置化效果（对照 `ApplyConfiguredEffect`）。"""
         row = self.engine.effects.rules.get(buff_id)
         if row is None or depth > 8:
             return
         op = row.battle_op
         if op == BattleEffectOp.NONE:
-            self.engine.effects.add(target, buff_id, caster.actor_id, turn, group, hit, depth=depth)
+            self.engine.effects.add(target, buff_id, caster.actor_id, turn, group, ctx.hit_index, depth=depth)
             return
         receiver = caster if row.effect_target in (1, 3) else target
-        if receiver.fled or receiver.is_dead:
+        if receiver.fled or (receiver.is_dead and op != BattleEffectOp.REVIVE_MARK):
             return
-        hostile = receiver.team_index != caster.team_index
-        if hostile and self.has_state(receiver, BattleStateKind.FREEZE):
+        if receiver.team_index != caster.team_index and self.has_state(receiver, BattleStateKind.FREEZE):
             return
-
-        if op == BattleEffectOp.COPY_TARGET_SKILL:
-            if is_mirror:
-                return
-            if receiver.is_boss or self.engine.effects.immune(receiver, row):
-                turn.events.add(
-                    event_type=_EVENT_RESIST,
-                    source_id=caster.actor_id,
-                    target_id=receiver.actor_id,
-                    buff_table_id=buff_id,
-                    group_id=group,
-                    hit_index=hit,
+        value = self.effect_value(caster, receiver, row, ctx) * ctx.scale
+        if op == BattleEffectOp.PERIODIC_DAMAGE:
+            if row.value_basis and not self.engine.pve:  # 表里写死的固定值不打折
+                value *= PVP_DAMAGE_SCALE * self.engine.pvp_skill_damage_factor(
+                    self.engine.skills.rules.get(ctx.skill_id),
                 )
-                return
-            copied_skill_id = self.select_copied_skill_id(caster, receiver)
-            if copied_skill_id is None:
-                turn.events.add(
-                    event_type=_EVENT_RESIST,
-                    source_id=caster.actor_id,
-                    target_id=receiver.actor_id,
-                    buff_table_id=buff_id,
-                    group_id=group,
-                    hit_index=hit,
-                )
-                return
-            copied_rule = self.engine.skills.rules.get(copied_skill_id)
-            if copied_rule is None:
-                return
-            if copied_rule.target_team in (2, 3):
-                # 复制到友方辅助/治疗/护盾或自身技能时，自动切回己方阵营，避免反手资敌。
-                copied_target_id = caster.actor_id if self.target_allowed(caster, caster, copied_rule) else 0
-            else:
-                copied_target_id = receiver.actor_id if self.target_allowed(caster, receiver, copied_rule) else 0
-            mirror_scale = row.ratio if row.ratio > 0.0 else 1.0
-            copied_action = self.engine.protocol.message(
-                "BattleAction",
-                action_type=_ACTION_SKILL,
-                skill_table_id=copied_skill_id,
-                target_id=copied_target_id,
+            if row.state_kind == BattleStateKind.POISON:
+                value = PetAndSupportEffects.apply_bonus(value, PetAndSupportEffects.pet_poison_bonus(caster))
+        elif op == BattleEffectOp.REVIVE_MARK:
+            value *= max(0.0, 1.0 + self.equipment_outgoing_heal(caster))
+        grant = None
+        if op == BattleEffectOp.SHIELD:
+            direct = ctx.origin == BattleDamageOrigin.DIRECT
+            grant = self.engine.equipment_effects.compute_shield(
+                caster, value, self.engine.round_index,
+                use_artifacts=direct and ctx.primary_target_id == receiver.actor_id and ctx.shield_ordinal == 0,
+                caster_bonus=row.hit_limit == 0 or caster.actor_type == _ACTOR_PET,
+                allow_next_round_boost=direct,
             )
-            self.execute_skill(
-                caster,
-                copied_action,
-                copied_rule,
-                turn,
-                group,
-                is_mirror=True,
-                scale=mirror_scale,
-                rank_override=rank,
-            )
-            return
+            value = grant.value
+        if op in _INSTANT_EFFECT_OPS and row.trigger_event == BattleTrigger.START:
+            self._apply_instant(caster, receiver, buff_id, row, value, ctx, turn, group)
+        else:
+            self._apply_lasting(caster, receiver, buff_id, row, value, grant, ctx, turn, group, depth)
 
+    def _apply_instant(
+        self,
+        caster: Message,
+        receiver: Message,
+        buff_id: int,
+        row: BattleBuff,
+        value: float,
+        ctx: EffectContext,
+        turn: Message,
+        group: int,
+    ) -> None:
+        op = row.battle_op
+        rule = self.engine.skills.rules.get(ctx.skill_id)
         if op == BattleEffectOp.DAMAGE:
-            if rule is None:
-                return
-            base = self.engine.skills._base_damage(caster, rule)
-            if base <= 0.0 and (row.flat_value > 0 or row.per_level > 0):
-                base = row.flat_value + row.per_level * caster.level
-            if base <= 0.0:
-                base = 10.0
-            is_primary = receiver.actor_id == primary_target_id
-            self.engine._damage(
-                turn, group, caster, receiver, rule, skill_id=skill_id,
-                hit_kind=(_HIT_MIRROR if is_mirror else 0), hit_index=hit,
-                base=base, rank=rank, is_multi_target=is_multi_target,
-                is_primary_target=is_primary, is_primary_focus=(primary_focus_bonus and is_primary),
-                damage_scale=scale,
-                damage_origin=(_DAMAGE_ORIGIN_MIRROR if is_mirror else 0),
-                paid_mana=paid_mana,
-            )
-            return
-
-        if op == BattleEffectOp.HEAL:
-            raw = 0.0
-            if rule is not None and (rule.heal_multiplier > 0 or rule.heal_per_level > 0):
-                raw = self.engine.skills._heal_amount(caster, receiver, rule, rank)
-            else:
-                basis = (
-                    float(caster.magic_attack)
-                    if row.value_basis == 2
-                    else float(receiver.max_health)
-                    if row.value_basis == 3
-                    else float(receiver.max_mana)
-                    if row.value_basis == 4
-                    else float(caster.physical_attack)
-                    if row.value_basis == 1
-                    else 0.0
-                )
-                raw = PetAndSupportEffects.support_base_value(row.flat_value, row.per_level, caster.level, basis, row.ratio, rank)
-            if scale != 1.0:
-                raw *= scale
-            if getattr(self.engine, "active_leyline", 0) == TOURNAMENT_LEYLINE_WOOD:
-                raw *= 110.0 / 100.0
-            support_bonus_pct = getattr(self.engine, "wuxing_support_bonus_pct", lambda _a: 0)(caster)
-            if support_bonus_pct > 0:
-                raw *= (100.0 + support_bonus_pct) / 100.0
-            if getattr(self.engine, "escalation_stacks", 0) > 0:
-                raw *= self.engine.escalation_support_pct / 100.0
-            eq = self.engine.equipment_effects
-            season_seal_heal_gain = 0
+            if rule is not None and not receiver.is_dead:
+                self._deal_skill_damage(caster, receiver, row, rule, ctx, turn, group)
+        elif op == BattleEffectOp.HEAL:
             if (
-                not is_mirror
-                and hit == 0
-                and receiver.actor_id == primary_target_id
+                rule is not None
                 and receiver.max_health > 0
-                and SeasonBattleRules.seal_available(caster, 4, self.engine.round_index)
+                and receiver.attributes.health / receiver.max_health < rule.execute_heal_threshold
             ):
-                seal = caster.equipment_effects.season_seal
-                if receiver.attributes.health * 10_000 <= receiver.max_health * seal.health_threshold_bps:
-                    before_seal = landed_heal(receiver, raw)
-                    raw_after_seal = raw * (1.0 + seal.bonus_bps / 10_000.0)
-                    after_seal = landed_heal(receiver, raw_after_seal)
-                    if after_seal > before_seal:
-                        season_seal_heal_gain = after_seal - before_seal
-                        raw = raw_after_seal
-            before_r7 = 0
-            apply_r7 = False
-            if (
-                not is_mirror
-                and eq.active_next_round_boost_caster_id == caster.actor_id
-                and eq.active_next_round_boost_kind == SeasonBattleRules.RESONANCE_GUARD_HEAL_BOOST
-                and eq.active_next_round_boost_pct > 0
-            ):
-                before_r7 = landed_heal(receiver, raw)
-                raw *= (100.0 + eq.active_next_round_boost_pct) / 100.0
-                apply_r7 = True
-            value = landed_heal(receiver, raw)
-            if apply_r7 and value > before_r7:
-                eq.active_next_round_boost_extra = min(
-                    U64_MAX, eq.active_next_round_boost_extra + (value - before_r7),
-                )
-            if value > 0:
-                receiver.attributes.health += value
-                mark_empowered = getattr(self.engine, "mark_wuxing_heal_shield_empowered", None)
-                if callable(mark_empowered):
-                    mark_empowered(receiver)
-                if season_seal_heal_gain > 0 and SeasonBattleRules.seal_available(caster, 4, self.engine.round_index):
-                    seal = caster.equipment_effects.season_seal
-                    SeasonBattleRules.use_seal(
-                        caster, receiver.actor_id, season_seal_heal_gain, self.engine.round_index, turn, group
-                    )
-                    eq.record_season_seal_use(caster.actor_id, season_seal_heal_gain)
-                    if (
-                        int(getattr(seal, "resonance_kind", 0)) == SeasonBattleRules.RESONANCE_EMERGENCY_HEAL_REFUND
-                        and int(getattr(seal, "resonance_skill_id", 0)) == skill_id
-                        and int(getattr(seal, "resonance_param", 0)) > 0
-                    ):
-                        mana_before = caster.attributes.mana
-                        missing_mana = max(0, caster.max_mana - mana_before)
-                        refund = min(
-                            missing_mana,
-                            SeasonBattleRules.compute_mana_pct_ceil(paid_mana, int(seal.resonance_param)),
-                        )
-                        if refund > 0:
-                            caster.attributes.mana = mana_before + refund
-                            turn.events.add(
-                                event_type=_EVENT_MANA,
-                                source_id=caster.actor_id,
-                                target_id=caster.actor_id,
-                                group_id=group,
-                                skill_table_id=skill_id,
-                                value=refund,
-                                mana_delta=min(refund, _I64_MAX),
-                                target_health_after=caster.attributes.health,
-                                target_mana_after=caster.attributes.mana,
-                            )
-                            eq.emit_season_resonance(
-                                caster,
-                                caster.actor_id,
-                                SeasonBattleRules.RESONANCE_EVENT_EMERGENCY_HEAL_REFUND,
-                                refund,
-                                turn,
-                                group,
-                            )
-                self.engine._event(
-                    turn, group, _EVENT_HEAL, caster, receiver, skill_table_id=skill_id, hit_index=hit,
-                    value=value, target_health_after=receiver.attributes.health, target_mana_after=receiver.attributes.mana,
-                )
-            return
-
-        if op in (BattleEffectOp.SHIELD, BattleEffectOp.DAMAGE_REDUCE):
-            basis = (
-                float(caster.magic_attack)
-                if row.value_basis == 2
-                else float(receiver.max_health)
-                if row.value_basis == 3
-                else float(receiver.max_mana)
-                if row.value_basis == 4
-                else float(caster.physical_attack)
-                if row.value_basis == 1
-                else 0.0
+                value *= 1.0 + rule.execute_heal_bonus
+            self.resolve_heal(
+                caster, receiver, value,
+                replace(ctx, equipment_heal=rule is not None and rule.battle_model == 1), turn, group,
             )
-            raw = PetAndSupportEffects.support_base_value(row.flat_value, row.per_level, caster.level, basis, row.ratio, rank)
-            if scale != 1.0:
-                raw *= scale
-            if raw <= 0.0:
-                raw = max(1.0, float(receiver.max_health) * 0.1)
-            self.engine.equipment_effects.grant_shield(
-                receiver, raw, source=caster, buff_table_id=buff_id,
-                remain_rounds=row.config_duration_rounds or row.duration_rounds or 2,
-                round_index=self.engine.round_index, turn=turn, group=group, commit_artifacts=(hit == 0 and not is_mirror),
-                skill_id=skill_id, is_mirror=is_mirror,
+        elif op in (BattleEffectOp.RESTORE_MANA, BattleEffectOp.DRAIN_MANA):
+            self._change_mana(
+                caster, receiver, PetAndSupportEffects.whole(value),
+                drain=op == BattleEffectOp.DRAIN_MANA, turn=turn, group=group, hit=ctx.hit_index,
             )
-            return
+        elif op in (BattleEffectOp.DISPEL_DEBUFF, BattleEffectOp.DISPEL_BUFF):
+            self._dispel(caster, receiver, row, ctx, turn, group)
+        elif op in (BattleEffectOp.CONSUME_PERIODIC, BattleEffectOp.EXTEND_PERIODIC):
+            self._consume_or_extend_periodic(caster, receiver, row, ctx, turn, group)
+        elif op == BattleEffectOp.RETREAT_PET:
+            self._retreat_pet(caster, receiver, row, turn, group)
+        elif op == BattleEffectOp.COPY_TARGET_SKILL:
+            self._copy_target_skill(caster, receiver, buff_id, row, ctx, turn, group)
 
-        if op == BattleEffectOp.DISPEL_ALLY:
-            self.engine.encounter.clear_sunder_on_ally_dispel(caster, receiver, turn, group)
-            removed = self.engine.effects.dispel(receiver, max(1, rule.dispel_count if rule else 1), turn, group, hit)
-            if removed:
-                self.engine.record_dispel_landed(caster.actor_id, removed)
-                self.engine.encounter.on_boss_weekly_affix_dispel_triggered(caster.actor_id, turn, group)
-            return
-
-        if op == BattleEffectOp.DISPEL_ENEMY:
-            self.engine.encounter.try_dispel_boss_stance(caster, receiver, turn, group)
-            return
-
-        # 持久化 Buff / 控制 / 蓄力 / 易伤 / 免控分支
-        has_realm_boon_fn = getattr(self.engine, "has_realm_boon", None)
-        extend_control_boon = (
-            hostile
-            and op == BattleEffectOp.CONTROL
-            and 1 <= row.state_kind <= 6
-            and caster.team_index == 0
-            and receiver.team_index != 0
-            and callable(has_realm_boon_fn)
-            and has_realm_boon_fn(BOON_WATER_EXTEND_CONTROL)
+    def _deal_skill_damage(
+        self,
+        caster: Message,
+        receiver: Message,
+        row: BattleBuff,
+        rule: BattleSkill,
+        ctx: EffectContext,
+        turn: Message,
+        group: int,
+    ) -> None:
+        # 伤害表达式为空只见于手搭的技能行，退回效果行自己的数值。
+        base = rule.damage(caster.level) or row.flat_value + row.per_level * caster.level or 10.0
+        amount, critical = self.engine._roll_damage(
+            caster, receiver, rule, base, rank=ctx.rank, scale=ctx.scale,
         )
-        if hostile and op == BattleEffectOp.CONTROL and 1 <= row.state_kind <= 6:
-            control_banned_fn = getattr(self.engine, "is_control_banned_for_actor", None)
-            if control_banned_fn(caster) if callable(control_banned_fn) else getattr(self.engine, "ban_control_skills", False):
-                turn.events.add(
-                    event_type=_EVENT_RESIST,
-                    source_id=caster.actor_id,
-                    target_id=receiver.actor_id,
-                    buff_table_id=buff_id,
-                    group_id=group,
-                    hit_index=hit,
-                )
-                return
-            if self.try_consume_control_immunity(caster, receiver, buff_id, turn, group, hit):
-                if extend_control_boon:
-                    self.engine.boon_runtime.vulnerable_until_round[receiver.actor_id] = self.engine.round_index + 2
-                return
-            base_chance = row.application_chance if row.application_chance > 0.0 else 1.0
-            if not self.engine.equipment_effects.roll_ailment_with_equipment(
-                caster, receiver, base_chance, row.state_kind, buff_id, self.engine.round_index, turn, group,
-                is_primary=(receiver.actor_id == primary_target_id),
-            ):
-                if extend_control_boon:
-                    self.engine.boon_runtime.vulnerable_until_round[receiver.actor_id] = self.engine.round_index + 2
-                return
-        elif hostile and op == BattleEffectOp.MODIFIER and 0.0 < row.application_chance < 1.0:
-            if self.engine.rng.unit() >= row.application_chance:
-                turn.events.add(
-                    event_type=_EVENT_RESIST, source_id=caster.actor_id, target_id=receiver.actor_id,
-                    buff_table_id=buff_id, group_id=group, hit_index=hit,
-                )
-                return
+        if row.required_tag and self.has_tag(receiver, row.required_tag):
+            amount *= 1.0 + row.conditional_bonus
+        focus = ctx.primary_focus_bonus and receiver.actor_id == ctx.primary_target_id
+        if focus:
+            amount *= PVP_PRIMARY_FOCUS_NUM / PVP_PRIMARY_FOCUS_DEN
+        dealt = self.engine._resolve_damage(
+            turn, group, caster, receiver, amount, rule.damage_kind,
+            replace(ctx, critical=critical, is_primary_focus=focus),
+            hit_kind=_HIT_MIRROR if ctx.origin == BattleDamageOrigin.MIRROR else 0,
+        )
+        if row.secondary_ratio > 0 and dealt > 0 and _active(caster):
+            healed = self._apply_heal(caster, dealt * row.secondary_ratio)
+            self.engine._event(
+                turn, group, _EVENT_HEAL, caster, caster, value=healed, hit_index=ctx.hit_index,
+                target_health_after=caster.attributes.health, target_mana_after=caster.attributes.mana,
+            )
 
-        instance_id = self.engine.effects.next_buff_id()
-        remain = row.config_duration_rounds if row.config_duration_rounds > 0 else (0 if row.infinite else row.duration_rounds)
-        if extend_control_boon and remain > 0:
+    def _change_mana(
+        self, source: Message, target: Message, amount: int, *, drain: bool, turn: Message, group: int, hit: int,
+    ) -> None:
+        before = target.attributes.mana
+        delta = -min(before, amount) if drain else min(
+            max(0, target.max_mana - before), self.engine.water_resonance_mana_regen(target, amount),
+        )
+        target.attributes.mana = before + delta
+        self.engine.skills._mana_event(turn, group, hit, source, target, 0, delta)
+
+    def _dispel(
+        self, caster: Message, receiver: Message, row: BattleBuff, ctx: EffectContext, turn: Message, group: int,
+    ) -> None:
+        """按减益 / 增益驱散；先摘控制，被动监听条目不摘，`effect_count` 为 0 表示全部。"""
+        effects = self.engine.effects
+        encounter = self.engine.encounter
+        tracker = self.engine.trial_tracker
+        rules = effects.rules
+        hostile = caster.team_index != receiver.team_index
+        want_debuff = row.battle_op == BattleEffectOp.DISPEL_DEBUFF
+        candidates = [
+            (entry.buff_id, entry.buff_table_id) for entry in receiver.buffs
+            if entry.buff_table_id in rules
+            and not effects.is_listener(entry)
+            and effects.is_debuff(entry) == want_debuff
+        ]
+        candidates.sort(key=lambda item: rules[item[1]].battle_op != BattleEffectOp.CONTROL)
+        picked = candidates[:row.effect_count] if row.effect_count else candidates
+        for buff_id, table_id in picked:
+            if (
+                not want_debuff
+                and caster.team_index == 0
+                and receiver.team_index == 1
+                and receiver.actor_type == _ACTOR_MONSTER
+            ):
+                tracker.record_guard_stance_dispelled(table_id)
+            self.remove_buff(receiver, buff_id, turn, group, ctx.hit_index)
+        cleared_sunder = want_debuff and encounter.clear_sunder_on_ally_dispel(caster, receiver)
+        if not want_debuff and hostile:
+            encounter.try_dispel_boss_stance(caster, receiver, turn, group)
+        if picked:
+            tracker.record_effective_contribution(caster)
+        if picked or cleared_sunder:
+            self.engine.record_dispel_landed(caster.actor_id, len(picked) + int(cleared_sunder))
+            encounter.on_boss_weekly_affix_dispel_triggered(caster.actor_id, turn, group)
+        if want_debuff and picked and not hostile:
+            tracker.record_anti_control_or_season_skill(caster)
+
+    def _consume_or_extend_periodic(
+        self, caster: Message, receiver: Message, row: BattleBuff, ctx: EffectContext, turn: Message, group: int,
+    ) -> None:
+        """催动：把匹配持续伤害的若干跳当场结算；延长：给每条加跳数，一条至多延长一次。"""
+        effects = self.engine.effects
+        wanted = {tag for tag in (row.required_tag, row.second_required_tag) if tag}
+        steps = max(1, row.effect_count)
+        matching = [
+            entry.buff_id for entry in receiver.buffs
+            if (existing := effects.rules.get(entry.buff_table_id)) is not None
+            and existing.battle_op == BattleEffectOp.PERIODIC_DAMAGE
+            and wanted & existing.tags
+        ]
+        for buff_id in matching:
+            index = effects._index(receiver, buff_id)
+            if index is None:
+                continue
+            entry = receiver.buffs[index]
+            if row.battle_op == BattleEffectOp.EXTEND_PERIODIC:
+                if not entry.extensions_used:
+                    entry.remaining_ticks += steps
+                    entry.extensions_used = 1
+                continue
+            count = min(entry.remaining_ticks, steps)
+            entry.remaining_ticks -= count
+            owner = self.engine.actors.get(entry.caster_id, caster)
+            snapshot = float(entry.snapshot_value)
+            periodic = replace(
+                ctx,
+                origin=BattleDamageOrigin.PERIODIC,
+                instigator_id=caster.actor_id,
+                skill_id=entry.source_skill_id,
+                periodic_state=effects.rules[entry.buff_table_id].state_kind,
+            )
+            for _ in range(count):
+                if receiver.is_dead:
+                    break
+                self.engine._resolve_damage(turn, group, owner, receiver, snapshot, _DAMAGE_MAGIC, periodic)
+            index = effects._index(receiver, buff_id)
+            if index is not None and receiver.buffs[index].remaining_ticks == 0:
+                self.remove_buff(receiver, buff_id, turn, group, ctx.hit_index)
+
+    def _retreat_pet(self, caster: Message, receiver: Message, row: BattleBuff, turn: Message, group: int) -> None:
+        """劝退敌方宝宝：离场若干回合后可由主人召回。"""
+        if receiver.actor_type != _ACTOR_PET or receiver.team_index == caster.team_index:
+            return
+        chance = max(0.0, min(1.0, (
+            (row.application_chance if row.application_chance > 0 else 1.0)
+            - self.modifier(receiver, BattleModifier.RETREAT_RESIST)
+            + PetAndSupportEffects.pet_retreat_hit(caster)
+            - PetAndSupportEffects.pet_retreat_resist(receiver)
+        )))
+        success = chance >= 1.0 or (chance > 0.0 and self.engine.rng.unit() < chance)
+        self.engine._event(turn, group, _EVENT_PET_RETREAT, caster, receiver, value=1, success=success)
+        if success:
+            receiver.fled = True
+            receiver.withdraw_until_round = self.engine.round_index + max(1, row.config_duration_rounds) + 1
+            self.reset_volatile_growing_stacks(receiver)
+
+    def _copy_target_skill(
+        self,
+        caster: Message,
+        receiver: Message,
+        buff_id: int,
+        row: BattleBuff,
+        ctx: EffectContext,
+        turn: Message,
+        group: int,
+    ) -> None:
+        if ctx.origin == BattleDamageOrigin.MIRROR:
+            return
+        blocked = receiver.is_boss or self.engine.effects.immune(receiver, row)
+        copied_id = None if blocked else self.select_copied_skill_id(caster, receiver)
+        rule = self.engine.skills.rules.get(copied_id) if copied_id is not None else None
+        if rule is None:
+            self._resist(caster, receiver, buff_id, turn, group, ctx.hit_index)
+            return
+        # 复制到友方辅助 / 治疗 / 护盾或自身技能时切回己方，避免反手资敌。
+        target = caster if rule.target_team in (2, 3) else receiver
+        action = self.engine.protocol.message(
+            "BattleAction", action_type=_ACTION_SKILL, skill_table_id=copied_id,
+            target_id=target.actor_id if self.target_allowed(caster, target, rule) else 0,
+        )
+        self.execute_skill(
+            caster, action, rule, turn, group,
+            origin=BattleDamageOrigin.MIRROR, scale=row.ratio if row.ratio > 0 else 1.0, rank_override=ctx.rank,
+        )
+
+    def _roll_state(
+        self,
+        caster: Message,
+        target: Message,
+        buff_id: int,
+        row: BattleBuff,
+        ctx: EffectContext,
+        turn: Message,
+        group: int,
+        chance_factor: float = 1.0,
+    ) -> bool:
+        """掷异常 / 控制命中；控场回响只认主目标身上的主障碍（技能效果里第一条异常）。"""
+        rules = self.engine.effects.rules
+        normal = ctx.origin == BattleDamageOrigin.DIRECT and ctx.primary_target_id != 0
+        rule = self.engine.skills.rules.get(ctx.skill_id)
+        primary_buff = next((
+            effect_id for effect_id in (rule.effects if rule is not None else ())
+            if (effect := rules.get(effect_id)) is not None
+            and 1 <= effect.state_kind <= 7
+            and effect.battle_op in (BattleEffectOp.CONTROL, BattleEffectOp.PERIODIC_DAMAGE)
+        ), 0)
+        return self.engine.equipment_effects.roll_ailment_with_equipment(
+            caster, target, row.application_chance, row.state_kind, buff_id, self.engine.round_index, turn, group,
+            is_primary=normal and ctx.primary_target_id == target.actor_id and primary_buff == buff_id,
+            is_normal=normal,
+            chance_factor=chance_factor,
+            hit_index=ctx.hit_index,
+        )
+
+    def _apply_lasting(
+        self,
+        caster: Message,
+        receiver: Message,
+        buff_id: int,
+        row: BattleBuff,
+        value: float,
+        grant: ShieldGrant | None,
+        ctx: EffectContext,
+        turn: Message,
+        group: int,
+        depth: int,
+    ) -> None:
+        engine = self.engine
+        effects = engine.effects
+        op = row.battle_op
+        hit = ctx.hit_index
+        hostile = receiver.team_index != caster.team_index
+        action_control = hostile and op == BattleEffectOp.CONTROL and 1 <= row.state_kind <= 6
+        extend_boon = action_control and engine.has_extend_control_boon(caster, receiver)
+        if effects.immune(receiver, row):
+            if extend_boon:
+                engine.mark_vulnerable_by_failed_control(receiver)
+            return
+        key = row.stack_key or buff_id
+        strength = PetAndSupportEffects.whole(
+            abs(row.ratio) * 1_000_000 if op in (BattleEffectOp.MODIFIER, BattleEffectOp.GROWING_AURA) else value
+        )
+        existing_id = 0
+        for entry in receiver.buffs:
+            existing = effects.rules.get(entry.buff_table_id)
+            if existing is None or (existing.stack_key or entry.buff_table_id) != key:
+                continue
+            if row.refresh_policy == 0 and entry.caster_id != caster.actor_id:
+                continue
+            current = entry.remaining_capacity if row.refresh_policy == 2 else entry.snapshot_value
+            if row.refresh_policy and strength < current:
+                return
+            existing_id = entry.buff_id
+            break
+
+        # 覆盖被拒与免疫都不进入概率阶段，不生成回响、不消耗清心。
+        if action_control:
+            # 被动与子效果带出的控制不经过选技能，禁控要在施加时再判。
+            if engine.is_control_banned_for_actor(caster):
+                self._resist(caster, receiver, buff_id, turn, group, hit)
+                return
+            factor = self.control_diminish_factor(receiver)
+            if factor <= 0.0:
+                # 递减到免疫：不掷骰、不消耗免控与抗控法宝，仍算一次控制尝试。
+                self._resist(caster, receiver, buff_id, turn, group, hit)
+                landed = False
+            else:
+                landed = not self.try_consume_control_immunity(
+                    caster, receiver, buff_id, turn, group, hit,
+                ) and self._roll_state(
+                    caster, receiver, buff_id, row, ctx, turn, group,
+                    factor if engine.pve else factor * PVP_ACTION_CONTROL_CHANCE_FACTOR,
+                )
+            if landed:
+                self._record_control_landed(receiver)
+                engine.trial_tracker.record_effective_contribution(caster)
+            elif extend_boon:
+                engine.mark_vulnerable_by_failed_control(receiver)
+            self.trigger_buffs(receiver, caster, BattleTrigger.AFTER_CONTROL_ATTEMPT, 0, ctx, turn, group)
+            if not landed:
+                return
+        elif hostile and op == BattleEffectOp.PERIODIC_DAMAGE and 1 <= row.state_kind <= 7:
+            if not self._roll_state(caster, receiver, buff_id, row, ctx, turn, group):
+                return
+        elif hostile and 0.0 < row.application_chance < 1.0 and engine.rng.unit() >= row.application_chance:
+            self._resist(caster, receiver, buff_id, turn, group, hit)
+            return
+
+        extensions = 0
+        index = effects._index(receiver, existing_id) if existing_id else None
+        if index is not None:
+            extensions = receiver.buffs[index].extensions_used
+            self.remove_buff(receiver, existing_id, turn, group, hit)
+
+        remain = row.config_duration_rounds
+        if extend_boon and remain > 0:
             remain += 1
-        mystic_resonance_extended = False
-        mystic_bonus_rounds = 0
-        eq = self.engine.equipment_effects
+        eq = engine.equipment_effects
+        mystic_rounds = 0
         if (
             hostile
             and op == BattleEffectOp.MODIFIER
             and remain > 0
-            and not is_mirror
-            and eq.pending_mystic_extend_skill_id != 0
-            and skill_id == eq.pending_mystic_extend_skill_id
+            and ctx.origin == BattleDamageOrigin.DIRECT
+            and eq.pending_mystic_extend_bonus_rounds > 0
+            and ctx.skill_id == eq.pending_mystic_extend_skill_id
             and caster.actor_id == eq.pending_mystic_extend_caster_id
             and receiver.actor_id == eq.pending_mystic_extend_target_id
-            and eq.pending_mystic_extend_bonus_rounds > 0
         ):
-            mystic_bonus_rounds = eq.pending_mystic_extend_bonus_rounds
-            remain += mystic_bonus_rounds
-            eq.pending_mystic_extend_caster_id = 0
-            eq.pending_mystic_extend_target_id = 0
-            eq.pending_mystic_extend_skill_id = 0
-            eq.pending_mystic_extend_bonus_rounds = 0
-            mystic_resonance_extended = True
+            mystic_rounds = eq.pending_mystic_extend_bonus_rounds
+            remain += mystic_rounds
+            eq.clear_pending_mystic_extend()
+
+        instance_id = effects.next_buff_id()
         entry = receiver.buffs.add(
             buff_id=instance_id,
             buff_table_id=buff_id,
             caster_id=caster.actor_id,
+            source_skill_id=ctx.skill_id,
             layer=1,
             remain_rounds=remain,
-            applied_round=self.engine.round_index,
-            source_skill_id=skill_id,
+            applied_round=engine.round_index,
+            tick_round=engine.round_index + (0 if row.tick_on_apply else 1),
+            snapshot_value=strength,
+            remaining_capacity=PetAndSupportEffects.whole(value),
+            remaining_hits=row.hit_limit,
+            remaining_ticks=row.tick_count,
+            extensions_used=extensions,
         )
-        if row.hit_limit > 0:
-            entry.remaining_hits = row.hit_limit
-        if op == BattleEffectOp.MODIFIER:
-            entry.stat_percent = row.ratio
-        if op == BattleEffectOp.PREPARE_CAST:
-            entry.secondary_value = primary_target_id
+        if op == BattleEffectOp.REVIVE_MARK:
+            entry.outgoing_heal_snapshot = value
+        elif op == BattleEffectOp.MODIFIER and row.modifier_stat == BattleModifier.ADAPTIVE_DAMAGE:
+            entry.chosen_stat = 1 if receiver.physical_attack >= receiver.magic_attack else 2
+        elif op == BattleEffectOp.PREPARE_CAST:
+            entry.secondary_value = ctx.primary_target_id
             self.sync_charging_skill_id(receiver)
+        elif op == BattleEffectOp.TEMPORARY_HEALTH:
+            extra = min(PetAndSupportEffects.whole(value), receiver.max_health)
+            entry.secondary_value = extra
+            receiver.max_health = min(U64_MAX, receiver.max_health + extra)
+            receiver.attributes.health = min(U64_MAX, receiver.attributes.health + extra)
+            engine._event(
+                turn, group, _EVENT_MAX_HEALTH, caster, receiver, hit_index=hit,
+                target_max_health_after=receiver.max_health, target_health_after=receiver.attributes.health,
+            )
+        added = engine._event(
+            turn, group, _EVENT_BUFF_ADD, caster, receiver,
+            buff_table_id=buff_id, buff_instance_id=instance_id, value=1, hit_index=hit,
+        )
+        if grant is not None:
+            added.shield_after = PetAndSupportEffects.whole(value)
+            eq.commit_shield(caster, receiver, grant, ctx.skill_id, engine.round_index, turn, group)
+        if mystic_rounds:
+            eq.emit_season_resonance(
+                caster, receiver.actor_id, SeasonBattleRules.RESONANCE_EVENT_MYSTIC_EXTEND_DEBUFF,
+                mystic_rounds, turn, group,
+            )
+        if row.trigger_event == BattleTrigger.START and op not in (
+            BattleEffectOp.PURSUIT_DAMAGE, BattleEffectOp.PREPARE_CAST,
+        ):
+            for child in row.sub_buffs:
+                if effects._index(receiver, instance_id) is None:
+                    break
+                self.apply_effect(caster, receiver, child, ctx, turn, group, depth + 1)
+
+    def equipment_outgoing_heal(self, source: Message) -> float:
+        """施法者的出疗总加成：职业被动 + 配置化出疗 + 装备词条 + 宝宝修炼（对照 `EquipmentOutgoingHeal`）。"""
+        bonus = self.engine.skills.outgoing_heal_bonus(source) + self.modifier(source, BattleModifier.OUTGOING_HEAL)
+        if source.HasField("equipment_effects"):
+            bonus += source.equipment_effects.outgoing_heal_bps / 10_000.0
+        return bonus + PetAndSupportEffects.pet_heal_bonus(source)
+
+    def _landed_heal(self, target: Message, amount: float) -> int:
+        """治疗实际落地值，含木灵脉与加时治疗系数（对照 `LandedHeal`）。"""
+        if self.engine.active_leyline == TOURNAMENT_LEYLINE_WOOD:
+            amount *= 110.0 / 100.0
+        if self.engine.escalation_stacks > 0:
+            amount *= self.engine.escalation_support_pct / 100.0
+        return landed_heal(target, amount)
+
+    def _apply_heal(self, target: Message, amount: float) -> int:
+        healed = self._landed_heal(target, amount)
+        if healed > 0:
+            target.attributes.health += healed
+            self.engine.mark_wuxing_heal_shield_empowered(target)
+        return healed
+
+    def resolve_heal(
+        self, source: Message, target: Message, amount: float, ctx: EffectContext, turn: Message, group: int,
+    ) -> int:
+        """结算一次治疗：出疗、受疗、急救法宝 / 赛季印与次轮增疗（对照 `ResolveConfiguredHeal`）。"""
+        eq = self.engine.equipment_effects
+        round_index = self.engine.round_index
+        direct = ctx.origin == BattleDamageOrigin.DIRECT
+        if ctx.healing_snapshot:
+            bonus = 0.0
+        elif ctx.equipment_heal:
+            bonus = self.equipment_outgoing_heal(source)
+        else:
+            bonus = self.modifier(source, BattleModifier.OUTGOING_HEAL)
+        received = max(0.0, 1.0 + self.modifier(target, BattleModifier.INCOMING_HEAL))
+
+        def raw_heal() -> float:
+            return PetAndSupportEffects.apply_bonus(amount, bonus) * received
+
+        contributions: list[tuple[int, int]] = []
+        seal_gain = 0
+        if ctx.equipment_heal and direct and ctx.primary_target_id == target.actor_id and ctx.heal_ordinal == 0:
+            for idx in eq.available_artifacts(source, 4, round_index):
+                artifact = source.equipment_effects.artifacts[idx]
+                if target.attributes.health * 10_000 > target.max_health * artifact.health_threshold_bps:
+                    continue
+                before = self._landed_heal(target, raw_heal())
+                bonus += artifact.bonus_bps / 10_000.0
+                gain = self._landed_heal(target, raw_heal()) - before
+                if gain > 0:
+                    contributions.append((idx, gain))
+            if SeasonBattleRules.seal_available(source, 4, round_index):
+                seal = source.equipment_effects.season_seal
+                if target.attributes.health * 10_000 <= target.max_health * seal.health_threshold_bps:
+                    before = self._landed_heal(target, raw_heal())
+                    bonus += seal.bonus_bps / 10_000.0
+                    seal_gain = max(0, self._landed_heal(target, raw_heal()) - before)
+        support_pct = self.engine.wuxing_support_bonus_pct(source)
+        if support_pct > 0:
+            amount *= (100.0 + support_pct) / 100.0
+        before_boost = None
+        if (
+            direct
+            and eq.active_next_round_boost_caster_id == source.actor_id
+            and eq.active_next_round_boost_kind == SeasonBattleRules.RESONANCE_GUARD_HEAL_BOOST
+            and eq.active_next_round_boost_pct > 0
+        ):
+            before_boost = self._landed_heal(target, raw_heal())
+            amount *= (100.0 + eq.active_next_round_boost_pct) / 100.0
+        healed = self._apply_heal(target, raw_heal())
+        if before_boost is not None and healed > before_boost:
+            eq.active_next_round_boost_extra = min(
+                U64_MAX, eq.active_next_round_boost_extra + healed - before_boost,
+            )
+        self.engine.trial_tracker.record_monster_heal(source, target, healed)
+        if healed > 0:
+            self.engine.trial_tracker.record_effective_contribution(source)
+        for idx, gain in contributions:
+            eq.use_artifact(source, idx, target.actor_id, gain, round_index, turn, group)
+        if seal_gain > 0 and SeasonBattleRules.seal_available(source, 4, round_index):
+            self._commit_heal_seal(source, target, seal_gain, ctx, turn, group)
+        self.engine._event(
+            turn, group, _EVENT_HEAL, source, target, skill_table_id=ctx.skill_id, hit_index=ctx.hit_index,
+            value=healed, target_health_after=target.attributes.health, target_mana_after=target.attributes.mana,
+        )
+        return healed
+
+    def _commit_heal_seal(
+        self, source: Message, target: Message, gain: int, ctx: EffectContext, turn: Message, group: int,
+    ) -> None:
+        """急救赛季印记次数，并按共鸣返还本次施放耗蓝的一部分。"""
+        eq = self.engine.equipment_effects
+        seal = source.equipment_effects.season_seal
+        SeasonBattleRules.use_seal(source, target.actor_id, gain, self.engine.round_index, turn, group)
+        eq.record_season_seal_use(source.actor_id, gain)
+        if (
+            int(getattr(seal, "resonance_kind", 0)) != SeasonBattleRules.RESONANCE_EMERGENCY_HEAL_REFUND
+            or int(getattr(seal, "resonance_skill_id", 0)) != ctx.skill_id
+            or int(getattr(seal, "resonance_param", 0)) <= 0
+        ):
+            return
+        refund = min(
+            max(0, source.max_mana - source.attributes.mana),
+            SeasonBattleRules.compute_mana_pct_ceil(ctx.paid_mana, int(seal.resonance_param)),
+        )
+        if refund <= 0:
+            return
+        source.attributes.mana += refund
+        self.engine.skills._mana_event(turn, group, ctx.hit_index, source, source, ctx.skill_id, refund)
+        eq.emit_season_resonance(
+            source, source.actor_id, SeasonBattleRules.RESONANCE_EVENT_EMERGENCY_HEAL_REFUND, refund, turn, group,
+        )
+
+    def scale_direct_damage(
+        self,
+        source: Message,
+        target: Message,
+        damage: float,
+        damage_kind: int,
+        ctx: EffectContext,
+        hit_kind: int,
+        turn: Message,
+        group: int,
+    ) -> float:
+        """直接类来源（普攻、技能、追击、镜像、混乱）的增减伤修正，顺序与 `ResolveConfiguredDamage` 一致。"""
+        physical = damage_kind == _DAMAGE_PHYSICAL
+        direct = ctx.origin == BattleDamageOrigin.DIRECT
+        outgoing = (
+            self.modifier(source, BattleModifier.OUTGOING_DAMAGE)
+            + self.modifier(
+                source,
+                BattleModifier.OUTGOING_PHYSICAL_DAMAGE if physical else BattleModifier.OUTGOING_MAGIC_DAMAGE,
+            )
+            + self.modifier(source, BattleModifier.SELF_GROWING_DIRECT_DAMAGE)
+        )
+        if direct:
+            outgoing += self.modifier(
+                source, BattleModifier.NEXT_PHYSICAL_ATTACK if physical else BattleModifier.NEXT_MAGIC_ATTACK,
+            )
+        damage *= max(0.0, 1.0 + outgoing)
+        damage = PetAndSupportEffects.apply_pet_damage_bonus(
+            source, damage, damage_kind, is_direct=direct, hit_kind=hit_kind,
+        )
+        damage *= max(
+            0.0, 1.0 + self.modifier(target, BattleModifier.INCOMING_DAMAGE) + self.hit_vulnerability_bonus(target),
+        )
+        if damage_kind == _DAMAGE_MAGIC:
+            damage *= max(0.0, 1.0 - self.modifier(target, BattleModifier.MAGIC_REDUCTION))
+        if hit_kind == _HIT_COMBO or ctx.hit_ordinal > 0:
+            damage *= max(0.0, 1.0 - self.modifier(target, BattleModifier.LATER_HIT_REDUCTION))
+        rule = self.engine.skills.rules.get(ctx.skill_id)
+        single_target = rule is None or not self._hits_multiple(source, rule)
+        spent: list[int] = []
+        for entry in source.buffs:
+            row = self.engine.effects.rules.get(entry.buff_table_id)
+            if row is None or row.battle_op != BattleEffectOp.MODIFIER:
+                continue
+            if row.modifier_stat == BattleModifier.ADAPTIVE_DAMAGE and entry.chosen_stat == (1 if physical else 2):
+                damage *= 1.0 + row.ratio
+            elif row.modifier_stat == BattleModifier.NEXT_DIRECT_DAMAGE and direct and single_target:
+                damage *= 1.0 + row.ratio
+                spent.append(entry.buff_id)
+        for buff_id in spent:
+            self.remove_buff(source, buff_id, turn, group, ctx.hit_index)
+        extra = self.engine.equipment_effects.actor_bonus(source.actor_id)
+        if extra is not None and extra.damage_bonus_bps > 0:
+            damage = PetAndSupportEffects.apply_bonus(damage, extra.damage_bonus_bps / 10_000.0)
+        return damage
+
+    def resolve_defenses(
+        self,
+        source: Message,
+        target: Message,
+        damage: int,
+        damage_kind: int,
+        ctx: EffectContext,
+        turn: Message,
+        group: int,
+    ) -> tuple[int, int, int, list[int]]:
+        """援护先分担，再由法力盾与护盾按优先级吸收；只对直接类来源调用。
+
+        返回（剩余伤害, 本人吸收量, 破盾基数, 可被破盾的护盾实例号）。破盾基数取分担之后、吸收之前的值。
+        """
+        rules = self.engine.effects.rules
+        eq = self.engine.equipment_effects
+        defenses: list[tuple[int, int]] = []
+        unlimited: set[int] = set()
+        for entry in target.buffs:
+            row = rules.get(entry.buff_table_id)
+            if row is None or row.battle_op == BattleEffectOp.NONE:
+                if not eq.is_shield_entry(entry):
+                    continue
+                defenses.append((0, entry.buff_id))
+                unlimited.add(entry.buff_id)
+            elif row.battle_op in (
+                BattleEffectOp.SHIELD, BattleEffectOp.MANA_SHIELD, BattleEffectOp.SHARE_DAMAGE,
+            ) and _matches_damage(row, damage_kind):
+                defenses.append((row.effect_priority, entry.buff_id))
+                if row.battle_op == BattleEffectOp.SHIELD and row.hit_limit == 0:
+                    unlimited.add(entry.buff_id)
+        defenses.sort()
+        breakable = [buff_id for _, buff_id in defenses if buff_id in unlimited]
+
+        remaining = damage
+        shield_damage = damage
+        absorbed = 0
+        for sharing in (True, False):
+            if not sharing:
+                shield_damage = remaining
+            for _, buff_id in defenses:
+                index = self.engine.effects._index(target, buff_id)
+                if index is None or remaining == 0:
+                    continue
+                entry = target.buffs[index]
+                row = rules.get(entry.buff_table_id)
+                op = BattleEffectOp.NONE if row is None else row.battle_op
+                if (op == BattleEffectOp.SHARE_DAMAGE) != sharing:
+                    continue
+                if sharing:
+                    remaining -= self._share_damage(source, target, entry, row, remaining, damage_kind, ctx, turn, group)
+                    continue
+                giver = self.engine.actors.get(entry.caster_id)
+                if op == BattleEffectOp.MANA_SHIELD:
+                    cover = self._absorb_with_mana(target, row, remaining, ctx.hit_index, turn, group)
+                else:
+                    cover = self._absorb_with_shield(target, entry, remaining, ctx.hit_index, turn, group)
+                remaining -= cover
+                absorbed += cover
+                if cover > 0 and giver is not None:  # 真正挡下伤害才算给盾的人的贡献，光挂着不算
+                    self.engine.trial_tracker.record_effective_contribution(giver)
+        return remaining, absorbed, shield_damage, breakable
+
+    def _share_damage(
+        self,
+        source: Message,
+        target: Message,
+        entry: Message,
+        row: BattleBuff,
+        remaining: int,
+        damage_kind: int,
+        ctx: EffectContext,
+        turn: Message,
+        group: int,
+    ) -> int:
+        """援护者替目标承担一部分单体伤害，每回合至多承担自身最大气血的固定比例。"""
+        rule = self.engine.skills.rules.get(ctx.skill_id)
+        if rule is not None and self._hits_multiple(source, rule):
+            return 0
+        protector = self.engine.actors.get(entry.caster_id)
+        if (
+            protector is None
+            or protector.actor_id == target.actor_id
+            or not _active(protector)
+            or self.has_state(protector, BattleStateKind.FREEZE)
+        ):
+            return 0
+        budget = scaled(protector.max_health, row.secondary_ratio) if row.secondary_ratio > 0 else U64_MAX
+        spent = protector.round_effect_usage.get(entry.source_skill_id, 0)
+        share = min(remaining, scaled(remaining, max(0.0, min(0.8, row.ratio))), max(0, budget - spent))
+        protector.round_effect_usage[entry.source_skill_id] = min(U64_MAX, spent + share)
+        self.engine._resolve_damage(
+            turn, group, source, protector, float(share), damage_kind,
+            replace(ctx, origin=BattleDamageOrigin.REDIRECT, critical=False),
+        )
+        return share
+
+    def _absorb_with_mana(
+        self, target: Message, row: BattleBuff, remaining: int, hit: int, turn: Message, group: int,
+    ) -> int:
+        conversion = row.secondary_ratio if row.secondary_ratio > 0 else 1.0
+        mana = target.attributes.mana
+        cover = min(
+            scaled(remaining, max(0.0, min(1.0, row.ratio))), PetAndSupportEffects.whole(mana / conversion),
+        )
+        cost = min(mana, scaled(cover, conversion, up=True))
+        target.attributes.mana = mana - cost
+        self.engine.skills._mana_event(turn, group, hit, target, target, 0, -cost)
+        return cover
+
+    def _absorb_with_shield(
+        self, target: Message, entry: Message, remaining: int, hit: int, turn: Message, group: int,
+    ) -> int:
+        cover = min(remaining, entry.remaining_capacity)
+        hits = entry.remaining_hits
+        entry.remaining_capacity -= cover
+        if hits > 0:
+            entry.remaining_hits = hits - 1
+        after = entry.remaining_capacity
         turn.events.add(
-            event_type=_EVENT_BUFF_ADD,
-            source_id=caster.actor_id,
-            target_id=receiver.actor_id,
-            buff_table_id=buff_id,
-            buff_instance_id=instance_id,
-            value=1,
+            event_type=_EVENT_SHIELD,
+            source_id=entry.caster_id,
+            target_id=target.actor_id,
             group_id=group,
             hit_index=hit,
+            buff_table_id=entry.buff_table_id,
+            buff_instance_id=entry.buff_id,
+            absorbed=cover,
+            shield_after=after,
         )
-        if mystic_resonance_extended:
-            eq.emit_season_resonance(
-                caster,
-                receiver.actor_id,
-                SeasonBattleRules.RESONANCE_EVENT_MYSTIC_EXTEND_DEBUFF,
-                mystic_bonus_rounds,
-                turn,
-                group,
-            )
-        if row.trigger_event == 0 and op not in (BattleEffectOp.PURSUIT_DAMAGE, BattleEffectOp.PREPARE_CAST):
-            for child in row.sub_buffs:
-                if not any(b.buff_id == instance_id for b in receiver.buffs):
-                    break
-                self.apply_effect(
-                    caster, receiver, child, rule=rule, skill_id=skill_id, rank=rank,
-                    primary_target_id=primary_target_id, turn=turn, group=group, hit=hit, depth=depth + 1,
+        if after == 0 or hits == 1:
+            self.remove_buff(target, entry.buff_id, turn, group, hit)
+        return cover
+
+    def skill_mana_cost(self, actor: Message, rule: BattleSkill, skill_id: int) -> tuple[int, int]:
+        """返回（本次应付法力, 不计息气共鸣与首招免耗时的应付法力），三类技能共用（对照 `SkillManaCost`）。"""
+        engine = self.engine
+        cost = engine.equipment_effects.discount_skill_mana(actor, rule, _mana_cost(actor, rule))
+        if (
+            actor.team_index == 0
+            and engine.encounter.boss_weekly_affix_id == BOSS_AFFIX_WATER
+            and engine.encounter.is_weekly_water_discount_skill(rule)
+        ):
+            cost = discount_water_mana_cost(cost)
+        full_cost = cost
+        breath_pct = engine.equipment_effects.defend_mana_discount_resonance_pct(actor, skill_id, engine.round_index)
+        if breath_pct > 0:
+            cost = SeasonBattleRules.compute_mana_discounted(cost, breath_pct)
+        if engine.is_wuxing_free_first_cast(actor):
+            cost = 0
+        if actor.actor_type == _ACTOR_PLAYER and engine.is_effective_single_cloned_skill(skill_id):
+            cost //= 2
+            full_cost //= 2
+        return cost, full_cost
+
+    @staticmethod
+    def _subject_max_targets(actor: Message, rule: BattleSkill) -> int:
+        return (rule.pet_max_targets or rule.max_targets) if actor.actor_type == _ACTOR_PET else rule.max_targets
+
+    @staticmethod
+    def _hits_multiple(actor: Message, rule: BattleSkill) -> bool:
+        return (rule.pet_max_targets if actor.actor_type == _ACTOR_PET else rule.max_targets) > 1
+
+    def _has_primary_focus(self, actor: Message, rule: BattleSkill, chosen_id: int, targets: list[Message]) -> bool:
+        """对人战里点名的多目标技能打不满人数时，主目标吃凝锋加成；补位出来的首个目标不吃。"""
+        subject_max = self._subject_max_targets(actor, rule)
+        return (
+            self.engine.is_competitive_pvp_battle
+            and actor.actor_type == _ACTOR_PLAYER
+            and subject_max > 1
+            and chosen_id != 0
+            and targets[0].actor_id == chosen_id
+            and len(targets) < subject_max
+        )
+
+    def _pay_skill_cost(
+        self, actor: Message, rule: BattleSkill, skill_id: int, turn: Message, group: int,
+    ) -> tuple[int, int]:
+        """扣蓝、写冷却与次数、付气血，返回（实付法力, 实付气血）。"""
+        engine = self.engine
+        eq = engine.equipment_effects
+        breath_ready = eq.is_defend_breath_resonance_ready(actor, skill_id, engine.round_index)
+        cost, full_cost = self.skill_mana_cost(actor, rule, skill_id)
+        engine.mark_wuxing_free_first_cast_used(actor)
+        paid_mana = min(cost, actor.attributes.mana)
+        if paid_mana > 0:
+            actor.attributes.mana -= paid_mana
+            engine.skills._mana_event(turn, group, 0, actor, actor, skill_id, -paid_mana)
+        if breath_ready:
+            rt = eq.season_seal_runtime(actor.actor_id)
+            rt.defend_resonance_ready_round = 0
+            saved = max(0, full_cost - paid_mana)
+            if saved > 0:
+                rt.contribution_value = min(U64_MAX, rt.contribution_value + saved)
+                eq.emit_season_resonance(
+                    actor, actor.actor_id, SeasonBattleRules.RESONANCE_EVENT_BREATH_HALF_MANA, saved, turn, group,
                 )
+        if rule.cooldown_rounds > 0:
+            stored = rule.cooldown_rounds  # 职业技能才多存 1 回合
+            if engine.is_effective_single_cloned_skill(skill_id):
+                stored = min(stored, SKILL_CLONE_SINGLE_MAX_COOLDOWN_STORE)
+            stored = engine.water_resonance_cooldown(actor, stored)
+            actor.skill_cooldown_rounds[skill_id] = stored
+            if not engine.pve and self._carries_action_control(rule):
+                # 对人战行动控制共用冷却：带几个控制都是隔几回合封一次。
+                for other_id in actor.skill_table_ids:
+                    other = engine.skills.rules.get(other_id)
+                    if other_id != skill_id and other is not None and self._carries_action_control(other):
+                        actor.skill_cooldown_rounds[other_id] = max(
+                            actor.skill_cooldown_rounds.get(other_id, 0), stored,
+                        )
+        actor.ability_use_counts[skill_id] = actor.ability_use_counts.get(skill_id, 0) + 1
+        paid_health = 0
+        if rule.health_cost_mode > 0:
+            left = 1 if rule.health_cost_mode == 1 else 0
+            paid_health = max(0, actor.attributes.health - left)
+            actor.attributes.health = left
+            engine._event(
+                turn, group, _EVENT_DAMAGE, actor, actor, skill_table_id=skill_id, value=paid_health,
+                damage_origin=BattleDamageOrigin.RESOURCE_COST, target_health_after=left,
+                target_mana_after=actor.attributes.mana,
+            )
+            engine._death(turn, group, actor, actor.actor_id)
+            engine.trigger_clutch_shield(actor)
+        return paid_mana, paid_health
+
+    def _begin_next_round_boost(self, actor: Message, skill_id: int) -> int:
+        """守势 / 防御共鸣在次轮就绪时激活护盾或治疗增幅，返回激活的共鸣种类（0 为未激活）。"""
+        if (
+            actor.actor_type != _ACTOR_PLAYER
+            or not actor.HasField("equipment_effects")
+            or not actor.equipment_effects.HasField("season_seal")
+        ):
+            return 0
+        seal = actor.equipment_effects.season_seal
+        kind = int(getattr(seal, "resonance_kind", 0))
+        pct = int(getattr(seal, "resonance_param", 0))
+        if int(getattr(seal, "resonance_skill_id", 0)) != skill_id or pct <= 0:
+            return 0
+        eq = self.engine.equipment_effects
+        rt = eq.season_seal_runtime(actor.actor_id)
+        if (
+            kind in (SeasonBattleRules.RESONANCE_GUARD_SHIELD_BOOST, SeasonBattleRules.RESONANCE_GUARD_HEAL_BOOST)
+            and not rt.guard_resonance_consumed
+            and rt.guard_resonance_ready_round == self.engine.round_index
+        ):
+            rt.guard_resonance_consumed = True
+            rt.guard_resonance_ready_round = 0
+        elif (
+            kind == SeasonBattleRules.RESONANCE_DEFEND_SHIELD_BOOST
+            and rt.defend_resonance_ready_round == self.engine.round_index
+        ):
+            rt.defend_resonance_ready_round = 0
+        else:
+            return 0
+        eq.active_next_round_boost_caster_id = actor.actor_id
+        eq.active_next_round_boost_kind = kind
+        eq.active_next_round_boost_pct = pct
+        eq.active_next_round_boost_extra = 0
+        return kind
+
+    def _end_next_round_boost(self, actor: Message, kind: int, turn: Message, group: int) -> None:
+        eq = self.engine.equipment_effects
+        if not kind or eq.active_next_round_boost_caster_id != actor.actor_id:
+            return
+        extra = eq.active_next_round_boost_extra
+        eq.active_next_round_boost_caster_id = 0
+        eq.active_next_round_boost_kind = SeasonBattleRules.RESONANCE_NONE
+        eq.active_next_round_boost_pct = 0
+        eq.active_next_round_boost_extra = 0
+        if extra > 0:
+            rt = eq.season_seal_runtime(actor.actor_id)
+            rt.contribution_value = min(U64_MAX, rt.contribution_value + extra)
+            eq.emit_season_resonance(
+                actor, actor.actor_id, SeasonBattleRules.RESONANCE_EVENT_BASE + kind, extra, turn, group,
+            )
 
     def execute_skill(
         self,
@@ -6077,351 +6861,509 @@ class ConfiguredAbilitiesController:
         turn: Message,
         group: int,
         *,
-        is_mirror: bool = False,
+        origin: int = BattleDamageOrigin.DIRECT,
         scale: float = 1.0,
         rank_override: int = 0,
     ) -> None:
-        """执行 `battle_model == 1` 配置化主动战法（含镜像复制、副目标策略、蓄力入态与一次性攻击标记消耗）。"""
+        """执行配置化主动战法（对照 `ExecuteConfiguredSkill`）；复制 / 反击镜像与混乱出手走同一条路。"""
         skill_id = action.skill_table_id
-        if not is_mirror and self.check_skill(actor, action, rule) != 0:
-            if rule.target_team == 1 and not self.is_physical_forbidden(actor):
-                self.engine._attack_target(turn, group, actor, action.target_id)
-            return
+        normal = origin == BattleDamageOrigin.DIRECT
+        if normal:
+            # 提交后主目标可能已倒下：场上还有合法目标就由 select_targets 按本技能规则补位；付气血的技能不补位，整手作废。
+            recheck = type(action)()
+            recheck.CopyFrom(action)
+            if rule.health_cost_mode == 0:
+                recheck.target_id = 0
+            if self.engine.skills.validate(actor, recheck) != 0:
+                return
         targets = self.select_targets(actor, rule, action.target_id)
+        if origin == BattleDamageOrigin.CONFUSION:
+            targets = [self.engine.actors[action.target_id]]
         if not targets:
             return
-        rank = max(1, rank_override if rank_override > 0 else actor.skill_ranks.get(skill_id, 1))
-        if not is_mirror:
-            if rule.cooldown_rounds > 0:
-                stored_cd = rule.cooldown_rounds + 1
-                if getattr(self.engine, "is_skill_clone_single_skill_rapid_rhythm", False):
-                    stored_cd = min(stored_cd, SKILL_CLONE_SINGLE_MAX_COOLDOWN_STORE)
-                actor.skill_cooldown_rounds[skill_id] = stored_cd
-            if rule.max_battle_uses > 0:
-                actor.ability_use_counts[skill_id] = actor.ability_use_counts.get(skill_id, 0) + 1
-        self.engine._event(
-            turn, group, 2, actor, targets[0],
-            skill_table_id=skill_id,
-            hit_kind=(_HIT_MIRROR if is_mirror else 0),
-        )
-        if not is_mirror and actor.actor_type == _ACTOR_PLAYER and rule.season_id != 0:
+        if normal and actor.actor_type == _ACTOR_PLAYER and rule.season_id != 0:
             self.engine.trial_tracker.record_season_skill_cast(actor)
-        paid_mana = 0
-        eq = self.engine.equipment_effects
-        if not is_mirror:
-            from .battle_skills import mana_cost as _mana_cost
-            cost = _mana_cost(actor, rule)
-            if actor.HasField("equipment_effects") and actor.equipment_effects.mana_reduction_bps:
-                cost = eq.discount_skill_mana(actor, rule, cost)
-            if (
-                actor.team_index == 0
-                and self.engine.encounter.boss_weekly_affix_id == BOSS_AFFIX_WATER
-                and self.engine.encounter.is_weekly_water_discount_skill(rule)
-            ):
-                cost = discount_water_mana_cost(cost)
-            full_cost = cost
-            discount_pct = eq.defend_mana_discount_resonance_pct(actor, skill_id, self.engine.round_index)
-            consume_breath_resonance = discount_pct > 0
-            if consume_breath_resonance:
-                cost = SeasonBattleRules.compute_mana_discounted(cost, discount_pct)
-            free_cast_fn = getattr(self.engine, "is_wuxing_free_first_cast", None)
-            if callable(free_cast_fn) and free_cast_fn(actor):
-                cost = 0
-            mark_free_cast = getattr(self.engine, "mark_wuxing_free_first_cast_used", None)
-            if callable(mark_free_cast):
-                mark_free_cast(actor)
-            if getattr(self.engine, "is_skill_clone_single_skill_rapid_rhythm", False):
-                cost //= 2
-            paid_mana = cost
-            if cost > 0:
-                cost = min(cost, actor.attributes.mana)
-                paid_mana = cost
-                actor.attributes.mana -= cost
-                self.engine.skills._mana_event(turn, group, 0, actor, actor, skill_id, -cost)
-            if consume_breath_resonance:
-                rt = eq.season_seal_runtime(actor.actor_id)
-                rt.defend_resonance_ready_round = 0
-                saved = max(0, full_cost - paid_mana)
-                if saved > 0:
-                    rt.contribution_value = min(U64_MAX, rt.contribution_value + saved)
-                    eq.emit_season_resonance(
-                        actor,
-                        actor.actor_id,
-                        SeasonBattleRules.RESONANCE_EVENT_BREATH_HALF_MANA,
-                        saved,
-                        turn,
-                        group,
-                    )
-
-        subject_max = (rule.pet_max_targets or rule.max_targets) if actor.actor_type == _ACTOR_PET else rule.max_targets
-        is_multi = subject_max > 1
-        primary_focus = (
-            not is_mirror
-            and self.engine.is_competitive_pvp_battle
-            and actor.actor_type == _ACTOR_PLAYER
-            and subject_max > 1
-            and action.target_id != 0
-            and targets[0].actor_id == action.target_id
-            and len(targets) < subject_max
+        rank = rank_override or self.configured_rank(actor, rule, skill_id)
+        mirror = origin == BattleDamageOrigin.MIRROR
+        ctx = EffectContext(
+            skill_id=skill_id,
+            rank=max(1, rank) if mirror else rank,
+            origin=origin,
+            scale=scale,
+            primary_target_id=targets[0].actor_id,
+            is_multi_target=self._hits_multiple(actor, rule),
+            primary_focus_bonus=normal and self._has_primary_focus(actor, rule, action.target_id, targets),
         )
-        next_round_boost_active = False
-        next_round_boost_kind = SeasonBattleRules.RESONANCE_NONE
-        if (
-            not is_mirror
-            and actor.actor_type == _ACTOR_PLAYER
-            and actor.HasField("equipment_effects")
-            and actor.equipment_effects.HasField("season_seal")
-        ):
-            seal = actor.equipment_effects.season_seal
-            res_kind = int(getattr(seal, "resonance_kind", 0))
-            res_skill = int(getattr(seal, "resonance_skill_id", 0))
-            res_param = int(getattr(seal, "resonance_param", 0))
-            if res_skill == skill_id and res_param > 0:
-                rt = eq.season_seal_runtime(actor.actor_id)
-                if (
-                    res_kind in (
-                        SeasonBattleRules.RESONANCE_GUARD_SHIELD_BOOST,
-                        SeasonBattleRules.RESONANCE_GUARD_HEAL_BOOST,
-                    )
-                    and not rt.guard_resonance_consumed
-                    and rt.guard_resonance_ready_round == self.engine.round_index
-                ):
-                    rt.guard_resonance_consumed = True
-                    rt.guard_resonance_ready_round = 0
-                    next_round_boost_active = True
-                    next_round_boost_kind = res_kind
-                    eq.active_next_round_boost_caster_id = actor.actor_id
-                    eq.active_next_round_boost_kind = res_kind
-                    eq.active_next_round_boost_pct = res_param
-                    eq.active_next_round_boost_extra = 0
-                elif (
-                    res_kind == SeasonBattleRules.RESONANCE_DEFEND_SHIELD_BOOST
-                    and rt.defend_resonance_ready_round == self.engine.round_index
-                ):
-                    rt.defend_resonance_ready_round = 0
-                    next_round_boost_active = True
-                    next_round_boost_kind = res_kind
-                    eq.active_next_round_boost_caster_id = actor.actor_id
-                    eq.active_next_round_boost_kind = res_kind
-                    eq.active_next_round_boost_pct = res_param
-                    eq.active_next_round_boost_extra = 0
+        self.engine._event(
+            turn, group, _EVENT_SKILL, actor, targets[0],
+            skill_table_id=skill_id, hit_kind=_HIT_MIRROR if mirror else 0,
+        )
+        if not mirror:
+            paid_mana, paid_health = self._pay_skill_cost(actor, rule, skill_id, turn, group)
+            ctx = replace(ctx, paid_mana=paid_mana, paid_health=paid_health)
         effects_begin = len(turn.events)
-        primary_target_id = targets[0].actor_id
-        for idx, target in enumerate(targets):
-            if target.fled or (target.is_dead and not rule.allow_dead_target):
+        boost_kind = self._begin_next_round_boost(actor, skill_id) if normal else 0
+        rules = self.engine.effects.rules
+        cast_support = False
+        for hit_index, target in enumerate(targets):
+            if target.fled:
                 continue
-            for eff_id in rule.effects:
-                eff = self.engine.effects.rules.get(eff_id)
-                if eff is None:
-                    continue
-                if idx > 0 and eff.effect_target == 1:
-                    continue
-                self.apply_effect(
-                    actor, target, eff_id, rule=rule, skill_id=skill_id, rank=rank,
-                    primary_target_id=primary_target_id, turn=turn, group=group, hit=idx,
-                    is_multi_target=is_multi, primary_focus_bonus=primary_focus,
-                    scale=scale, is_mirror=is_mirror, paid_mana=paid_mana,
+            # 条件在消费持续状态之前求定：毒火连催不能因为先消费了毒就丢掉火。
+            effect_ids = [
+                effect_id for effect_id in rule.effects
+                if (effect := rules.get(effect_id)) is not None
+                and not (hit_index > 0 and effect.effect_target == 1)
+                and not (
+                    effect.battle_op == BattleEffectOp.CONSUME_PERIODIC
+                    and not (self.has_tag(target, effect.required_tag) and self.has_tag(target, effect.second_required_tag))
                 )
-            eq.pending_mystic_extend_caster_id = 0
-            eq.pending_mystic_extend_target_id = 0
-            eq.pending_mystic_extend_skill_id = 0
-            eq.pending_mystic_extend_bonus_rounds = 0
-        if next_round_boost_active and eq.active_next_round_boost_caster_id == actor.actor_id:
-            extra_val = eq.active_next_round_boost_extra
-            eq.active_next_round_boost_caster_id = 0
-            eq.active_next_round_boost_kind = SeasonBattleRules.RESONANCE_NONE
-            eq.active_next_round_boost_pct = 0
-            eq.active_next_round_boost_extra = 0
-            if extra_val > 0 and next_round_boost_kind > 0:
-                rt = eq.season_seal_runtime(actor.actor_id)
-                rt.contribution_value = min(U64_MAX, rt.contribution_value + extra_val)
-                eq.emit_season_resonance(
-                    actor,
-                    actor.actor_id,
-                    SeasonBattleRules.RESONANCE_EVENT_BASE + next_round_boost_kind,
-                    extra_val,
-                    turn,
-                    group,
-                )
+            ]
+            if self._apply_effects(actor, target, effect_ids, replace(ctx, hit_index=hit_index), turn, group):
+                cast_support = True
+            self.engine.equipment_effects.clear_pending_mystic_extend()
+        self._end_next_round_boost(actor, boost_kind, turn, group)
+        if normal:
+            self.finish_active_skill_cast(actor, ctx, rule.damage_kind, effects_begin, cast_support, turn, group)
 
-        if is_mirror:
-            return
-        hit_directly = False
-        landed_direct_strike = False
-        for ev in turn.events[effects_begin:]:
+    def _apply_effects(
+        self,
+        actor: Message,
+        target: Message,
+        effect_ids: Iterable[int],
+        ctx: EffectContext,
+        turn: Message,
+        group: int,
+        depth: int = 0,
+    ) -> bool:
+        """对一个目标依次结算各条效果并累计段数，返回其中是否有治疗、护盾或回生印。"""
+        cast_support = False
+        for effect_id in effect_ids:
+            self.apply_effect(actor, target, effect_id, ctx, turn, group, depth)
+            row = self.engine.effects.rules.get(effect_id)
+            op = BattleEffectOp.NONE if row is None else row.battle_op
+            if op == BattleEffectOp.DAMAGE:
+                ctx = replace(ctx, hit_ordinal=ctx.hit_ordinal + 1)
+            elif op == BattleEffectOp.HEAL:
+                ctx = replace(ctx, heal_ordinal=ctx.heal_ordinal + 1)
+            elif op == BattleEffectOp.SHIELD:
+                ctx = replace(ctx, shield_ordinal=ctx.shield_ordinal + 1)
+            if op in (BattleEffectOp.HEAL, BattleEffectOp.SHIELD, BattleEffectOp.REVIVE_MARK):
+                cast_support = True
+        return cast_support
+
+    @staticmethod
+    def inspect_direct_strike(turn: Message, begin: int, source_id: int, skill_id: int) -> tuple[bool, bool]:
+        """查一次出手的直接伤害段，返回（打中了, 扣到气血了）；被护盾整段接住也算打中。"""
+        landed = dealt = False
+        for event in turn.events[begin:]:
             if (
-                ev.event_type == 3
-                and ev.source_id == actor.actor_id
-                and ev.skill_table_id == skill_id
-                and ev.damage_origin == 0
+                event.event_type == _EVENT_DAMAGE
+                and event.source_id == source_id
+                and event.skill_table_id == skill_id
+                and event.damage_origin == BattleDamageOrigin.DIRECT
             ):
-                if ev.value > 0:
-                    hit_directly = True
-                if ev.value > 0 or ev.absorbed > 0:
-                    landed_direct_strike = True
-        if landed_direct_strike and _active(actor):
-            self.consume_one_shot_attack_modifiers(actor, rule.damage_kind, turn, group)
-        if hit_directly and _active(actor):
-            self.trigger_buffs(actor, targets[0], BattleTrigger.AFTER_SKILL, rule.damage_kind, turn, group, skill_id=skill_id)
-            self.trigger_buffs(actor, targets[0], BattleTrigger.AFTER_DIRECT_ATTACK, rule.damage_kind, turn, group, skill_id=skill_id)
-        if _active(actor):
-            if any(
-                (eff := self.engine.effects.rules.get(eid)) is not None
-                and eff.battle_op == BattleEffectOp.CONTROL
-                and 1 <= eff.state_kind <= 6
-                for eid in rule.effects
-            ):
-                self.trigger_buffs(actor, targets[0], BattleTrigger.AFTER_CONTROL_ATTEMPT, rule.damage_kind, turn, group, skill_id=skill_id)
-            if any(
-                (eff := self.engine.effects.rules.get(eid)) is not None
-                and eff.battle_op in (BattleEffectOp.HEAL, BattleEffectOp.SHIELD, BattleEffectOp.DISPEL_ALLY)
-                for eid in rule.effects
-            ):
-                self.trigger_buffs(actor, targets[0], BattleTrigger.AFTER_SUPPORT_CAST, rule.damage_kind, turn, group, skill_id=skill_id)
+                dealt = dealt or event.value > 0
+                landed = landed or event.value > 0 or event.absorbed > 0
+        return landed, dealt
+
+    def finish_active_skill_cast(
+        self,
+        actor: Message,
+        ctx: EffectContext,
+        damage_kind: int,
+        begin: int,
+        cast_support: bool,
+        turn: Message,
+        group: int,
+    ) -> None:
+        """主动技能共用收尾：花掉单次攻击标记，再触发「技能后」与「辅助施放后」（对照 `FinishActiveSkillCast`）。"""
+        landed, dealt = self.inspect_direct_strike(turn, begin, actor.actor_id, ctx.skill_id)
+        if landed and _active(actor):
+            self.consume_one_shot_attack_modifiers(actor, damage_kind, turn, group)
+        primary = self.engine.actors.get(ctx.primary_target_id)
+        if dealt and _active(actor) and primary is not None:
+            self.trigger_buffs(actor, primary, BattleTrigger.AFTER_SKILL, damage_kind, ctx, turn, group)
+        if cast_support and _active(actor):
+            self.trigger_buffs(actor, actor, BattleTrigger.AFTER_SUPPORT_CAST, 0, ctx, turn, group)
 
     def execute_prepared_cast_if_ready(self, actor: Message, turn: Message, group: int) -> bool:
-        """若单位在上回合进入蓄力且本回合未被控制/封印打断，则自动释放蓄力战法（对照 `ExecutePreparedCastIfReady`）。"""
+        """上回合进入蓄力且本回合未被控制 / 封印打断则自动释放（对照 `ExecutePreparedCastIfReady`）。"""
         rules = self.engine.effects.rules
-        prepare_entry = None
-        for entry in actor.buffs:
-            row = rules.get(entry.buff_table_id)
-            if row is not None and row.battle_op == BattleEffectOp.PREPARE_CAST and entry.applied_round < self.engine.round_index:
-                prepare_entry = entry
-                break
-        if prepare_entry is None:
+        prepared = next((
+            entry for entry in actor.buffs
+            if (row := rules.get(entry.buff_table_id)) is not None
+            and row.battle_op == BattleEffectOp.PREPARE_CAST
+            and entry.applied_round < self.engine.round_index
+        ), None)
+        if prepared is None:
             return False
-
-        saved_buff_id = prepare_entry.buff_id
-        saved_table_id = prepare_entry.buff_table_id
-        saved_skill_id = prepare_entry.source_skill_id
-        saved_primary_id = prepare_entry.secondary_value
-        prepare_row = rules.get(saved_table_id)
-        skill_row = self.engine.skills.rules.get(saved_skill_id)
-
+        skill_id = prepared.source_skill_id
+        chosen_id = prepared.secondary_value
+        payload = rules[prepared.buff_table_id].sub_buffs
+        rule = self.engine.skills.rules.get(skill_id)
         blocked = (
-            prepare_row is None
-            or skill_row is None
+            rule is None
             or self.engine.effects.has(actor, STUN, FREEZE)
             or self.has_state(actor, BattleStateKind.FREEZE)
             or self.has_state(actor, BattleStateKind.SLEEP)
             or self.has_state(actor, BattleStateKind.CONFUSION)
-            or self.has_state(actor, BattleStateKind.SEAL_ACTIVE)
-            or (
-                (skill_row.action_tags & ACTION_TAG_PHYSICAL) != 0
-                and (self.has_state(actor, BattleStateKind.SEAL_PHYSICAL) or self.is_physical_forbidden(actor))
-            )
-            or (
-                (skill_row.action_tags & ACTION_TAG_MAGIC) != 0
-                and (self.has_state(actor, BattleStateKind.SEAL_MAGIC) or self.is_magic_forbidden(actor))
-            )
+            or self.seal_block(actor, rule)
         )
-        # 无论释放或被打断，蓄力状态均在本回合窗口消耗清除（打断不退蓝、不退冷却）。
-        self.remove_buff(actor, saved_buff_id, turn, group)
+        # 无论释放或被打断，蓄力状态都在本回合窗口清除（打断不退蓝、不退冷却）。
+        self.remove_buff(actor, prepared.buff_id, turn, group)
         if blocked:
             return False
-
-        targets = self.select_targets(actor, skill_row, saved_primary_id)
+        targets = self.select_targets(actor, rule, chosen_id)
         if not targets:
             return True
-        rank = max(1, actor.skill_ranks.get(saved_skill_id, 1))
-        subject_max = (skill_row.pet_max_targets or skill_row.max_targets) if actor.actor_type == _ACTOR_PET else skill_row.max_targets
-        is_multi = subject_max > 1
-        primary_focus = (
-            self.engine.is_competitive_pvp_battle
-            and actor.actor_type == _ACTOR_PLAYER
-            and subject_max > 1
-            and saved_primary_id != 0
-            and targets[0].actor_id == saved_primary_id
-            and len(targets) < subject_max
+        ctx = EffectContext(
+            skill_id=skill_id,
+            rank=max(1, self.configured_rank(actor, rule, skill_id)),
+            primary_target_id=targets[0].actor_id,
+            is_multi_target=self._subject_max_targets(actor, rule) > 1,
+            is_prepared_cast=True,
+            primary_focus_bonus=self._has_primary_focus(actor, rule, chosen_id, targets),
         )
-        self.engine._event(turn, group, 2, actor, targets[0], skill_table_id=saved_skill_id, hit_kind=0)
+        self.engine._event(turn, group, _EVENT_SKILL, actor, targets[0], skill_table_id=skill_id)
         effects_begin = len(turn.events)
-        primary_target_id = targets[0].actor_id
-        charge_scale = (
-            (100.0 + BOSS_AFFIX_WATER_CHARGE_OR_PERIODIC_DAMAGE_BONUS_PCT) / 100.0
-            if (
-                actor.team_index == 0
-                and self.engine.encounter.boss_weekly_affix_id == BOSS_AFFIX_WATER
-            )
-            else 1.0
-        )
-        for idx, target in enumerate(targets):
-            if target.fled:
-                continue
-            for child_buff_id in prepare_row.sub_buffs:
-                self.apply_effect(
-                    actor, target, child_buff_id, rule=skill_row, skill_id=saved_skill_id, rank=rank,
-                    primary_target_id=primary_target_id, turn=turn, group=group, hit=idx,
-                    is_multi_target=is_multi, primary_focus_bonus=primary_focus, scale=charge_scale, depth=1,
-                )
+        for hit_index, target in enumerate(targets):
+            if not target.fled:
+                self._apply_effects(actor, target, payload, replace(ctx, hit_index=hit_index), turn, group, depth=1)
+        self.finish_active_skill_cast(actor, ctx, rule.damage_kind, effects_begin, False, turn, group)
+        return True
 
-        hit_directly = any(
-            ev.event_type == 3
-            and ev.source_id == actor.actor_id
-            and ev.skill_table_id == saved_skill_id
-            and ev.value > 0
-            and ev.damage_origin == 0
-            for ev in turn.events[effects_begin:]
+    def execute_control(self, actor: Message, action: Message, turn: Message, group: int) -> bool:
+        """冰冻 / 昏睡跳过、混乱打队友、封物不能普攻；返回本次行动是否已被控制吃掉（对照 `ExecuteConfiguredControl`）。"""
+        if self.has_state(actor, BattleStateKind.FREEZE) or self.has_state(actor, BattleStateKind.SLEEP):
+            return True
+        engine = self.engine
+        if not self.has_state(actor, BattleStateKind.CONFUSION):
+            return action.action_type == _ACTION_ATTACK and self.is_basic_attack_blocked(actor)
+        allies = [
+            ally for ally in engine.actors.values()
+            if ally.team_index == actor.team_index and ally.actor_id != actor.actor_id and _active(ally)
+        ]
+        if not allies:
+            engine._defend(turn, group, actor, with_equipment=False)
+            return True
+        victim = allies[0 if len(allies) == 1 else int(engine.rng.next() % len(allies))]
+        for skill_id in actor.skill_table_ids:
+            rule = engine.skills.rules.get(skill_id)
+            if rule is None or rule.battle_model != 1 or not rule.action_tags & (ACTION_TAG_PHYSICAL | ACTION_TAG_MAGIC):
+                continue
+            confused = engine.protocol.message("BattleAction", action_type=_ACTION_SKILL, skill_table_id=skill_id)
+            if engine.skills.validate(actor, confused) != 0:
+                continue
+            confused.target_id = victim.actor_id
+            self.execute_skill(actor, confused, rule, turn, group, origin=BattleDamageOrigin.CONFUSION)
+            return True
+        if self.is_basic_attack_blocked(actor):
+            engine._defend(turn, group, actor, with_equipment=False)
+            return True
+        engine._event(turn, group, _EVENT_ATTACK, actor, victim)
+        amount, critical = engine._roll_damage(actor, victim, _basic_attack_rule(_DAMAGE_PHYSICAL), 10.0)
+        engine._resolve_damage(
+            turn, group, actor, victim, amount, _DAMAGE_PHYSICAL,
+            EffectContext(origin=BattleDamageOrigin.CONFUSION, critical=critical),
         )
-        if hit_directly and _active(actor):
-            self.consume_one_shot_attack_modifiers(actor, skill_row.damage_kind, turn, group)
-            self.trigger_buffs(actor, targets[0], BattleTrigger.AFTER_SKILL, skill_row.damage_kind, turn, group, skill_id=saved_skill_id)
         return True
 
     def trigger_buffs(
-        self, owner: Message, other: Message, trigger: int, damage_type: int, turn: Message, group: int,
-        *, skill_id: int = 0,
+        self,
+        owner: Message,
+        other: Message,
+        trigger: int,
+        damage_kind: int,
+        ctx: EffectContext,
+        turn: Message,
+        group: int,
     ) -> None:
-        """触发普攻后/战法后的配置化监听被动（如 E05 截灵追击 / E06 封锋追击）。"""
-        if not _active(owner) or not _active(other):
+        """结算单位身上到点触发的配置化监听（对照 `TriggerConfiguredBuffs`）。"""
+        redirected = trigger == BattleTrigger.AFTER_TAKE and ctx.origin == BattleDamageOrigin.REDIRECT
+        if not _active(owner) or (
+            ctx.origin != BattleDamageOrigin.DIRECT
+            and not redirected
+            and trigger not in (BattleTrigger.AFTER_PERIODIC, BattleTrigger.AFTER_CONTROL_ATTEMPT)
+        ):
             return
-        rules = self.engine.effects.rules
-        ids = [entry.buff_id for entry in owner.buffs]
-        for bid in ids:
-            idx = next((i for i, e in enumerate(owner.buffs) if e.buff_id == bid), -1)
-            if idx < 0 or not _active(owner):
+        effects = self.engine.effects
+        round_index = self.engine.round_index
+        for buff_id in [entry.buff_id for entry in owner.buffs]:
+            index = effects._index(owner, buff_id)
+            if index is None or not _active(owner):
                 continue
-            saved = owner.buffs[idx]
-            row = rules.get(saved.buff_table_id)
-            if row is None or row.battle_op == 0 or row.trigger_event != trigger:
+            entry = owner.buffs[index]
+            row = effects.rules.get(entry.buff_table_id)
+            if row is None or not self._trigger_matches(owner, other, row, trigger, damage_kind, ctx):
                 continue
-            if row.damage_filter == 1 and damage_type != _DAMAGE_PHYSICAL:
+            # 援护转来的伤害只给成长光环叠层，不再递归触发反击、反伤或回蓝。
+            if redirected and row.battle_op != BattleEffectOp.GROWING_AURA:
                 continue
-            if row.damage_filter == 2 and damage_type != _DAMAGE_MAGIC:
-                continue
-            if (
-                row.per_round_limit > 0
-                and saved.last_trigger_round == self.engine.round_index
-                and saved.trigger_count >= row.per_round_limit
-            ):
+            same_round = entry.last_trigger_round == round_index
+            if row.per_round_limit > 0 and same_round and entry.trigger_count >= row.per_round_limit:
                 continue
             if 0.0 < row.trigger_chance < 1.0 and self.engine.rng.unit() >= row.trigger_chance:
                 continue
-            saved.trigger_count = (saved.trigger_count + 1) if saved.last_trigger_round == self.engine.round_index else 1
-            saved.last_trigger_round = self.engine.round_index
-            src_skill = self.engine.skills.rules.get(saved.source_skill_id)
-            rank = max(1, owner.skill_ranks.get(saved.source_skill_id, 1))
+            entry.trigger_count = entry.trigger_count + 1 if same_round else 1
+            entry.last_trigger_round = round_index
+            hits_before = entry.remaining_hits
             if row.battle_op == BattleEffectOp.GROWING_AURA:
-                cap = max(1, row.stack_limit)
-                if saved.stacks < cap:
-                    saved.stacks += 1
-            elif row.battle_op in (BattleEffectOp.APPLY_CHILDREN, BattleEffectOp.EVASION_CHARGE):
-                for child in row.sub_buffs:
-                    self.apply_effect(
-                        owner, owner, child, rule=src_skill, skill_id=saved.source_skill_id, rank=rank,
-                        primary_target_id=owner.actor_id, turn=turn, group=group, hit=0, depth=1,
-                    )
-                for child in row.target_sub_buffs:
-                    self.apply_effect(
-                        owner, other, child, rule=src_skill, skill_id=saved.source_skill_id, rank=rank,
-                        primary_target_id=other.actor_id, turn=turn, group=group, hit=0, depth=1,
-                    )
-            cur_idx = next((i for i, e in enumerate(owner.buffs) if e.buff_id == bid), -1)
-            if cur_idx >= 0 and owner.buffs[cur_idx].remaining_hits > 0:
-                if owner.buffs[cur_idx].remaining_hits == 1:
-                    self.remove_buff(owner, bid, turn, group)
-                else:
-                    owner.buffs[cur_idx].remaining_hits -= 1
+                if entry.stacks < max(1, row.stack_limit):
+                    entry.stacks += 1
+            else:
+                source_id = entry.source_skill_id
+                source_rule = self.engine.skills.rules.get(source_id)
+                rank = 1 if source_rule is None else self.configured_rank(owner, source_rule, source_id)
+                self._fire_trigger(
+                    owner, other, row, damage_kind, ctx, replace(ctx, skill_id=source_id, rank=rank), turn, group,
+                )
+            index = effects._index(owner, buff_id)
+            if index is None or hits_before == 0:
+                continue
+            if hits_before == 1:
+                self.remove_buff(owner, buff_id, turn, group)
+            else:
+                owner.buffs[index].remaining_hits = hits_before - 1
+
+    def _trigger_matches(
+        self, owner: Message, other: Message, row: BattleBuff, trigger: int, damage_kind: int, ctx: EffectContext,
+    ) -> bool:
+        if row.battle_op == BattleEffectOp.NONE or not _matches_damage(row, damage_kind):
+            return False
+        if row.trigger_event != trigger and not (
+            row.trigger_event == BattleTrigger.AFTER_DIRECT_ATTACK
+            and trigger in (BattleTrigger.AFTER_BASIC, BattleTrigger.AFTER_SKILL)
+        ):
+            return False
+        if trigger == BattleTrigger.AFTER_PERIODIC:
+            allowed = {
+                "": (BattleStateKind.POISON, BattleStateKind.BURN),
+                "Poison": (BattleStateKind.POISON,),
+                "Burn": (BattleStateKind.BURN,),
+            }
+            if ctx.periodic_state not in allowed.get(row.required_tag, ()):
+                return False
+        elif row.required_tag and not (
+            self.has_tag(other, row.required_tag)
+            or (row.second_required_tag and self.has_tag(other, row.second_required_tag))
+        ):
+            return False
+        return not (
+            row.battle_op == BattleEffectOp.GROWING_AURA
+            and trigger != BattleTrigger.AFTER_SUPPORT_CAST
+            and owner.team_index == other.team_index
+        )
+
+    def _fire_trigger(
+        self,
+        owner: Message,
+        other: Message,
+        row: BattleBuff,
+        damage_kind: int,
+        ctx: EffectContext,
+        triggered: EffectContext,
+        turn: Message,
+        group: int,
+    ) -> None:
+        """`ctx` 是引发触发的那一段，`triggered` 已换成监听条目自己的来源技能与等级。"""
+        op = row.battle_op
+        if op == BattleEffectOp.MIRROR_SKILL:
+            self._mirror_incoming(owner, other, row, damage_kind, ctx, turn, group)
+        elif op == BattleEffectOp.REFLECT_DAMAGE:
+            self.engine._resolve_damage(
+                turn, group, owner, other, ctx.actual_damage * row.secondary_ratio, damage_kind,
+                replace(triggered, origin=BattleDamageOrigin.REFLECT, critical=False), hit_kind=_HIT_REFLECT,
+            )
+        elif op == BattleEffectOp.PURSUIT_DAMAGE:
+            self._pursue(owner, other, row, triggered, turn, group)
+        elif op == BattleEffectOp.CONDITIONAL_HEAL:
+            self.resolve_heal(owner, owner, self.effect_value(owner, owner, row, triggered), triggered, turn, group)
+        elif op in (BattleEffectOp.CONDITIONAL_MANA, BattleEffectOp.DRAIN_MANA):
+            drain = op == BattleEffectOp.DRAIN_MANA
+            recipient = other if drain else owner
+            if _active(recipient):
+                self._change_mana(
+                    owner, recipient, PetAndSupportEffects.whole(self.effect_value(owner, recipient, row, triggered)),
+                    drain=drain, turn=turn, group=group, hit=ctx.hit_index,
+                )
+        elif op in (BattleEffectOp.APPLY_CHILDREN, BattleEffectOp.EVASION_CHARGE):
+            for child in row.sub_buffs:
+                self.apply_effect(owner, owner, child, triggered, turn, group, 1)
+            for child in row.target_sub_buffs:
+                self.apply_effect(owner, other, child, triggered, turn, group, 1)
+
+    def _mirror_incoming(
+        self,
+        owner: Message,
+        other: Message,
+        row: BattleBuff,
+        damage_kind: int,
+        ctx: EffectContext,
+        turn: Message,
+        group: int,
+    ) -> None:
+        """反击镜像：用挨到的那一招（普攻则普攻）打回去；首领的招、禁复制与禁招的招不镜像。"""
+        if (
+            self.has_state(owner, BattleStateKind.FREEZE)
+            or self.has_state(owner, BattleStateKind.SLEEP)
+            or not _active(other)
+        ):
+            return
+        if damage_kind == _DAMAGE_PHYSICAL:
+            if self.is_physical_forbidden(owner):
+                return
+        elif damage_kind == _DAMAGE_MAGIC and self.is_magic_forbidden(owner):
+            return
+        incoming = self.engine.skills.rules.get(ctx.skill_id)
+        if incoming is not None and (
+            other.is_boss or incoming.forbid_copy or self.engine.is_skill_banned(ctx.skill_id)
+        ):
+            return
+        scale = row.ratio if row.ratio > 0 else 1.0
+        if incoming is not None and incoming.battle_model == 1:
+            action = self.engine.protocol.message(
+                "BattleAction", action_type=_ACTION_SKILL, skill_table_id=ctx.skill_id, target_id=other.actor_id,
+            )
+            self.execute_skill(
+                owner, action, incoming, turn, group, origin=BattleDamageOrigin.MIRROR, scale=scale,
+            )
+            return
+        rule = _basic_attack_rule(damage_kind) if incoming is None else incoming
+        amount, critical = self.engine._roll_damage(owner, other, rule, rule.damage(owner.level), scale=scale)
+        self.engine._resolve_damage(
+            turn, group, owner, other, amount, damage_kind,
+            replace(ctx, origin=BattleDamageOrigin.MIRROR, critical=critical), hit_kind=_HIT_MIRROR,
+        )
+
+    def _pursue(
+        self, owner: Message, other: Message, row: BattleBuff, ctx: EffectContext, turn: Message, group: int,
+    ) -> None:
+        """追击：对刚打的目标再来一下，多目标的随机补其他敌人。"""
+        if not _active(other):
+            return
+        count = max(1, row.pet_target_count if owner.actor_type == _ACTOR_PET else row.target_count)
+        targets = [other]
+        candidates = [
+            enemy for enemy in self.engine.actors.values()
+            if _active(enemy) and enemy.team_index != owner.team_index and enemy.actor_id != other.actor_id
+        ]
+        while len(targets) < count and candidates:
+            pick = 0 if len(candidates) == 1 else int(self.engine.rng.next() % len(candidates))
+            targets.append(candidates.pop(pick))
+        damage_kind = _DAMAGE_MAGIC if row.damage_filter == 2 else _DAMAGE_PHYSICAL
+        for target in targets:
+            if not _active(target):
+                continue
+            amount, critical = self.engine._roll_damage(
+                owner, target, _basic_attack_rule(damage_kind), 10.0, scale=row.ratio if row.ratio > 0 else 1.0,
+            )
+            self.engine._resolve_damage(
+                turn, group, owner, target, amount, damage_kind,
+                replace(ctx, origin=BattleDamageOrigin.PURSUIT, critical=critical), hit_kind=_HIT_PURSUIT,
+            )
+
+    def begin_round(self) -> None:
+        """回合初：清本回合用量与过期的控场回响，给逐回合成长的光环叠一层（对照 `BeginConfiguredRound`）。"""
+        engine = self.engine
+        for actor in engine.actors.values():
+            actor.ClearField("round_effect_usage")
+            for state in actor.artifact_states:
+                if 0 < state.pending_round < engine.round_index:
+                    state.ClearField("pending_round")
+                    state.ClearField("pending_ailment_kind")
+            for entry in actor.buffs:
+                row = engine.effects.rules.get(entry.buff_table_id)
+                if (
+                    row is None
+                    or row.battle_op != BattleEffectOp.GROWING_AURA
+                    or row.trigger_event != BattleTrigger.ROUND_START
+                    or engine.round_index < max(1, row.start_round)
+                ):
+                    continue
+                if row.require_living_caster:
+                    caster = engine.actors.get(entry.caster_id)
+                    if caster is None or not _active(caster):
+                        continue
+                entry.stacks = min(max(1, row.stack_limit), entry.stacks + 1)
+
+    def tick_buffs(self, turn: Message) -> None:
+        """回合末分三段结算配置化条目：持续伤害、回生印、时长（对照 `TickConfiguredBuffs`）。
+
+        全场先伤害后复苏，插入顺序才不会让同样的回生印出现不同的存活结果。
+        """
+        engine = self.engine
+        for phase in (self._tick_periodic_damage, self._tick_revive_mark, self._tick_duration):
+            for actor in engine.actors.values():
+                if actor.fled or not self.has_configured_buffs(actor):
+                    continue
+                engine._group += 1
+                for buff_id in [entry.buff_id for entry in actor.buffs]:
+                    index = engine.effects._index(actor, buff_id)
+                    if index is None:
+                        continue
+                    entry = actor.buffs[index]
+                    row = engine.effects.rules.get(entry.buff_table_id)
+                    if row is None or row.battle_op == BattleEffectOp.NONE or entry.tick_round > engine.round_index:
+                        continue
+                    phase(actor, entry, row, turn, engine._group)
+
+    def _spend_tick(self, actor: Message, buff_id: int, ticks_before: int) -> None:
+        index = self.engine.effects._index(actor, buff_id)
+        if index is not None:
+            actor.buffs[index].remaining_ticks = ticks_before - 1
+
+    def _tick_periodic_damage(self, actor: Message, entry: Message, row: BattleBuff, turn: Message, group: int) -> None:
+        ticks = entry.remaining_ticks
+        if row.battle_op != BattleEffectOp.PERIODIC_DAMAGE or actor.is_dead or ticks == 0:
+            return
+        buff_id = entry.buff_id
+        self.engine._resolve_damage(
+            turn, group, self.engine.actors.get(entry.caster_id, actor), actor, float(entry.snapshot_value),
+            _DAMAGE_PHYSICAL if row.damage_filter == 1 else _DAMAGE_MAGIC,
+            EffectContext(
+                skill_id=entry.source_skill_id, origin=BattleDamageOrigin.PERIODIC, periodic_state=row.state_kind,
+            ),
+        )
+        self._spend_tick(actor, buff_id, ticks)
+
+    def _tick_revive_mark(self, actor: Message, entry: Message, row: BattleBuff, turn: Message, group: int) -> None:
+        ticks = entry.remaining_ticks
+        if row.battle_op != BattleEffectOp.REVIVE_MARK or ticks == 0:
+            return
+        buff_id = entry.buff_id
+        if actor.is_dead:
+            ratio = row.secondary_ratio if row.secondary_ratio > 0 else 0.2
+            actor.is_dead = False
+            actor.attributes.health = max(1, min(actor.max_health, scaled(actor.max_health, ratio)))
+            turn.events.add(
+                event_type=_EVENT_REVIVE,
+                source_id=entry.caster_id,
+                target_id=actor.actor_id,
+                group_id=group,
+                buff_table_id=entry.buff_table_id,
+                buff_instance_id=buff_id,
+                target_health_after=actor.attributes.health,
+                target_mana_after=actor.attributes.mana,
+            )
+            self.remove_buff(actor, buff_id, turn, group)
+            return
+        has_snapshot = entry.HasField("outgoing_heal_snapshot")
+        self.resolve_heal(
+            self.engine.actors.get(entry.caster_id, actor), actor,
+            entry.outgoing_heal_snapshot if has_snapshot else float(entry.snapshot_value),
+            EffectContext(skill_id=entry.source_skill_id, healing_snapshot=has_snapshot), turn, group,
+        )
+        self._spend_tick(actor, buff_id, ticks)
+
+    def _tick_duration(self, actor: Message, entry: Message, row: BattleBuff, turn: Message, group: int) -> None:
+        if row.battle_op in (BattleEffectOp.PERIODIC_DAMAGE, BattleEffectOp.REVIVE_MARK):
+            if entry.remaining_ticks == 0:
+                self.remove_buff(actor, entry.buff_id, turn, group)
+        elif row.config_duration_rounds > 0:
+            if entry.remain_rounds <= 1:
+                self.remove_buff(actor, entry.buff_id, turn, group)
+            else:
+                entry.remain_rounds -= 1
 
 
 # ---------------------------------------------------------------------------
@@ -6521,16 +7463,18 @@ class WuxingFormationDef:
 _EMPTY_FORMATION = WuxingFormationDef()
 
 WUXING_FORMATIONS: tuple[WuxingFormationDef, ...] = (
-    # 1 天覆阵（金）：直伤 +5%、速度 +2%，克地载阵(2)
-    WuxingFormationDef(1, WUXING_ELEMENT_METAL, 2, damage_bonus_pct=5, speed_bonus_pct=2),
-    # 2 地载阵（土）：受击减伤 +6%、开局 4% 护盾，克风扬阵(3)
-    WuxingFormationDef(2, WUXING_ELEMENT_EARTH, 3, damage_taken_reduce_pct=6, opening_shield_pct=4),
-    # 3 风扬阵（木）：速度 +6%、治疗与护盾 +4%，克云垂阵(4)
-    WuxingFormationDef(3, WUXING_ELEMENT_WOOD, 4, speed_bonus_pct=6, heal_shield_bonus_pct=4),
-    # 4 云垂阵（水）：控制抗性 +8%、回合初回复 3% 法力，克虎翼阵(5)
-    WuxingFormationDef(4, WUXING_ELEMENT_WATER, 5, control_resist_pct=8, round_mana_regen_pct=3),
-    # 5 虎翼阵（火）：暴击率 +4%、出战灵宠伤害 +8%，克天覆阵(1)
-    WuxingFormationDef(5, WUXING_ELEMENT_FIRE, 1, crit_bonus_pct=4, pet_damage_bonus_pct=8),
+    # 1 天覆阵（金）：直伤 +5%、人物速度 +1%，克地载阵(2)
+    WuxingFormationDef(1, WUXING_ELEMENT_METAL, 2, damage_bonus_pct=5, speed_bonus_pct=1),
+    # 2 地载阵（土）：受击减伤 +7%、开局 4% 护盾，克风扬阵(3)
+    WuxingFormationDef(2, WUXING_ELEMENT_EARTH, 3, damage_taken_reduce_pct=7, opening_shield_pct=4),
+    # 3 风扬阵（木）：人物速度 +2%、治疗与护盾 +4%，克云垂阵(4)
+    WuxingFormationDef(3, WUXING_ELEMENT_WOOD, 4, speed_bonus_pct=2, heal_shield_bonus_pct=4),
+    # 4 云垂阵（水）：受击减伤 +7%、控制抗性 +8%、回合初回复 3% 法力，克虎翼阵(5)
+    WuxingFormationDef(
+        4, WUXING_ELEMENT_WATER, 5, damage_taken_reduce_pct=7, control_resist_pct=8, round_mana_regen_pct=3,
+    ),
+    # 5 虎翼阵（火）：暴击率 +4%、出战灵宠伤害 +12%，克天覆阵(1)
+    WuxingFormationDef(5, WUXING_ELEMENT_FIRE, 1, crit_bonus_pct=4, pet_damage_bonus_pct=12),
 )
 
 
@@ -6845,7 +7789,8 @@ class WuxingBoonRuntime:
     pet_assist_used_this_round: set[int] = field(default_factory=set)
     heal_shield_empowered_actors: set[int] = field(default_factory=set)
     emergency_shield_triggered: set[int] = field(default_factory=set)
-    skill_cast_counts: dict[int, int] = field(default_factory=dict)
+    # 玩家 -> (第几次主动进攻技能, 回合, 组号)；后两项认出「同一次出手」，群攻、多段命中只计一次
+    offensive_casts_by_player: dict[int, tuple[int, int, int]] = field(default_factory=dict)
     fire_burn_stacks: dict[int, int] = field(default_factory=dict)
     vulnerable_until_round: dict[int, int] = field(default_factory=dict)
     armor_broken_until_round: dict[int, int] = field(default_factory=dict)
@@ -7087,15 +8032,6 @@ TACTICAL_PUZZLE_BUFF_REFLECT_BUFF_ID = 110070
 TACTICAL_PUZZLE_POISON_MAX_HP_PCT = 8
 TACTICAL_PUZZLE_MAX_LEYLINE_ELEMENT = 5
 
-_TACTICAL_PUZZLE_PRESET_SKILLS: dict[int, frozenset[int]] = {
-    101: frozenset((10002, 10039, 10025, 10035)),
-    102: frozenset((10006, 10020, 10034, 10041)),
-    103: frozenset((10010, 10033, 10040, 10026)),
-    201: frozenset((10002, 10018, 10016, 13005)),
-    202: frozenset((10006, 10019, 10034, 13006)),
-    203: frozenset((10014, 10010, 11006, 11005)),
-}
-
 _PLAYER_DEBUFF_MAP = {
     1: TACTICAL_PUZZLE_DEBUFF_ATK_DOWN_BUFF_ID,
     2: TACTICAL_PUZZLE_DEBUFF_DEF_DOWN_BUFF_ID,
@@ -7131,17 +8067,6 @@ def tactical_puzzle_apply_speed_delta(base_speed: int, delta_pct: int) -> int:
     return max(1, (int(base_speed) * (100 + clamped)) // 100)
 
 
-def is_tactical_puzzle_preset_skill(char_preset_id: int, pet_preset_id: int, skill_id: int) -> bool:
-    """判定 skill_id 是否属于残局所选公平人物/灵宠预设的技能池。"""
-    sid = int(skill_id)
-    if sid <= 0:
-        return False
-    if sid in _TACTICAL_PUZZLE_PRESET_SKILLS.get(int(char_preset_id), ()):
-        return True
-    pet = int(pet_preset_id)
-    return pet != 0 and sid in _TACTICAL_PUZZLE_PRESET_SKILLS.get(pet, ())
-
-
 def is_valid_tactical_puzzle_spec(spec: Message | None) -> bool:
     """强校验残局题面规格，与 C++ IsValidTacticalPuzzleSpec 逐项同源。"""
     if spec is None:
@@ -7166,9 +8091,6 @@ def is_valid_tactical_puzzle_spec(spec: Message | None) -> bool:
     leyline = int(getattr(spec, "leyline_element", 0))
     if not (0 <= leyline <= TACTICAL_PUZZLE_MAX_LEYLINE_ELEMENT):
         return False
-    banned_skill_id = int(getattr(spec, "banned_skill_id", 0))
-    if banned_skill_id != 0 and not is_tactical_puzzle_preset_skill(int(spec.character_preset_id), pet, banned_skill_id):
-        return False
     enemies = list(spec.enemies)
     if not (TACTICAL_PUZZLE_MIN_ENEMIES <= len(enemies) <= TACTICAL_PUZZLE_MAX_ENEMIES):
         return False
@@ -7186,14 +8108,20 @@ def is_valid_tactical_puzzle_spec(spec: Message | None) -> bool:
     return True
 
 
-def is_valid_tactical_puzzle_context(ctx: Message | None) -> bool:
-    """校验残局开战上下文非空、含有效 puzzle_id/spec_revision 且题面规格合法。"""
+def _solver_carries_skill(solver: Message, skill_id: int) -> bool:
+    """破局者本人或宝宝带没带这招。快照由场景按 RankedPreset 表填，追击等被动也在 skill_ranks 里。"""
+    return skill_id in solver.skill_ranks or any(skill_id in pet.skill_ranks for pet in solver.pets)
+
+
+def is_valid_tactical_puzzle_context(ctx: Message | None, solver: Message) -> bool:
+    """校验残局开战上下文非空、含有效 puzzle_id/spec_revision、题面规格合法，且禁的招（0 = 不禁）破局者带着。"""
     return (
         ctx is not None
         and int(ctx.puzzle_id) != 0
         and int(ctx.spec_revision) != 0
         and ctx.HasField("spec")
         and is_valid_tactical_puzzle_spec(ctx.spec)
+        and (ctx.spec.banned_skill_id == 0 or _solver_carries_skill(solver, ctx.spec.banned_skill_id))
     )
 
 

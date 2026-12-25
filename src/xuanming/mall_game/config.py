@@ -99,7 +99,6 @@ class MallGameConfig:
     mysql_database: str = "mall_game"
     mysql_min_conn: int = 4
     mysql_max_conn: int = 16
-    bootstrap_schema: bool = False
 
     # 四类调用方独立 HMAC 密钥与主体名
     gateway_secret: str = ""
@@ -112,6 +111,7 @@ class MallGameConfig:
     # 支付渠道策略与订单/防重放窗口
     allowed_channels: frozenset[str] = frozenset()
     mock_payment_enabled: bool = False
+    admin_allow_unapproved: bool = False  # 管理写命令不带双人复核批准记录也收，只给本机开发
     max_unpaid_orders: int = DEFAULT_MAX_UNPAID_ORDERS
     order_ttl_sec: int = DEFAULT_ORDER_TTL_SEC
     nonce_ttl_sec: int = DEFAULT_NONCE_TTL_SEC
@@ -169,6 +169,8 @@ class MallGameConfig:
 
         if self.mock_payment_enabled and self.run_mode == "prod":
             raise ValueError("prod mode forbids mock_payment_enabled=True")
+        if self.admin_allow_unapproved and self.run_mode == "prod":
+            raise ValueError("prod mode forbids admin_allow_unapproved=True")
 
         if len(self.allowed_channels) > 32 or any(
             not _CHANNEL_RE.fullmatch(ch) or ch == "mock" for ch in self.allowed_channels
@@ -255,7 +257,6 @@ class MallGameConfig:
             mysql_database=str(_get("mysql_database", "COMMERCE_MYSQL_DATABASE", "mall_game")).strip(),
             mysql_min_conn=_parse_int(raw.get("mysql_min_conn"), 4),
             mysql_max_conn=_parse_int(raw.get("mysql_max_conn"), 16),
-            bootstrap_schema=_parse_bool(_get("bootstrap_schema", "COMMERCE_BOOTSTRAP_SCHEMA", False), False),
             gateway_secret=str(_get("gateway_secret", "COMMERCE_GATEWAY_SECRET", "")),
             payment_secret=str(_get("payment_secret", "COMMERCE_PAYMENT_SECRET", "")),
             delivery_secret=str(_get("delivery_secret", "COMMERCE_DELIVERY_SECRET", "")),
@@ -264,6 +265,7 @@ class MallGameConfig:
             admin_subject=str(_get("admin_subject", "COMMERCE_ADMIN_SUBJECT", DEFAULT_ADMIN_SUBJECT)).strip(),
             allowed_channels=_parse_channels(channels_val),
             mock_payment_enabled=_parse_bool(_get("mock_payment_enabled", "COMMERCE_MOCK_PAYMENT_ENABLED", False), False),
+            admin_allow_unapproved=_parse_bool(_get("admin_allow_unapproved", "COMMERCE_ADMIN_ALLOW_UNAPPROVED", False), False),
             max_unpaid_orders=_parse_int(_get("max_unpaid_orders", "COMMERCE_MAX_UNPAID_ORDERS", DEFAULT_MAX_UNPAID_ORDERS), DEFAULT_MAX_UNPAID_ORDERS),
             order_ttl_sec=_parse_int(_get("order_ttl_sec", "COMMERCE_ORDER_TTL_SEC", DEFAULT_ORDER_TTL_SEC), DEFAULT_ORDER_TTL_SEC),
             nonce_ttl_sec=_parse_int(_get("nonce_ttl_sec", "COMMERCE_NONCE_TTL_SEC", DEFAULT_NONCE_TTL_SEC), DEFAULT_NONCE_TTL_SEC),

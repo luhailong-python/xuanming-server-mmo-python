@@ -5,11 +5,20 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 
 import pytest
+from connection_kit import refused
 
-from xuanming.nodes.battle import BattleError, BattleNode, _Mt19937_64
+from xuanming.nodes.battle import (
+    AUTO_COMMAND_WINDOW_MS,
+    BattleError,
+    BattleNode,
+    _Mt19937_64,
+    estimate_turn_playback_ms,
+)
 from xuanming.nodes.battle_control import BattleControl, service_digest, sign_service_call, verify_service_call
+from xuanming.nodes.battle_dropin_effects import REALM_NODE_NORMAL, WUXING_REALM_V2_VERSION
 from xuanming.nodes.battle_replay import decode_replay
 from xuanming.nodes.battle_spectate import spectate_kafka_route
+from xuanming.nodes.battle_tables import BattleSkill, battle_table_fingerprint
 from xuanming.nodes.battle_tcp import BattleClients
 from xuanming.nodes.scene_battle import SceneBattle
 from xuanming.data import ConfigTables
@@ -189,7 +198,9 @@ def test_round_and_battle_timers_use_elapsed_time_across_wall_clock_jumps():
     wall.now = 500
     steady.now += 25_000
     node.tick()
-    assert room.engine.round_index == 2 and room.action_deadline_ms == 25_500
+    assert room.engine.round_index == 2
+    assert room.action_window_start_ms > 500
+    assert room.action_deadline_ms == room.action_window_start_ms + 25_000
     assert not room.proposed_outcome
 
     # The whole-battle timer was armed for 99 seconds, independent of UTC.
@@ -204,16 +215,21 @@ def test_new_round_window_starts_after_turn_resolution(runtime, monkeypatch):
     room = node.rooms[10]
     original = room.engine.resolve
 
+    observed = {}
+
     def slow_resolution():
         result = original()
+        observed["playback_ms"] = estimate_turn_playback_ms(result)
         clock.now = 5_000
         return result
 
     monkeypatch.setattr(room.engine, "resolve", slow_resolution)
     node._resolve(room)
+    playback_ms = observed["playback_ms"]
     assert room.engine.round_index == 2
-    assert room.action_deadline_ms == 30_000
-    assert room.action_due_steady_ms == 30_000
+    assert room.action_window_start_ms == 5_000 + playback_ms
+    assert room.action_deadline_ms == 5_000 + playback_ms + 25_000
+    assert room.action_due_steady_ms == 5_000 + playback_ms + 25_000
 
 
 def test_confirmation_retry_uses_monotonic_timer_and_stops_at_utc_window():
@@ -690,12 +706,39 @@ def test_pending_outcome_retries_and_abandonment_ignore_wall_clock_adjustments(r
     assert 10 not in node.rooms and len(attempts) == 4
 
 
-def test_pve_spawns_from_config_tables_and_freezes_seeded_rewards(runtime):
-    protocol, original, clock, _, _ = runtime
-    node = BattleNode(protocol, node_id=original.node_id, instance_id=original.instance_id,
+def test_a_result_that_cannot_be_submitted_is_reported_and_leaves_the_room_stuck(runtime, monkeypatch, caplog):
+    protocol, node, _, _, _ = runtime
+    monkeypatch.setattr("xuanming.nodes.battle._MAX_OUTCOME_PAYLOAD", 10)
+    assert not node.create(create_request(protocol, health=20)).error_message.id
+    assert 'battle_settlement_source_failures_total{kind="invalid"} 0' in node.collect_metrics_text()
+    for player_id in (101, 202):
+        attack(protocol, node, player_id)
+    assert node.outcome_request(10) is None and node.pending_outcome_ids() == ()
+    text = node.collect_metrics_text()
+    assert 'battle_settlement_source_failures_total{kind="invalid"} 1' in text
+    assert "battle_sql_outcome_stuck_rooms 1" in text
+    assert "metric=battle_settlement_source_invalid battle_id=10" in caplog.text
+
+
+def node_with_tables(original, clock):
+    """与 `runtime` 同一个节点身份，但带真实配表。"""
+    return BattleNode(original.protocol, node_id=original.node_id, instance_id=original.instance_id,
                       host=original.host, port=original.port, ticket_secret=original.ticket_secret,
                       physical_region=2, now_ms=clock, steady_ms=clock, on_outcome=lambda *_: None,
                       tables=ConfigTables())
+
+
+def attack(protocol, node, player_id):
+    """领票后提交一次普攻。"""
+    assignment = issue(protocol, node, player_id)
+    ticket = node.authorize(assignment.token_payload, assignment.token_signature)
+    action = protocol.message("SubmitBattleActionRequest", battle_id=10, action={"action_type": 1})
+    assert not node.dispatch(ticket, 149, action).error_message.id
+
+
+def test_pve_spawns_from_config_tables_and_freezes_seeded_rewards(runtime):
+    protocol, original, clock, _, _ = runtime
+    node = node_with_tables(original, clock)
     request = create_request(protocol, match_mode=4)
     del request.players[1:]
     request.players[0].physical_attack = 100_000
@@ -1006,12 +1049,7 @@ def test_battle_tcp_connection_limit_and_output_drain(runtime, monkeypatch, over
                 assert protocol.parse(response.type_name, response.payload).success
                 initial = await read_packet(reader)
                 assert protocol.parse(initial.type_name, initial.payload).message_id == 161
-                excess, excess_writer = await asyncio.open_connection("127.0.0.1", node.port)
-                try:
-                    assert await read_packet(excess) is None
-                finally:
-                    excess_writer.close()
-                    await excess_writer.wait_closed()
+                assert await refused(*await asyncio.open_connection("127.0.0.1", node.port))
 
                 if overflow:
                     monkeypatch.setattr("xuanming.nodes.battle_tcp._MAX_BUFFERED_OUTPUT", 1)
@@ -1262,7 +1300,7 @@ def test_scene_prepare_confirm_cannot_be_cancelled_by_late_compensation(runtime)
                                 info=SimpleNamespace(node_id=10, node_uuid="scene-instance", zone_id=1))
         tables = ConfigTables()
         medicine = next(row.id for row in tables["Item"].rows() if row.battle_usable)
-        data.bag_component.items.add(item_uuid=1, config_id=medicine, stack_size=2)
+        data.bag_component.items.add(instance={"item_id": 1, "config_id": medicine, "size": 2})
         extended = data.bag_component.items.add(instance={"item_id": 2, "config_id": medicine, "size": 9})
         extended.instance.MergeFromString(b"\x98\x06\x01")
         battle = SceneBattle(scene, tables, now_ms=clock)
@@ -1271,7 +1309,7 @@ def test_scene_prepare_confirm_cannot_be_cancelled_by_late_compensation(runtime)
         result = await battle.prepare(prepare)
         assert not result.error_message.id
         assert result.snapshot.base_attributes.speed > 0 and result.snapshot.level == 8
-        assert result.table_fingerprint == result.snapshot.table_fingerprint == "899975f67ea0cb88eb19da8bfa43f6a4"
+        assert result.table_fingerprint == result.snapshot.table_fingerprint == battle_table_fingerprint(tables)
         assert result.snapshot.routing.gate_node_id == 7 and result.snapshot.routing.scene_node_id == 10
         assert [(item.item_table_id, item.count) for item in result.snapshot.items] == [(medicine, 2)]
         assert [(h.hold_id, [(line.config_id, line.count) for line in h.lines]) for h in data.item_holds.holds] == [
@@ -1310,3 +1348,290 @@ def test_repeated_auto_battle_request_does_not_advance_round_early(runtime):
     assert deadline > clock.now
     assert not node.dispatch(a, 162, request).error_message.id
     assert room.engine.round_index == 2 and room.action_deadline_ms == deadline
+
+
+def test_estimate_turn_playback_ms_matches_turn_plan_beats():
+    protocol = Protocol()
+    empty = protocol.message("TurnResultS2C")
+    assert estimate_turn_playback_ms(empty) == 0
+
+    turn = protocol.message("TurnResultS2C")
+    turn.events.add(event_type=1, source_id=101, target_id=202, group_id=1)  # ATTACK
+    turn.events.add(event_type=3, source_id=101, target_id=202, group_id=1)  # DAMAGE
+    turn.events.add(event_type=8, target_id=202, group_id=1)  # DEATH (deferred, overlaps next beat by 600ms)
+    turn.events.add(event_type=2, source_id=101, group_id=2)  # SKILL
+    turn.events.add(event_type=14, source_id=101, group_id=2)  # MANA (merged into skill beat)
+    # 普攻 900 + 死亡(1200 - 重叠 600 = 600) + 技能(含并入耗蓝) 1450 + 收尾 150 = 3100ms
+    assert estimate_turn_playback_ms(turn) == 3_100
+
+    # 复活清除对应死亡拍的重叠；独立 BuffTick/蓝耗/治疗/多段普攻各自按拍表累加
+    extra = protocol.message("TurnResultS2C")
+    extra.events.add(event_type=8, target_id=202, group_id=1)  # 1200 (no overlap due to revive)
+    extra.events.add(event_type=17, source_id=101, target_id=202, group_id=2)  # 500
+    extra.events.add(event_type=7, source_id=101, group_id=3)  # 250 (resets current beat)
+    extra.events.add(event_type=14, source_id=101, group_id=4)  # 300 (isolated mana after reset)
+    extra.events.add(event_type=4, source_id=101, target_id=101, group_id=5)  # 800
+    extra.events.add(event_type=1, source_id=101, target_id=202, group_id=6)  # 900 -> 2 segments = 950
+    extra.events.add(event_type=3, source_id=101, target_id=202, group_id=6)
+    extra.events.add(event_type=3, source_id=101, target_id=202, group_id=6)
+    assert estimate_turn_playback_ms(extra) == 1200 + 500 + 250 + 300 + 800 + 950 + 150
+
+
+def test_cancel_auto_in_all_auto_room_rearms_manual_window(runtime):
+    protocol, node, clock, _, _ = runtime
+    assert not node.create(create_request(protocol)).error_message.id
+    room = node.rooms[10]
+    a = node.authorize(issue(protocol, node, 101).token_payload, issue(protocol, node, 101).token_signature)
+    b = node.authorize(issue(protocol, node, 202).token_payload, issue(protocol, node, 202).token_signature)
+    assert not node.dispatch(b, 162, protocol.message("SetAutoBattleRequest", battle_id=10, enabled=True)).error_message.id
+    auto_reply = node.dispatch(a, 162, protocol.message("SetAutoBattleRequest", battle_id=10, enabled=True))
+    assert not auto_reply.error_message.id
+    assert room.engine.round_index == 2
+    playback_end = room.action_window_start_ms
+    auto_deadline = room.action_deadline_ms
+    assert playback_end > clock.now
+    assert auto_deadline - playback_end == AUTO_COMMAND_WINDOW_MS
+    assert auto_reply.action_window_start_ms == playback_end
+    assert auto_reply.action_deadline_ms == auto_deadline
+
+    cancel_reply = node.dispatch(a, 162, protocol.message("SetAutoBattleRequest", battle_id=10, enabled=False))
+    assert not cancel_reply.error_message.id
+    manual_deadline = room.action_deadline_ms
+    assert manual_deadline - playback_end == 25_000
+    assert cancel_reply.action_window_start_ms == playback_end
+    assert cancel_reply.action_deadline_ms == manual_deadline
+    assert room.action_due_steady_ms == manual_deadline
+
+    # 攻击演出期间重新开启自动:不得提前结算掐断动画,改回演出结束后 3s 自动倒计时
+    re_auto_reply = node.dispatch(a, 162, protocol.message("SetAutoBattleRequest", battle_id=10, enabled=True))
+    assert not re_auto_reply.error_message.id
+    assert room.engine.round_index == 2
+    assert re_auto_reply.action_window_start_ms == playback_end
+    assert re_auto_reply.action_deadline_ms - playback_end == AUTO_COMMAND_WINDOW_MS
+
+    # 进入指令收集期后取消自动给足 25s;重复取消不重装;再开自动立即结算进第 3 回合
+    clock.now = playback_end
+    cmd_cancel_reply = node.dispatch(a, 162, protocol.message("SetAutoBattleRequest", battle_id=10, enabled=False))
+    assert not cmd_cancel_reply.error_message.id
+    cmd_manual_deadline = room.action_deadline_ms
+    assert cmd_manual_deadline - cmd_cancel_reply.action_window_start_ms == 25_000
+
+    clock.now += 500
+    assert not node.dispatch(a, 162, protocol.message("SetAutoBattleRequest", battle_id=10, enabled=False)).error_message.id
+    assert room.action_deadline_ms == cmd_manual_deadline
+    assert room.action_due_steady_ms == cmd_manual_deadline
+
+    assert not node.dispatch(a, 162, protocol.message("SetAutoBattleRequest", battle_id=10, enabled=True)).error_message.id
+    assert room.engine.round_index == 3
+
+
+def test_offline_hosted_snapshot_starts_auto_and_counts_as_participation(runtime):
+    protocol, node, _, _, _ = runtime
+    node.skills = {77: BattleSkill(base_damage=10, battle_model=1, caster_mask=2, unlock_level=1, max_rank=5)}
+    request = create_request(protocol, health=500)
+    request.players[0].offline_hosted = True
+    pet = request.players[0].pets.add(
+        pet_id=9001, owner_player_id=101, pet_table_id=1, level=1, max_health=100, physical_attack=10,
+    )
+    pet.base_attributes.health = 100
+    pet.base_attributes.speed = 11
+    pet.skill_ranks[77] = 1
+    assert not node.create(request).error_message.id
+    room = node.rooms[10]
+    engine = room.engine
+    hosted = engine.actors[101]
+    hosted_pet = next(actor for actor in engine.actors.values() if actor.actor_type == 3 and actor.owner_player_id == 101)
+    assert hosted.is_auto is True
+    assert hosted_pet.skill_ranks and hosted_pet.is_auto is True
+    assert 101 not in engine.ai_controlled_players
+    assert engine.pending_actor_ids() == [202]
+
+    b = node.authorize(issue(protocol, node, 202).token_payload, issue(protocol, node, 202).token_signature)
+    defend = protocol.message("SubmitBattleActionRequest", battle_id=10, round_index=1, actor_id=202)
+    defend.action.action_type = 3
+    assert not node.dispatch(b, 149, defend).error_message.id
+    assert engine.round_index == 2
+    fact = engine.trial_tracker.participation_fact(101)
+    assert fact.entered_room is True
+    assert fact.explicit_auto_enabled is True
+    assert engine.trial_tracker.did_participate(101) is True
+
+    assert engine.set_auto(101, False) == 0
+    assert hosted.is_auto is False
+    assert hosted_pet.is_auto is False
+
+
+def test_only_an_offline_hosted_player_may_lack_a_gate_route(runtime):
+    protocol, node, _, _, pushes = runtime
+    request = create_request(protocol)
+    routing = request.players[0].routing
+    routing.ClearField("gate_instance_id")
+    assert node.create(request).error_message.id == 1005
+    request.players[0].offline_hosted = True
+    routing.ClearField("scene_instance_id")
+    assert node.create(request).error_message.id == 1005  # 确认与解冻都要靠场景路由
+    routing.scene_instance_id = "scene-process"
+    assert not node.create(request).error_message.id
+    assert [(player, message_id) for _, player, message_id, _ in pushes] == [(202, 177), (202, 143)]
+
+
+def test_disconnected_player_with_afk_pass_switches_to_auto(runtime):
+    protocol, node, clock, _, _ = runtime
+    clock.now = 10_000
+    request = create_request(protocol, health=500)
+    request.deadline_ms = 200_000
+    request.players[0].afk_hosting_until_ms = clock.now + 3_600_000
+    request.players[1].afk_hosting_until_ms = clock.now - 1_000
+    assert not node.create(request).error_message.id
+    room = node.rooms[10]
+    a = node.authorize(issue(protocol, node, 101).token_payload, issue(protocol, node, 101).token_signature)
+    b = node.authorize(issue(protocol, node, 202).token_payload, issue(protocol, node, 202).token_signature)
+    sock_a, sock_b = Socket(), Socket()
+    close_a, close_b = sock_a.close, sock_b.close
+    node.attach(a, sock_a.emit, close_a)
+    node.attach(b, sock_b.emit, close_b)
+
+    node.detach(b, close_b)
+    assert 202 not in room.connections
+    assert room.engine.actors[202].is_auto is False
+
+    assert not node.dispatch(b, 162, protocol.message("SetAutoBattleRequest", battle_id=10, enabled=True)).error_message.id
+    manual_deadline = room.action_deadline_ms
+    assert manual_deadline == clock.now + 25_000
+    assert room.engine.round_index == 1
+
+    node.detach(a, close_a)
+    assert 101 not in room.connections
+    assert room.engine.actors[101].is_auto is True
+    assert room.engine.round_index == 1
+    assert room.action_deadline_ms < manual_deadline
+    assert room.action_deadline_ms == clock.now + AUTO_COMMAND_WINDOW_MS
+
+
+def test_disconnected_player_rejects_hosting_without_pass_or_when_inactive(runtime):
+    protocol, node, clock, _, _ = runtime
+    clock.now = 10_000
+    request = create_request(protocol, health=500)
+    request.deadline_ms = 200_000
+    request.players[1].afk_hosting_until_ms = clock.now + 3_600_000
+    assert not node.create(request).error_message.id
+    room = node.rooms[10]
+    assert 101 not in room.afk_hosting_until_ms
+    a = node.authorize(issue(protocol, node, 101).token_payload, issue(protocol, node, 101).token_signature)
+    b = node.authorize(issue(protocol, node, 202).token_payload, issue(protocol, node, 202).token_signature)
+    sock_a, sock_b = Socket(), Socket()
+    close_a, close_b = sock_a.close, sock_b.close
+    node.attach(a, sock_a.emit, close_a)
+    node.attach(b, sock_b.emit, close_b)
+
+    node.detach(a, close_a)
+    assert 101 not in room.connections
+    assert room.engine.actors[101].is_auto is False
+
+    room.engine.prep_active = True
+    node.detach(b, close_b)
+    assert 202 not in room.connections
+    assert room.engine.actors[202].is_auto is False
+    room.engine.prep_active = False
+
+    room.engine.actors[202].is_dead = True
+    node.attach(b, sock_b.emit, close_b)
+    node.detach(b, close_b)
+    assert 202 not in room.connections
+    assert room.engine.actors[202].is_auto is False
+
+
+def test_scene_prepare_marks_offline_hosted_only_when_eligible(runtime):
+    protocol, _, clock, _, _ = runtime
+
+    async def exercise():
+        data = protocol.message("player_database", player_id=101,
+                                derived_attributes_component={"health": 50, "mana": 10},
+                                level_component={"level": 8})
+        player = SimpleNamespace(player_id=101, snapshot=data, gate_uuid="gate-instance",
+                                 session_id=(7 << 17) + 3, generation=1,
+                                 disconnect_at=1, client_gone=False,
+                                 motion=SimpleNamespace(velocity=(1.0, 0.0, 0.0)))
+        lock = asyncio.Lock()
+        eligible = True
+
+        async def flush(_):
+            return None
+
+        async def commit(p, saved):
+            p.snapshot = saved
+
+        holds = SimpleNamespace(held=lambda p: True, placement_eligible=lambda p: eligible)
+        scene = SimpleNamespace(protocol=protocol, rows=SimpleNamespace(assemble=lambda snapshot: snapshot),
+                                _lock=lambda _: lock, locations={101: SimpleNamespace(players={101: player})},
+                                mutable=lambda _: True, flush_player_rows=flush, commit_player_data=commit,
+                                connection_holds=holds,
+                                info=SimpleNamespace(node_id=10, node_uuid="scene-instance", zone_id=1))
+        battle = SceneBattle(scene, ConfigTables(), now_ms=clock)
+        prepare = protocol.message("PrepareBattleRequest", player_id=101, battle_id=50, battle_node_id=2,
+                                   deadline_ms=8000, prepare_deadline_ms=3000)
+        hosted_resp = await battle.prepare(prepare)
+        assert not hosted_resp.error_message.id
+        assert hosted_resp.snapshot.offline_hosted is True
+        # 托管中的人没有大厅连接：大厅路由三项留空，场景路由照填。
+        routing = hosted_resp.snapshot.routing
+        assert (routing.session_id, routing.gate_node_id, routing.gate_instance_id) == (0, 0, "")
+        assert routing.scene_instance_id == "scene-instance"
+
+        # 守旗阵只收在线本人的阵容，托管中也拒；普通断线保留（没有挂机月卡）是他自己不在，同样回业务码。
+        garrison_resp = await battle.capture_garrison(protocol.message("CaptureGarrisonSnapshotRequest", player_id=101))
+        assert garrison_resp.error_message.id == 1006 and not garrison_resp.HasField("snapshot")
+
+        eligible = False
+        prepare.battle_id = 51
+        battle._freezes.clear()
+        not_hosted_resp = await battle.prepare(prepare)
+        assert not_hosted_resp.error_message.id == 1006 and not not_hosted_resp.HasField("snapshot")
+
+    asyncio.run(exercise())
+
+
+def test_first_round_is_short_when_everyone_is_hosted(runtime):
+    """全员开局就是托管：第一回合没人要等，只留自动短窗，不等满 25 秒。"""
+    protocol, node, clock, _, _ = runtime
+    request = create_request(protocol)
+    for player in request.players:
+        player.offline_hosted = True
+    assert not node.create(request).error_message.id
+    assert node.rooms[10].action_deadline_ms == clock.now + AUTO_COMMAND_WINDOW_MS
+
+
+@pytest.mark.parametrize(("season_id", "opponents", "participated"), [(7, [202, 101], True), (0, [0, 0], False)])
+def test_ranked_duel_settlement_names_the_opponent(runtime, season_id, opponents, participated):
+    """正式 1V1 打完，双方结算都带上对手供「不服再战」，并记有效参与；不计分的对局两项都不带。"""
+    protocol, node, _, _, _ = runtime
+    request = create_request(protocol, health=20, match_mode=3)  # 101 先手必暴击：(10 + 30) × 2 × 0.25 正好 20
+    request.ranked_context.season_id = season_id
+    assert not node.create(request).error_message.id
+    for player_id in (101, 202):
+        attack(protocol, node, player_id)
+    result = protocol.parse("contracts.kafka.BattleResultEvent", node.outcome_request(10).raw_result_payload)
+    assert [entry.player_id for entry in result.settlements] == [101, 202]
+    assert [entry.rematch_opponent_id for entry in result.settlements] == opponents
+    assert {entry.participated for entry in result.settlements} == {participated}
+    assert {entry.max_health for entry in result.settlements} == {20}
+
+
+def test_realm_win_only_carries_its_own_settlement(runtime):
+    """五行幻境打赢只带幻境结算，不发常规击杀、经验、掉落和银两。"""
+    protocol, original, clock, _, _ = runtime
+    node = node_with_tables(original, clock)
+    request = create_request(protocol, match_mode=4)
+    del request.players[1:]
+    request.players[0].physical_attack = 100_000
+    request.players[0].tower_context.CopyFrom(protocol.message(
+        "WuxingTowerBattleContext", week_key=202648, run_id=19, floor=1, realm_version=WUXING_REALM_V2_VERSION,
+        node_kind=REALM_NODE_NORMAL,
+    ))
+    assert not node.create(request).error_message.id
+    attack(protocol, node, 101)
+    result = protocol.parse("contracts.kafka.BattleResultEvent", node.outcome_request(10).raw_result_payload)
+    settlement, = result.settlements
+    assert settlement.outcome == 1 and (settlement.tower_settlement.run_id, settlement.tower_settlement.floor) == (19, 1)
+    assert not settlement.exp_gain
+    assert not (settlement.defeated_monsters or settlement.items_gained or settlement.currency_gains)

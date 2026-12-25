@@ -12,8 +12,10 @@ from aiohttp import web
 from redis.asyncio import Redis
 
 from .cluster import EtcdDirectory
+from .ops.startup_checks import check_clock, raise_open_file_limit
 from .portal_login import Limiter, LoginRpc, register_login_routes
 from .portal_observability import Metrics, create_management_app
+from .portal_sql import STRICT_MODE, track_pool
 from .protocol import Protocol
 
 
@@ -30,7 +32,6 @@ def load_settings(path: Path):
         "hotfix_platforms": {},
         "home_zone_ids": [], "zone_policy_interval_seconds": 5, "role_capacity_interval_seconds": 10,
         "zone_overrides": {}, "wave_enabled": False, "wave_start_epoch_seconds": 0, "wave_steps": [],
-        "mall_admin_base_url": "", "mall_admin_subject": "mall-admin",
     }
     extra = set(values) - defaults.keys()
     if extra:
@@ -39,7 +40,6 @@ def load_settings(path: Path):
     settings.mysql_password = os.getenv("XUANMING_PORTAL_MYSQL_PASSWORD", "")
     settings.cdn_signing_secret = os.getenv("XUANMING_PORTAL_CDN_SIGNING_SECRET", "")
     settings.admin_api_key = os.getenv("XUANMING_PORTAL_ADMIN_API_KEY", "")
-    settings.mall_admin_secret = os.getenv("COMMERCE_ADMIN_SECRET", "")
     if (not settings.mysql_host or not settings.mysql_user or not settings.mysql_database
             or not 0 <= settings.port <= 65535 or not 0 <= settings.management_port <= 65535
             or not settings.management_host or not 0 < settings.mysql_port <= 65535
@@ -67,10 +67,10 @@ def load_settings(path: Path):
 @asynccontextmanager
 async def open_deps(settings):
     protocol = Protocol()
-    pool = await aiomysql.create_pool(host=settings.mysql_host, port=settings.mysql_port,
-                                      user=settings.mysql_user, password=settings.mysql_password,
-                                      db=settings.mysql_database, minsize=1, maxsize=10,
-                                      connect_timeout=3, autocommit=False)
+    pool = track_pool("gateway", await aiomysql.create_pool(
+        host=settings.mysql_host, port=settings.mysql_port, user=settings.mysql_user, password=settings.mysql_password,
+        db=settings.mysql_database, minsize=1, maxsize=10, connect_timeout=3, autocommit=False,
+        init_command=f"SET SESSION {STRICT_MODE}"))
     async def close_pool():
         pool.close()
         await pool.wait_closed()
@@ -87,7 +87,7 @@ async def open_deps(settings):
         metrics = Metrics()
         deps = SimpleNamespace(settings=settings, protocol=protocol, db=pool, redis=redis,
                                directory=directory, rpc=rpc, metrics=metrics,
-                               limiter=Limiter(redis, settings, metrics=metrics))
+                               limiter=Limiter(redis, settings))
         yield deps
 
 
@@ -100,7 +100,6 @@ def create_app(deps, extra_routes=None):
     from .portal_catalog import register_routes as register_catalog
     from .portal_server_list import register_routes as register_server_list
     from .portal_health import register_background as register_zone_health
-    from .portal_mall_admin import register_routes as register_mall_admin
     from .portal_zone_policy import register_background as register_zone_policy
 
     if not hasattr(deps, "metrics"):
@@ -114,7 +113,6 @@ def create_app(deps, extra_routes=None):
     register_admin_killswitch(app, deps)
     register_admin_tables(app, deps)
     register_admin_zones(app, deps)
-    register_mall_admin(app, deps)
     register_zone_policy(app, deps)
     register_zone_health(app, deps)
     if extra_routes:
@@ -123,6 +121,8 @@ def create_app(deps, extra_routes=None):
 
 
 async def run_portal(settings):
+    raise_open_file_limit("portal")
+    await check_clock("portal")
     async with open_deps(settings) as deps:
         runner = web.AppRunner(create_app(deps), access_log=None)
         management = web.AppRunner(create_management_app(deps), access_log=None)

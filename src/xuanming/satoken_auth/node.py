@@ -9,6 +9,7 @@ from contextlib import AsyncExitStack
 
 from aiohttp import web
 
+from ..portal_sql import STRICT_MODE
 from ..settings import Settings
 from .app import READY_STATE_KEY, create_auth_app
 from .config import SaTokenAuthConfig
@@ -68,6 +69,7 @@ async def run(settings: Settings, *, environ=None) -> None:
                     connect_timeout=min(config.sql_timeout_sec, 5.0),
                     autocommit=True,
                     charset="utf8mb4",
+                    init_command=f"SET SESSION {STRICT_MODE}",
                 )
                 stack.push_async_callback(_close_pool, pool)
                 user_store = SqlAuthStore(pool)

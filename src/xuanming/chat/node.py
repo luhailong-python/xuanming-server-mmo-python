@@ -13,6 +13,7 @@ from ..cluster import EtcdDirectory, KafkaCommands
 from ..grpc_runtime import GrpcClient, serve_grpc
 from ..kill_switch import EtcdKillSwitch, KillSwitch
 from ..login.caller_auth import CallerVerifier
+from ..ops.schemamigrate import require_schema
 from ..protocol import Protocol
 from ..settings import Settings
 from .config import ChatConfig
@@ -67,6 +68,7 @@ async def open_service(
     profile_reader = GrpcProfileReader(
         protocol,
         ds_client.call,
+        config.role_fence_secret,
         ttl_sec=float(config.actor_verify_ttl_seconds),
     )
 
@@ -110,9 +112,7 @@ async def open_service(
         profile_reader=profile_reader,
     )
     stack.push_async_callback(store.close)
-    if config.bootstrap_schema:
-        await store.bootstrap()
-    await store.verify_schema()
+    await require_schema(pool, "chat", store.verify_schema)
     await store.ensure_policy()
 
     gate_verifier = verifier if verifier is not None else CallerVerifier.from_env(allowed_callers=("gate",))
@@ -129,7 +129,7 @@ async def open_service(
 
 
 async def run(settings: Settings) -> None:
-    """运行 chat 节点直至收到 SIGTERM 或 etcd 租约失效。"""
+    """运行 chat 节点直至收到 SIGTERM，或节点号被别的进程接走。"""
     protocol = Protocol()
     config = ChatConfig.from_settings(settings)
     loop = asyncio.get_running_loop()
@@ -166,6 +166,9 @@ async def run(settings: Settings) -> None:
             )
             grace_sec = max(3.0, config.request_budget_sec)
             stack.push_async_callback(server.stop, grace_sec)
+            if config.content_guard:
+                recheck = asyncio.create_task(service.run_platform_recheck_loop(), name="chat-platform-recheck")
+                stack.callback(recheck.cancel)
 
             info.grpc_endpoint.ip = info.endpoint.ip = config.advertise_host
             info.grpc_endpoint.port = info.endpoint.port = port
@@ -178,7 +181,7 @@ async def run(settings: Settings) -> None:
 
             logger.info(
                 "chat ready node_id=%d zone=%d grpc=%s:%d ttl=%d kafka=%s content_guard=%s",
-                config.node_id,
+                info.node_id,
                 config.zone_id,
                 config.advertise_host,
                 port,

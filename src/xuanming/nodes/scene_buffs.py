@@ -13,11 +13,12 @@ from .battle_tables import _expression, rounds_from_seconds
 
 
 NO_BUFF = (1 << 64) - 1
-SUCCESS = 1000
+TABLE_TIP_SUCCESS = 1000  # 配置表 tip 格子里的 kSuccess(不拦)。函数返回的 tip 码成功一律是 0,不回这个值
 INVALID_ENTITY, IMMUNE = 1009, 8001
 SILENCE, STEALTH, DISPEL, NEXT_ATTACK, LOST_HEALTH_REGEN, COMBAT_IDLE = 31, 33, 35, 36, 42, 43
 SILENCE_STATE = 1
-USE_SKILL, ACTOR_COMBAT, ACTOR_TEAM_FOLLOW, ACTOR_MOUNTED = 0, 0, 1, 2
+USE_SKILL, JOIN_FOLLOW = 0, 1
+ACTOR_COMBAT, ACTOR_TEAM_FOLLOW, ACTOR_MOUNTED = 0, 1, 2
 MAX_MUTEX_STATES = 64
 STATE_BLOCK, STATE_ALLOW, STATE_INTERRUPT = 0, 1, 2
 EXIT_REMOVED, EXIT_INTERRUPTED = 0, 1
@@ -80,6 +81,7 @@ class SceneBuffs:
         self._action_masks: dict[int, tuple[object, int]] = {}
         self._exit_hooks: dict[int, list] = {}
         self._self_state_sync: dict[int, tuple[object, int, int, int]] = {}
+        self._held_self_sync: dict[int, object] = {}
         self._suppress_depth = 0
         self._bonus_damage = {key: _expression(row.bonus_damage) for key, row in self.rows.items() if row.buff_type == NEXT_ATTACK}
         self._health_regen = {key: _expression(row.health_regeneration) for key, row in self.rows.items()
@@ -119,10 +121,11 @@ class SceneBuffs:
             self._sync_self_state(actor)
 
     def add(self, actor, table_id: int, caster: int = 0, *, idle_owner: int = NO_BUFF) -> tuple[int, int]:
+        """返回 (tip 码, 新建的 buff 实例号)。成功的 tip 码是 0;没有新建实例(叠层、驱散)时实例号是 NO_BUFF。"""
         if not self.valid(actor):
             return INVALID_ENTITY, NO_BUFF
         if not self.apply_allowed(actor):
-            return SUCCESS, NO_BUFF
+            return 0, NO_BUFF
         row = self.rows.get(table_id)
         if row is None:
             return 1001, NO_BUFF
@@ -136,16 +139,16 @@ class SceneBuffs:
                 if dispels.intersection(entry.row.tag):
                     self.remove(actor, entry.id)
         if row.buff_type == DISPEL:
-            return SUCCESS, NO_BUFF
+            return 0, NO_BUFF
         if idle_owner != NO_BUFF and self._entry(actor, idle_owner) is None:
-            return SUCCESS, NO_BUFF
+            return 0, NO_BUFF
         processed = 0 if row.no_caster else caster
         if idle_owner == NO_BUFF and (row.no_caster or caster):
             for entry in self._stored(actor):
                 if entry.row.id == table_id and entry.processed_caster == processed and entry.idle_owner == NO_BUFF:
                     entry.layer += int(entry.layer < row.max_layer)
                     # The C++ refresh callback is a TODO. Stacking does not extend duration.
-                    return SUCCESS, NO_BUFF
+                    return 0, NO_BUFF
         now = self._clock()
         buff_id = next(self._ids)
         deadline = math.inf if row.infinite_duration or row.duration < -sys.float_info.epsilon else now + max(0.0, row.duration)
@@ -158,7 +161,7 @@ class SceneBuffs:
         self._notify_transition(actor, row.buff_type, already)
         if not row.infinite_duration and -sys.float_info.epsilon < row.duration <= 0:
             self.remove(actor, buff_id)
-        return SUCCESS, buff_id
+        return 0, buff_id
 
     def remove(self, actor, buff_id: int) -> None:
         state = self._actors.get(actor.entity)
@@ -193,12 +196,15 @@ class SceneBuffs:
         synced = self._self_state_sync.get(actor.entity)
         if synced is not None and synced[0] is actor:
             self._self_state_sync.pop(actor.entity, None)
+        if self._held_self_sync.get(actor.entity) is actor:
+            del self._held_self_sync[actor.entity]
 
     def clear(self) -> None:
         self._actors.clear()
         self._action_states.clear()
         self._action_masks.clear()
         self._self_state_sync.clear()
+        self._held_self_sync.clear()
 
     def _add_children(self, actor, entry: SceneBuff) -> None:
         if entry.added_sub_buff:
@@ -262,6 +268,10 @@ class SceneBuffs:
     def _sync_self_state(self, actor) -> None:
         if self._suppress_depth > 0 or not self.valid(actor):
             return
+        if not self.apply_allowed(actor):
+            # 冻结中不推,基线也不动;记下来,放开后由 tick 补推一次。
+            self._held_self_sync[actor.entity] = actor
+            return
         action_mask = self.action_state_mask(actor)
         combat_mask = self.combat_state_mask(actor)
         existing = self._self_state_sync.get(actor.entity)
@@ -293,18 +303,21 @@ class SceneBuffs:
                 if bit >= len(row.skill_type):
                     return 1002
                 tip = row.skill_type[bit]
-                if tip != SUCCESS:
+                if tip != TABLE_TIP_SUCCESS:
                     return tip or 1002
             rule = action_rules.get(state)
             if rule is not None and rule[0] == STATE_BLOCK:
                 tip = rule[1]
-                if tip != SUCCESS:
+                if tip != TABLE_TIP_SUCCESS:
                     return tip or 1002
         return self.validate_action(actor, action)
 
     def _actions(self, actor) -> set[int]:
         current = self._action_states.get(actor.entity)
         return current[1] if current is not None and current[0] is actor else set()
+
+    def actors_in_state(self, state: int) -> list:
+        return [actor for actor, states in self._action_states.values() if state in states]
 
     def set_action_state(self, actor, state: int, active: bool = True, *, _reason: int = EXIT_REMOVED) -> None:
         if not self.valid(actor) or not 0 <= state < MAX_MUTEX_STATES:
@@ -343,7 +356,7 @@ class SceneBuffs:
             return 1001
         for state in sorted(self._actions(actor)):
             rule = rules.get(state)
-            if rule is not None and rule[0] == STATE_BLOCK and rule[1] != SUCCESS:
+            if rule is not None and rule[0] == STATE_BLOCK and rule[1] != TABLE_TIP_SUCCESS:
                 return rule[1] or 1002
         return 0
 
@@ -404,6 +417,10 @@ class SceneBuffs:
         for actor, _ in tuple(self._action_states.values()):
             if not self.valid(actor):
                 self.discard(actor)
+        for actor in tuple(self._held_self_sync.values()):
+            if self.apply_allowed(actor):
+                del self._held_self_sync[actor.entity]
+                self._sync_self_state(actor)
         return healing_due
 
     def heal(self, actor, due, current: int, max_health: int, level: int) -> int:

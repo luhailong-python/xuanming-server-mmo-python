@@ -11,6 +11,7 @@ import grpc
 from aiohttp import web
 
 from .grpc_runtime import GrpcClient
+from .metrics import Counter
 from .portal_observability import trace_metadata
 from .portal_sql import connection
 from .tip_axis import is_fault_tip
@@ -89,10 +90,20 @@ def client_ip(request, networks):
     return peer
 
 
+_RATE_DECISIONS = Counter(
+    "gateway_rate_limit_decisions_total", "Portal rate limit decisions.",
+    {"outcome": ("pass", "ip_deny", "zone_queue", "cooldown_deny", "wave_queue")})
+_RATE_FAIL_OPEN = Counter(
+    "gateway_rate_limit_fail_open_total", "Portal Redis limiter bypass decisions.", {"reason": ("store_error", "bypass")})
+
+
+def _count(outcome):
+    _RATE_DECISIONS.inc(outcome=outcome)
+
+
 class Limiter:
-    def __init__(self, redis, settings, *, metrics=None):
+    def __init__(self, redis, settings):
         self.redis, self.settings = redis, settings
-        self.metrics = metrics
         self.networks = tuple(ipaddress.ip_network(item, strict=False) for item in settings.trusted_proxies)
         self.cooldown = {}
         self.cooldown_writes = 0
@@ -124,7 +135,7 @@ class Limiter:
             return None
         wait = self.wave_wait(zone)
         if wait is not None:
-            self._count("wave_queue")
+            _count("wave_queue")
             return ("wave", wait)
         now = time.monotonic()
         probe_generation = None
@@ -140,8 +151,7 @@ class Limiter:
                 result = await self._admit(zone, ip)
             except Exception:
                 _LOG.warning("portal rate limiter unavailable, temporarily bypassing Redis buckets", exc_info=True)
-                if self.metrics:
-                    self.metrics.rate_fail_open["store_error"] += 1
+                _RATE_FAIL_OPEN.inc(reason="store_error")
                 self.bypass_generation += 1
                 self.bypass_until = now + 5
             else:
@@ -150,14 +160,14 @@ class Limiter:
                 if probe_generation is not None and probe_generation == self.bypass_generation:
                     self.bypass_until = 0.0
                 if result:
-                    self._count("ip_deny" if result[0] == "deny" else "zone_queue")
+                    _count("ip_deny" if result[0] == "deny" else "zone_queue")
                     return result
-        elif self.metrics:
-            self.metrics.rate_fail_open["bypass"] += 1
+        else:
+            _RATE_FAIL_OPEN.inc(reason="bypass")
         if account:
             key = (scope, account, ip)
             if now - self.cooldown.get(key, float('-inf')) < s.account_cooldown_ms / 1000:
-                self._count("cooldown_deny")
+                _count("cooldown_deny")
                 return ("deny", "ACCOUNT_COOLDOWN")
             self.cooldown[key] = now
             self.cooldown_writes += 1
@@ -165,12 +175,8 @@ class Limiter:
                 self.cooldown = {k: t for k, t in self.cooldown.items()
                                  if now - t < s.account_cooldown_ms / 1000}
                 self.cooldown_writes = 0
-        self._count("pass")
+        _count("pass")
         return None
-
-    def _count(self, outcome):
-        if self.metrics:
-            self.metrics.rate_decisions[outcome] += 1
 
     async def _admit(self, zone, ip):
         s = self.settings

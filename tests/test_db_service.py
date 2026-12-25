@@ -12,6 +12,7 @@ import os
 import time
 import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 import grpc
@@ -20,6 +21,7 @@ import pytest
 from xuanming.data.player_rows import PlayerRowCodec, PlayerRowKind
 from xuanming.data.player_store import DataServicePlayerStore, StoreRejected
 from xuanming.db.config import DbConfig
+from xuanming.db.metrics import PLAYER_STORE_REQUESTS, PLAYER_STORE_SECONDS
 from xuanming.db.model import (
     AUDIT_KIND_PLAYER_SNAPSHOT,
     AUDIT_KIND_TRANSACTION_LOG,
@@ -30,6 +32,7 @@ from xuanming.db.model import (
     SaveResult,
     StorageUnavailableError,
     StoreBackendError,
+    audit_shard_of,
     decide_claim,
     decide_save,
     storage_db_name,
@@ -48,6 +51,7 @@ from xuanming.db.sql_store import (
 )
 from xuanming.db.store import MemoryPlayerStore
 from xuanming.grpc_runtime import GrpcClient, serve_grpc, sign_service_call, verify_service_call
+from xuanming.ops.schemamigrate import apply_plan, parse_schema_file
 from xuanming.protocol import Protocol
 
 SCENE_SECRET = b"scene-player-store-secret-0123456789"
@@ -435,7 +439,7 @@ def test_audit_outbox_persisted_on_save():
             outbox = env.store.get_audit_rows(STORAGE_ID, 1001)
             assert len(outbox) == 2
             tx_row, snap_row = outbox
-            assert tx_row.shard == 1001 % 16
+            assert tx_row.shard == audit_shard_of(1001)
             assert tx_row.kind == AUDIT_KIND_TRANSACTION_LOG
             assert tx_row.record_id == 5001
             assert tx_row.created_ms == fixed_ms
@@ -525,6 +529,8 @@ def test_auth_failure_permission_denied_and_db_test_no_auth():
 
             # 上述全部被拒，从未触碰 RouteResolver
             assert env.resolver.calls == []
+            assert [PLAYER_STORE_REQUESTS.value(op=op, result="denied") for op in ("claim", "save")] == [3, 2]
+            assert PLAYER_STORE_SECONDS.value(op="claim") == 3
 
     asyncio.run(scenario())
 
@@ -645,7 +651,7 @@ def test_sql_builders_use_unhex_greatest_and_batching():
     assert q1.count("UNHEX(%s)") == 1000
     assert len(a1) == 7000
     assert q2.count("UNHEX(%s)") == 1
-    assert a2 == [1001 % 16, AUDIT_KIND_TRANSACTION_LOG, 123456, 1001, 1001, 99, "e8"]
+    assert a2 == [audit_shard_of(1001), AUDIT_KIND_TRANSACTION_LOG, 123456, 1001, 1001, 99, "e8"]
 
 
 def test_sql_player_store_transactions_with_fake_pool():
@@ -728,7 +734,7 @@ def test_sql_player_store_transactions_with_fake_pool():
         assert outcome.result == ClaimResult.CLAIMED
         assert outcome.rows == ((4, b""), (9, b"loc"))
         assert conn.committed == 1 and conn.rolled_back == 0 and not conn.closed
-        assert any(sql == SQL_CLAIM_OWNER and args == (2, INSTANCE_A.hex(), 1001) for sql, args in conn.executed)
+        assert any(sql == SQL_CLAIM_OWNER and args == (2, INSTANCE_A.hex(), 0, 1001) for sql, args in conn.executed)
 
         # 2) 业务拒绝（STALE_OWNER）走 rollback，连接保持健康不关闭
         conn_reject = FakeConn(lambda sql, args: [(5, 10, 1, INSTANCE_A)] if sql == SQL_SELECT_OWNER else [])
@@ -779,12 +785,6 @@ def test_sql_player_store_transactions_with_fake_pool():
         audit_inserts = [s for s, _ in conn_audit.executed if "INSERT INTO player_audit_outbox" in s]
         assert len(audit_inserts) == 1
 
-        # 5) verify_schema 缺列时 fail-closed
-        conn_schema = FakeConn(lambda sql, args: [("player_id",), ("kind",)])
-        store_schema = SqlPlayerStore({STORAGE_ID: FakePool(conn_schema)}, protocol)
-        with pytest.raises(RuntimeError, match="missing required columns"):
-            await store_schema.verify_schema(STORAGE_ID)
-
     asyncio.run(scenario())
 
 
@@ -806,6 +806,7 @@ def test_db_config_validation():
         physical_region=1,
         release_track="stable",
         etcd="etcd:2379",
+        kafka="kafka:9092",
         data_service="data-service:9000",
         db_node=base_section,
     )
@@ -815,6 +816,12 @@ def test_db_config_validation():
     assert cfg.storage_ids == (1_000_000,)
     assert cfg.scene_secret == SCENE_SECRET
     assert cfg.route_secret == ROUTE_SECRET
+
+    # 部署面钉了允许写的库：编号对不上就不启动
+    allowed = "player_store_1000000_db, player_store_1000001_db"
+    assert DbConfig.from_settings(settings, environ=valid_env | {"DB_ALLOWED_DATABASES": allowed}) == cfg
+    with pytest.raises(ValueError, match="player_store_1000000_db"):
+        DbConfig.from_settings(settings, environ=valid_env | {"DB_ALLOWED_DATABASES": "player_store_1000001_db"})
 
     # 缺少密钥 -> fail-closed
     with pytest.raises(ValueError, match="MMORPG_PLAYER_STORE_SECRET_SCENE"):
@@ -857,8 +864,7 @@ def test_sql_player_store_live_mysql():
             try:
                 protocol = Protocol()
                 store = SqlPlayerStore({STORAGE_ID: pool}, protocol)
-                await store.bootstrap_schema(STORAGE_ID)
-                await store.verify_schema(STORAGE_ID)
+                await apply_plan(pool, parse_schema_file(Path(__file__).parents[1] / "config" / "db_schema.sql"))
 
                 # 种子写权行
                 async with pool.acquire() as conn, conn.cursor() as cur:

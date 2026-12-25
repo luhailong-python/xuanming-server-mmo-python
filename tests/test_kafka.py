@@ -1,8 +1,26 @@
 import asyncio
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
-from xuanming.cluster import KafkaCommands
+import xuanming
+from xuanming.cluster import KafkaCommands, kafka_producer
+
+
+def test_every_producer_reports_failures_and_is_built_in_one_place(monkeypatch):
+    built = []
+    monkeypatch.setitem(sys.modules, "aiokafka", SimpleNamespace(AIOKafkaProducer=lambda **options: built.append(options)))
+    kafka_producer("kafka:9092", max_request_size=7)
+    kafka_producer("kafka:9092", timeout_sec=.2)
+    assert built == [
+        {"bootstrap_servers": "kafka:9092", "acks": "all", "request_timeout_ms": 5000, "max_request_size": 7},
+        {"bootstrap_servers": "kafka:9092", "acks": "all", "request_timeout_ms": 1000},
+    ]
+    # 开了幂等的生产者对投不动的分区一直重试、从不报错；别处自己造一个，等它的协程就再也不返回
+    root = Path(xuanming.__file__).parent
+    sources = {path.relative_to(root).as_posix(): path.read_text(encoding="utf-8") for path in root.rglob("*.py")}
+    assert [name for name, text in sources.items() if "AIOKafkaProducer(" in text] == ["cluster.py"]
+    assert not [name for name, text in sources.items() if "enable_idempotence" in text]
 
 
 def test_aiokafka_seek_to_end_none_return_is_supported_and_tombstones_are_skipped(monkeypatch):

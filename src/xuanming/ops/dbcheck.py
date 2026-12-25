@@ -216,6 +216,8 @@ DEFAULT_REGISTRY: dict[str, dict[str, TableRegistryEntry]] = {
         "player_inbox_stream": TableRegistryEntry(CLASS_BOUNDED),
         "player_inbox_item": TableRegistryEntry(CLASS_EXEMPT),
         "player_inbox_audit": TableRegistryEntry(CLASS_EXEMPT),
+        "player_inbox_gift_refund": TableRegistryEntry(CLASS_OUTBOX),  # 欠送礼方的退款，投进收件箱就删行；攒着不降说明没在投
+        "player_inbox_gift_ledger": TableRegistryEntry(CLASS_EXEMPT),  # 付费赠礼台账，拒付撤回与审计要用，长期保留
     },
     "mmorpg_chat": {
         "chat_send_authority": TableRegistryEntry(CLASS_SWEPT, pending_where="accepted_at < NOW()"),
@@ -224,6 +226,9 @@ DEFAULT_REGISTRY: dict[str, dict[str, TableRegistryEntry]] = {
         "chat_report": TableRegistryEntry(CLASS_SWEPT, pending_where="accepted_at < NOW()"),
         "chat_repeat_event": TableRegistryEntry(CLASS_SWEPT),
         "chat_private_daily_target": TableRegistryEntry(CLASS_SWEPT),
+        "chat_platform_recheck": TableRegistryEntry(CLASS_SWEPT),
+        "chat_platform_recheck_claim": TableRegistryEntry(CLASS_SWEPT),
+        "chat_platform_recheck_done": TableRegistryEntry(CLASS_SWEPT),
     },
     "mmorpg_friend": {
         "friend": TableRegistryEntry(CLASS_BOUNDED),
@@ -240,6 +245,7 @@ DEFAULT_REGISTRY: dict[str, dict[str, TableRegistryEntry]] = {
         "mail_box": TableRegistryEntry(CLASS_BOUNDED),
         "mail_player_op_seq": TableRegistryEntry(CLASS_BOUNDED),
         "mail_asset_op": TableRegistryEntry(CLASS_SWEPT),
+        "mail_request_receipt": TableRegistryEntry(CLASS_EXEMPT),  # 发件判重收据，发件方重试多久都要认得，长期保留
     },
     "mmorpg_guild": {
         "guild": TableRegistryEntry(CLASS_BOUNDED),

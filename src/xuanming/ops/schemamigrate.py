@@ -1,11 +1,12 @@
 """全库 Schema 校验与幂等迁移工具（对应 Go 侧 ``schemamigrate``）。
 
-职责（严格遵守单一职责）：
-1. 词法与结构级解析 ``config/*_schema.sql`` 中的全部 ``CREATE TABLE`` 语句，校验语法完整性、
-   标识符规范、单库无重名表/重名列/重名索引、主键与索引列引用存在性；
-2. 生成确定性的分库与全库 Schema 摘要（SHA-256），支持按库过滤（``plan_migrations``）；
-3. 针对 ``aiomysql`` 连接池执行幂等 ``CREATE TABLE IF NOT EXISTS`` 迁移或只读 ``dry_run``，
-   清晰汇报已执行、待执行与已跳过的表清单（``apply_plan``）。
+建表只由 ``python -m xuanming schemamigrate`` 做，常驻服务启动时只核对、不建表：
+
+1. 词法与结构级解析 ``config/*_schema.sql``：全部 ``CREATE TABLE``，以及建表后要有的种子行（``INSERT IGNORE``）；
+2. ``read_drift`` 只读地比对实库与声明：缺的表、缺的列、列类型、主键、索引，TiDB 上再核聚簇与分区；
+3. ``apply_plan`` 补建缺的表和列、写种子行、在 TiDB 上设表属性并预切。它补不了的差异（类型、主键、索引、聚簇、分区）
+   只报出来并给出改法，命令以退出码 4 结束；
+4. ``require_schema`` 给常驻服务启动时用：有差异、读库出错或超过 30 秒都拒绝启动，并给出补救命令。
 """
 
 from __future__ import annotations
@@ -17,17 +18,37 @@ import json
 import logging
 import re
 import sys
-from collections.abc import Collection, Iterable
+import tomllib
+from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+import pymysql
+
+from ..data_service.shards import (
+    directory_databases,
+    ledger_database,
+    require_shard_row,
+    shard_schema,
+    valid_shard_count,
+)
+from ..portal_sql import STRICT_MODE
+
 logger = logging.getLogger(__name__)
 
-# 仓库内已登记的 16 份服务 Schema SQL 文件。
+STARTUP_CHECK_TIMEOUT_SEC = 30
+DDL_TIMEOUT_SEC = 120  # 每条 DDL 单独计时，整次迁移不限时
+LOCK_WAIT_SEC = 10
+KILL_TIMEOUT_SEC = 10
+EXIT_LOCK_BUSY = 3  # 另一处正在迁移同一个库，可以重试
+EXIT_MANUAL = 4  # 有迁移补不了、要人处理的差异（与 Go schemamigrate 的退出码一致）
+
+# 仓库内已登记的服务 Schema SQL 文件。
 KNOWN_SCHEMA_FILES: tuple[str, ...] = (
     "portal_schema.sql",
     "login_schema.sql",
     "data_service_schema.sql",
+    "data_service_ledger_schema.sql",
     "db_schema.sql",
     "player_inbox_schema.sql",
     "match_schema.sql",
@@ -64,6 +85,10 @@ _INDEX_RE = re.compile(
     re.IGNORECASE,
 )
 _CHECK_RE = re.compile(r"^CHECK\s*\(", re.IGNORECASE)
+_SEED_RE = re.compile(r"^INSERT\s+IGNORE\s+INTO\s", re.IGNORECASE)
+_PARTITION_RE = re.compile(r"/\*T!\s*PARTITION BY HASH\(`(\w+)`\) PARTITIONS (\d+)\s*\*/")
+_COLUMN_TYPE_RE = re.compile(r"^([a-z]+)\s*(\([^)]*\))?\s*(unsigned)?", re.IGNORECASE)
+_INT_TYPES = frozenset({"tinyint", "smallint", "mediumint", "int", "bigint"})
 _COLUMN_HEAD_RE = re.compile(
     r"^(?:`(?P<quoted>[^`]+)`|(?P<bare>[A-Za-z_][A-Za-z0-9_]*))\s+(?P<rest>.+)$",
     re.DOTALL,
@@ -76,8 +101,59 @@ _INDEX_COL_RE = re.compile(
 )
 
 
+# TiDB 上建表后就切开的表：一张新表只有一个 Region，不切的话开服流量全压在一个 TiKV 上。值是首列的切点与要一起切的索引
+# （None = 全部索引）。首列要在切点上均匀：发号器打散过的 63 位 ID 用 16 等分点，片号打头的按片号等分。
+# 清单与 Go 的 table_placement.go、player_inbox/presplit.go、rolefence.go、db/cmd/migrate/presplit.go 一致。
+_SCATTERED_ID_CUTS = tuple(i << 59 for i in range(1, 16))
+
+
+# 迁移台账。建表语句、锁名都与 Go schemamigrate、go/db 相同：几个工具迁移同一个库时互斥，也看得到对方没跑完的那次。
+_LEDGER = "schema_migrations"
+_LEDGER_DDL = f"""CREATE TABLE IF NOT EXISTS `{_LEDGER}` (
+  version BIGINT UNSIGNED NOT NULL,
+  name VARCHAR(191) NOT NULL,
+  checksum CHAR(64) NOT NULL,
+  dirty TINYINT(1) NOT NULL DEFAULT 0,
+  started_at DATETIME NOT NULL,
+  finished_at DATETIME NULL,
+  PRIMARY KEY (version),
+  KEY idx_schema_migrations_checksum (checksum)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='db schema migration ledger'"""
+
+
+def _shard_cuts(shards: int) -> tuple[int, ...]:
+    return tuple(range(shards // 16, shards, shards // 16))
+
+
+PRESPLIT_TABLES: dict[str, tuple[tuple[int, ...], tuple[str, ...] | None]] = {
+    "role_fence": (_SCATTERED_ID_CUTS, ()),
+    "player_store": (_SCATTERED_ID_CUTS, ()),
+    "player_audit_outbox": (_shard_cuts(16), ()),
+    "player_inbox_stream": (_shard_cuts(64), None),
+    "player_inbox_item": (_shard_cuts(64), None),
+    "player_inbox_audit": (_shard_cuts(64), None),
+    "match_network_profile": (_SCATTERED_ID_CUTS, ()),
+    "match_battle_report": (_SCATTERED_ID_CUTS, ()),
+    "match_player_battle_report": (_SCATTERED_ID_CUTS, ()),
+    "team_membership": (_SCATTERED_ID_CUTS, ()),
+    "team_invite_index": (_SCATTERED_ID_CUTS, ("idx_team_invite_index_0",)),
+    "team_application_index": (_SCATTERED_ID_CUTS, ("idx_team_application_index_0",)),
+    "team_launch_role": (_SCATTERED_ID_CUTS, ("idx_team_launch_role_0",)),
+    "match_ranked_unsettled": (_SCATTERED_ID_CUTS, ()),
+    "match_ranked_admission_gate": (_shard_cuts(256), ()),
+    "match_tournament_tally": (_shard_cuts(64), ()),
+    "match_tournament_gate": (_shard_cuts(256), ()),
+}
+# 先插后删的队列不设禁止合并：删空的旧 Region 要靠 PD 合并回收，否则越积越多。
+_MERGEABLE_PRESPLIT_TABLES = frozenset({"player_audit_outbox"})
+
+
 class SchemaValidationError(ValueError):
     """Schema SQL 存在语法错误、重复定义或结构不合法。"""
+
+
+class SchemaNotReadyError(RuntimeError):
+    """实库的表结构与声明不一致，或核对不了：常驻服务拒绝启动。"""
 
 
 @dataclass(frozen=True)
@@ -86,6 +162,10 @@ class ColumnSpec:
 
     name: str
     definition: str
+
+    @property
+    def base_type(self) -> str:
+        return _normalize_type(self.definition)
 
 
 @dataclass(frozen=True)
@@ -108,6 +188,12 @@ class TablePlan:
     indexes: tuple[IndexSpec, ...]
     sql: str
     source_file: str
+
+    @property
+    def partition(self) -> tuple[str, int] | None:
+        """TiDB 上哈希分区的列与分区数；没有分区子句是 None。"""
+        match = _PARTITION_RE.search(self.sql)
+        return (match.group(1), int(match.group(2))) if match else None
 
     @property
     def idempotent_sql(self) -> str:
@@ -145,6 +231,7 @@ class DatabaseMigrationPlan:
     source_file: str
     tables: tuple[TablePlan, ...]
     digest: str
+    seeds: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -169,6 +256,10 @@ class MigrationPlan:
         return tuple(table for db in self.databases for table in db.tables)
 
     @property
+    def seeds(self) -> tuple[str, ...]:
+        return tuple(seed for db in self.databases for seed in db.seeds)
+
+    @property
     def table_count(self) -> int:
         return sum(len(db.tables) for db in self.databases)
 
@@ -191,7 +282,7 @@ class MigrationPlan:
 
 @dataclass(frozen=True)
 class ApplyReport:
-    """``apply_plan`` 的执行结果报告。"""
+    """``apply_plan`` 的执行结果报告。applied / pending 里是表名，补列写成 ``表名.列名``；manual 是要人处理的差异。"""
 
     dry_run: bool
     digest: str
@@ -199,6 +290,7 @@ class ApplyReport:
     skipped: tuple[str, ...]
     pending: tuple[str, ...]
     statements: tuple[str, ...]
+    manual: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -208,7 +300,35 @@ class ApplyReport:
             "skipped": list(self.skipped),
             "pending": list(self.pending),
             "statement_count": len(self.statements),
+            "manual": list(self.manual),
         }
+
+
+@dataclass(frozen=True)
+class SchemaDrift:
+    """实库与声明的差异。create、add_columns 由迁移补；manual 只报出来，每条都写明怎么改。"""
+
+    tidb: bool
+    create: tuple[TablePlan, ...]
+    add_columns: tuple[tuple[str, ColumnSpec], ...]
+    manual: tuple[str, ...]
+
+    @property
+    def problems(self) -> tuple[str, ...]:
+        return (
+            *(f"missing table {t.table_name}" for t in self.create),
+            *(f"missing column {table}.{column.name}" for table, column in self.add_columns),
+            *self.manual,
+        )
+
+
+def _normalize_type(definition: str) -> str:
+    """列类型的可比形式。整数只看基本类型与有无符号（显示宽度没有意义）；其余连长度一起比，短了会写不进去。"""
+    match = _COLUMN_TYPE_RE.match(definition.strip())
+    base, size, unsigned = (part.lower() if part else "" for part in match.groups())
+    if base in _INT_TYPES:
+        return f"{base} {unsigned}".strip()
+    return base + size.replace(" ", "")
 
 
 def _normalize_db_name(name: str) -> str:
@@ -757,8 +877,12 @@ def parse_schema_sql(
         raise SchemaValidationError(f"{source_file or normalized_db}: schema contains no CREATE TABLE statements")
 
     tables: list[TablePlan] = []
+    seeds: list[str] = []
     seen_tables: set[str] = set()
     for stmt in statements:
+        if _SEED_RE.match(stmt):
+            seeds.append(stmt)
+            continue
         table = _parse_create_table(stmt, db_name=normalized_db, source_file=source_file)
         if table.table_name in seen_tables:
             raise SchemaValidationError(
@@ -767,12 +891,13 @@ def parse_schema_sql(
         seen_tables.add(table.table_name)
         tables.append(table)
 
-    digest_parts = sorted(f"{t.table_name}:{_collapse_sql(t.sql)}" for t in tables)
+    digest_parts = sorted(f"{t.table_name}:{_collapse_sql(t.sql)}" for t in tables) + seeds
     return DatabaseMigrationPlan(
         db_name=normalized_db,
         source_file=source_file,
         tables=tuple(tables),
         digest=_compute_digest(digest_parts),
+        seeds=tuple(seeds),
     )
 
 
@@ -834,19 +959,204 @@ def plan_migrations(
     )
 
 
-async def _fetch_existing_tables(cursor) -> set[str]:
-    await cursor.execute(
-        "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()"
+def _text(value) -> str:
+    return value.decode("utf-8") if isinstance(value, (bytes, bytearray)) else str(value or "")
+
+
+async def read_drift(cur, tables: Sequence[TablePlan]) -> SchemaDrift:
+    """只读地比对当前库与声明。库里多出来的表、列、索引不管：同一个库可以放几个服务的表。"""
+    await cur.execute("SELECT VERSION()")
+    tidb = "tidb" in _text((await cur.fetchone())[0]).lower()
+
+    columns: dict[str, dict[str, str]] = {}
+    await cur.execute(
+        "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()"
     )
-    rows = await cursor.fetchall()
-    existing: set[str] = set()
-    for row in rows:
-        raw_name = row[0] if isinstance(row, (tuple, list)) else row.get("TABLE_NAME")
-        if isinstance(raw_name, (bytes, bytearray)):
-            raw_name = raw_name.decode("utf-8")
-        if raw_name:
-            existing.add(str(raw_name))
-    return existing
+    for table, column, column_type in await cur.fetchall():
+        columns.setdefault(_text(table).lower(), {})[_text(column).lower()] = _normalize_type(_text(column_type))
+    if _LEDGER in columns:
+        # 上一次迁移死在半路：不知道哪些语句生效了，不在上面接着加，也不让服务带着它起来。
+        await cur.execute(f"SELECT version,name,started_at FROM {_LEDGER} WHERE dirty=1 ORDER BY version LIMIT 1")
+        if unfinished := await cur.fetchone():
+            raise RuntimeError(
+                f"migration version={unfinished[0]} ({_text(unfinished[1])}, started {unfinished[2]}) did not finish: check which "
+                f"statements took effect, then set dirty=0 on that row of {_LEDGER} and run schemamigrate again"
+            )
+
+    keys: dict[str, dict[str, tuple[bool, tuple[str, ...]]]] = {}
+    await cur.execute(
+        "SELECT TABLE_NAME, INDEX_NAME, NON_UNIQUE, COLUMN_NAME FROM information_schema.STATISTICS "
+        "WHERE TABLE_SCHEMA=DATABASE() ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX"
+    )
+    for table, index, non_unique, column in await cur.fetchall():
+        by_name = keys.setdefault(_text(table).lower(), {})
+        _, seen = by_name.get(_text(index).lower(), (False, ()))
+        by_name[_text(index).lower()] = (not int(non_unique), (*seen, _text(column).lower()))
+
+    clustered: dict[str, str] = {}
+    partitions: dict[str, tuple[str, int]] = {}
+    if tidb:
+        if any(re.search(r"\bCHECK\s*\(", table.sql, re.IGNORECASE) for table in tables):
+            # TiDB 缺省不执行 CHECK，关着的时候建表会把约束丢掉，建完再开不补。所以要在建表之前就拦住。
+            await cur.execute("SELECT @@GLOBAL.tidb_enable_check_constraint")
+            if _text((await cur.fetchone())[0]).upper() not in ("1", "ON"):
+                raise RuntimeError(
+                    "TiDB is not enforcing CHECK constraints: run SET GLOBAL tidb_enable_check_constraint=ON, "
+                    "then recreate the tables that were created while it was off"
+                )
+        await cur.execute("SELECT TABLE_NAME, TIDB_PK_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()")
+        clustered = {_text(table).lower(): _text(pk_type).upper() for table, pk_type in await cur.fetchall()}
+        await cur.execute(
+            "SELECT TABLE_NAME, PARTITION_METHOD, PARTITION_EXPRESSION, COUNT(*) FROM information_schema.PARTITIONS "
+            "WHERE TABLE_SCHEMA=DATABASE() AND PARTITION_METHOD IS NOT NULL "
+            "GROUP BY TABLE_NAME, PARTITION_METHOD, PARTITION_EXPRESSION"
+        )
+        for table, method, expression, count in await cur.fetchall():
+            expr = _text(expression).replace("`", "").strip().lower()
+            partitions[_text(table).lower()] = (expr if _text(method).upper() == "HASH" else f"{method} {expr}", int(count))
+
+    create: dict[str, TablePlan] = {}
+    add_columns: list[tuple[str, ColumnSpec]] = []
+    manual: list[str] = []
+    for table in tables:
+        name = table.table_name
+        live_columns = columns.get(name.lower())
+        if live_columns is None:
+            create[name] = table
+            continue
+        for column in table.columns:
+            live_type = live_columns.get(column.name.lower())
+            if live_type is None:
+                add_columns.append((name, column))
+            elif live_type != column.base_type:
+                manual.append(
+                    f"column {name}.{column.name} is {live_type}, declared {column.base_type}: "
+                    f"ALTER TABLE `{name}` MODIFY COLUMN `{column.name}` {column.definition}"
+                )
+        live_keys = keys.get(name.lower(), {})
+        live_pk = live_keys.get("primary", (True, ()))[1]
+        if live_pk != tuple(c.lower() for c in table.primary_key):
+            manual.append(
+                f"primary key of {name} is ({','.join(live_pk)}), declared ({','.join(table.primary_key)}): recreate the table"
+            )
+        for index in table.indexes:
+            live = live_keys.get(index.name.lower())
+            if live == (index.unique, tuple(c.lower() for c in index.columns)):
+                continue
+            kind = "UNIQUE KEY" if index.unique else "INDEX"
+            add = f"ADD {kind} `{index.name}` ({','.join(f'`{c}`' for c in index.columns)})"
+            if live is None:
+                manual.append(f"missing index {name}.{index.name}: ALTER TABLE `{name}` {add}")
+            else:
+                manual.append(
+                    f"index {name}.{index.name} is {'unique ' if live[0] else ''}({','.join(live[1])}), declared "
+                    f"{'unique ' if index.unique else ''}({','.join(index.columns)}): "
+                    f"ALTER TABLE `{name}` DROP INDEX `{index.name}`, {add}"
+                )
+        if tidb and clustered.get(name.lower()) != "CLUSTERED":
+            manual.append(f"table {name} is not clustered, TiDB cannot convert it in place: recreate the table")
+        if tidb and partitions.get(name.lower()) != table.partition:
+            manual.append(
+                f"partitions of {name} are {partitions.get(name.lower())}, declared {table.partition}: recreate the table"
+            )
+    return SchemaDrift(tidb, tuple(create.values()), tuple(add_columns), tuple(manual))
+
+
+def split_statements(table: TablePlan) -> list[str]:
+    """TiDB 上切开一张表的行数据与索引的语句。每个切点要给全键的每一列，首列之后补 0。"""
+    if table.table_name not in PRESPLIT_TABLES:
+        return []
+    cuts, names = PRESPLIT_TABLES[table.table_name]
+
+    def bounds(columns: Sequence[str]) -> str:
+        return ", ".join(f"({cut}{',0' * (len(columns) - 1)})" for cut in cuts)
+
+    return [
+        f"SPLIT TABLE `{table.table_name}` BY {bounds(table.primary_key)}",
+        *(
+            f"SPLIT TABLE `{table.table_name}` INDEX `{index.name}` BY {bounds(index.columns)}"
+            for index in table.indexes
+            if names is None or index.name in names
+        ),
+    ]
+
+
+class MigrationLockBusy(RuntimeError):
+    """另一处正在迁移同一个库。"""
+
+
+async def _lock_database(cur) -> str:
+    """同一个库同一时刻只有一处在迁移。锁跟着会话走，进程崩溃、连接断开服务端都会放掉。"""
+    await cur.execute("SELECT DATABASE()")
+    name = f"mmorpg_db_migrate:{_text((await cur.fetchone())[0])}"[:64]
+    await cur.execute("SELECT GET_LOCK(%s, %s)", (name, LOCK_WAIT_SEC))
+    got = (await cur.fetchone())[0]
+    if got is None:
+        raise RuntimeError(f"GET_LOCK({name}) returned NULL: server error or the session was killed")
+    if int(got) != 1:
+        raise MigrationLockBusy(f"another migration holds {name}, waited {LOCK_WAIT_SEC}s")
+    # 缺省等表锁要等一年，期间这张表后面的读写全堵在队列里；几秒拿不到就失败。
+    await cur.execute("SET SESSION lock_wait_timeout=5, innodb_lock_wait_timeout=5")
+    return name
+
+
+async def _start_run(cur, digest: str, changes: int) -> int:
+    """动手之前先记一行 dirty=1，全部做完才改成 0：中途死掉，下一次迁移和服务启动都会停在这一行上。"""
+    await cur.execute(_LEDGER_DDL)
+    await cur.execute(f"SELECT COALESCE(MAX(version),0)+1 FROM {_LEDGER}")
+    version = int((await cur.fetchone())[0])
+    await cur.execute(
+        f"INSERT INTO {_LEDGER} (version,name,checksum,dirty,started_at) VALUES (%s,%s,%s,1,NOW())",
+        (version, f"python schemamigrate, {changes} changes", digest),
+    )
+    return version
+
+
+async def _execute_ddl(pool, session: int, cur, statement: str) -> None:
+    try:
+        await asyncio.wait_for(cur.execute(statement), DDL_TIMEOUT_SEC)
+    except (TimeoutError, asyncio.CancelledError):  # 取消 = 操作的人按了 Ctrl-C
+        # 放手的只是客户端，服务端还在跑、还占着表锁，要从另一条连接上停掉它。
+        try:
+            async with asyncio.timeout(KILL_TIMEOUT_SEC), pool.acquire() as other, other.cursor() as killer:
+                await killer.execute(f"KILL QUERY {session}")
+        except Exception:
+            logger.exception("KILL QUERY %d failed, the server may still be running: %s", session, statement[:200])
+        raise
+
+
+async def _place_on_tidb(pool, session: int, cur, tables: Iterable[TablePlan]) -> None:
+    """设表属性并预切。每次迁移都做：已有的属性不再设，已有的边界再切不产生新 Region，搬库和恢复丢掉的由重跑补回。"""
+    await cur.execute("SELECT DATABASE()")
+    database = _text((await cur.fetchone())[0])
+    for table in tables:
+        name, option = table.table_name, ""
+        if table.partition:
+            option = "merge_option=allow"  # 有任何一个属性，PD 就不再跨分区合并；分区里面照常合并
+        elif name in PRESPLIT_TABLES and name not in _MERGEABLE_PRESPLIT_TABLES:
+            option = "merge_option=deny"
+        if option:
+            await cur.execute(
+                "SELECT COUNT(*) FROM information_schema.attributes WHERE id=%s AND attributes LIKE %s",
+                (f"schema/{database}/{name}".lower(), f"%{option}%"),
+            )
+            if not int((await cur.fetchone())[0]):
+                await _execute_ddl(pool, session, cur, f"ALTER TABLE `{name}` ATTRIBUTES '{option}'")
+        for statement in split_statements(table):
+            await _execute_ddl(pool, session, cur, statement)
+            if await cur.fetchone() is None:
+                raise RuntimeError(f"no result row, cannot tell whether it was split: {statement[:80]}")
+
+
+async def _require_every_table_clustered(cur) -> None:
+    """聚簇属性建表后改不了，带着一张非聚簇的表上线就换不回来，所以迁移最后把整个库都核一遍（没有主键的表也报非聚簇）。"""
+    await cur.execute(
+        "SELECT TABLE_NAME FROM information_schema.TABLES "
+        "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE' AND TIDB_PK_TYPE<>'CLUSTERED' ORDER BY TABLE_NAME"
+    )
+    names = [_text(row[0]) for row in await cur.fetchall()]
+    if names:
+        raise RuntimeError(f"tables without a clustered primary key, drop and recreate them: {', '.join(names)}")
 
 
 async def apply_plan(
@@ -855,78 +1165,141 @@ async def apply_plan(
     *,
     dry_run: bool = False,
 ) -> ApplyReport:
-    """对连接池执行幂等建表迁移；``dry_run=True`` 时仅比对现状而不执行任何 DDL。"""
-    if not dry_run and pool is None:
+    """对连接池执行幂等迁移；``dry_run=True`` 时只比对现状，不执行任何写语句。"""
+    if pool is None and not dry_run:
         raise ValueError("pool is required when dry_run is False")
+    tables = tuple({table.table_name: table for table in plan.tables}.values())  # role_fence 在几份声明里是同一张表
+    if pool is None:
+        drift = SchemaDrift(False, tables, (), ())
+        changes = _drift_statements(drift)
+        return ApplyReport(True, plan.digest, (), (), tuple(changes), tuple(changes.values()))
 
-    tables = plan.tables
-    digest = plan.digest
-    applied: list[str] = []
-    skipped: list[str] = []
-    pending: list[str] = []
-    statements: list[str] = []
-
-    if dry_run and pool is None:
-        for table in tables:
-            pending.append(table.table_name)
-            statements.append(table.idempotent_sql)
-        logger.info(
-            "schemamigrate dry-run (offline): digest=%s pending=%d skipped=0",
-            digest[:12],
-            len(pending),
-        )
-        return ApplyReport(
-            dry_run=True,
-            digest=digest,
-            applied=(),
-            skipped=(),
-            pending=tuple(pending),
-            statements=tuple(statements),
-        )
-
-    async with pool.acquire() as conn:
-        async with conn.cursor() as cur:
-            existing = await _fetch_existing_tables(cur)
-            for table in tables:
-                if table.table_name in existing:
-                    skipped.append(table.table_name)
-                    continue
-                stmt = table.idempotent_sql
-                statements.append(stmt)
-                if dry_run:
-                    pending.append(table.table_name)
-                    continue
-                logger.info(
-                    "schemamigrate applying table: db=%s table=%s",
-                    table.db_name,
-                    table.table_name,
-                )
-                await cur.execute(stmt)
-                applied.append(table.table_name)
-                existing.add(table.table_name)
-        if not dry_run and applied and hasattr(conn, "commit"):
+    async with pool.acquire() as conn, conn.cursor() as cur:
+        lock = None if dry_run else await _lock_database(cur)
+        drift = await read_drift(cur, tables)
+        changes = _drift_statements(drift)
+        if not dry_run:
+            await cur.execute("SELECT CONNECTION_ID()")
+            session = int((await cur.fetchone())[0])
+            if drift.tidb:
+                await cur.execute("SET SESSION tidb_enable_clustered_index=ON")
+            if changes:
+                version = await _start_run(cur, plan.digest, len(changes))
+                for name, statement in changes.items():
+                    logger.info("schemamigrate applying %s", name)
+                    await _execute_ddl(pool, session, cur, statement)
+                await cur.execute(f"UPDATE {_LEDGER} SET dirty=0,finished_at=NOW() WHERE version=%s", (version,))
+            if not drift.manual:
+                for seed in plan.seeds:
+                    await cur.execute(seed)
+                if drift.tidb:
+                    await _require_every_table_clustered(cur)
+                    await _place_on_tidb(pool, session, cur, tables)
             await conn.commit()
+            # 出错时不走到这里：调用方会关掉连接池，锁随会话结束放掉。
+            await cur.execute("SELECT RELEASE_LOCK(%s)", (lock,))
+            await cur.fetchone()
 
-    logger.info(
-        "schemamigrate %s finished: digest=%s applied=%d pending=%d skipped=%d",
-        "dry-run" if dry_run else "apply",
-        digest[:12],
-        len(applied),
-        len(pending),
-        len(skipped),
-    )
-    return ApplyReport(
+    created = {table.table_name for table in drift.create}
+    report = ApplyReport(
         dry_run=dry_run,
-        digest=digest,
-        applied=tuple(applied),
-        skipped=tuple(skipped),
-        pending=tuple(pending),
-        statements=tuple(statements),
+        digest=plan.digest,
+        applied=() if dry_run else tuple(changes),
+        skipped=tuple(table.table_name for table in tables if table.table_name not in created),
+        pending=tuple(changes) if dry_run else (),
+        statements=tuple(changes.values()),
+        manual=drift.manual,
     )
+    logger.info(
+        "schemamigrate %s finished: digest=%s changes=%d skipped=%d manual=%d",
+        "dry-run" if dry_run else "apply",
+        plan.digest[:12],
+        len(changes),
+        len(report.skipped),
+        len(drift.manual),
+    )
+    return report
+
+
+def _drift_statements(drift: SchemaDrift) -> dict[str, str]:
+    """迁移能自己补的差异 → 语句。"""
+    return {
+        **{table.table_name: table.idempotent_sql for table in drift.create},
+        **{
+            f"{name}.{column.name}": f"ALTER TABLE `{name}` ADD COLUMN `{column.name}` {column.definition}"
+            for name, column in drift.add_columns
+        },
+    }
+
+
+async def require_schema(
+    pool,
+    db_name: str,
+    extra_check: Callable[[], Awaitable[None]] | None = None,
+    *,
+    shape: Callable[[DatabaseMigrationPlan], DatabaseMigrationPlan] = lambda plan: plan,
+) -> None:
+    """常驻服务启动时核对自己的表，只读。不建表：建表账号的权限不给常驻进程，几个副本也不会同时改表。
+
+    有任何差异、读库出错或超过 30 秒都抛 SchemaNotReadyError，服务不启动。extra_check 是服务自己另加的核对，算在同一个 30 秒里；
+    shape 把声明改成这个库该有的样子（账号目录的各片不全一样）。
+    """
+    rescue = (
+        f"python -m xuanming schemamigrate --db {db_name} --config <cluster toml> --host <host> --port <port> "
+        "--user <schema account> --password <password>"
+    )
+    try:
+        async with asyncio.timeout(STARTUP_CHECK_TIMEOUT_SEC):
+            plan = shape(parse_schema_file(_default_schema_dir() / f"{db_name}_schema.sql"))
+            async with pool.acquire() as conn, conn.cursor() as cur:
+                problems = (await read_drift(cur, plan.tables)).problems
+            if not problems and extra_check is not None:
+                await extra_check()
+    except Exception as exc:
+        raise SchemaNotReadyError(f"cannot check the {db_name} schema ({exc!r}); fix it or run: {rescue}") from exc
+    if problems:
+        raise SchemaNotReadyError(f"{db_name} schema differs from the declaration: {'; '.join(problems)}; run: {rescue}")
 
 
 def _default_schema_dir() -> Path:
-    return Path(__file__).resolve().parents[3] / "config"
+    in_repo = Path(__file__).resolve().parents[3] / "config"
+    return in_repo if in_repo.is_dir() else Path("config")  # 容器里包装在 venv，声明在工作目录 /app/config
+
+
+@dataclass(frozen=True, slots=True)
+class MigrationTarget:
+    """要迁移的一个库：用哪份声明、库名；账号目录的库再加上它是几片里的第几片。"""
+
+    name: str
+    database: str
+    slot: int = 0
+    shards: int = 0  # 0 = 不是账号目录
+
+
+def targets_from_config(paths: Iterable[Path]) -> list[MigrationTarget]:
+    """集群 TOML 里每个服务实际用的库。和服务读同一份配置，库名就不会对不上。"""
+    targets: list[MigrationTarget] = []
+    for path in paths:
+        with path.open("rb") as file:
+            values = tomllib.load(file)
+        for filename in KNOWN_SCHEMA_FILES:
+            name = _normalize_db_name(filename)
+            section = values.get(f"{name}_node") or values.get(name) or {}
+            database = section.get("mysql_database")
+            if database and name == "data_service":
+                shards = section.get("logical_shards", 1)
+                if not valid_shard_count(shards):
+                    raise SchemaValidationError(f"data_service_node.logical_shards must be a divisor of 64, got {shards!r}")
+                targets += [MigrationTarget(name, one, slot, shards)
+                            for slot, one in enumerate(directory_databases(database, shards))]
+                targets.append(MigrationTarget("data_service_ledger", ledger_database(database)))
+            elif database:
+                targets.append(MigrationTarget(name, database))
+        targets += [MigrationTarget("db", f"player_store_{storage}_db")
+                    for storage in values.get("db_node", {}).get("storage_ids", ())]
+    if not targets:
+        raise SchemaValidationError("no mysql_database found in the given config files")
+    return targets
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -956,6 +1329,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--user", default="root", help="MySQL/TiDB username.")
     parser.add_argument("--password", default="", help="MySQL/TiDB password.")
     parser.add_argument("--database", default="", help="Target MySQL/TiDB database name.")
+    parser.add_argument(
+        "--config",
+        type=Path,
+        action="append",
+        default=None,
+        help="Cluster TOML (repeatable): migrate every service's own database, creating missing databases first.",
+    )
     return parser
 
 
@@ -969,33 +1349,50 @@ def _parse_db_filter(values: list[str] | None) -> list[str] | None:
 
 
 async def _run_cli_async(args: argparse.Namespace) -> int:
-    plan = plan_migrations(args.schema_dir, db_filter=_parse_db_filter(args.db))
+    db_filter = _parse_db_filter(args.db)
+    if args.config:
+        if args.database or not args.host:
+            raise ValueError("--config needs --host and cannot be combined with --database")
+        targets = [t for t in targets_from_config(args.config) if db_filter is None or t.name in db_filter]
+    elif args.host and "data_service" in (db_filter or ("data_service",)):
+        raise ValueError("the account directory is sharded, its databases need --config <cluster toml>")
+    else:
+        targets = [MigrationTarget(name, args.database) for name in db_filter or ()]
     if not args.host:
-        if not args.dry_run:
-            # 未提供数据库连接参数时仅输出已校验的迁移计划。
-            print(json.dumps(plan.to_dict(), indent=2, ensure_ascii=False))
-            return 0
-        report = await apply_plan(None, plan, dry_run=True)
-        print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+        plan = plan_migrations(args.schema_dir, db_filter=db_filter)
+        # 没给连接参数：只校验声明并输出计划。
+        result = (await apply_plan(None, plan, dry_run=True)).to_dict() if args.dry_run else plan.to_dict()
+        print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0
 
     import aiomysql
 
-    pool = await aiomysql.create_pool(
-        host=args.host,
-        port=args.port,
-        user=args.user,
-        password=args.password,
-        db=args.database,
-        autocommit=True,
-    )
-    try:
-        report = await apply_plan(pool, plan, dry_run=args.dry_run)
-        print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
-        return 0
-    finally:
-        pool.close()
-        await pool.wait_closed()
+    connection = dict(host=args.host, port=args.port, user=args.user, password=args.password, autocommit=True)
+    exit_code = 0
+    for target in targets:
+        plan = plan_migrations(args.schema_dir, db_filter=[target.name]).databases[0]
+        if target.shards:
+            plan = shard_schema(plan, target.slot, target.shards)
+        if args.config and not args.dry_run:
+            conn = await aiomysql.connect(**connection)
+            try:
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        f"CREATE DATABASE IF NOT EXISTS `{target.database}` CHARACTER SET utf8mb4 COLLATE utf8mb4_bin")
+            finally:
+                conn.close()
+        pool = await aiomysql.create_pool(**connection, db=target.database, init_command=f"SET SESSION {STRICT_MODE}")
+        try:
+            report = await apply_plan(pool, plan, dry_run=args.dry_run)
+            if target.shards and not args.dry_run and not report.manual:
+                await require_shard_row(pool, target.slot, target.shards)
+        finally:
+            pool.close()
+            await pool.wait_closed()
+        print(json.dumps({"database": target.database, **report.to_dict()}, indent=2, ensure_ascii=False))
+        if report.manual:
+            exit_code = EXIT_MANUAL
+    return exit_code
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1003,8 +1400,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return asyncio.run(_run_cli_async(args))
-    except (SchemaValidationError, ValueError, OSError) as exc:
-        logger.error("schemamigrate failed: %s", exc)
+    except MigrationLockBusy as exc:
+        logger.error("schemamigrate: %s; retry when it is done", exc)
+        return EXIT_LOCK_BUSY
+    except (ValueError, OSError, RuntimeError, pymysql.MySQLError) as exc:
+        logger.error("schemamigrate failed: %r", exc)
         return 1
 
 

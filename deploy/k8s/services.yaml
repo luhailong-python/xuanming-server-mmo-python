@@ -51,11 +51,6 @@ spec:
                 secretKeyRef:
                   name: xuanming-secrets
                   key: portal-admin-api-key
-            - name: COMMERCE_ADMIN_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: xuanming-secrets
-                  key: commerce-admin-secret
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001
@@ -142,6 +137,16 @@ spec:
             - name: grpc
               containerPort: 9000
           env:
+            - name: DATA_SERVICE_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: data-service-admin-token
+                  optional: true
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: DATA_SERVICE_MYSQL_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -167,6 +172,61 @@ spec:
                 secretKeyRef:
                   name: xuanming-secrets
                   key: account-directory-secret-payment
+            - name: MMORPG_ROLE_FENCE_SECRET_COORDINATOR
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: role-fence-secret-coordinator
+            - name: MMORPG_ACCOUNT_DIRECTORY_SECRET_SCENE_MANAGER
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: account-directory-secret-scene-manager
+            - name: MMORPG_ACCOUNT_DIRECTORY_SECRET_TRADE
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: account-directory-secret-trade
+            - name: MMORPG_ROLE_FENCE_SECRET_TRADE
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: role-fence-secret-trade
+            - name: MMORPG_ROLE_FENCE_SECRET_DB
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: role-fence-secret-db
+            - name: MMORPG_ROLE_FENCE_SECRET_PLAYER_INBOX
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: role-fence-secret-player-inbox
+            - name: MMORPG_ROLE_FENCE_SECRET_MAIL
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: role-fence-secret-mail
+            - name: MMORPG_ROLE_FENCE_SECRET_GUILD
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: role-fence-secret-guild
+            - name: MMORPG_ROLE_FENCE_SECRET_FRIEND
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: role-fence-secret-friend
+            - name: MMORPG_ROLE_FENCE_SECRET_CHAT
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: role-fence-secret-chat
+            - name: MMORPG_ROLE_FENCE_SECRET_MATCH
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: role-fence-secret-match
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001
@@ -248,6 +308,10 @@ spec:
             - name: grpc
               containerPort: 6000
           env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: DB_MYSQL_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -258,6 +322,11 @@ spec:
                 secretKeyRef:
                   name: xuanming-secrets
                   key: player-store-secret-scene
+            - name: MMORPG_ROLE_FENCE_SECRET_DB
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: role-fence-secret-db
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001
@@ -339,6 +408,10 @@ spec:
             - name: grpc
               containerPort: 50300
           env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: MMORPG_INTERNAL_AUTH_PUBLIC_KEYS
               valueFrom:
                 secretKeyRef:
@@ -425,6 +498,10 @@ spec:
             - name: grpc
               containerPort: 50950
           env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: PLAYER_INBOX_MYSQL_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -435,6 +512,27 @@ spec:
                 secretKeyRef:
                   name: xuanming-secrets
                   key: player-inbox-secret-match
+            - name: MMORPG_ACCOUNT_DIRECTORY_SECRET_SCENE
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: account-directory-secret-scene
+            - name: MMORPG_ROLE_FENCE_SECRET_PLAYER_INBOX
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: role-fence-secret-player-inbox
+            - name: MMORPG_ROLE_FENCE_SECRET_COORDINATOR
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: role-fence-secret-coordinator
+            - name: PLAYER_INBOX_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: player-inbox-admin-token
+                  optional: true
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001
@@ -516,6 +614,10 @@ spec:
             - name: grpc
               containerPort: 50600
           env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: MMORPG_INTERNAL_AUTH_PUBLIC_KEYS
               valueFrom:
                 secretKeyRef:
@@ -602,11 +704,20 @@ spec:
             - name: grpc
               containerPort: 60000
           env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: MMORPG_INTERNAL_AUTH_PUBLIC_KEYS
               valueFrom:
                 secretKeyRef:
                   name: xuanming-secrets
                   key: internal-auth-public-keys
+            - name: MMORPG_ACCOUNT_DIRECTORY_SECRET_SCENE_MANAGER
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: account-directory-secret-scene-manager
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001
@@ -674,6 +785,7 @@ spec:
         app: match
         app.kubernetes.io/part-of: xuanming-python
     spec:
+      serviceAccountName: match
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -688,6 +800,16 @@ spec:
             - name: grpc
               containerPort: 50500
           env:
+            - name: MMORPG_MATCH_MANUAL_RESOLUTION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: match-manual-resolution-secret
+                  optional: true
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: MATCH_MYSQL_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -708,6 +830,11 @@ spec:
                 secretKeyRef:
                   name: xuanming-secrets
                   key: match-ops-caller-secret
+            - name: MMORPG_MATCH_INTERNAL_SECRET_GUILD
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: match-internal-secret-guild
             - name: MMORPG_PLAYER_INBOX_SECRET_MATCH
               valueFrom:
                 secretKeyRef:
@@ -718,11 +845,26 @@ spec:
                 secretKeyRef:
                   name: xuanming-secrets
                   key: rank-producer-secret-match
+            - name: MAIL_PRODUCER_SECRET_MATCH
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: mail-producer-secret-match
             - name: MMORPG_ROLE_FENCE_SECRET_COORDINATOR
               valueFrom:
                 secretKeyRef:
                   name: xuanming-secrets
                   key: role-fence-secret-coordinator
+            - name: MMORPG_ROLE_FENCE_SECRET_MATCH
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: role-fence-secret-match
+            - name: MMORPG_ACCOUNT_DIRECTORY_SECRET_SCENE
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: account-directory-secret-scene
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001
@@ -804,6 +946,10 @@ spec:
             - name: grpc
               containerPort: 50250
           env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: MMORPG_INTERNAL_AUTH_PUBLIC_KEYS
               valueFrom:
                 secretKeyRef:
@@ -890,6 +1036,10 @@ spec:
             - name: grpc
               containerPort: 50700
           env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: CHAT_MYSQL_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -900,6 +1050,11 @@ spec:
                 secretKeyRef:
                   name: xuanming-secrets
                   key: internal-auth-public-keys
+            - name: MMORPG_ROLE_FENCE_SECRET_CHAT
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: role-fence-secret-chat
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001
@@ -981,6 +1136,10 @@ spec:
             - name: grpc
               containerPort: 50900
           env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: MAIL_MYSQL_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -991,6 +1150,41 @@ spec:
                 secretKeyRef:
                   name: xuanming-secrets
                   key: internal-auth-public-keys
+            - name: MMORPG_ASSET_OP_SECRET_MAIL
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: asset-op-secret-mail
+            - name: MAIL_PRODUCER_SECRET_ADMIN
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: mail-producer-secret-admin
+            - name: MAIL_PRODUCER_SECRET_RANK
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: mail-producer-secret-rank
+            - name: MAIL_PRODUCER_SECRET_BATTLE
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: mail-producer-secret-battle
+            - name: MAIL_PRODUCER_SECRET_MATCH
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: mail-producer-secret-match
+            - name: MMORPG_ROLE_FENCE_SECRET_MAIL
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: role-fence-secret-mail
+            - name: MMORPG_ROLE_FENCE_SECRET_COORDINATOR
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: role-fence-secret-coordinator
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001
@@ -1072,6 +1266,10 @@ spec:
             - name: grpc
               containerPort: 51100
           env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: RANK_MYSQL_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -1087,6 +1285,16 @@ spec:
                 secretKeyRef:
                   name: xuanming-secrets
                   key: rank-producer-secret-match
+            - name: RANK_PRODUCER_SECRET_ADMIN
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: rank-producer-secret-admin
+            - name: MAIL_PRODUCER_SECRET_RANK
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: mail-producer-secret-rank
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001
@@ -1168,6 +1376,10 @@ spec:
             - name: grpc
               containerPort: 50400
           env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: FRIEND_MYSQL_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -1178,6 +1390,16 @@ spec:
                 secretKeyRef:
                   name: xuanming-secrets
                   key: internal-auth-public-keys
+            - name: MMORPG_ROLE_FENCE_SECRET_FRIEND
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: role-fence-secret-friend
+            - name: MMORPG_ROLE_FENCE_SECRET_COORDINATOR
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: role-fence-secret-coordinator
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001
@@ -1261,6 +1483,10 @@ spec:
             - name: notify
               containerPort: 18130
           env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: PAYMENT_MYSQL_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -1365,6 +1591,16 @@ spec:
             - name: grpc
               containerPort: 50800
           env:
+            - name: MMORPG_TRADE_MANUAL_RESOLUTION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: trade-manual-resolution-secret
+                  optional: true
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: TRADE_MYSQL_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -1375,6 +1611,36 @@ spec:
                 secretKeyRef:
                   name: xuanming-secrets
                   key: internal-auth-public-keys
+            - name: MMORPG_ASSET_OP_SECRET_TRADE
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: asset-op-secret-trade
+            - name: MMORPG_ACCOUNT_DIRECTORY_SECRET_TRADE
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: account-directory-secret-trade
+            - name: MMORPG_ROLE_FENCE_SECRET_TRADE
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: role-fence-secret-trade
+            - name: MMORPG_ROLE_FENCE_SECRET_COORDINATOR
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: role-fence-secret-coordinator
+            - name: COMMERCE_GATEWAY_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: commerce-gateway-secret
+            - name: COMMERCE_DELIVERY_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: commerce-delivery-secret
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001
@@ -1456,6 +1722,10 @@ spec:
             - name: grpc
               containerPort: 50310
           env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: GUILD_MYSQL_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -1466,6 +1736,26 @@ spec:
                 secretKeyRef:
                   name: xuanming-secrets
                   key: internal-auth-public-keys
+            - name: MMORPG_ROLE_FENCE_SECRET_GUILD
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: role-fence-secret-guild
+            - name: MMORPG_ROLE_FENCE_SECRET_COORDINATOR
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: role-fence-secret-coordinator
+            - name: MMORPG_ASSET_OP_SECRET_GUILD
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: asset-op-secret-guild
+            - name: MMORPG_MATCH_INTERNAL_SECRET_GUILD
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: match-internal-secret-guild
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001
@@ -1547,7 +1837,7 @@ spec:
             - name: http
               containerPort: 18120
           env:
-            - name: MALL_MYSQL_PASSWORD
+            - name: MMORPG_SQL_PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: xuanming-secrets
@@ -1562,6 +1852,16 @@ spec:
                 secretKeyRef:
                   name: xuanming-secrets
                   key: commerce-admin-secret
+            - name: COMMERCE_GATEWAY_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: commerce-gateway-secret
+            - name: COMMERCE_DELIVERY_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: commerce-delivery-secret
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001
@@ -1645,21 +1945,66 @@ spec:
             - name: http
               containerPort: 8082
           env:
-            - name: GM_ADMIN_MYSQL_PASSWORD
+            - name: GM_MYSQL_PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: xuanming-secrets
                   key: mysql-password
-            - name: GM_ADMIN_JWT_SECRET
+            - name: GM_OIDC_CLIENT_SECRET
               valueFrom:
                 secretKeyRef:
                   name: xuanming-secrets
-                  key: gm-admin-jwt-secret
+                  key: gm-oidc-client-secret
             - name: XUANMING_PORTAL_ADMIN_API_KEY
               valueFrom:
                 secretKeyRef:
                   name: xuanming-secrets
                   key: portal-admin-api-key
+            - name: MAIL_PRODUCER_SECRET_ADMIN
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: mail-producer-secret-admin
+            - name: RANK_PRODUCER_SECRET_ADMIN
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: rank-producer-secret-admin
+            - name: COMMERCE_ADMIN_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: commerce-admin-secret
+            - name: MMORPG_LOGIN_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: login-admin-token
+                  optional: true
+            - name: DATA_SERVICE_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: data-service-admin-token
+                  optional: true
+            - name: PLAYER_INBOX_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: player-inbox-admin-token
+                  optional: true
+            - name: MMORPG_MATCH_MANUAL_RESOLUTION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: match-manual-resolution-secret
+                  optional: true
+            - name: MMORPG_TRADE_MANUAL_RESOLUTION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: trade-manual-resolution-secret
+                  optional: true
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001
@@ -1743,11 +2088,11 @@ spec:
             - name: http
               containerPort: 8090
           env:
-            - name: CONFIG_NODE_RELOAD_TOKEN
+            - name: XUANMING_CONFIG_RELOAD_API_KEY
               valueFrom:
                 secretKeyRef:
                   name: xuanming-secrets
-                  key: config-node-reload-token
+                  key: config-reload-api-key
                   optional: true
           securityContext:
             runAsNonRoot: true
@@ -1832,11 +2177,16 @@ spec:
             - name: grpc
               containerPort: 53000
           env:
-            - name: LOGIN_MYSQL_PASSWORD
+            - name: MMORPG_LOGIN_ADMIN_TOKEN
               valueFrom:
                 secretKeyRef:
                   name: xuanming-secrets
-                  key: mysql-password
+                  key: login-admin-token
+                  optional: true
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: MMORPG_GATE_TOKEN_SECRET
               valueFrom:
                 secretKeyRef:
@@ -1847,6 +2197,26 @@ spec:
                 secretKeyRef:
                   name: xuanming-secrets
                   key: account-directory-secret-login
+            - name: MMORPG_INTERNAL_AUTH_PUBLIC_KEYS
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: internal-auth-public-keys
+            - name: LOGIN_NPPA_APP_ID
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: login-nppa-app-id
+            - name: LOGIN_NPPA_BIZ_ID
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: login-nppa-biz-id
+            - name: LOGIN_NPPA_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: login-nppa-secret-key
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001
@@ -1904,7 +2274,9 @@ metadata:
     app: gate
     app.kubernetes.io/part-of: xuanming-python
 spec:
-  replicas: 2
+  # 登录票据绑定具体一台 gate，客户端直连它的对外地址（client_host）：两个副本共用一个地址，一半的客户端会连错台。
+  # 扩容时每台单独一个 Deployment、Service 和 client_host。
+  replicas: 1
   selector:
     matchLabels:
       app: gate
@@ -1932,6 +2304,10 @@ spec:
             - name: ws
               containerPort: 8616
           env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: MMORPG_GATE_TOKEN_SECRET
               valueFrom:
                 secretKeyRef:
@@ -2040,6 +2416,10 @@ spec:
             - name: grpc
               containerPort: 8612
           env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: MMORPG_INTERNAL_AUTH_PUBLIC_KEYS
               valueFrom:
                 secretKeyRef:
@@ -2055,6 +2435,31 @@ spec:
                 secretKeyRef:
                   name: xuanming-secrets
                   key: account-directory-secret-scene
+            - name: MMORPG_ASSET_OP_SECRET_MAIL
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: asset-op-secret-mail
+            - name: MMORPG_ASSET_OP_SECRET_TRADE
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: asset-op-secret-trade
+            - name: MMORPG_ASSET_OP_SECRET_GUILD
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: asset-op-secret-guild
+            - name: MAIL_PRODUCER_SECRET_BATTLE
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: mail-producer-secret-battle
+            - name: MMORPG_BATTLE_TOKEN_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: battle-token-secret
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001
@@ -2119,7 +2524,9 @@ metadata:
     app: battle
     app.kubernetes.io/part-of: xuanming-python
 spec:
-  replicas: 2
+  # 战斗票据绑定具体一台 battle，客户端直连它的对外地址（client_host）：两个副本共用一个地址，一半的客户端会连错台。
+  # 扩容时每台单独一个 Deployment、Service 和 client_host。
+  replicas: 1
   selector:
     matchLabels:
       app: battle
@@ -2147,6 +2554,10 @@ spec:
             - name: ws
               containerPort: 8617
           env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: MMORPG_INTERNAL_AUTH_PUBLIC_KEYS
               valueFrom:
                 secretKeyRef:
@@ -2157,6 +2568,11 @@ spec:
                 secretKeyRef:
                   name: xuanming-secrets
                   key: match-outcome-secret-battle
+            - name: MMORPG_BATTLE_TOKEN_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: xuanming-secrets
+                  key: battle-token-secret
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001

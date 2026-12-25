@@ -3,8 +3,22 @@
 import time
 from collections import Counter
 
+from ..localization import encode
+
 KILL, LEVEL, COMPLETE = 1, 6, 8
 MAX_COUNT = (1 << 32) - 1
+
+# 不能接也不能领时发给客户端的原因：多语言文本号（ServerText.xlsx），注释是中文原文。
+_STATUS_TEXTS = {
+    1: 202133,  # 完成任务目标后领取奖励
+    2: 202134,  # 任务已完成
+    3: 202136,  # 当前状态暂不可领奖，请稍后重试
+    4: 202135,  # 任务已失效
+}
+_TEXT_CONFIG_UNAVAILABLE = 202132  # 任务配置暂不可用
+_TEXT_SAME_TYPE_ACTIVE = 202137  # 请先完成同类型任务
+_TEXT_FEATURE_NOT_OPEN = 202138  # 任务所需玩法暂未开放
+_TEXT_CANNOT_ACCEPT = 202139  # 当前条件下暂不可接取
 
 
 def _has_bit(bits: bytes, index: int | None) -> bool:
@@ -292,7 +306,7 @@ class Missions:
             info = response.missions.add(mission_id=mission_id, scope=key, status=status)
             row = self.tables["Mission"].get(mission_id)
             if row is None:
-                info.unavailable_reason = "任务配置暂不可用"
+                info.unavailable_reason = encode(_TEXT_CONFIG_UNAVAILABLE)
                 continue
             info.configured = True
             info.mission_type, info.mission_sub_type = row.mission_type, row.mission_sub_type
@@ -301,13 +315,16 @@ class Missions:
             info.can_accept = not status and not key and not accept and self.scene.mutable(player)
             info.can_claim = status == 3 and not key and not self._claim_error(scope, row, mission_id) and self.scene.mutable(player)
             if not info.can_accept and not info.can_claim:
-                info.unavailable_reason = {
-                    1: "完成任务目标后领取奖励", 2: "任务已完成", 3: "当前状态暂不可领奖，请稍后重试", 4: "任务已失效",
-                }.get(status, "请先完成同类型任务" if accept == 5000 else "当前条件下暂不可接取")
-                if not status and row.mission_type == 2 and accept != 5000:
+                if status:
+                    info.unavailable_reason = encode(_STATUS_TEXTS[status])
+                elif accept == 5000:
+                    info.unavailable_reason = encode(_TEXT_SAME_TYPE_ACTIVE)
+                elif row.mission_type == 2:
                     from .scene_activity import schedule
 
                     info.unavailable_reason = schedule(self.protocol, self.tables, row, stamp)[1].unavailable_reason
+                else:
+                    info.unavailable_reason = encode(_TEXT_FEATURE_NOT_OPEN if accept == 1003 else _TEXT_CANNOT_ACCEPT)
             for index, (condition, target) in enumerate(self._requirements(row)):
                 objective = info.objectives.add(objective_index=index, condition_id=row.condition_id[index])
                 if condition is None:

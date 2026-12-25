@@ -11,6 +11,7 @@ from ...dualcontrol import ApprovalMissingError, DualControlError, extract_appro
 from .. import keys, tips
 from ..account_deletion import SOURCE_ADMIN, mask_account
 from ..directory import Conflict, Invalid, Missing
+from ..metrics import ADMIN_UNAPPROVED
 from . import RpcAbort, tip
 
 logger = logging.getLogger(__name__)
@@ -71,6 +72,7 @@ def admit_admin_approval(request, method: str, *, allow_unapproved: bool) -> Non
         if not allow_unapproved:
             logger.error("[LoginAdmin] %s refused: dual-control approval record is missing", short)
             raise RpcAbort(grpc.StatusCode.PERMISSION_DENIED, "dual_control_approval_required")
+        ADMIN_UNAPPROVED.inc(method=short)
         logger.error(
             "[LoginAdmin] %s accepted without a dual-control approval record (AdminAllowUnapproved is on)",
             short,

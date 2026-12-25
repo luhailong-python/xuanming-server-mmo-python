@@ -80,9 +80,12 @@ _CT_NS = "http://schemas.openxmlformats.org/package/2006/content-types"
 
 _SUPPORTED_SOURCE_SUFFIXES: frozenset[str] = frozenset({".xlsx", ".csv", ".json"})
 
+# 与 C++ 仓 core/permanent_ids.py 逐字相同：两边的台账是同一种文件。
+_RETIRED_PREFIX = "retired="
 _PERMANENT_ID_HEADER = (
-    "# {name} 表出现过的全部行 id（升序）。由导表器维护，只增不删。\n"
-    "# 表中删除已登记的行 id 将导致导表失败。\n"
+    "# {name} 表出现过的全部行 id,升序。由导表器维护,只增不删(data/AGENTS.md「行 id 只增不删」)。\n"
+    "# 表里删掉这里列出的任何一行,导表即失败;从未发布过的行要删,在同一次提交里把这一行改成 retired=<id> 并写明理由。\n"
+    "# retired=<id>:发布前删掉的行,id 永不复用,表里再出现即导表失败。\n"
 )
 
 
@@ -916,6 +919,9 @@ def parse_table_matrix(
     for col in server_cols:
         if col.has_bit_index and col.data_type not in _INTEGER_BOUNDS:
             raise SchemaError(f"[{table_name}.{col.name}] bit_index column must be an integer type")
+    # 位图按行 id 记位：删掉的 id 再给新行，老存档里那一位就静默算到新行头上。拦删行与复用的是行 id 台账，所以两个选项必须一起写。
+    if any(c.has_bit_index for c in server_cols) and not ids_permanent:
+        raise SchemaError(f"[{table_name}] bit_index requires ids_permanent: saved bitmaps are indexed by row id")
 
     # 显式把主键列的 is_primary_key 标记齐。
     normalized_cols: list[ColumnDef] = []
@@ -1142,66 +1148,72 @@ def _permanent_ids_path(mapping_dir: Path, table_name: str) -> Path:
     return mapping_dir / "permanent_ids" / f"{table_name.lower()}_ids.txt"
 
 
-def _load_permanent_id_ledger(path: Path) -> set[int] | None:
+def _load_permanent_id_ledger(path: Path) -> tuple[set[int], set[int]] | None:
+    """返回 (必须一直留在表里的 id, 发布前删掉、不许再出现的 id)；台账不存在返回 None。"""
     if not path.exists():
         return None
-    ids: set[int] = set()
+    recorded: set[int] = set()
+    retired: set[int] = set()
     for line_no, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
         try:
-            value = int(line)
+            value = int(line.removeprefix(_RETIRED_PREFIX))
         except ValueError as exc:
             raise PermanentIdsError(f"{path}:{line_no}: non-integer row id {line!r}") from exc
-        if value in ids:
+        if value in recorded or value in retired:
             raise PermanentIdsError(f"{path}:{line_no}: duplicate row id {value}")
-        ids.add(value)
-    return ids
+        (retired if line.startswith(_RETIRED_PREFIX) else recorded).add(value)
+    return recorded, retired
 
 
 def validate_permanent_ids(tables: Sequence[ParsedTable], mapping_dir: Path) -> None:
-    """检查声明了 ``ids_permanent`` 的表是否存在已发布行 ID 被删除的情况。"""
+    """声明了 ``ids_permanent`` 的表：在册的行 ID 不许消失，退役的行 ID 不许回来。"""
     errors: list[str] = []
     for table in tables:
         if not table.schema.ids_permanent:
             continue
         path = _permanent_ids_path(mapping_dir, table.schema.name)
-        published = _load_permanent_id_ledger(path)
-        if published is None:
+        ledger = _load_permanent_id_ledger(path)
+        if ledger is None:
             continue
+        recorded, retired = ledger
         pk = table.schema.primary_key
         current = {int(row[pk]) for row in table.rows}
-        removed = sorted(published - current)
-        if removed:
-            sample = ", ".join(str(v) for v in removed[:10])
-            errors.append(
-                f"[{table.schema.name}] {len(removed)} permanent row id(s) removed: {sample}"
-            )
+        for ids, problem in (
+            (recorded - current, f"were removed; keep the row, or for a never released row change its line in {path} to retired=<id>"),
+            (retired & current, "are retired and back in the table; old saves and logs may still mean the old row, use a new id"),
+        ):
+            if ids:
+                sample = ", ".join(str(v) for v in sorted(ids)[:10])
+                errors.append(f"[{table.schema.name}] {len(ids)} permanent row id(s) {problem}: {sample}")
     if errors:
         raise PermanentIdsError("permanent id check failed:\n  " + "\n  ".join(errors))
 
 
 def record_permanent_ids(tables: Sequence[ParsedTable], mapping_dir: Path) -> None:
-    """将 ``ids_permanent`` 表的新增行 ID 持久化到只增不删台账（LF 换行）。"""
+    """将 ``ids_permanent`` 表的新增行 ID 持久化到只增不删台账（LF 换行），退役行原样保留。"""
     for table in tables:
         if not table.schema.ids_permanent:
             continue
         path = _permanent_ids_path(mapping_dir, table.schema.name)
-        published = _load_permanent_id_ledger(path)
+        ledger = _load_permanent_id_ledger(path)
         pk = table.schema.primary_key
         current = {int(row[pk]) for row in table.rows}
-        if published is None:
+        if ledger is None:
             logger.warning("[%s] Permanent id ledger missing; initializing %s", table.schema.name, path)
-            published = set()
-        elif current <= published:
+        recorded, retired = ledger or (set(), set())
+        if ledger is not None and current <= recorded:
             continue
-        merged = sorted(published | current)
+        merged = sorted(recorded | current)
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "w", encoding="utf-8", newline="\n") as f:
             f.write(_PERMANENT_ID_HEADER.format(name=table.schema.name))
             for value in merged:
                 f.write(f"{value}\n")
+            for value in sorted(retired):
+                f.write(f"{_RETIRED_PREFIX}{value}\n")
         logger.info("[%s] Updated permanent id ledger (%d total ids)", table.schema.name, len(merged))
 
 
@@ -1369,11 +1381,11 @@ def _parse_segmented_tip_matrix(
 ) -> tuple[list[TipEntry], dict[str, Any]]:
     """解析 C++ 风格的组头分段 ``Tip.xlsx``（``//group base=N width=M``）。"""
     header = matrix[0] if matrix else []
-    fault_col: int | None = None
-    for idx, val in enumerate(header):
-        if val is not None and str(val).strip().lower() == "fault":
-            fault_col = idx
-            break
+    fault_cols = [idx for idx, val in enumerate(header) if val is not None and str(val).strip().lower() == "fault"]
+    if len(fault_cols) != 1:
+        # 列被删或改名不能悄悄变成「全部不是故障」：那会让带内故障的告警一起消失。
+        raise TipAxisError(f"Tip.xlsx header needs exactly one 'fault' column, found {len(fault_cols)}")
+    fault_col = fault_cols[0]
 
     groups: dict[str, dict[str, Any]] = {}
     current_group: str | None = None
@@ -1381,9 +1393,12 @@ def _parse_segmented_tip_matrix(
         if not row:
             continue
         first = row[0]
-        if _is_empty_cell(first):
+        fault_raw = row[fault_col] if fault_col < len(row) else None
+        text0 = "" if _is_empty_cell(first) else str(first).strip()
+        if groups and (not text0 or text0.startswith("//")) and not _is_empty_cell(fault_raw):
+            raise TipAxisError(f"Tip row {row_num}: fault is set on a row that is not a tip code")
+        if not text0:
             continue
-        text0 = str(first).strip()
         if text0.startswith("//"):
             rest = text0[2:]
             if not rest or rest[0].isspace():
@@ -1410,7 +1425,6 @@ def _parse_segmented_tip_matrix(
             msg = "" if len(row) < 2 or row[1] is None else str(row[1]).strip()
             if not msg:
                 raise TipAxisError(f"Tip row {row_num}: tip {text0!r} has empty text")
-            fault_raw = row[fault_col] if (fault_col is not None and fault_col < len(row)) else None
             is_fault = _parse_fault_flag(fault_raw, f"Tip row {row_num}")
             groups[current_group]["items"].append((text0, msg, is_fault))
 

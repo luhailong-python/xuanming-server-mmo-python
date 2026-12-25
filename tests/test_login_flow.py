@@ -1,5 +1,6 @@
 import asyncio
 import base64
+from dataclasses import replace
 
 import grpc
 import pytest
@@ -7,7 +8,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from login_fakes import FakeRedis
 from xuanming.grpc_runtime import GrpcClient, serve_grpc, session_metadata
-from xuanming.login import keys, tips
+from xuanming.login import keys, queue, tips
 from xuanming.login.caller_auth import CallerVerifier
 from xuanming.login.config import LoginConfig
 from xuanming.login.directory import DataService
@@ -153,7 +154,7 @@ def test_enter_scene_rejection_pushes_failure_tip_to_the_bound_session():
     async def exercise():
         protocol = Protocol()
         cluster, published = Cluster(protocol), []
-        cluster.enter_error = 18
+        cluster.enter_error = 12  # 不可重试的拒绝；15 / 17 / 18 / 19 会先在服务端等（test_login_enter_chain.py）
         ctx = make_context(protocol, cluster, published)
         role = protocol.message("AccountSimplePlayer", player_id=42, class_id=1, gender=1, zone_id=1, name="a")
         cluster.roles["robot_1"] = [role]
@@ -211,6 +212,24 @@ def test_failure_codes_name_the_step_that_failed():
         cancelled = await account_deletion.cancel_deletion(
             ctx, protocol.message("loginpb.CancelAccountDeletionRequest", access_token=pair.access_token), None)
         assert cancelled.error_message.id == tips.ACCOUNT_DELETION_BUSY
+
+    asyncio.run(exercise())
+
+
+def test_gate_login_rejections_use_their_own_non_fault_codes():
+    # 两处都是客户端那一侧的事，回专用码；2026-12-18 前都回 fault=1 的 2015 LoginUnknownError，会被当成服务端故障告警。
+    async def exercise():
+        protocol = Protocol()
+        ctx = make_context(protocol, Cluster(protocol), [])
+        http = await login.run(ctx, protocol.message("loginpb.LoginRequest", account="robot_1", password=PASSWORD),
+                               None)
+        bind = protocol.message("loginpb.LoginRequest", auth_type="access_token", auth_token=http.access_token)
+        borrowed = details(protocol, ticket_account_digest=queue.ticket_account_digest("someone_else"))
+        assert (await login.run(ctx, bind, borrowed)).error_message.id == tips.GATE_TICKET_ACCOUNT_MISMATCH
+
+        ctx.config = replace(ctx.config, legacy_gate_login_enabled=False)
+        legacy = protocol.message("loginpb.LoginRequest", account="robot_1", password=PASSWORD)
+        assert (await login.run(ctx, legacy, details(protocol))).error_message.id == tips.LEGACY_GATE_LOGIN_DISABLED
 
     asyncio.run(exercise())
 

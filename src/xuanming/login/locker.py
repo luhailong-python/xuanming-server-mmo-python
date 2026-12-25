@@ -32,14 +32,31 @@ class RedisLock:
         self.value = str(uuid.uuid4())
 
     async def acquire(self) -> bool:
-        if await self.redis.set(self.key, self.value, nx=True, px=self.ttl_ms):
-            return True
-        # A replayed SETNX whose first attempt won sees our own value: the lock is ours.
-        current = await self.redis.get(self.key)
+        try:
+            if await self.redis.set(self.key, self.value, nx=True, px=self.ttl_ms):
+                return True
+            # A replayed SETNX whose first attempt won sees our own value: the lock is ours.
+            current = await self.redis.get(self.key)
+        except BaseException:
+            # 命令的结局未知，锁里可能正是自己这一次的值：按属主删掉再报错，不然要等 TTL，期间本人重试一律「登录中」。
+            await self.release_detached()
+            raise
         return current is not None and current.decode() == self.value
 
     async def release(self) -> bool:
         return int(await self.redis.eval(RELEASE, 1, self.key, self.value)) == 1
+
+    async def release_detached(self, timeout: float = 1.0) -> None:
+        """释放不跟着已超时、已取消的请求走，自带时限；按属主比对，删不到别人的锁。放不掉只能等 TTL。"""
+        async def run():
+            try:
+                async with asyncio.timeout(timeout):
+                    if not await self.release():
+                        logger.info("锁已不归本次持有 key=%s", self.key)
+            except Exception:
+                logger.exception("释放锁失败，最长占到 TTL key=%s", self.key)
+
+        await asyncio.shield(asyncio.ensure_future(run()))
 
     async def renew(self) -> bool:
         return int(await self.redis.eval(RENEW, 1, self.key, self.value, self.ttl_ms)) == 1

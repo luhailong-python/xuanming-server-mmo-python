@@ -3,6 +3,7 @@ scene_node_type = 0
 physical_region = 1
 release_track = "stable"
 max_battle_connections = 4096
+# 多个端点用逗号分隔，当前端点不可用就换下一个。各节点不写 node_id：登记时自动占一个空闲号；要固定就在那一段里写，同类型的副本之间不许重复。
 etcd = "etcd:2379"
 kafka = "kafka:9092"
 kafka_generation = 1
@@ -20,9 +21,39 @@ login_redis = "redis://redis-login:6379/0"
 scene_control_redis = "redis://redis-scene-control:6379/0"
 match = "match:50500"
 anomaly_journal = "/var/lib/xuanming/asset-anomaly.json"
+# 本区好友赠礼的发行开关；打开前收件箱 enqueue_types 要同时列出 COSMETIC_GIFT_CREDIT / REFUND / REVOKE 三种。
+cosmetic_gift_send_enabled = false
+# 进场、离场审计快照（整档经存档节点的发件箱落 player_snapshot）。抽样是千分比，1000 = 全量。
+audit_snapshot_login = true
+audit_snapshot_logout = true
+audit_snapshot_sample_per_mille = 1000
+
+# 各进程 /metrics 的监听地址（host:port，不写 host 就是全部网卡）；名字是启动命令，没写的不开，写错拒绝启动。
+# 环境变量 MMORPG_METRICS_PORT 优先。端口与 Go 各服务、C++ 节点相同；同一台机器上起几个进程时自己错开。只给集群内抓取，不要对公网开放。
+[metrics_listen_addr]
+gate = ":9400"
+scene = ":9400"
+battle = ":9400"
+login = ":9101"
+scene-manager = ":9150"
+db = ":9160"
+match = ":9170"
+friend = ":9180"
+player-locator = ":9190"
+router = ":9200"
+chat = ":9210"
+guild = ":9220"
+trade = ":9230"
+mail = ":9240"
+rank = ":9250"
+data-service = ":9260"
+player-inbox = ":9270"
+payment = ":9280"
+content-guard = ":9290"
+mall-game = ":9300"
+gm-admin = ":9310"
 
 [gate]
-node_id = 101
 host = "0.0.0.0"
 port = 8610
 rpc_port = 8615
@@ -32,14 +63,12 @@ client_port = 8610
 websocket_port = 8616
 
 [scene]
-node_id = 102
 host = "0.0.0.0"
 port = 8611
 grpc_port = 8612
 advertise_host = "scene-102"
 
 [battle]
-node_id = 103
 host = "0.0.0.0"
 port = 8613
 grpc_port = 8614
@@ -49,13 +78,11 @@ client_port = 8613
 websocket_port = 8617
 
 [login]
-node_id = 104
 host = "0.0.0.0"
 grpc_port = 53000
 advertise_host = "login-104"
 
 [data_service_node]
-node_id = 105
 host = "0.0.0.0"
 grpc_port = 9000
 advertise_host = "data-service"
@@ -63,13 +90,28 @@ mysql_host = "mysql"
 mysql_port = 3306
 mysql_user = "appuser"
 mysql_database = "mmorpg_global"
+# 账号目录分几个库，64 的约数。建库之后永远不能改，正式环境第一次建库之前改成 64。
 logical_shards = 1
+# 发号地域码 1..63，写进每个永久 id 的最高位。每个地域一个，上线后不换；用过的码永不再给别的地域或别的部署。
+id_issuer_region = 1
 max_players_per_account = 5
 storage_ids = [1000000]
 merged_zone_refresh_sec = 5
+# 审计数据保留多少天：存档快照、货币与物品流水。
+audit_snapshot_days = 14
+audit_transaction_log_days = 180
+
+# 删角、寄售、申请注销先问这六个业务有没有在途的事，删完再让它们清数据。
+# 少一个，或没配 MMORPG_ROLE_FENCE_SECRET_COORDINATOR，这三件事一律回「稍后再试」。
+[data_service_node.role_fence_participants]
+guild = "guild:50310"
+friend = "friend:50400"
+match = "match:50500"
+trade = "trade:50800"
+mail = "mail:50900"
+player_inbox = "player-inbox:50950"
 
 [router_node]
-node_id = 106
 host = "0.0.0.0"
 grpc_port = 50600
 advertise_host = "client-rpc-router"
@@ -82,7 +124,6 @@ breaker_failure_threshold = 5
 breaker_open_duration_ms = 10000
 
 [db_node]
-node_id = 107
 host = "0.0.0.0"
 grpc_port = 6000
 advertise_host = "db"
@@ -94,7 +135,6 @@ sql_timeout_sec = 12.0
 lock_wait_timeout_sec = 10
 
 [player_locator_node]
-node_id = 108
 host = "0.0.0.0"
 grpc_port = 50300
 advertise_host = "player-locator"
@@ -102,7 +142,6 @@ etcd_lease_ttl_sec = 60
 default_disconnect_lease_sec = 30
 
 [player_inbox_node]
-node_id = 109
 host = "0.0.0.0"
 grpc_port = 50950
 advertise_host = "player-inbox"
@@ -113,14 +152,12 @@ mysql_database = "mmorpg_player_inbox"
 enqueue_types = ["PLAYER_INBOX_MSG_BATTLE_SETTLEMENT"]
 
 [scene_manager_node]
-node_id = 110
 host = "0.0.0.0"
 grpc_port = 60000
 advertise_host = "scene-manager"
 etcd_lease_ttl_sec = 60
 
 [match_node]
-node_id = 115
 host = "0.0.0.0"
 grpc_port = 50500
 advertise_host = "match"
@@ -128,9 +165,13 @@ mysql_host = "mysql"
 mysql_port = 3306
 mysql_user = "appuser"
 mysql_database = "mmorpg_match"
+content_guard = "content-guard:50250"
+mail_service = "mail:50900"
+rank_endpoint = "rank:51100"
+# battle 所在的 K8s 命名空间：崩掉的战斗服，Pod 没了就提前作废它上面的局。写错会误作废；不在 K8s 里不用。
+battle_pod_namespace = "xuanming"
 
 [content_guard_node]
-node_id = 111
 host = "0.0.0.0"
 grpc_port = 50250
 advertise_host = "content-guard"
@@ -138,7 +179,6 @@ lease_ttl_sec = 60
 require_lexicon = false
 
 [chat_node]
-node_id = 112
 host = "0.0.0.0"
 grpc_port = 50700
 advertise_host = "chat"
@@ -150,7 +190,6 @@ content_guard = "content-guard:50250"
 content_guard_optional = true
 
 [mail_node]
-node_id = 113
 host = "0.0.0.0"
 grpc_port = 50900
 advertise_host = "mail"
@@ -160,7 +199,6 @@ mysql_user = "appuser"
 mysql_database = "mmorpg_mail"
 
 [rank_node]
-node_id = 114
 host = "0.0.0.0"
 grpc_port = 51100
 advertise_host = "rank"
@@ -168,10 +206,9 @@ mysql_host = "mysql"
 mysql_port = 3306
 mysql_user = "appuser"
 mysql_database = "mmorpg_rank"
-mail_rpc = "mail:50900"
+mail_service = "mail:50900"
 
 [friend_node]
-node_id = 116
 host = "0.0.0.0"
 grpc_port = 50400
 advertise_host = "friend"
@@ -181,10 +218,14 @@ mysql_user = "appuser"
 mysql_database = "mmorpg_friend"
 
 [payment_node]
-node_id = 117
 host = "0.0.0.0"
 grpc_port = 51200
 advertise_host = "payment"
+# 支付缺省全关：渠道都不开，platforms 留空，任何平台都下不了单。本地联调要走 devpay 时改成 mode = "dev"、
+# devpay_enabled = true，在 platforms 里给平台列上 "devpay"，再设环境变量 PAYMENT_DEVPAY_SECRET。
+mode = "prod"
+devpay_enabled = false
+platforms = {}
 notify_host = "0.0.0.0"
 notify_port = 18130
 mysql_host = "mysql"
@@ -194,7 +235,6 @@ mysql_database = "mmorpg_payment"
 mall_base_url = "http://mall:18120"
 
 [trade_node]
-node_id = 118
 host = "0.0.0.0"
 grpc_port = 50800
 advertise_host = "trade"
@@ -204,7 +244,6 @@ mysql_user = "appuser"
 mysql_database = "mmorpg_trade"
 
 [guild_node]
-node_id = 119
 host = "0.0.0.0"
 grpc_port = 50310
 advertise_host = "guild"
@@ -212,6 +251,11 @@ mysql_host = "mysql"
 mysql_port = 3306
 mysql_user = "appuser"
 mysql_database = "mmorpg_guild"
+content_guard = "content-guard:50250"
+# 帮会的银两和物品经场景入账，历练和全天帮战请匹配服开局：
+# 各要一把密钥 MMORPG_ASSET_OP_SECRET_GUILD（与 scene 相同）、MMORPG_MATCH_INTERNAL_SECRET_GUILD（与 match 相同）。
+asset_op_enabled = true
+trials_enabled = true
 
 [mall_game_node]
 host = "0.0.0.0"
@@ -230,11 +274,27 @@ mysql_host = "mysql"
 mysql_port = 3306
 mysql_user = "appuser"
 mysql_database = "mmorpg_gm_admin"
-gateway_url = "http://portal:8081"
-data_service = "data-service:9000"
-player_locator = "player-locator:50300"
-mail_service = "mail:50900"
-login_service = "login-104:53000"
+# 只认企业登录：操作人就是身份提供方的主体声明，双人复核靠它认出两个人。客户端密钥走环境变量 GM_OIDC_CLIENT_SECRET。
+# 本机开发用 identity_mode = "native"（共用口令 GM_ADMIN_TOKEN），那时 host 只能是回环地址。
+identity_mode = "oidc"
+oidc_issuer = "https://idp.example.com/realms/ops"
+oidc_client_id = "xuanming-gm"
+oidc_redirect_uri = "https://gm.example.com/login"  # 与在身份提供方登记的逐字相同
+oidc_role_mapping = { gm-operators = "gm_operator", gm-approvers = "gm_approver", gm-auditors = "gm_auditor" }
+# 带着管理密钥访问各服务：明文只许本机回环和集群内 Service 名（<服务>.<命名空间>.svc），别的地址要 plaintext = false 走 TLS。
+# 各服务的管理口令、密钥走环境变量，变量名与服务自己的相同；哪个没配，对应的运营处置就是关着的。
+plaintext = true
+gateway_url = "http://portal.xuanming.svc:8080"
+scene_etcd_url = "https://etcd.example.com:2379"
+data_service = "data-service.xuanming.svc:9000"
+player_locator = "player-locator.xuanming.svc:50300"
+mail_service = "mail.xuanming.svc:50900"
+login_service = "login.xuanming.svc:53000"
+inbox_service = "player-inbox.xuanming.svc:50950"
+rank_service = "rank.xuanming.svc:51100"
+match_service = "match.xuanming.svc:50500"
+trade_service = "trade.xuanming.svc:50800"
+mall_url = "http://mall-game.xuanming.svc:18120"
 
 [config_node]
 host = "127.0.0.1"

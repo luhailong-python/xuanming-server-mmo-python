@@ -12,13 +12,25 @@ import logging
 import math
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from google.protobuf.message import Message
 
 from ..grpc_runtime import sign_service_call
 from ..protocol import Protocol
+from .errors import BattleOutcomeOriginalError
 from .model import MODE_1V1, MODE_5V5, MODE_PVP_TEAM
+from .rows import (
+    MatchTx,
+    RankedSeasonRow,
+    RankOutboxRow,
+    RankRemovalRow,
+    RankSourceRow,
+    RatingAppliedRow,
+    RatingRow,
+)
+from .tournament_rows import DuplicateRowError
+from .work_owner import owns, rank_source_work
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +56,7 @@ REMOVE_RANK_ENTRY_PATH = "/rankpb.RankAdmin/RemoveRankEntry"
 
 # rank 服务移除条目时的可忽略终态码（榜不存在或已封榜）
 _RANK_ERR_BOARD_NOT_FOUND = 21000
-_RANK_ERR_GENERATION_CLOSED = 21001
+RANK_ERR_GENERATION_CLOSED = 21001
 
 # eBattleOutcome
 _BATTLE_OUTCOME_SIDE_A_WIN = 1
@@ -60,18 +72,6 @@ RATING_OUTCOME_IGNORED = "ignored"
 
 
 @dataclass(frozen=True, slots=True)
-class RatingChange:
-    """单名玩家在一场计分局中的评分变化快照。"""
-
-    player_id: int
-    rating_before_centi: int
-    rating_after_centi: int
-    delta_centi: int
-    games_after: int
-    achieved_ms: int
-
-
-@dataclass(frozen=True, slots=True)
 class RatingApplyResult:
     """单场对局 Elo 落账的权威结果。"""
 
@@ -80,25 +80,7 @@ class RatingApplyResult:
     mode: int
     shard: int = 0
     source_cursor: int = 0
-    unpublished: bool = False
-    changes: tuple[RatingChange, ...] = ()
-
-
-@dataclass(frozen=True, slots=True)
-class RankSourceRow:
-    """``match_rank_source`` 表行快照（一个计分模式的一片来源游标状态）。"""
-
-    source_epoch: int
-    mode: int
-    shard: int
-    produced_cursor: int
-    committed_cursor: int
-    board_id: int
-    stopped: bool
-
-    @property
-    def backlog(self) -> int:
-        return max(0, self.produced_cursor - self.committed_cursor)
+    unpublished: bool = False  # 来源已停写：评分照记，不进榜
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,59 +178,119 @@ def split_result_teams(event: Message) -> tuple[list[int], list[int], bool]:
     return team_a, team_b, True
 
 
-async def apply_battle_result(
-    store,
-    protocol: Protocol,
-    event: Message,
-    *,
-    source_epoch: int = 1,
-    generation: int = 1,
-    round_limit: int = 0,
-    eligible_for_rank: set[int] | None = None,
-) -> RatingApplyResult:
-    """消费一条 ``BattleResultEvent`` 并幂等落账 Elo 与投榜发件箱。
+# -- 入账与投榜来源（在调用方给的行事务里跑）---------------------------------------------------------
 
-    - 非计分模式、未知胜负或队伍形态异常直接返回 ``ignored``；
-    - 相同 ``battle_id`` 与确定性载荷摘要重放返回 ``duplicate``（不重复加分或追加发件箱）；
-    - 相同 ``battle_id`` 但载荷摘要不一致抛 ``BattleOutcomeOriginalError``。
-    """
+
+async def claim_rating(tx: MatchTx, event: Message, stamp: int) -> bool:
+    """登记这一局已入账。同一份结果重放返回 False；同一局换了内容抛 ``BattleOutcomeOriginalError``。"""
     battle_id = int(event.battle_id)
-    mode = int(event.match_mode)
-    if battle_id == 0 or not is_rated_mode(mode):
-        return RatingApplyResult(outcome=RATING_OUTCOME_IGNORED, battle_id=battle_id, mode=mode)
+    digest = hashlib.sha256(event.SerializeToString(deterministic=True)).digest()
+    try:
+        await tx.insert(RatingAppliedRow(battle_id=battle_id, payload_digest=digest, applied_ms=stamp))
+        return True
+    except DuplicateRowError:
+        prior = await tx.get(RatingAppliedRow, battle_id)
+        if prior is None or prior.payload_digest != digest:
+            raise BattleOutcomeOriginalError(f"rating replay digest mismatch battle_id={battle_id}") from None
+        return False
 
-    score_a, round_cap, rated = rated_score_a(event, round_limit=round_limit)
-    if not rated:
-        logger.info("rating battle result ignored battle_id=%d mode=%d outcome=%d", battle_id, mode, int(event.outcome))
-        return RatingApplyResult(outcome=RATING_OUTCOME_IGNORED, battle_id=battle_id, mode=mode)
 
-    team_a, team_b, ok = split_result_teams(event)
-    if not ok:
-        logger.error("rating invalid team structure battle_id=%d mode=%d teams=%d", battle_id, mode, len(event.teams))
-        return RatingApplyResult(outcome=RATING_OUTCOME_IGNORED, battle_id=battle_id, mode=mode)
-
-    if round_cap:
-        logger.info(
-            "rating round limit reached; settling as draw battle_id=%d mode=%d basis=%s rounds=%d",
-            battle_id,
-            mode,
-            round_cap,
-            int(event.total_rounds),
+async def lock_rating(tx: MatchTx, player_id: int, mode: int, stamp: int) -> RatingRow:
+    return await tx.lock_row(
+        RatingRow(
+            player_id=player_id, mode=mode, rating_centi=DEFAULT_RATING_CENTI, updated_ms=stamp, score_changed_ms=stamp
         )
-
-    raw_bytes = event.SerializeToString(deterministic=True)
-    digest = hashlib.sha256(raw_bytes).digest()
-    return await store.apply_rating(
-        battle_id=battle_id,
-        payload_digest=digest,
-        mode=mode,
-        team_a=team_a,
-        team_b=team_b,
-        score_a=score_a,
-        source_epoch=source_epoch,
-        generation=generation,
-        eligible_for_rank=eligible_for_rank,
     )
+
+
+def advance_rating(row: RatingRow, change_centi: int, stamp: int) -> None:
+    """计一局：分数不低于 0，分数没变就不动达成时刻。"""
+    after = max(0, row.rating_centi + change_centi)
+    if after != row.rating_centi:
+        row.score_changed_ms = stamp
+    row.rating_centi, row.games, row.updated_ms = after, row.games + 1, stamp
+
+
+def ratings_before(rows: dict[int, RatingRow], team: list[int]) -> list[int]:
+    """一队开打前的评分；没有行的（已经注销）按默认分算。"""
+    return [rows[pid].rating_centi if pid in rows else DEFAULT_RATING_CENTI for pid in team]
+
+
+def result_members(team_a: list[int], team_b: list[int]) -> list[int]:
+    """两队成员按 ID 升序，就是评分行的加锁顺序。"""
+    members = sorted([*team_a, *team_b])
+    if members[0] == 0 or len(set(members)) != len(members):
+        raise ValueError("battle result has an empty or duplicate member")
+    return members
+
+
+async def append_rank_batch(
+    tx: MatchTx, protocol: Protocol, source: RankSourceRow, battle_id: int, generation: int, entries: list[dict]
+) -> RatingApplyResult:
+    """把这一局的成绩追加到已锁住的来源片。来源停写后到的局评分照记，不进榜。"""
+    result = RatingApplyResult(
+        outcome=RATING_OUTCOME_APPLIED, battle_id=battle_id, mode=source.mode, shard=source.shard,
+        unpublished=bool(entries) and source.stopped,
+    )
+    if not entries or source.stopped:
+        return result
+    cursor = source.produced_cursor + 1
+    batch = protocol.message(
+        "rankpb.SubmitRankScoresRequest",
+        generation=generation, source_epoch=source.source_epoch, source_shard=source.shard, source_cursor=cursor,
+        request_id=battle_id, mode=RANK_SUBMIT_SET,
+    )
+    for entry in entries:
+        batch.entries.add(**entry)
+    await tx.insert(
+        RankOutboxRow(
+            source_epoch=source.source_epoch, mode=source.mode, shard=source.shard, source_cursor=cursor,
+            request_id=battle_id, entries=batch.SerializeToString(deterministic=True),
+        )
+    )
+    await tx.update(source, produced_cursor=cursor)
+    return replace(result, source_cursor=cursor)
+
+
+async def apply_rating(
+    tx: MatchTx, protocol: Protocol, event: Message, team_a: list[int], team_b: list[int], score_a: float
+) -> RatingApplyResult:
+    """普通计分局入账：Elo、投榜批次同一事务落库。
+
+    锁序：参战者的护栏行 → 去重行 → 本模式本片的来源行 → 按 ID 升序的评分行。榜按 ``score_version``（本模式第几局）
+    排先后，它在评分行锁下递增，与分数的先后一致。
+
+    打完到入账之间注销了的人什么都不写：他的收尾清过评分、记过摘榜，再写就又上了榜。对手照常计分。
+    """
+    battle_id, mode, stamp = int(event.battle_id), int(event.match_mode), await tx.now_ms()
+    members = result_members(team_a, team_b)
+    removed = await tx.removed_players(members, lock=True)
+    if not await claim_rating(tx, event, stamp):
+        return RatingApplyResult(outcome=RATING_OUTCOME_DUPLICATE, battle_id=battle_id, mode=mode)
+    source = await tx.lock_row(RankSourceRow(source_epoch=1, mode=mode, shard=rank_source_shard(battle_id)))
+    rows = {pid: await lock_rating(tx, pid, mode, stamp) for pid in members if pid not in removed}
+    delta = compute_elo_delta(ratings_before(rows, team_a), ratings_before(rows, team_b), score_a)
+    for pid, row in rows.items():
+        advance_rating(row, delta if pid in team_a else -delta, stamp)
+    await tx.put(*rows.values())
+    entries = [
+        dict(entity_id=pid, score=row.rating_centi, achieved_ms=row.score_changed_ms, score_version=row.games)
+        for pid, row in rows.items()
+    ]
+    return await append_rank_batch(tx, protocol, source, battle_id, 1, entries)
+
+
+async def stop_rank_source(tx: MatchTx, source_epoch: int, mode: int) -> int:
+    """停写一个计分模式的投榜来源，返回各片最终游标之和，就是封榜要核对的批次总数。
+
+    没打过局的片也建出来标成停写，否则之后第一局会在那一片建出没停写的来源行。
+    """
+    total = 0
+    for shard in range(RANK_SOURCE_SHARDS):
+        source = await tx.lock_row(RankSourceRow(source_epoch=source_epoch, mode=mode, shard=shard, stopped=True))
+        await tx.update(source, stopped=True)
+        total += source.produced_cursor
+    return total
 
 
 # -- 排行榜发件箱投递器（RankOutboxPublisher）---------------------------------------------------------
@@ -268,99 +310,108 @@ class RankOutboxPublisher:
         *,
         rank_call: Callable[[str, bytes], Awaitable[bytes]] | None,
         rank_secret: bytes,
-        source_epoch: int | None = None,
-        period: str = "all",
-        generation: int = 1,
         per_shard_limit: int = 4,
         removal_page_limit: int = 16,
         interval_sec: float = 2.0,
+        round_budget_sec: float = 5.0,
         clock_ms: Callable[[], int] | None = None,
     ) -> None:
         self.protocol = protocol
         self.store = store
         self._rank_call = rank_call
         self._rank_secret = rank_secret
-        self._source_epoch = source_epoch
-        self._period = period
-        self._generation = generation
         self._per_shard_limit = per_shard_limit
         self._removal_page_limit = removal_page_limit
         self._interval_sec = interval_sec
+        self._round_budget_sec = round_budget_sec
+        self._deadline = 0.0
         self._clock_ms = clock_ms or (lambda: time.time_ns() // 1_000_000)
 
-    async def _ensure_board(
-        self,
-        source_epoch: int,
-        mode: int,
-        shards: list[RankSourceRow],
-    ) -> tuple[int, bool]:
-        """确保 ``(source_epoch, mode)`` 已在 rank 服务打开榜并绑定到全部来源片，返回 ``(board_id, opened_now)``。"""
+    @property
+    def configured(self) -> bool:
+        return self._rank_call is not None and len(self._rank_secret) >= 32
+
+    @property
+    def _budget_left(self) -> bool:
+        """这一轮还够不够再投一批。积压时投不完是常态，剩下的下一轮接着投。"""
+        return time.monotonic() < self._deadline
+
+    async def call(self, path: str, request: Message, response_type: str) -> Message:
+        """以 match 的身份签名后调 rank 管理接口。"""
+        sign_service_call(path, request, "match", int(self._clock_ms()), self._rank_secret)
+        raw = await self._rank_call(path, request.SerializeToString(deterministic=True))
+        return self.protocol.parse(response_type, raw)
+
+    async def open_board(self, mode: int, source_epoch: int, season: RankedSeasonRow | None) -> tuple[int, bool]:
+        """向 rank 打开这个来源世代的榜，返回 (榜 ID, 是不是刚建的)。论剑一季一张榜，其余计分模式共用第一代。"""
         board_type = rank_board_type(mode)
         if board_type is None:
             raise ValueError(f"mode {mode} is not a rated mode")
+        req = self.protocol.message(
+            "rankpb.OpenRankGenerationRequest",
+            producer="match",
+            source_epoch=source_epoch,
+            request_id=board_type * 100_000 + source_epoch if season else board_type,
+        )
+        req.board.board_type = board_type
+        req.board.scope = RANK_SCOPE_GLOBAL
+        req.board.period = season.season_key if season else "all"
+        req.board.generation = season.generation if season else 1
+        resp = await self.call(OPEN_RANK_GENERATION_PATH, req, "rankpb.OpenRankGenerationResponse")
+        if int(resp.error_message.id) != 0 or int(resp.board_id) == 0:
+            raise RuntimeError(
+                f"OpenRankGeneration rejected mode={mode} epoch={source_epoch} tip={int(resp.error_message.id)}"
+            )
+        return int(resp.board_id), not resp.duplicated
 
-        board_id = 0
-        unbound = False
-        for row in shards:
-            if row.source_epoch != source_epoch or row.mode != mode:
-                continue
-            if row.board_id == 0:
-                unbound = True
-            elif board_id == 0:
-                board_id = row.board_id
-            elif board_id != row.board_id:
-                raise ValueError(f"inconsistent rank board_id across shards for epoch={source_epoch} mode={mode}")
-
+    async def _ensure_board(self, source_epoch: int, mode: int, shards: list[RankSourceRow]) -> tuple[int, bool]:
+        """确保 ``(source_epoch, mode)`` 已在 rank 服务打开榜并绑定到全部来源片，返回 ``(board_id, opened_now)``。"""
+        bound = {row.board_id for row in shards if (row.source_epoch, row.mode) == (source_epoch, mode)}
+        boards = bound - {0}
+        if len(boards) > 1:
+            raise ValueError(f"inconsistent rank board_id across shards for epoch={source_epoch} mode={mode}")
+        if boards and 0 not in bound:
+            return boards.pop(), False
+        season = None
+        if mode == MODE_PVP_TEAM:
+            seasons = await self.store.run_row_tx(
+                lambda tx: tx.select(RankedSeasonRow, limit=1, source_epoch=source_epoch)
+            )
+            season = seasons[0] if seasons and seasons[0].season_key else None
+        board_id = boards.pop() if boards else (season.rank_board_id if season else 0)
         opened_now = False
         if board_id == 0:
-            generation = self._generation if source_epoch == 1 else source_epoch
-            period = self._period if source_epoch == 1 else f"s{source_epoch}"
-            request_id = board_type if source_epoch == 1 else ((source_epoch << 16) | board_type)
-            req = self.protocol.message(
-                "rankpb.OpenRankGenerationRequest",
-                producer="match",
-                source_epoch=source_epoch,
-                ascending=False,
-                request_id=request_id,
-            )
-            req.board.board_type = board_type
-            req.board.scope = RANK_SCOPE_GLOBAL
-            req.board.period = period
-            req.board.generation = generation
-            sign_service_call(OPEN_RANK_GENERATION_PATH, req, "match", int(self._clock_ms()), self._rank_secret)
-            raw = await self._rank_call(OPEN_RANK_GENERATION_PATH, req.SerializeToString(deterministic=True))
-            resp = self.protocol.parse("rankpb.OpenRankGenerationResponse", raw)
-            if int(resp.error_message.id) != 0 or int(resp.board_id) == 0:
-                raise RuntimeError(
-                    f"OpenRankGeneration rejected mode={mode} epoch={source_epoch} tip={int(resp.error_message.id)}"
-                )
-            board_id = int(resp.board_id)
-            opened_now = not bool(resp.duplicated)
+            board_id, opened_now = await self.open_board(mode, source_epoch, season)
 
-        if unbound:
-            await self.store.bind_rank_board(source_epoch, mode, board_id)
+        async def bind(tx: MatchTx) -> None:
+            await tx.update_where(
+                RankSourceRow, {"board_id": board_id}, source_epoch=source_epoch, mode=mode, board_id=0
+            )
+            if season is not None:
+                await tx.update_where(
+                    RankedSeasonRow, {"rank_board_id": board_id}, season_id=season.season_id, rank_board_id=0
+                )
+
+        await self.store.run_row_tx(bind)
         return board_id, opened_now
 
     async def _publish_shard(self, board_id: int, row: RankSourceRow) -> tuple[int, int]:
         """按片内游标顺序投递至多 ``per_shard_limit`` 批，返回 ``(submitted, duplicated)``。"""
+        key = {"source_epoch": row.source_epoch, "mode": row.mode, "shard": row.shard}
         committed = row.committed_cursor
-        submitted = 0
-        duplicated = 0
-        sent = 0
-        while committed < row.produced_cursor and sent < self._per_shard_limit:
-            next_cursor = committed + 1
-            body = await self.store.get_rank_outbox_entry(row.source_epoch, row.mode, row.shard, next_cursor)
-            if body is None:
-                raise RuntimeError(
-                    f"missing match_rank_outbox entry epoch={row.source_epoch} mode={row.mode} "
-                    f"shard={row.shard} cursor={next_cursor}"
-                )
-            req = self.protocol.parse("rankpb.SubmitRankScoresRequest", body)
+        submitted = duplicated = 0
+        while (
+            committed < row.produced_cursor and submitted + duplicated < self._per_shard_limit and self._budget_left
+        ):
+            entry = await self.store.run_row_tx(
+                lambda tx, cursor=committed + 1: tx.get(RankOutboxRow, *key.values(), cursor)
+            )
+            if entry is None:
+                raise RuntimeError(f"missing match_rank_outbox entry {key} cursor={committed + 1}")
+            req = self.protocol.parse("rankpb.SubmitRankScoresRequest", entry.entries)
             req.ClearField("auth")
             req.board_id = board_id
-            sign_service_call(SUBMIT_RANK_SCORES_PATH, req, "match", int(self._clock_ms()), self._rank_secret)
-            raw = await self._rank_call(SUBMIT_RANK_SCORES_PATH, req.SerializeToString(deterministic=True))
-            resp = self.protocol.parse("rankpb.SubmitRankScoresResponse", raw)
+            resp = await self.call(SUBMIT_RANK_SCORES_PATH, req, "rankpb.SubmitRankScoresResponse")
             reached = int(resp.committed_cursor)
             tip = int(resp.error_message.id)
             if tip != 0 or reached < int(req.source_cursor) or (reached > int(req.source_cursor) and not resp.duplicated):
@@ -368,72 +419,68 @@ class RankOutboxPublisher:
                     f"SubmitRankScores did not confirm contiguous cursor board_id={board_id} "
                     f"shard={row.shard} want={int(req.source_cursor)} got={reached} tip={tip}"
                 )
-            await self.store.advance_rank_committed_cursor(row.source_epoch, row.mode, row.shard, reached)
-            if resp.duplicated:
-                duplicated += 1
-            else:
-                submitted += 1
+            await self.store.run_row_tx(
+                lambda tx, reached=reached: tx.update_where(
+                    RankSourceRow, {"committed_cursor": reached}, **key, committed_cursor__lt=reached
+                )
+            )
+            duplicated += bool(resp.duplicated)
+            submitted += not resp.duplicated
             committed = reached
-            sent += 1
         return submitted, duplicated
 
-    async def _publish_removals(self, boards_by_mode: dict[int, int]) -> tuple[int, int]:
-        """投递删角产生的待摘榜记录，确认后删除本地行。"""
+    async def _publish_removals(self, latest_board: dict[int, tuple[int, int]]) -> tuple[int, int]:
+        """投递删角产生的待摘榜记录，确认后删除本地行。``latest_board``：模式 -> 最新一代的 (世代, 榜 ID)。"""
         processed = 0
         errors = 0
-        for mode, player_id in await self.store.list_rank_removals(limit=self._removal_page_limit):
-            board_id = boards_by_mode.get(mode, 0)
+        for row in await self.store.run_row_tx(lambda tx: tx.select(RankRemovalRow, limit=self._removal_page_limit)):
+            generation, board_id = latest_board.get(row.mode, (0, 0))
             if board_id == 0:
                 continue
+            if not self._budget_left:
+                break
             try:
                 req = self.protocol.message(
                     "rankpb.RemoveRankEntryRequest",
-                    board_id=board_id,
-                    generation=self._generation,
-                    entity_id=player_id,
-                    request_id=player_id,
+                    board_id=board_id, generation=generation, entity_id=row.player_id, request_id=row.player_id,
                 )
-                sign_service_call(REMOVE_RANK_ENTRY_PATH, req, "match", int(self._clock_ms()), self._rank_secret)
-                raw = await self._rank_call(REMOVE_RANK_ENTRY_PATH, req.SerializeToString(deterministic=True))
-                resp = self.protocol.parse("rankpb.RankAdminResponse", raw)
+                resp = await self.call(REMOVE_RANK_ENTRY_PATH, req, "rankpb.RankAdminResponse")
                 tip = int(resp.error_message.id)
-                if tip not in (0, _RANK_ERR_GENERATION_CLOSED, _RANK_ERR_BOARD_NOT_FOUND):
-                    raise RuntimeError(f"RemoveRankEntry rejected mode={mode} player={player_id} tip={tip}")
-                await self.store.delete_rank_removal(mode, player_id)
+                if tip not in (0, RANK_ERR_GENERATION_CLOSED, _RANK_ERR_BOARD_NOT_FOUND):
+                    raise RuntimeError(f"RemoveRankEntry rejected mode={row.mode} player={row.player_id} tip={tip}")
+                await self.store.run_row_tx(
+                    lambda tx, row=row: tx.delete_where(RankRemovalRow, mode=row.mode, player_id=row.player_id)
+                )
                 processed += 1
             except Exception:
                 logger.warning(
-                    "rank publisher removal failed mode=%d player_id=%d",
-                    mode,
-                    player_id,
-                    exc_info=True,
+                    "rank publisher removal failed mode=%d player_id=%d", row.mode, row.player_id, exc_info=True
                 )
                 errors += 1
         return processed, errors
 
     async def run_once(self) -> RankPublishStats:
         """执行一轮榜绑定、积压分片顺发与删角摘榜。"""
-        if self._rank_call is None or len(self._rank_secret) < 32:
+        if not self.configured:
             return RankPublishStats()
+        self._deadline = time.monotonic() + self._round_budget_sec
 
-        shards = await self.store.list_rank_sources(source_epoch=self._source_epoch)
+        shards = await self.store.run_row_tx(lambda tx: tx.select(RankSourceRow))
         boards_opened = 0
         batches_submitted = 0
         batches_duplicated = 0
         errors = 0
 
         boards: dict[tuple[int, int], int] = {}
-        latest_board_by_mode: dict[int, int] = {}
+        latest_board: dict[int, tuple[int, int]] = {}
         for row in shards:
             key = (row.source_epoch, row.mode)
             if key in boards:
                 continue
+            boards[key] = 0
             try:
-                bid, opened = await self._ensure_board(row.source_epoch, row.mode, shards)
-                boards[key] = bid
-                latest_board_by_mode[row.mode] = bid
-                if opened:
-                    boards_opened += 1
+                boards[key], opened = await self._ensure_board(row.source_epoch, row.mode, shards)
+                boards_opened += opened
             except Exception:
                 logger.warning(
                     "rank publisher bind board failed epoch=%d mode=%d",
@@ -441,14 +488,18 @@ class RankOutboxPublisher:
                     row.mode,
                     exc_info=True,
                 )
-                boards[key] = 0
                 errors += 1
+            latest_board[row.mode] = max(latest_board.get(row.mode, (0, 0)), (row.source_epoch, boards[key]))
 
-        # 积压越多的片越先投，避免高号片饥饿（与 Go orderRankShardsByBacklog 一致）
-        ordered = sorted(shards, key=lambda r: (-r.backlog, r.source_epoch, r.mode, r.shard))
+        # 只投归本副本的片；积压越多的片越先投，避免高号片饥饿（与 Go orderRankShardsByBacklog 一致）
+        owned = {mode: await self.store.owned_work(rank_source_work(mode)) for mode in {row.mode for row in shards}}
+        ordered = sorted(
+            (row for row in shards if owns(owned[row.mode], row.shard)),
+            key=lambda r: (-r.backlog, r.source_epoch, r.mode, r.shard),
+        )
         for row in ordered:
-            if row.backlog <= 0:
-                continue
+            if row.backlog <= 0 or not self._budget_left:
+                break
             board_id = boards.get((row.source_epoch, row.mode), 0)
             if board_id == 0:
                 continue
@@ -466,7 +517,7 @@ class RankOutboxPublisher:
                 )
                 errors += 1
 
-        removals_processed, removal_errors = await self._publish_removals(latest_board_by_mode)
+        removals_processed, removal_errors = await self._publish_removals(latest_board)
         errors += removal_errors
         return RankPublishStats(
             boards_opened=boards_opened,

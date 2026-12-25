@@ -2,7 +2,10 @@
 
 import asyncio
 import contextvars
+import itertools
 import logging
+import random
+import time
 from dataclasses import dataclass
 
 from .. import gate_commands, keys, login_session, session_fence, tips
@@ -10,13 +13,19 @@ from ..cellroute import CellRouteError, check_cell_route_ownership
 from ..directory import REMOVED_APPEARANCE, Conflict, DirectoryError, Missing
 from ..locker import RedisLock
 from ..session_fence import Outcome
-from ..sessions import Decision, SessionChanged, decide, mint_login_generation, set_idempotency
+from ..sessions import (Decision, SessionChanged, SessionCleanupPending, decide, mint_login_generation,
+                        set_idempotency)
 from . import tip
 
 logger = logging.getLogger(__name__)
 _COMMIT_ATTEMPTS = 3
 _COMPENSATION_TIMEOUT = 10
 _PROBE_TIMEOUT = 2
+# scene_manager 约定「过一会儿自己就好」的四个拒绝码：同一请求还在执行、再入屏障没过、源 scene 还没落盘、归属被并发落点抢先。
+_TRANSIENT_ENTER_SCENE = frozenset((15, 17, 18, 19))
+# 提交会话时等上一条会话清理完、进场时等 scene_manager 放行，两处合用一份预算：等的常常是同一道再入屏障（缺省 20 秒），
+# 各给一份最坏会超过客户端等进场通知的 60 秒。到点就按最后一次拒绝收尾，客户端照旧收 3023。
+_WAIT_BUDGET, _FIRST_WAIT, _MAX_WAIT = 25.0, 0.2, 2.0
 
 # 后台入场链显式绑定的 player_id 日志上下文字段（对齐 Go entergamelogic.go tracing.Detach + player_id）。
 ENTER_GAME_PLAYER_ID: contextvars.ContextVar[int] = contextvars.ContextVar("enter_game_player_id", default=0)
@@ -42,6 +51,7 @@ class EnterState:
     conn: str
     fence_gen: int
     owner_revision: int
+    minor_play_deadline_ms: int  # 未成年人当天能玩到的时刻，0 = 不限；随会话记录写进 player_locator
 
 
 async def run(ctx, request, details):
@@ -87,21 +97,35 @@ async def run(ctx, request, details):
         return fail(tips.REDIS_ERROR)
     handed_off = False
     try:
+        # 账本读不了就不受理：不知道截止时刻的会话不能放进世界，否则带着月卡断线之后会被一直托管下去。
+        deadline_ms = 0
+        if ctx.anti_addiction is not None:
+            try:
+                deadline_ms = await ctx.anti_addiction.ledger.renew(conn)
+            except Exception:
+                logger.exception("EnterGame 读不到防沉迷账本 player=%d", request.player_id)
+                return fail(tips.REDIS_ERROR)
         try:
-            owned = await ctx.data.lookup_role(request.player_id)
+            owned = await ctx.data.lookup_role(request.player_id, include_account_state=True)
+            if owned.account == account and owned.role.appearance_id == REMOVED_APPEARANCE:
+                # 目录里的外观只是存档的副本：拒绝之前先向存档对一次账再重读，没对上账就按目录故障拒绝这一次。
+                await ctx.data.project_role_appearance(request.player_id, owned.role.appearance_id)
+                owned = await ctx.data.lookup_role(request.player_id, include_account_state=True)
         except DirectoryError as error:
             return fail(tips.ENTER_GAME_GUID if isinstance(error, Missing) else tips.ACCOUNT_DATA_LOAD_FAILED)
-        if owned.account != account or owned.role.appearance_id == REMOVED_APPEARANCE:
+        if owned.account != account:
+            return fail(tips.ENTER_GAME_GUID)
+        if owned.account_deletion_state:
+            return fail(tips.ACCOUNT_DELETION_PENDING)
+        if owned.role.appearance_id == REMOVED_APPEARANCE:
             return fail(tips.ENTER_GAME_GUID)
         if owned.trade_listing_id:
-            return fail(tips.IN_PROGRESS)
-        if getattr(owned, "account_deletion_state", 0):
-            return fail(tips.ACCOUNT_DELETION_PENDING)
+            return fail(tips.ROLE_TRADE_FROZEN)
         state = EnterState(
             player_id=request.player_id, session_id=details.session_id, gate_id=str(details.gate_node_id),
             gate_instance_id=details.gate_instance_id, incarnation=details.session_incarnation, account=account,
             request_id=request.request_id, ticket_target_zone_id=details.ticket_target_zone_id, conn=conn,
-            fence_gen=fence_gen, owner_revision=owned.owner_revision,
+            fence_gen=fence_gen, owner_revision=owned.owner_revision, minor_play_deadline_ms=deadline_ms,
         )
         detached = detach_enter_context(state.player_id)
 
@@ -115,25 +139,16 @@ async def run(ctx, request, details):
                 raise
 
         if not ctx.submit(_run_detached()):
-            return fail(tips.IN_PROGRESS)
+            return fail(tips.ENTER_GAME_BUSY)  # 链没启动、确定没受理；回「登录中」会让客户端白等一条不存在的链
         handed_off = True
     finally:
         if not handed_off:
-            await _release(lock, request.player_id)
+            await lock.release_detached(3)
     # Accepted, not entered: failures later reach the client as tip 3023 through the gate.
     response.ClearField("error_message")
     response.player_id = request.player_id
     response.owner_revision = owned.owner_revision
     return response
-
-
-async def _release(lock, player_id: int) -> None:
-    try:
-        async with asyncio.timeout(3):
-            if not await lock.release():
-                logger.info("玩家锁已不归本链持有 player=%d", player_id)
-    except Exception:
-        logger.exception("释放玩家锁失败 player=%d", player_id)
 
 
 async def _chain(ctx, state: EnterState, lock) -> None:
@@ -162,7 +177,7 @@ async def _chain(ctx, state: EnterState, lock) -> None:
     finally:
         heartbeat.cancel()
         await asyncio.gather(heartbeat, return_exceptions=True)
-        await _release(lock, state.player_id)
+        await lock.release_detached(3)
     if failed:
         await _notify_failed(ctx, state, bind_sent[0])
 
@@ -187,10 +202,28 @@ async def _recheck_role(ctx, state: EnterState) -> None:
         raise Conflict("角色归属已变化")
 
 
+async def _recheck_fence(ctx, state: EnterState, next_step: str) -> None:
+    """连接已断开，或受理之后离开过游戏，链到此为止。"""
+    outcome = await session_fence.recheck(ctx.login_redis, state.conn, state.fence_gen)
+    if outcome is not Outcome.OK:
+        raise RuntimeError(f"session fence {outcome.value} before {next_step}")
+
+
+async def _wait_for_retry(ctx, attempt: int, wait_until: float) -> bool:
+    """等到第 ``attempt`` 次重试（从 0 起）该发的时候：逐次加倍、封顶，再随机缩短，免得一起回来的人踩同一个节拍。
+
+    False = 不要再试，按手上这次拒绝收尾：预算内等不完这一次，或者 ``pause_chain`` 说不要再等。
+    """
+    wait = min(_FIRST_WAIT * 2 ** min(attempt, 10), _MAX_WAIT)
+    wait = random.uniform(wait / 2, wait)
+    return wait_until - time.monotonic() >= wait and await ctx.pause_chain(wait)
+
+
 async def _apply(ctx, state: EnterState, bind_sent: list) -> None:
     protocol = ctx.protocol
     await _recheck_role(ctx, state)
-    existing, decision, generation, version = await _commit_session(ctx, state)
+    wait_until = time.monotonic() + _WAIT_BUDGET
+    existing, decision, generation, version = await _commit_session(ctx, state, wait_until)
     await _bind_fence(ctx, state)
     event = protocol.message(
         "contracts.kafka.BindSessionEvent", session_id=state.session_id, player_id=state.player_id,
@@ -216,22 +249,12 @@ async def _apply(ctx, state: EnterState, bind_sent: list) -> None:
         zone = home if (home and home != own_zone) else own_zone
     else:
         zone = own_zone
-    outcome = await session_fence.recheck(ctx.login_redis, state.conn, state.fence_gen)
-    if outcome is not Outcome.OK:
-        raise RuntimeError(f"session fence {outcome.value} before EnterScene")
-    try:
-        await _recheck_role(ctx, state)
-    except Exception:
-        await _compensate(ctx, state, place_lease=False)
-        raise
     request = protocol.message(
         "scene_manager.EnterSceneRequest", player_id=state.player_id, scene_id=0, session_id=state.session_id,
         request_id=state.request_id, gate_id=state.gate_id, gate_instance_id=state.gate_instance_id,
         gate_zone_id=own_zone, zone_id=zone, login_generation=generation, owner_revision=state.owner_revision,
     )
-    raw = await ctx.scene_manager_call("/scene_manager.SceneManager/EnterScene", request.SerializeToString(),
-                                       timeout=ctx.config.scene_manager_timeout)
-    reply = protocol.parse("scene_manager.EnterSceneResponse", raw)
+    reply = await _enter_scene(ctx, state, request, wait_until)
     if reply.error_code:
         raise RuntimeError(f"scene_manager rejected EnterScene: code={reply.error_code} msg={reply.error_message}")
     if reply.HasField("redirect"):
@@ -242,9 +265,35 @@ async def _apply(ctx, state: EnterState, bind_sent: list) -> None:
         logger.exception("写入登录幂等键失败 player=%d", state.player_id)
 
 
-async def _commit_session(ctx, state: EnterState):
+async def _enter_scene(ctx, state: EnterState, request, wait_until: float):
+    """复查栅栏与归属之后进场；scene_manager 回可重试的瞬时拒绝时，等一等把同一个请求原样再发一次。
+
+    重发是安全的：``request_id`` 不变，scene_manager 只缓存成功应答，拒绝时会释放去重占位。
+    每次发之前都复查，等待期间断开了、离开了或角色被冻结就不再发。返回最后一次应答。
+    """
+    payload = request.SerializeToString()
+    for resend in itertools.count():
+        await _recheck_fence(ctx, state, "EnterScene")
+        try:
+            await _recheck_role(ctx, state)
+        except Exception:
+            await _compensate(ctx, state, place_lease=False)
+            raise
+        raw = await ctx.scene_manager_call("/scene_manager.SceneManager/EnterScene", payload,
+                                           timeout=ctx.config.scene_manager_timeout)
+        reply = ctx.protocol.parse("scene_manager.EnterSceneResponse", raw)
+        if reply.error_code not in _TRANSIENT_ENTER_SCENE:
+            return reply
+        logger.info("scene_manager 要求稍后再进场 player=%d code=%d resend=%d", state.player_id, reply.error_code, resend)
+        if not await _wait_for_retry(ctx, resend, wait_until):
+            return reply
+
+
+async def _commit_session(ctx, state: EnterState, wait_until: float):
+    """读会话 → 定决策 → 铸代次 → 提交；记录在读写之间变了立刻重做，上一条会话还在清理就等一等再重做。"""
     locator = ctx.locator
-    for attempt in range(1, _COMMIT_ATTEMPTS + 1):
+    attempt, cleanup_waits = 1, 0
+    while True:
         existing = await locator.get(state.player_id)
         decision = decide(existing, state.account)
         generation = await mint_login_generation(ctx.player_redis, state.player_id,
@@ -254,15 +303,17 @@ async def _commit_session(ctx, state: EnterState):
                 updated = await locator.reconnect(
                     player_id=state.player_id, session_id=state.session_id, gate_id=state.gate_id,
                     gate_instance_id=state.gate_instance_id, incarnation=state.incarnation, account=state.account,
-                    request_id=state.request_id, login_generation=generation)
+                    request_id=state.request_id, login_generation=generation,
+                    minor_play_deadline_ms=state.minor_play_deadline_ms)
                 return existing, decision, generation, updated.session_version
             session = locator.online_session(
                 existing, player_id=state.player_id, session_id=state.session_id, gate_id=state.gate_id,
                 gate_instance_id=state.gate_instance_id, incarnation=state.incarnation, account=state.account,
-                request_id=state.request_id, login_generation=generation)
+                request_id=state.request_id, login_generation=generation,
+                minor_play_deadline_ms=state.minor_play_deadline_ms)
             try:
                 await locator.set(session)
-            except SessionChanged:
+            except (SessionChanged, SessionCleanupPending):
                 raise
             except Exception:
                 if decision is Decision.REPLACE and await _committed_despite_error(ctx, state, generation):
@@ -272,10 +323,17 @@ async def _commit_session(ctx, state: EnterState):
             if decision is Decision.REPLACE:
                 await _kick_replaced(ctx, existing, state, generation)
             return existing, decision, generation, session.session_version
+        except SessionCleanupPending:  # 不占重做次数：清理通常一两秒，场景服被强杀过的要等再入屏障
+            logger.info("上一条会话还在清理，等待后重做提交 player=%d waits=%d", state.player_id, cleanup_waits)
+            if not await _wait_for_retry(ctx, cleanup_waits, wait_until):
+                raise
+            cleanup_waits += 1
+            await _recheck_fence(ctx, state, "redoing the session commit")
         except SessionChanged:
             if attempt == _COMMIT_ATTEMPTS:
                 raise
             logger.info("会话记录在读写之间变化，重做提交 player=%d attempt=%d", state.player_id, attempt)
+            attempt += 1
 
 
 async def _committed_despite_error(ctx, state: EnterState, generation: int) -> bool:

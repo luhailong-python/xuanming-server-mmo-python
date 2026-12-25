@@ -12,6 +12,8 @@ from typing import Protocol as TypingProtocol, TypeVar
 
 from google.protobuf.message import DecodeError, Message
 
+from ..data.id_segments import work_shard
+from ..dualcontrol import extract_approval
 from ..grpc_runtime import service_digest, sign_service_call
 from ..protocol import Protocol
 from .errors import (
@@ -62,8 +64,10 @@ from .model import (
     MailCampaignRow,
     MailCampaignShardRow,
     MailLimits,
+    MailRequestReceiptRow,
     MailRow,
     MailStateRow,
+    NO_APPROVAL,
     OP_ABANDONED,
     OP_APPLIED,
     OP_MANUAL,
@@ -100,6 +104,7 @@ _GUILD_SERVICE_PREFIX = "/guildpb.GuildService/"
 _GUILD_LOOKUP_TIMEOUT_SEC = 0.3
 _ROLE_FENCE_TIMEOUT_SEC = 2.0
 _ID_ALLOC_TIMEOUT_SEC = 2.0
+PURGE_BATCH_STATEMENTS = 200  # 删角清理逐行删，一批最多这么多行，与 Go rolefence.PurgeBatchStatements 一致
 
 # AssetOp 终结语义枚举（对应 Go assetop.Status）
 FINAL_APPLIED = "applied"
@@ -120,6 +125,11 @@ class _TxRollbackReturn(Exception):
 
 class _DuplicateKeyError(Exception):
     """唯一键或主键冲突（对应 MySQL 1062）。"""
+
+
+def _attachment_pending(claim_state: int, expire_ms: int, now_ms: int) -> bool:
+    """附件还没领完，这一封不能删。能领没领的过期之后不算；领取在途、转人工的一直算。"""
+    return is_protected_claim_state(claim_state) or (claim_state == CLAIM_UNCLAIMED and expire_ms > now_ms)
 
 
 class GuildDirectory(TypingProtocol):
@@ -260,6 +270,8 @@ class MailTx(TypingProtocol):
     async def ensure_mail_box(self, player_id: int, now_ms: int) -> None: ...
     async def lock_mail_box(self, player_id: int) -> None: ...
 
+    async def get_request_receipt(self, sender_kind: int, request_id: int) -> MailRequestReceiptRow | None: ...
+    async def insert_request_receipt(self, row: MailRequestReceiptRow) -> None: ...
     async def get_message_by_request(self, sender_kind: int, request_id: int) -> MailRow | None: ...
     async def get_message_by_id(self, mail_id: int) -> MailRow | None: ...
     async def get_visible_message(self, mail_id: int, player_id: int, guild_id: int) -> MailRow | None: ...
@@ -303,7 +315,11 @@ class MailTx(TypingProtocol):
     async def insert_mail_state(self, row: MailStateRow) -> None: ...
     async def mark_mail_read(self, player_id: int, mail_id: int, now_ms: int) -> MailStateRow: ...
     async def mark_mail_deleted(self, player_id: int, mail_id: int, now_ms: int) -> None: ...
-    async def list_clearable_read_mail_ids(self, player_id: int, guild_id: int, limit: int) -> list[int]: ...
+    async def mark_mails_deleted(self, player_id: int, mail_ids: Sequence[int], now_ms: int) -> None: ...
+
+    async def list_read_mails(
+        self, player_id: int, guild_id: int, now_ms: int, limit: int
+    ) -> list[tuple[int, int, int]]: ...  # 信箱里现在显示、已经读过的 (mail_id, claim_state, expire_ms)
     async def list_visible_counts(self, player_id: int, guild_id: int, now_ms: int) -> tuple[int, int]: ...
     async def list_visible_page(
         self,
@@ -324,11 +340,12 @@ class MailTx(TypingProtocol):
         self, player_id: int, mail_id: int, op_id: int, new_version: int, old_version: int, now_ms: int
     ) -> bool: ...
 
-    async def get_asset_op_mail_id(self, op_id: int) -> int | None: ...
-    async def lock_asset_op(self, op_id: int) -> MailAssetOpRow | None: ...
+    async def get_asset_op_mail_id(self, op_id: int, player_id: int) -> int | None: ...
+    async def lock_asset_op(self, op_id: int, player_id: int) -> MailAssetOpRow | None: ...
     async def update_asset_op_reschedule(
         self,
         op_id: int,
+        player_id: int,
         next_attempt_ms: int,
         durable: int,
         last_outcome: int,
@@ -339,6 +356,7 @@ class MailTx(TypingProtocol):
     async def update_asset_op_final(
         self,
         op_id: int,
+        player_id: int,
         final_status: int,
         last_outcome: int,
         last_reason: int,
@@ -356,7 +374,9 @@ class MailTx(TypingProtocol):
         now_ms: int,
     ) -> None: ...
 
-    async def sweep_one_mail(self, mail_id: int, cutoff_ms: int, remaining: int) -> tuple[int, int]: ...
+    async def sweep_one_mail(
+        self, mail_id: int, owner_player_id: int, cutoff_ms: int, remaining: int
+    ) -> tuple[int, int]: ...
 
 
 class MailDriver(TypingProtocol):
@@ -367,19 +387,29 @@ class MailDriver(TypingProtocol):
     async def read_role_fence(self, player_id: int) -> RoleFenceRow | None: ...
     async def apply_role_fence_direct(self, state: Message, now_ms: int) -> bool: ...
     async def ensure_mail_box_direct(self, player_id: int, now_ms: int) -> None: ...
+    async def get_request_receipt_direct(self, sender_kind: int, request_id: int) -> MailRequestReceiptRow | None: ...
     async def get_message_by_request_direct(self, sender_kind: int, request_id: int) -> MailRow | None: ...
     async def get_campaign_direct(
         self, sender_kind: int, campaign_id: int, manifest_generation: int
     ) -> MailCampaignRow | None: ...
     async def list_due_ops(
         self, now_ms: int, limit: int, owned_shards: frozenset[int] | None = None
-    ) -> list[int]: ...
+    ) -> list[tuple[int, int]]: ...  # (op_id, player_id)：mail_asset_op 的完整主键
     async def claim_op_direct(
-        self, op_id: int, now_ms: int, lease_until_ms: int, lease_token: int
+        self, op_id: int, player_id: int, now_ms: int, lease_until_ms: int, lease_token: int
     ) -> MailAssetOpRow | None: ...
     async def list_sweep_candidates(
         self, cutoff_ms: int, limit: int, owned_shards: frozenset[int] | None = None
-    ) -> tuple[list[tuple[int, int]], int]: ...
+    ) -> tuple[list[tuple[int, int, int]], int]: ...  # (mail_id, kind, owner_player_id)
+    async def list_terminal_asset_ops(
+        self, cutoff_ms: int, limit: int, owned_shards: frozenset[int] | None = None
+    ) -> list[tuple[int, int]]: ...
+    async def delete_terminal_asset_op(self, op_id: int, player_id: int, cutoff_ms: int) -> bool: ...
+
+
+def _approval_of(request: Message) -> tuple[str, str, str]:
+    record = extract_approval(request)
+    return NO_APPROVAL if record is None else (record.approval_id, record.proposer, record.approver)
 
 
 class MailStoreCore:
@@ -458,7 +488,13 @@ class MailStoreCore:
 
         digest = service_digest(request)
 
-        # 先判重：曾成功的请求不会因满箱、配置变化或过期而被改判。
+        # 先判重：曾成功的请求不会因满箱、配置变化或过期而被改判。先看收据：邮件行被过期清理删掉之后它还在；
+        # 再看邮件行：活动邮件只有占位行，没有收据。
+        receipt = await self._driver.get_request_receipt_direct(int(request.sender_kind), int(request.request_id))
+        if receipt is not None:
+            if receipt.request_hash != digest or receipt.kind != kind:
+                raise MailConflictError("idempotency request hash or kind conflict")
+            return self.protocol.message("mailpb.SendMailResponse", mail_id=receipt.mail_id, duplicated=True)
         old = await self._driver.get_message_by_request_direct(int(request.sender_kind), int(request.request_id))
         if old is not None:
             actual_kind = old.kind
@@ -511,6 +547,7 @@ class MailStoreCore:
             raise MailInvalidError(f"unsupported mail kind={kind}")
 
         mail_id = await self._mail_ids()
+        approval = _approval_of(request)
         personal = kind == MAIL_KIND_PERSONAL
         recipient_id = int(request.recipient_player_id)
         guild_id = int(request.guild_id)
@@ -528,7 +565,8 @@ class MailStoreCore:
                 await tx.lock_mail_box(recipient_id)
 
             async def check_replay() -> tuple[int, bool] | None:
-                prev = await tx.get_message_by_request(int(request.sender_kind), int(request.request_id))
+                key = (int(request.sender_kind), int(request.request_id))
+                prev = await tx.get_request_receipt(*key) or await tx.get_message_by_request(*key)
                 if prev is None:
                     return None
                 if prev.request_hash != digest or prev.kind != kind:
@@ -546,6 +584,25 @@ class MailStoreCore:
             else:
                 await self._check_shared_capacity(tx, guild_id, now)
 
+            # 收据先于邮件行写：它的主键是同一请求并发首发的裁决点，撞键时这笔事务还什么都没写。
+            try:
+                await tx.insert_request_receipt(
+                    MailRequestReceiptRow(
+                        sender_kind=int(request.sender_kind),
+                        request_id=int(request.request_id),
+                        mail_id=mail_id,
+                        request_hash=digest,
+                        kind=kind,
+                        created_ms=now,
+                        approval=approval,
+                    )
+                )
+            except _DuplicateKeyError:
+                replayed = await check_replay()
+                if replayed is None:
+                    raise MailConflictError("duplicate mail key conflict")
+                return replayed
+
             row = MailRow(
                 mail_id=mail_id,
                 owner_player_id=recipient_id,
@@ -559,14 +616,13 @@ class MailStoreCore:
                 attachments=payload,
                 sent_ms=now,
                 expire_ms=expire,
+                approval=approval,
             )
             try:
                 await tx.insert_message(row)
-            except _DuplicateKeyError:
-                replayed = await check_replay()
-                if replayed is None:
-                    raise MailConflictError("duplicate mail key conflict")
-                return replayed
+            except _DuplicateKeyError as exc:
+                # 收据刚写下、邮件行却撞了键：同一请求号正被一封活动邮件占用。整笔回滚（连同收据），发件方重试时按那一封判重。
+                raise StoreUnavailableError("mail request key is taken by a mail without a receipt") from exc
 
             if personal:
                 claim_state = CLAIM_UNCLAIMED if has_attachments(payload) else CLAIM_NONE
@@ -610,6 +666,7 @@ class MailStoreCore:
             raise MailInvalidError("invalid campaign manifest or channel")
 
         mail_id = await self._mail_ids()
+        approval = _approval_of(request)
         now = self._clock_ms()
 
         async def work(tx: MailTx) -> tuple[int, bool]:
@@ -643,6 +700,7 @@ class MailStoreCore:
                 expire_ms=expire_ms,
                 campaign_id=int(request.campaign_id),
                 manifest_generation=int(request.manifest_generation),
+                approval=approval,
             )
             try:
                 await tx.insert_message(placeholder)
@@ -672,6 +730,7 @@ class MailStoreCore:
                 sealed_ms=0,
                 kind=kind,
                 guild_id=int(request.guild_id),
+                approval=approval,
             )
             try:
                 await tx.insert_campaign(camp)
@@ -724,13 +783,7 @@ class MailStoreCore:
                 raise MailInvalidError("imported recipients exceed expected_recipient_count")
 
             try:
-                await tx.insert_campaign_recipients(
-                    int(request.sender_kind),
-                    int(request.campaign_id),
-                    int(request.manifest_generation),
-                    int(request.shard_index),
-                    ids,
-                )
+                await tx.insert_campaign_recipients(camp, int(request.shard_index), ids)
             except _DuplicateKeyError:
                 raise MailConflictError("duplicate recipient across campaign shards")
 
@@ -912,26 +965,17 @@ class MailStoreCore:
                 await self._lock_actor(tx, original)
                 await self._lock_box(tx, original.player_id, now)
                 if clear_read:
-                    targets = await tx.list_clearable_read_mail_ids(
-                        original.player_id, guild_id, MAX_CLEAR_READ_SCAN
-                    )
-                else:
-                    targets = [int(mid) for mid in mail_ids]
-
+                    return await self._clear_read_mails(tx, original.player_id, guild_id, now)
                 deleted: list[int] = []
                 protected: list[int] = []
-                seen: set[int] = set()
-                for mid in targets:
-                    if mid == 0 or mid in seen:
+                for mid in dict.fromkeys(int(mid) for mid in mail_ids):
+                    if mid == 0:
                         continue
-                    seen.add(mid)
                     try:
                         mail, state = await self._materialize(tx, original.player_id, guild_id, mid, now)
                     except (MailNotFoundError, MailExpiredError):
                         continue
-                    if is_protected_claim_state(state.claim_state) or (
-                        state.claim_state == CLAIM_UNCLAIMED and mail.expire_ms > now
-                    ):
+                    if _attachment_pending(state.claim_state, mail.expire_ms, now):
                         protected.append(mid)
                         continue
                     await tx.mark_mail_deleted(original.player_id, mid, now)
@@ -941,6 +985,25 @@ class MailStoreCore:
             return await self._driver.run_tx(work)
 
         return await self._run_guarded(original, once)
+
+    @staticmethod
+    async def _clear_read_mails(
+        tx: MailTx, player_id: int, guild_id: int, now_ms: int
+    ) -> tuple[list[int], list[int]]:
+        """一键清空：信箱里现在显示、已经读过的一次删完，附件没领完的留下。一次有上限，还有剩的再点一次。
+
+        只用两条语句：逐封读、锁、改的话，几百封就超过请求时限、整笔回滚，读过的越多越清不掉。改他状态行的人都先锁
+        mail_box，锁住以后读到的就是最新的，不用再逐封锁。
+        """
+        deleted: list[int] = []
+        protected: list[int] = []
+        for mail_id, claim_state, expire_ms in await tx.list_read_mails(
+            player_id, guild_id, now_ms, MAX_CLEAR_READ_SCAN
+        ):
+            (protected if _attachment_pending(claim_state, expire_ms, now_ms) else deleted).append(mail_id)
+        if deleted:
+            await tx.mark_mails_deleted(player_id, deleted, now_ms)
+        return deleted, protected
 
     async def claim_mail(self, original: RoleOriginal, mail_id: int) -> Message:
         if original.player_id == 0 or mail_id == 0:
@@ -1030,15 +1093,21 @@ class MailStoreCore:
 
     async def list_due_ops(
         self, now_ms: int, limit: int, *, owned_shards: frozenset[int] | None = None
-    ) -> list[int]:
+    ) -> list[tuple[int, int]]:
         if not 1 <= limit <= 1000:
             raise MailInvalidError(f"invalid due op limit={limit}")
         return await self._driver.list_due_ops(now_ms, limit, owned_shards)
 
     async def claim_op(
-        self, op_id: int, now_ms: int, lease_until_ms: int, poison_until_ms: int, lease_token: int
+        self,
+        op_id: int,
+        player_id: int,
+        now_ms: int,
+        lease_until_ms: int,
+        poison_until_ms: int,
+        lease_token: int,
     ) -> PendingAssetOp | None:
-        row = await self._driver.claim_op_direct(op_id, now_ms, lease_until_ms, lease_token)
+        row = await self._driver.claim_op_direct(op_id, player_id, now_ms, lease_until_ms, lease_token)
         if row is None:
             return None
         try:
@@ -1089,12 +1158,13 @@ class MailStoreCore:
         now_ms: int,
     ) -> None:
         async def work(tx: MailTx) -> None:
-            row = await tx.lock_asset_op(op.op_id)
+            row = await tx.lock_asset_op(op.op_id, op.player_id)
             if row is None or row.status != OP_PENDING or row.lease_token != op.lease_token:
                 raise AssetOpLeaseLostError(f"lease lost op_id={op.op_id}")
             last_send = 0 if local else now_ms
             await tx.update_asset_op_reschedule(
                 op.op_id,
+                op.player_id,
                 next_attempt_ms,
                 1 if durable else 0,
                 outcome,
@@ -1135,13 +1205,13 @@ class MailStoreCore:
 
         async def work(tx: MailTx) -> bool:
             await self._lock_box(tx, op.player_id, now_ms)
-            mail_id = await tx.get_asset_op_mail_id(op.op_id)
+            mail_id = await tx.get_asset_op_mail_id(op.op_id, op.player_id)
             if mail_id is None:
                 raise MailNotFoundError(f"asset op missing op_id={op.op_id}")
             state = await tx.lock_mail_state(op.player_id, mail_id)
             if state is None:
                 raise MailNotFoundError(f"mail state missing mail_id={mail_id}")
-            row = await tx.lock_asset_op(op.op_id)
+            row = await tx.lock_asset_op(op.op_id, op.player_id)
             if row is None:
                 raise MailNotFoundError(f"asset op missing op_id={op.op_id}")
             if row.status != OP_PENDING:
@@ -1153,7 +1223,9 @@ class MailStoreCore:
             ):
                 raise MailConflictError(f"mail state mismatch on finalize op_id={op.op_id}")
 
-            await tx.update_asset_op_final(op.op_id, op_status, outcome, reason, now_ms, tip_reason)
+            await tx.update_asset_op_final(
+                op.op_id, op.player_id, op_status, outcome, reason, now_ms, tip_reason
+            )
             await tx.update_mail_state_final(
                 op.player_id, mail_id, op.op_id, state.claim_version, claim_state, tip_reason, now_ms
             )
@@ -1169,19 +1241,21 @@ class MailStoreCore:
         if cutoff_ms == 0 or not 1 <= limit <= 10000:
             raise MailInvalidError("invalid sweep parameters")
         candidates, invalid_count = await self._driver.list_sweep_candidates(cutoff_ms, limit, owned_shards)
-        personal_cand = sum(1 for _, kind in candidates if kind == MAIL_KIND_PERSONAL)
+        personal_cand = sum(1 for _, kind, _ in candidates if kind == MAIL_KIND_PERSONAL)
         system_cand = len(candidates) - personal_cand
         personal_del = 0
         system_del = 0
         state_del = 0
         if delete_rows:
             remaining = limit
-            for mail_id, kind in candidates:
+            for mail_id, kind, owner in candidates:
                 if remaining <= 0:
                     break
 
-                async def work(tx: MailTx, mid: int = mail_id, rem: int = remaining) -> tuple[int, int]:
-                    return await tx.sweep_one_mail(mid, cutoff_ms, rem)
+                async def work(
+                    tx: MailTx, mid: int = mail_id, to: int = owner, rem: int = remaining
+                ) -> tuple[int, int]:
+                    return await tx.sweep_one_mail(mid, to, cutoff_ms, rem)
 
                 s_del, m_del = await self._driver.run_tx(work)
                 remaining -= s_del + m_del
@@ -1196,6 +1270,19 @@ class MailStoreCore:
             system=SweepStats(candidates=system_cand, deleted=system_del, invalid=0),
             system_state=SweepStats(candidates=0, deleted=state_del, invalid=0),
         )
+
+    async def sweep_terminal_asset_ops(
+        self, cutoff_ms: int, limit: int, delete_rows: bool, *, owned_shards: frozenset[int] | None = None
+    ) -> SweepStats:
+        """清终结早于 cutoff_ms 的附件资产指令，至多 limit 行；还没终结的与等人工的永不删。"""
+        if cutoff_ms == 0 or not 1 <= limit <= 10000:
+            raise MailInvalidError("invalid asset op sweep parameters")
+        keys = await self._driver.list_terminal_asset_ops(cutoff_ms, limit, owned_shards)
+        deleted = 0
+        if delete_rows:
+            for op_id, player_id in keys:
+                deleted += await self._driver.delete_terminal_asset_op(op_id, player_id, cutoff_ms)
+        return SweepStats(candidates=len(keys), deleted=deleted)
 
     # -- RoleFenceParticipant ------------------------------------------------------------------------
 
@@ -1232,17 +1319,17 @@ class MailStoreCore:
         await self._driver.apply_role_fence_direct(state, self._clock_ms())
         return self.protocol.message("rolefence.ApplyRoleFenceResponse")
 
-    async def purge_removed_role(self, state: Message) -> Message:
+    async def purge_removed_role(self, state: Message) -> bool:
+        """删角清理的一批（一笔事务），返回还有没有剩下的，有就再调一次；已提交的批不会因为后面失败而回滚。"""
         if not valid_role_fence_state(state) or state.account != "" or state.freeze_token != 0:
             raise InvalidRoleFenceStateError("purge requires removed tombstone role fence state")
 
-        async def work(tx: MailTx) -> Message:
+        async def work(tx: MailTx) -> bool:
             await tx.apply_role_fence(state, self._clock_ms())
             fence = await tx.lock_role_fence(int(state.player_id))
             if fence is None or fence.account != "":
                 raise StoreUnavailableError("role fence replica is not tombstone")
-            await tx.purge_player_rows(int(state.player_id))
-            return self.protocol.message("rolefence.PurgeRemovedRoleResponse")
+            return await tx.purge_player_rows(int(state.player_id))
 
         return await self._driver.run_tx(work)
 
@@ -1256,6 +1343,7 @@ class _MemoryState:
     def __init__(self) -> None:
         self.messages: dict[int, MailRow] = {}
         self.messages_by_req: dict[tuple[int, int], int] = {}
+        self.receipts: dict[tuple[int, int], MailRequestReceiptRow] = {}
         self.campaigns: dict[tuple[int, int, int], MailCampaignRow] = {}
         self.campaigns_by_req: dict[tuple[int, int], tuple[int, int, int]] = {}
         self.shards: dict[tuple[int, int, int, int], MailCampaignShardRow] = {}
@@ -1314,23 +1402,31 @@ class _MemoryTx:
             for op in self._s.ops.values()
         )
 
-    async def purge_player_rows(self, player_id: int) -> None:
-        # 锁序与 Go RolePurge 对齐：mail_box -> mail_message -> mail_state -> seq -> sealed recipients -> mail_box
-        for mid in [m.mail_id for m in self._s.messages.values() if m.owner_player_id == player_id]:
-            row = self._s.messages.pop(mid)
-            self._s.messages_by_req.pop((row.sender_kind, row.request_id), None)
-        for key in [k for k in self._s.states if k[0] == player_id]:
-            self._s.states.pop(key, None)
-        for key in [k for k in self._s.seqs if k[0] == player_id]:
-            self._s.seqs.pop(key, None)
+    async def purge_player_rows(self, player_id: int) -> bool:
+        # 次序与 Go RolePurge 对齐：mail_message -> mail_state -> seq -> sealed recipients -> mail_box，一批只删一张表的
+        s = self._s
         sealed_keys = {
             (c.sender_kind, c.campaign_id, c.manifest_generation)
-            for c in self._s.campaigns.values()
+            for c in s.campaigns.values()
             if c.state == CAMPAIGN_SEALED
         }
-        for rkey in [k for k in self._s.recipients if k[3] == player_id and k[:3] in sealed_keys]:
-            self._s.recipients.discard(rkey)
-        self._s.boxes.pop(player_id, None)
+        for table, keys in (
+            (s.messages, [m.mail_id for m in s.messages.values() if m.owner_player_id == player_id]),
+            (s.states, [k for k in s.states if k[0] == player_id]),
+            (s.seqs, [k for k in s.seqs if k[0] == player_id]),
+            (s.recipients, [k for k in s.recipients if k[3] == player_id and k[:3] in sealed_keys]),
+            (s.boxes, [k for k in s.boxes if k == player_id]),
+        ):
+            for key in keys[:PURGE_BATCH_STATEMENTS]:
+                if table is s.recipients:
+                    table.discard(key)
+                    continue
+                row = table.pop(key)
+                if table is s.messages:
+                    s.messages_by_req.pop((row.sender_kind, row.request_id), None)
+            if keys:
+                return True
+        return False
 
     async def ensure_mail_box(self, player_id: int, now_ms: int) -> None:
         self._s.boxes.setdefault(player_id, now_ms)
@@ -1338,6 +1434,15 @@ class _MemoryTx:
     async def lock_mail_box(self, player_id: int) -> None:
         if player_id not in self._s.boxes:
             raise StoreUnavailableError(f"mail_box missing player={player_id}")
+
+    async def get_request_receipt(self, sender_kind: int, request_id: int) -> MailRequestReceiptRow | None:
+        return self._s.receipts.get((sender_kind, request_id))
+
+    async def insert_request_receipt(self, row: MailRequestReceiptRow) -> None:
+        key = (row.sender_kind, row.request_id)
+        if key in self._s.receipts:
+            raise _DuplicateKeyError("duplicate mail_request_receipt")
+        self._s.receipts[key] = row
 
     async def get_message_by_request(self, sender_kind: int, request_id: int) -> MailRow | None:
         mid = self._s.messages_by_req.get((sender_kind, request_id))
@@ -1446,14 +1551,9 @@ class _MemoryTx:
         return matched
 
     async def insert_campaign_recipients(
-        self,
-        sender_kind: int,
-        campaign_id: int,
-        manifest_generation: int,
-        shard_index: int,
-        player_ids: Sequence[int],
+        self, camp: MailCampaignRow, shard_index: int, player_ids: Sequence[int]
     ) -> None:
-        pending = [(sender_kind, campaign_id, manifest_generation, int(pid)) for pid in player_ids]
+        pending = [(camp.sender_kind, camp.campaign_id, camp.manifest_generation, int(pid)) for pid in player_ids]
         for key in pending:
             if key in self._s.recipients:
                 raise _DuplicateKeyError("duplicate campaign recipient")
@@ -1495,16 +1595,19 @@ class _MemoryTx:
         st = self._s.states[key]
         self._s.states[key] = replace(st, deleted_ms=now_ms, updated_ms=now_ms)
 
-    async def list_clearable_read_mail_ids(self, player_id: int, guild_id: int, limit: int) -> list[int]:
-        ids = []
-        for mail in self._s.messages.values():
-            st = self._s.states.get((player_id, mail.mail_id))
-            if st is None or st.read_ms == 0 or st.deleted_ms != 0:
-                continue
-            if _is_visible_in_memory(self._s, mail, player_id, guild_id):
-                ids.append(mail.mail_id)
-        ids.sort()
-        return ids[:limit]
+    async def mark_mails_deleted(self, player_id: int, mail_ids: Sequence[int], now_ms: int) -> None:
+        for mail_id in mail_ids:
+            await self.mark_mail_deleted(player_id, mail_id, now_ms)
+
+    async def list_read_mails(
+        self, player_id: int, guild_id: int, now_ms: int, limit: int
+    ) -> list[tuple[int, int, int]]:
+        read = [
+            (mail.mail_id, st.claim_state, mail.expire_ms)
+            for mail, st in self._visible_entries(player_id, guild_id, now_ms)
+            if st is not None and st.read_ms > 0
+        ]
+        return sorted(read)[:limit]
 
     def _visible_entries(self, player_id: int, guild_id: int, now_ms: int) -> list[tuple[MailRow, MailStateRow | None]]:
         out: list[tuple[MailRow, MailStateRow | None]] = []
@@ -1599,16 +1702,18 @@ class _MemoryTx:
         )
         return True
 
-    async def get_asset_op_mail_id(self, op_id: int) -> int | None:
-        op = self._s.ops.get(op_id)
+    async def get_asset_op_mail_id(self, op_id: int, player_id: int) -> int | None:
+        op = await self.lock_asset_op(op_id, player_id)
         return op.mail_id if op is not None else None
 
-    async def lock_asset_op(self, op_id: int) -> MailAssetOpRow | None:
-        return self._s.ops.get(op_id)
+    async def lock_asset_op(self, op_id: int, player_id: int) -> MailAssetOpRow | None:
+        op = self._s.ops.get(op_id)
+        return op if op is not None and op.player_id == player_id else None
 
     async def update_asset_op_reschedule(
         self,
         op_id: int,
+        player_id: int,
         next_attempt_ms: int,
         durable: int,
         last_outcome: int,
@@ -1632,6 +1737,7 @@ class _MemoryTx:
     async def update_asset_op_final(
         self,
         op_id: int,
+        player_id: int,
         final_status: int,
         last_outcome: int,
         last_reason: int,
@@ -1688,7 +1794,9 @@ class _MemoryTx:
             return False
         return True
 
-    async def sweep_one_mail(self, mail_id: int, cutoff_ms: int, remaining: int) -> tuple[int, int]:
+    async def sweep_one_mail(
+        self, mail_id: int, owner_player_id: int, cutoff_ms: int, remaining: int
+    ) -> tuple[int, int]:
         mail = self._s.messages.get(mail_id)
         if mail is None or not self._sweep_eligible(mail, cutoff_ms):
             return 0, 0
@@ -1745,6 +1853,10 @@ class _MemoryDriver:
         async with self._lock:
             self.state.boxes.setdefault(player_id, now_ms)
 
+    async def get_request_receipt_direct(self, sender_kind: int, request_id: int) -> MailRequestReceiptRow | None:
+        async with self._lock:
+            return self.state.receipts.get((sender_kind, request_id))
+
     async def get_message_by_request_direct(self, sender_kind: int, request_id: int) -> MailRow | None:
         async with self._lock:
             mid = self.state.messages_by_req.get((sender_kind, request_id))
@@ -1758,7 +1870,7 @@ class _MemoryDriver:
 
     async def list_due_ops(
         self, now_ms: int, limit: int, owned_shards: frozenset[int] | None = None
-    ) -> list[int]:
+    ) -> list[tuple[int, int]]:
         async with self._lock:
             candidates = [
                 op
@@ -1776,21 +1888,13 @@ class _MemoryDriver:
                 (op for op in candidates if op.attempts >= FRESH_ATTEMPT_LIMIT),
                 key=lambda o: (o.next_attempt_ms, o.op_id),
             )
-            out: list[int] = []
-            seen: set[int] = set()
-            for op in (*fresh, *aged):
-                if len(out) >= limit:
-                    break
-                if op.op_id not in seen:
-                    seen.add(op.op_id)
-                    out.append(op.op_id)
-            return out
+            return [(op.op_id, op.player_id) for op in (*fresh, *aged)][:limit]
 
     async def claim_op_direct(
-        self, op_id: int, now_ms: int, lease_until_ms: int, lease_token: int
+        self, op_id: int, player_id: int, now_ms: int, lease_until_ms: int, lease_token: int
     ) -> MailAssetOpRow | None:
         async with self._lock:
-            op = self.state.ops.get(op_id)
+            op = await _MemoryTx(self.state).lock_asset_op(op_id, player_id)
             if op is None or op.status != OP_PENDING or op.lease_until_ms >= now_ms:
                 return None
             updated = replace(
@@ -1804,25 +1908,38 @@ class _MemoryDriver:
 
     async def list_sweep_candidates(
         self, cutoff_ms: int, limit: int, owned_shards: frozenset[int] | None = None
-    ) -> tuple[list[tuple[int, int]], int]:
+    ) -> tuple[list[tuple[int, int, int]], int]:
         async with self._lock:
             tx = _MemoryTx(self.state)
-            eligible = [
+            owned = [
                 m
                 for m in self.state.messages.values()
-                if tx._sweep_eligible(m, cutoff_ms) and (owned_shards is None or (m.mail_id % 64) in owned_shards)
+                if owned_shards is None or work_shard(m.mail_id) in owned_shards
             ]
-            eligible.sort(key=lambda m: (m.expire_ms, m.mail_id))
-            sample = sorted(
-                (
-                    m
-                    for m in self.state.messages.values()
-                    if owned_shards is None or (m.mail_id % 64) in owned_shards
-                ),
-                key=lambda m: m.mail_id,
-            )[:limit]
-            invalid = sum(1 for m in sample if m.expire_ms == 0)
-            return [(m.mail_id, m.kind) for m in eligible[:limit]], invalid
+            eligible = [m for m in owned if tx._sweep_eligible(m, cutoff_ms)]
+            invalid = min(limit, sum(1 for m in owned if m.expire_ms == 0))
+            return [(m.mail_id, m.kind, m.owner_player_id) for m in eligible[:limit]], invalid
+
+    async def list_terminal_asset_ops(
+        self, cutoff_ms: int, limit: int, owned_shards: frozenset[int] | None = None
+    ) -> list[tuple[int, int]]:
+        async with self._lock:
+            return [
+                (op.op_id, op.player_id)
+                for op in self.state.ops.values()
+                if op.status in OP_TERMINAL_STATUSES
+                and op.next_attempt_ms < cutoff_ms
+                and (owned_shards is None or work_shard(op.player_id) in owned_shards)
+            ][:limit]
+
+    async def delete_terminal_asset_op(self, op_id: int, player_id: int, cutoff_ms: int) -> bool:
+        async with self._lock:
+            op = await _MemoryTx(self.state).lock_asset_op(op_id, player_id)
+            if op is None or op.status not in OP_TERMINAL_STATUSES or op.next_attempt_ms >= cutoff_ms:
+                return False
+            del self.state.ops[op_id]
+            self.state.ops_by_seq.pop((op.player_id, op.stream, op.stream_epoch, op.seq), None)
+            return True
 
 
 class MemoryMailStore(MailStoreCore):

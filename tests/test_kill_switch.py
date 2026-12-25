@@ -167,7 +167,7 @@ def test_client_gate_scene_and_battle_dispatch(tmp_path):
         assert result.message_content.error_message.id == 1003
         battle_switch = _switch(protocol, 28)
         battle_switch.replace(1, [(b"/mmorpg/killswitch/BattleClientPlayer/GetBattleState", b"true")])
-        edge = BattleClients(protocol, SimpleNamespace(tables=None, kill_switch=battle_switch))
+        edge = BattleClients(protocol, SimpleNamespace(tables=None, max_connections=1, kill_switch=battle_switch))
         result = edge._dispatch(None, protocol.message("ClientRequest", id=6, message_id=140), 1, {})
         assert result.error_message.id == 1003
         await gate.close()

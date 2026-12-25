@@ -3,8 +3,28 @@
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from ipaddress import IPv4Address
 
 _BARE_HOST = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?")
+_WS_BASE = re.compile(r"(wss?://[A-Za-z0-9][A-Za-z0-9._:/-]*?)/*")
+
+
+def websocket_url(env: Mapping[str, str], ip: str, port: int) -> str:
+    """小程序客户端连本节点的地址；没配 ``CLIENT_WS_BASE_URL`` 就是不接小程序，返回空串。
+
+    小程序平台只许连登记过的域名，所以它们经一个固定域名的边缘代理进来，代理按路径里的集群内地址转给本节点。
+    """
+    base = env.get("CLIENT_WS_BASE_URL", "")
+    if not base:
+        return ""
+    match = _WS_BASE.fullmatch(base)
+    if match is None:
+        raise ValueError("CLIENT_WS_BASE_URL must be wss://host[:port][/path] without query, fragment or whitespace")
+    try:
+        IPv4Address(ip)
+    except ValueError:
+        raise ValueError(f"CLIENT_WS_BASE_URL needs a node registered with an IPv4 address, got {ip!r}") from None
+    return f"{match[1]}/{ip}/{port}"
 
 
 @dataclass(frozen=True, slots=True)

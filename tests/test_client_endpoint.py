@@ -1,6 +1,6 @@
 import pytest
 
-from xuanming.transport.client_endpoint import ClientEndpointSettings
+from xuanming.transport.client_endpoint import ClientEndpointSettings, websocket_url
 
 
 def test_configured_default_and_explicit_none():
@@ -10,6 +10,27 @@ def test_configured_default_and_explicit_none():
     assert ClientEndpointSettings.from_env(ignored | {"CLIENT_ENDPOINT_SOURCE": "none"}).resolve(
         configured=configured,
     ) is None
+
+
+def test_the_websocket_address_goes_through_the_edge_to_this_node():
+    assert websocket_url({}, "10.244.0.5", 8616) == websocket_url({"CLIENT_WS_BASE_URL": ""}, "gate", 8616) == ""
+    for base in ("wss://play.example.com/ws", "wss://play.example.com/ws//"):
+        assert websocket_url({"CLIENT_WS_BASE_URL": base}, "10.244.0.5", 8616) == "wss://play.example.com/ws/10.244.0.5/8616"
+    assert websocket_url({"CLIENT_WS_BASE_URL": "ws://127.0.0.1:8443"}, "127.0.0.1", 1) == "ws://127.0.0.1:8443/127.0.0.1/1"
+
+
+@pytest.mark.parametrize("base", [
+    "https://play.example.com", "wss://", "wss:///ws", "wss://play.example.com/?a=1", "wss://play.example.com/#a",
+    "wss://play example.com", "wss://$(WS_HOST)/ws", "wss://{host}/ws", " wss://play.example.com", "wss://play.example.com\n",
+])
+def test_a_broken_websocket_base_keeps_the_node_from_starting(base):
+    with pytest.raises(ValueError, match="CLIENT_WS_BASE_URL"):
+        websocket_url({"CLIENT_WS_BASE_URL": base}, "10.244.0.5", 8616)
+
+
+def test_the_edge_only_forwards_to_ipv4_addresses():
+    with pytest.raises(ValueError, match="IPv4"):
+        websocket_url({"CLIENT_WS_BASE_URL": "wss://play.example.com"}, "gate-0.gate-headless", 8616)
 
 
 def test_static_advertised_endpoint_and_agones_override():

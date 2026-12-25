@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
+import grpc
+from google.protobuf.message import DecodeError
+
 from ..data import StoreRejected, StoreUnavailable
 from ..data.asset_inventory import INVALID, clone
+from ..grpc_runtime import GrpcUnavailable, sign_service_call
+from ..localization import encode, encode_table
 from .scene_mission import effective_level, now_ms
 from .scene_stats import pet_level, pet_stats
 
@@ -25,7 +31,8 @@ DEFAULT_SHOWCASE_DAYS = 7
 REQUIRED_MIN_LEVEL = 1
 REQUIRED_MAX_LEVEL = 120
 FESTIVAL_BEAST_BOSS_TRIAL_KIND = 7
-LAUNCH_STALE_TIMEOUT_MS = 150_000
+_START_ACTIVITY = "/match.MatchInternal/StartActivityBattle"
+_LAUNCH_RPC_DEADLINE_MS = 4_000
 QUOTA_STAGE1_LIFETIME = 1
 QUOTA_STAGE2_WEEKLY = 2
 QUOTA_DAILY_LEGACY = 3
@@ -83,6 +90,44 @@ FESTIVAL_BEAST_ALREADY_CLAIMED = 36010
 FESTIVAL_BEAST_EXCLUSIVE_SLOT_OCCUPIED = 36011
 FESTIVAL_BEAST_REQUEST_CONFLICT = 36012
 FESTIVAL_BEAST_SERVICE_UNAVAILABLE = 36013
+
+# 发给客户端的多语言文本号（ServerText.xlsx），注释是中文原文。
+_TEXT_NOT_OPEN = 202150  # 瑞兽迎春活动当前未开放挑战
+_TEXT_IN_BATTLE = 202151  # 当前已在战斗中，请在结算后重试
+_TEXT_LAUNCH_IN_FLIGHT = 202152  # 当前存在未完成的匹配或备战请求，请稍后再试
+_TEXT_CONFIG_INVALID_RETRY = 202153  # 挑战参数校验未通过，请刷新活动界面后重试
+_TEXT_SERVICE_BUSY = 202154  # 活动开局服务繁忙，请稍后重试
+_TEXT_CATALOG_DESC = 202155  # 单人携出战宝宝挑战{0}，累计获胜{1}次免费领取专属神兽
+_TEXT_PERIOD_SEASON = 202156  # 本期累计
+_TEXT_UNSCHEDULED = 202157  # 瑞兽迎春活动当前未排期
+_TEXT_NAME = 202158  # 瑞兽迎春
+_TEXT_CLAIM_STATE_BLOCKED = 202159  # 当前角色状态暂时不能领取，请稍后重试
+_TEXT_CLAIM_IN_BATTLE = 202160  # 战斗中暂不能领取神兽，请在结算后重试
+_TEXT_CLAIM_ALREADY_OWNED = 202161  # 已拥有该专属神兽，无需重复领取
+_TEXT_CLAIM_CONFIG_INCOMPLETE = 202162  # 神兽配置或资源引用不完整，暂不可发放
+_TEXT_CLAIM_NOT_ELIGIBLE = 202163  # 尚未满足领取条件
+_TEXT_START_CONFIG_INCOMPLETE = 202164  # 瑞兽迎春活动配置不完整，暂未开放
+_TEXT_UPCOMING = 202165  # 活动尚未开始，请等待开放时间
+_TEXT_ENDED = 202166  # 本期活动挑战已结束
+_TEXT_START_STATE_BLOCKED = 202167  # 当前角色状态暂时不能发起挑战，请稍后重试
+_TEXT_START_IN_BATTLE = 202168  # 当前正在战斗中，请在结算完成后再试
+_TEXT_START_ENTERING = 202169  # 正在进入瑞兽迎春战斗或结果确认中，请稍候
+_TEXT_PET_DEAD = 202170  # 当前出战宝宝已倒地，请先恢复气血或更换出战宝宝
+_TEXT_PET_REQUIRED = 202171  # 请先出战一只合法存活宝宝后再挑战
+_TEXT_CLAIMED_LIFETIME = 202172  # 已领取该专属神兽，同一角色终身限领一只
+_TEXT_PROGRESS_NEEDED = 202174  # 本期累计获胜 {0} 次后可免费领取{1}（当前 {2}/{0}）
+_TEXT_FORMAL_CONFIG_INCOMPLETE = 202175  # 正式神兽配置或资源引用不完整，暂不可发放
+_TEXT_CLAIM_IN_BATTLE_SETTLE = 202176  # 战斗中暂不能领取神兽，请在结算完成后重试
+_TEXT_LAUNCH_UNAVAILABLE = 202177  # 活动开局服务暂不可用，请稍后重试
+_TEXT_PET_CHANGED_CANCELLED = 202178  # 出战宝宝状态已变化，本次开局已取消
+
+# match.ActivityBattleReject → (提示码, 文本号)；其余拒绝一律按「服务繁忙」。
+_MATCH_REJECTS = {
+    1: (FESTIVAL_BEAST_CONFIG_INVALID, _TEXT_CONFIG_INVALID_RETRY),  # INVALID_ARGUMENT
+    3: (FESTIVAL_BEAST_IN_BATTLE, _TEXT_IN_BATTLE),  # MEMBER_IN_BATTLE
+    4: (FESTIVAL_BEAST_LAUNCH_IN_FLIGHT, _TEXT_LAUNCH_IN_FLIGHT),  # MEMBER_NOT_READY
+    6: (FESTIVAL_BEAST_NOT_OPEN, _TEXT_NOT_OPEN),  # OUTSIDE_WINDOW
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -284,7 +329,8 @@ class SceneFestivalBeast:
         clock=now_ms,
         activities: tuple[FestivalBeastActivitySpec, ...] | None = None,
         tiers: tuple[FestivalBeastTierSpec, ...] | None = None,
-        launch_battle: Callable[[int, FestivalBeastActivitySpec, int, int, str], Awaitable[int]] | None = None,
+        match_call: Callable[[str, bytes], Awaitable[bytes]] | None = None,
+        match_secret: bytes = b"",
     ) -> None:
         self.scene = scene
         self.protocol = scene.protocol
@@ -293,8 +339,9 @@ class SceneFestivalBeast:
         self.clock = clock
         self._activities = activities
         self._tiers = tiers
-        self._launch_battle = launch_battle
-        self._next_battle_id = 900_000
+        self._match_call = match_call
+        self._match_secret = match_secret
+        self._launches: set[asyncio.Task] = set()
 
     def register(self) -> None:
         """向 SceneNode 注册瑞兽迎春 3 条客户端 RPC。"""
@@ -447,12 +494,6 @@ class SceneFestivalBeast:
             return FESTIVAL_BEAST_PET_DEAD, 0
         return 0, active_id
 
-    def _pet_meta(self, pet_table_id: int) -> tuple[str, int]:
-        row = self._pet_row(pet_table_id)
-        if row is not None:
-            return str(row.name), int(getattr(row, "model_id", 0))
-        return "春禧兽", 0
-
     def _has_exclusive_slot(self, data, pet_table_id: int) -> bool:
         pets_sys = getattr(self.scene, "pets", None)
         if pets_sys is not None and hasattr(pets_sys, "has_exclusive_gift_slot"):
@@ -470,16 +511,9 @@ class SceneFestivalBeast:
         """从装备每日/周期材料自选系统投影瑞兽迎春材料收益摘要。"""
         out.Clear()
         equip_craft = getattr(self.scene, "equip_craft", None)
-        if equip_craft is None:
+        snap = self.protocol.message("GetEquipmentMaterialRewardResponse").snapshot
+        if equip_craft is None or equip_craft._fill_material_reward_snapshot(player, data, stamp, snap) or not snap.available:
             return
-        resp = self.protocol.message("GetEquipmentMaterialRewardResponse")
-        try:
-            snap_resp = equip_craft.get_material_reward(None, player, None, None)
-        except Exception:
-            return
-        if snap_resp is None or snap_resp.error_message.id or not snap_resp.HasField("snapshot") or not snap_resp.snapshot.available:
-            return
-        snap = snap_resp.snapshot
         out.available_units = snap.available_units
         out.available_tradable_units = getattr(snap, "available_tradable_units", 0)
         out.earned_today = snap.earned_today
@@ -518,9 +552,13 @@ class SceneFestivalBeast:
         entry = out.activities.add()
         entry.activity_id = detail.activity_instance_id
         entry.name = detail.activity_name
-        entry.description = (
-            f"单人携出战宝宝挑战{detail.boss_name}，累计获胜{detail.required_wins}次免费领取专属神兽"
-        )
+        if detail.activity_instance_id:
+            boss_name = encode_table("FestivalBeastActivity", detail.activity_instance_id, "boss_name")
+        elif detail.reward_pet_table_id:
+            boss_name = encode_table("Pet", detail.reward_pet_table_id, "name")
+        else:
+            boss_name = ""
+        entry.description = encode(_TEXT_CATALOG_DESC, boss_name, detail.required_wins)
         entry.icon_key = detail.icon_key
         entry.starts_at_ms = detail.effective_start_at_ms
         entry.ends_at_ms = detail.effective_end_at_ms
@@ -534,7 +572,7 @@ class SceneFestivalBeast:
         entry.completion_count_known = True
         entry.completed_count = detail.current_wins
         entry.completion_limit = detail.required_wins
-        entry.completion_period = "本期累计"
+        entry.completion_period = encode(_TEXT_PERIOD_SEASON)
         entry.has_claimable_reward = bool(detail.can_claim_reward)
         if detail.phase == PHASE_UPCOMING:
             entry.status = 1  # PLAYER_ACTIVITY_UPCOMING
@@ -549,19 +587,23 @@ class SceneFestivalBeast:
         """备战前二次复核锁定出战宝宝身份与存活状态，防止预检后换宠/收宠/死宠开局。"""
         if not int(fb_ctx.locked_pet_id):
             return FESTIVAL_BEAST_CONFIG_INVALID
-        err, _ = self._validate_active_pet(data, required_locked_pet_id=int(fb_ctx.locked_pet_id))
-        if err:
-            comp = data.festival_beast_component
-            if comp.HasField("pending_launch") and comp.pending_launch.request_id == fb_ctx.client_request_id:
-                pending = comp.pending_launch
-                pending.launch_state = LAUNCH_REJECTED
-                pending.battle_id = 0
-                pending.reject_tip_id = err
-                pending.reject_reason = "出战宝宝状态已变化，本次开局已取消"
-                if comp.state_revision < _MAX_UINT64:
-                    comp.state_revision += 1
-            return err
-        return 0
+        return self._validate_active_pet(data, required_locked_pet_id=int(fb_ctx.locked_pet_id))[0]
+
+    async def on_prepare_refused(self, player, fb_ctx, error: int) -> None:
+        """备战被拒，这一局就没有了：在途开局改记被拒，不然它一直占着名额，玩家再也开不了新局。"""
+        data = self.scene.rows.assemble(player.snapshot)
+        comp = data.festival_beast_component
+        if not comp.HasField("pending_launch") or comp.pending_launch.request_id != fb_ctx.client_request_id:
+            return
+        pet_changed = error in (FESTIVAL_BEAST_PET_CHANGED, FESTIVAL_BEAST_PET_DEAD)
+        pending = comp.pending_launch
+        pending.launch_state = LAUNCH_REJECTED
+        pending.battle_id = 0
+        pending.reject_tip_id = error if pet_changed else FESTIVAL_BEAST_SERVICE_UNAVAILABLE
+        pending.reject_reason = encode(_TEXT_PET_CHANGED_CANCELLED if pet_changed else _TEXT_SERVICE_BUSY)
+        if comp.state_revision < _MAX_UINT64:
+            comp.state_revision += 1
+        await self.scene.commit_player_data(player, data)
 
     @staticmethod
     def on_battle_prepare_cancelled_or_void(data, battle_id: int) -> bool:
@@ -633,7 +675,6 @@ class SceneFestivalBeast:
         if wins_after > wins_before:
             period.wins = wins_after
             period.required_wins = int(fb.required_wins)
-            period.last_win_at_ms = stamp
             period.reward_identity = str(fb.reward_identity)
             delta["wins_after"] = wins_after
             delta["changed"] = True
@@ -645,7 +686,6 @@ class SceneFestivalBeast:
                 reward_pet_table_id=int(fb.reward_pet_table_id),
                 source_activity_instance_id=int(fb.activity_instance_id),
                 earned_at_ms=stamp,
-                earned_battle_id=int(settlement.battle_id),
             )
             delta["newly_eligible"] = True
             delta["changed"] = True
@@ -699,7 +739,6 @@ class SceneFestivalBeast:
             if wins_after > wins_before:
                 period.wins = wins_after
                 period.required_wins = spec.required_wins
-                period.last_win_at_ms = stamp
                 period.reward_identity = spec.reward_identity
                 changed = True
             if wins_after >= spec.required_wins and self._find_eligibility(comp, spec.reward_identity) is None:
@@ -709,7 +748,6 @@ class SceneFestivalBeast:
                     reward_pet_table_id=spec.reward_pet_table_id,
                     source_activity_instance_id=spec.id,
                     earned_at_ms=stamp,
-                    earned_battle_id=battle_id,
                 )
                 newly_eligible = True
                 changed = True
@@ -743,7 +781,7 @@ class SceneFestivalBeast:
             response.phase = PHASE_HISTORY if unclaimed_any is not None else PHASE_UNSCHEDULED
             response.can_start_challenge = False
             response.start_block_code = BLOCK_NOT_OPEN
-            response.start_block_reason = "瑞兽迎春活动当前未排期"
+            response.start_block_reason = encode(_TEXT_UNSCHEDULED)
             if unclaimed_any is not None:
                 response.reward_identity = unclaimed_any.reward_identity
                 response.reward_definition_version = unclaimed_any.reward_definition_version
@@ -754,29 +792,29 @@ class SceneFestivalBeast:
                 pet_row = self._pet_row(unclaimed_any.reward_pet_table_id)
                 if is_valid_reward_pet_row(pet_row):
                     response.reward_pet_model_id = int(pet_row.model_id)
-                    response.reward_pet_name = str(pet_row.name)
-                    response.boss_name = str(pet_row.name)
-                    response.activity_name = "瑞兽迎春"
+                    response.reward_pet_name = encode_table("Pet", pet_row.id, "name")
+                    response.boss_name = encode_table("Pet", pet_row.id, "name")
+                    response.activity_name = encode(_TEXT_NAME)
                     writable, in_battle = self._writable_and_battle(player)
                     has_slot = self._has_exclusive_slot(data, int(pet_row.id))
                     response.can_claim_reward = writable and not in_battle and has_slot
                     if not writable:
                         response.claim_block_code = BLOCK_FROZEN
-                        response.claim_block_reason = "当前角色状态暂时不能领取，请稍后重试"
+                        response.claim_block_reason = encode(_TEXT_CLAIM_STATE_BLOCKED)
                     elif in_battle:
                         response.claim_block_code = BLOCK_IN_BATTLE
-                        response.claim_block_reason = "战斗中暂不能领取神兽，请在结算后重试"
+                        response.claim_block_reason = encode(_TEXT_CLAIM_IN_BATTLE)
                     elif not has_slot:
                         response.claim_block_code = BLOCK_EXCLUSIVE_SLOT_OCCUPIED
-                        response.claim_block_reason = "已拥有该专属神兽，无需重复领取"
+                        response.claim_block_reason = encode(_TEXT_CLAIM_ALREADY_OWNED)
                 else:
                     response.can_claim_reward = False
                     response.claim_block_code = BLOCK_CONFIG_INVALID
-                    response.claim_block_reason = "神兽配置或资源引用不完整，暂不可发放"
+                    response.claim_block_reason = encode(_TEXT_CLAIM_CONFIG_INCOMPLETE)
             else:
                 response.can_claim_reward = False
                 response.claim_block_code = BLOCK_NOT_ELIGIBLE
-                response.claim_block_reason = "尚未满足领取条件"
+                response.claim_block_reason = encode(_TEXT_CLAIM_NOT_ELIGIBLE)
             return response
 
         phase = resolve_phase(
@@ -785,8 +823,8 @@ class SceneFestivalBeast:
         response.phase = phase
         response.activity_instance_id = spec.id
         response.config_revision = spec.config_revision
-        response.activity_name = spec.activity_name
-        response.boss_name = spec.boss_name
+        response.activity_name = encode_table("FestivalBeastActivity", spec.id, "activity_name")
+        response.boss_name = encode_table("FestivalBeastActivity", spec.id, "boss_name")
         response.banner_asset_key = spec.banner_asset_key
         response.icon_key = spec.icon_key
         response.effective_start_at_ms = spec.effective_start_at_ms
@@ -818,12 +856,13 @@ class SceneFestivalBeast:
             if receipt is not None
             else (elig.reward_pet_table_id if elig is not None else spec.reward_pet_table_id)
         )
-        pet_name, pet_model = self._pet_meta(eff_pet_id)
         response.reward_identity = spec.reward_identity
         response.reward_definition_version = eff_version
         response.reward_pet_table_id = eff_pet_id
-        response.reward_pet_model_id = pet_model
-        response.reward_pet_name = pet_name
+        pet_row = self._pet_row(eff_pet_id)
+        if pet_row is not None:
+            response.reward_pet_model_id = pet_row.model_id
+            response.reward_pet_name = encode_table("Pet", pet_row.id, "name")
 
         if elig is not None:
             response.has_permanent_eligibility = True
@@ -857,31 +896,31 @@ class SceneFestivalBeast:
         if not cfg_valid:
             response.can_start_challenge = False
             response.start_block_code = BLOCK_CONFIG_INVALID
-            response.start_block_reason = "瑞兽迎春活动配置不完整，暂未开放"
+            response.start_block_reason = encode(_TEXT_START_CONFIG_INCOMPLETE)
         elif phase != PHASE_OPEN:
             response.can_start_challenge = False
             response.start_block_code = BLOCK_NOT_OPEN
-            response.start_block_reason = "活动尚未开始，请等待开放时间" if phase == PHASE_UPCOMING else "本期活动挑战已结束"
+            response.start_block_reason = encode(_TEXT_UPCOMING if phase == PHASE_UPCOMING else _TEXT_ENDED)
         elif not writable:
             response.can_start_challenge = False
             response.start_block_code = BLOCK_FROZEN
-            response.start_block_reason = "当前角色状态暂时不能发起挑战，请稍后重试"
+            response.start_block_reason = encode(_TEXT_START_STATE_BLOCKED)
         elif in_battle:
             response.can_start_challenge = False
             response.start_block_code = BLOCK_IN_BATTLE
-            response.start_block_reason = "当前正在战斗中，请在结算完成后再试"
+            response.start_block_reason = encode(_TEXT_START_IN_BATTLE)
         elif self._has_active_pending_launch(comp):
             response.can_start_challenge = False
             response.start_block_code = BLOCK_LAUNCH_IN_FLIGHT
-            response.start_block_reason = "正在进入瑞兽迎春战斗或结果确认中，请稍候"
+            response.start_block_reason = encode(_TEXT_START_ENTERING)
         elif pet_err == FESTIVAL_BEAST_PET_DEAD:
             response.can_start_challenge = False
             response.start_block_code = BLOCK_PET_DEAD
-            response.start_block_reason = "当前出战宝宝已倒地，请先恢复气血或更换出战宝宝"
+            response.start_block_reason = encode(_TEXT_PET_DEAD)
         elif pet_err:
             response.can_start_challenge = False
             response.start_block_code = BLOCK_PET_REQUIRED
-            response.start_block_reason = "请先出战一只合法存活宝宝后再挑战"
+            response.start_block_reason = encode(_TEXT_PET_REQUIRED)
         else:
             response.can_start_challenge = True
             response.start_block_code = BLOCK_NONE
@@ -889,30 +928,29 @@ class SceneFestivalBeast:
         if receipt is not None:
             response.can_claim_reward = False
             response.claim_block_code = BLOCK_ALREADY_CLAIMED
-            response.claim_block_reason = "已领取该专属神兽，同一角色终身限领一只"
+            response.claim_block_reason = encode(_TEXT_CLAIMED_LIFETIME)
         elif elig is None:
             response.can_claim_reward = False
             response.claim_block_code = BLOCK_NOT_ELIGIBLE
-            response.claim_block_reason = (
-                f"本期累计获胜 {spec.required_wins} 次后可免费领取{spec.boss_name}"
-                f"（当前 {response.current_wins}/{spec.required_wins}）"
+            response.claim_block_reason = encode(
+                _TEXT_PROGRESS_NEEDED, spec.required_wins, response.boss_name, response.current_wins,
             )
         elif not is_valid_reward_pet_row(self._pet_row(eff_pet_id)):
             response.can_claim_reward = False
             response.claim_block_code = BLOCK_CONFIG_INVALID
-            response.claim_block_reason = "正式神兽配置或资源引用不完整，暂不可发放"
+            response.claim_block_reason = encode(_TEXT_FORMAL_CONFIG_INCOMPLETE)
         elif not writable:
             response.can_claim_reward = False
             response.claim_block_code = BLOCK_FROZEN
-            response.claim_block_reason = "当前角色状态暂时不能领取，请稍后重试"
+            response.claim_block_reason = encode(_TEXT_CLAIM_STATE_BLOCKED)
         elif in_battle:
             response.can_claim_reward = False
             response.claim_block_code = BLOCK_IN_BATTLE
-            response.claim_block_reason = "战斗中暂不能领取神兽，请在结算完成后重试"
+            response.claim_block_reason = encode(_TEXT_CLAIM_IN_BATTLE_SETTLE)
         elif not self._has_exclusive_slot(data, eff_pet_id):
             response.can_claim_reward = False
             response.claim_block_code = BLOCK_EXCLUSIVE_SLOT_OCCUPIED
-            response.claim_block_reason = "已拥有该专属神兽，无需重复领取"
+            response.claim_block_reason = encode(_TEXT_CLAIM_ALREADY_OWNED)
         else:
             response.can_claim_reward = True
             response.claim_block_code = BLOCK_NONE
@@ -947,8 +985,28 @@ class SceneFestivalBeast:
             response.matched_tier_id = pending.matched_tier_id
             response.admitted_at_ms = pending.admitted_at_ms
             response.reject_reason = pending.reject_reason
-            if pending.launch_state == LAUNCH_REJECTED and pending.reject_tip_id:
-                response.error_message.id = pending.reject_tip_id
+            resend = pending.launch_state == LAUNCH_UNKNOWN or (
+                pending.launch_state == LAUNCH_LAUNCHING and stamp > pending.requested_at_ms + _LAUNCH_RPC_DEADLINE_MS
+            )
+            if not resend:
+                if pending.launch_state == LAUNCH_REJECTED and pending.reject_tip_id:
+                    response.error_message.id = pending.reject_tip_id
+                return response
+            # 结果未知：拿原来锁定的宝宝与等级档，用同一个 UUID 再投一次，由 Match 幂等收敛，绝不另起新局。
+            spec, cfg_valid, tiers = self._resolve_activity(pending.activity_instance_id, comp)
+            tier = find_tier_for_level(tiers, pending.locked_owner_level)
+            if spec is None or not cfg_valid or tier is None:
+                response.error_message.id = FESTIVAL_BEAST_SERVICE_UNAVAILABLE
+                return response
+            if self._match_call is not None and self._match_secret:
+                pending.launch_state = response.launch_state = LAUNCH_LAUNCHING
+                pending.requested_at_ms = stamp
+                try:
+                    await self.scene.commit_player_data(player, data)
+                except (StoreRejected, StoreUnavailable, OSError):
+                    response.error_message.id = FESTIVAL_BEAST_SERVICE_UNAVAILABLE
+                    return response
+                self._launch(player.player_id, spec, tier, pending)
             return response
 
         # 2. 已有不同请求在途开局，禁止并发另起新局。
@@ -989,19 +1047,14 @@ class SceneFestivalBeast:
             response.error_message.id = FESTIVAL_BEAST_CONFIG_INVALID
             return response
 
-        if self._launch_battle is not None:
-            try:
-                battle_id = int(await self._launch_battle(player.player_id, spec, locked_pet_id, tier.id, req_id))
-            except Exception:
-                logger.warning("Festival beast launch callback failed player_id=%s", player.player_id, exc_info=True)
-                response.launch_state = LAUNCH_REJECTED
-                response.reject_reason = "活动开局服务暂不可用，请稍后重试"
-                response.error_message.id = FESTIVAL_BEAST_SERVICE_UNAVAILABLE
-                return response
-        else:
-            self._next_battle_id += 1
-            battle_id = self._next_battle_id
+        if self._match_call is None or not self._match_secret:
+            logger.error("Festival beast launch not sent: match call or scene secret is not configured player_id=%s", player.player_id)
+            response.launch_state = LAUNCH_REJECTED
+            response.reject_reason = encode(_TEXT_LAUNCH_UNAVAILABLE)
+            response.error_message.id = FESTIVAL_BEAST_SERVICE_UNAVAILABLE
+            return response
 
+        # 先把在途开局意图落盘，再发给 Match：换设备登录没有本地 UUID 也能恢复。
         staged = clone(data)
         sc = staged.festival_beast_component
         sc.SetInParent()
@@ -1015,10 +1068,8 @@ class SceneFestivalBeast:
         p.locked_owner_level = owner_level
         p.matched_tier_id = tier.id
         p.battle_config_id = spec.battle_config_id
-        p.launch_state = LAUNCH_ADMITTED if battle_id > 0 else LAUNCH_LAUNCHING
-        p.battle_id = battle_id
+        p.launch_state = LAUNCH_LAUNCHING
         p.requested_at_ms = stamp
-        p.admitted_at_ms = stamp if battle_id > 0 else 0
         if sc.state_revision < _MAX_UINT64:
             sc.state_revision += 1
 
@@ -1029,15 +1080,82 @@ class SceneFestivalBeast:
             return response
 
         logger.info(
-            "Festival beast challenge started player_id=%s instance=%s pet_id=%s tier=%s battle_id=%s",
-            player.player_id, spec.id, locked_pet_id, tier.id, battle_id,
+            "Festival beast challenge started player_id=%s instance=%s pet_id=%s tier=%s",
+            player.player_id, spec.id, locked_pet_id, tier.id,
         )
-        response.launch_state = p.launch_state
+        response.launch_state = LAUNCH_LAUNCHING
         response.locked_pet_id = locked_pet_id
-        response.battle_id = battle_id
         response.matched_tier_id = tier.id
-        response.admitted_at_ms = p.admitted_at_ms
+        self._launch(player.player_id, spec, tier, p)
         return response
+
+    def _launch(self, player_id: int, spec: FestivalBeastActivitySpec, tier: FestivalBeastTierSpec, pending) -> None:
+        """在玩家锁之外把开局请求发给 Match，结论回来再排进这名玩家的串行队列；客户端靠详情查询看进度。"""
+        high, low = parse_uuid128(pending.request_id)
+        request = self.protocol.message(
+            "match.StartActivityBattleRequest",
+            battle_config_id=pending.battle_config_id, member_player_ids=[player_id], request_high=high, request_low=low,
+        )
+        request.activity_context.kind = 2  # BATTLE_ACTIVITY_KIND_FESTIVAL_BEAST
+        request.activity_context.initiator_player_id = player_id
+        beast = request.activity_context.festival_beast
+        for name in (
+            "config_revision", "reward_identity", "reward_definition_version", "reward_pet_table_id", "required_wins",
+            "round_limit", "cycle_rounds", "first_heavy_round", "telegraph_lead_rounds", "heavy_damage_percent",
+            "effective_start_at_ms", "effective_end_at_ms",
+        ):
+            setattr(beast, name, getattr(spec, name))
+        for name in ("boss_health", "boss_physical_attack", "boss_defense", "boss_resistance", "boss_speed"):
+            setattr(beast, name, getattr(tier, name))
+        beast.activity_instance_id = spec.id
+        beast.tier_id = tier.id
+        beast.locked_pet_id = pending.locked_pet_id
+        beast.locked_owner_level = pending.locked_owner_level
+        beast.boss_name = encode_table("FestivalBeastActivity", spec.id, "boss_name")
+        beast.client_request_id = pending.request_id
+        task = asyncio.create_task(self._send_launch(player_id, request), name=f"festival-beast-launch-{player_id}")
+        self._launches.add(task)
+        task.add_done_callback(self._launches.discard)
+
+    async def _send_launch(self, player_id: int, request) -> None:
+        request_id, reply = request.activity_context.festival_beast.client_request_id, None
+        sign_service_call(_START_ACTIVITY, request, "scene", now_ms(), self._match_secret)
+        try:
+            async with asyncio.timeout(_LAUNCH_RPC_DEADLINE_MS / 1000):
+                body = await self._match_call(_START_ACTIVITY, request.SerializeToString(deterministic=True))
+            reply = self.protocol.parse("match.StartActivityBattleResponse", body)
+        except (grpc.RpcError, GrpcUnavailable, DecodeError, OSError, TimeoutError):
+            logger.warning("Festival beast launch result unknown player_id=%s request_id=%s", player_id, request_id, exc_info=True)
+        self.scene.schedule_player_task(player_id, lambda: self._on_launch_reply(player_id, request_id, reply))
+
+    async def _on_launch_reply(self, player_id: int, request_id: str, reply) -> None:
+        """记下 Match 的准入结论；没有结论记成未知，客户端拿原 UUID 重试。"""
+        world = self.scene.locations.get(player_id)
+        player = None if world is None else world.players.get(player_id)
+        if player is None:
+            return
+        data = self.scene.rows.assemble(player.snapshot)
+        comp = data.festival_beast_component
+        if not comp.HasField("pending_launch") or comp.pending_launch.request_id != request_id:
+            return
+        pending = comp.pending_launch
+        if pending.launch_state == LAUNCH_REJECTED:  # 备战抢在这条回执前面到，而且已经被拒了
+            return
+        if reply is None:
+            pending.launch_state = LAUNCH_UNKNOWN
+        elif not reply.reject and reply.battle_id:
+            pending.launch_state = LAUNCH_ADMITTED
+            pending.battle_id = reply.battle_id
+            pending.admitted_at_ms = reply.admitted_at_ms or self.clock()
+        else:
+            tip, text = _MATCH_REJECTS.get(reply.reject, (FESTIVAL_BEAST_SERVICE_UNAVAILABLE, _TEXT_SERVICE_BUSY))
+            pending.launch_state = LAUNCH_REJECTED
+            pending.battle_id = 0
+            pending.reject_tip_id = tip
+            pending.reject_reason = encode(text)
+        if comp.state_revision < _MAX_UINT64:
+            comp.state_revision += 1
+        await self.scene.commit_player_data(player, data)
 
     async def claim_reward(self, _world, player, _route, request):
         """领取瑞兽迎春永久待领专属神兽：同 UUID 幂等重放，异 UUID 收敛至同一 pet_id，原子落盘。"""
@@ -1138,7 +1256,6 @@ class SceneFestivalBeast:
             new_pet = staged.pet_component.pets.add(
                 pet_id=granted_pet_id,
                 pet_table_id=elig.reward_pet_table_id,
-                name=str(pet_row.name),
                 level=pet_level(owner_level, pet_row),
                 created_at=stamp // 1000,
                 cultivation_tier=int(getattr(pet_row, "cultivation_tier", 4)) or 4,

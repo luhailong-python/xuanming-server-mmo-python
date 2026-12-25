@@ -32,15 +32,12 @@ async def request_deletion(ctx, request, details):
         auth_token=request.auth_token,
     )
     try:
-        account, _channel = await login_logic.resolve_account(ctx, login_req)
-    except login_logic.AuthProviderUnavailable as error:
-        logger.info("Account deletion re-auth unavailable type=%s err=%s", auth_type, error)
-        return _deletion_tip(protocol, tips.AUTH_PROVIDER_UNAVAILABLE)
-    except PermissionError as error:
+        identity = await login_logic.resolve_account(ctx, login_req)
+    except (PermissionError, login_logic.AuthProviderUnavailable) as error:
         logger.info("Account deletion re-auth failed type=%s err=%s", auth_type, error)
-        return _deletion_tip(protocol, tips.ACCOUNT_NOT_FOUND)
+        return _deletion_tip(protocol, login_logic.auth_failure_tip(error))
     return await deletion.request(
-        account, SOURCE_USER,
+        identity.account, SOURCE_USER,
         is_apple=(auth_type == "apple"),
         apple_code=request.authorization_code,
     )

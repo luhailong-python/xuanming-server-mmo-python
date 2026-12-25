@@ -103,18 +103,18 @@ def test_wardrobe_cosmetics_spirit_shop_voucher_unlock_and_battle_snapshot(tmp_p
             assert not buy_vfx_card.error_message.id
             assert buy_vfx_card.info.diamond_balance == 200
 
-            # 3. 查询衣柜：可见 3 项幻化 + 3 项特效、券余量与百宝阁商品 ID
+            # 3. 查询衣柜：可见全部启用的幻化与特效、券余量与百宝阁商品 ID
             app_info = await _dispatch_service(
                 scene, player, "SceneAppearanceClientPlayer", "GetAppearanceInfo",
                 protocol.message("GetAppearanceInfoRequest"),
             )
             assert not app_info.error_message.id
-            assert len(app_info.info.pet_cosmetics) == 3
+            assert len(app_info.info.pet_cosmetics) == sum(row.enabled for row in tables["PetCosmetic"].rows())
             assert app_info.info.pet_cosmetics[0].card_item_id == 3411
             assert app_info.info.pet_cosmetics[0].owned_card_count == 1
             assert app_info.info.pet_cosmetics[0].spirit_shop_goods_id == 303
             assert app_info.info.pet_cosmetics[2].card_item_id == 0
-            assert len(app_info.info.skill_vfx_cosmetics) == 3
+            assert len(app_info.info.skill_vfx_cosmetics) == sum(row.enabled for row in tables["SkillVfxCosmetic"].rows())
             assert app_info.info.skill_vfx_cosmetics[0].card_item_id == 3412
             assert app_info.info.skill_vfx_cosmetics[0].owned_card_count == 1
             assert app_info.info.skill_vfx_cosmetics[0].spirit_shop_goods_id == 304

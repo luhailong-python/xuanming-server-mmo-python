@@ -12,6 +12,7 @@ from math import isfinite
 
 from google.protobuf.message import DecodeError, Message
 
+from ..metrics import Counter
 from .framing import DEFAULT_RPC_FRAME_SIZE, FrameError, encode_rpc_frame, read_rpc_frame, write_rpc_frame
 
 _LOG = logging.getLogger(__name__)
@@ -70,6 +71,33 @@ class RpcBusy(RuntimeError):
 
 
 _Reply = bytes | RpcError | RpcDisconnected | RpcInvalidResponse
+_CALLS = Counter(
+    "cpp_node_rpc_client_calls_total",
+    "Finished node-to-node RPC calls by outcome: ok; not_sent (surely not sent); remote_rejected (the peer refused it before running "
+    "it); remote_failed (the peer handler ran and failed); reply_dropped, timeout, disconnected, invalid_response (outcome unknown).",
+    {"outcome": ("ok", "not_sent", "remote_rejected", "remote_failed", "reply_dropped", "timeout", "disconnected", "invalid_response")})
+
+
+def _outcome(error: BaseException | None) -> str | None:
+    """这次调用算哪种结局；调用方自己取消的不算。"""
+    match error:
+        case None:
+            return "ok"
+        case RpcNotSent() | RpcBusy():
+            return "not_sent"
+        case RpcError(code=RpcErrorCode.HANDLER_FAILED):
+            return "remote_failed"
+        case RpcError(code=RpcErrorCode.REPLY_DROPPED):
+            return "reply_dropped"
+        case RpcError():
+            return "remote_rejected"
+        case TimeoutError():
+            return "timeout"
+        case RpcInvalidResponse():
+            return "invalid_response"
+        case RpcDisconnected():
+            return "disconnected"
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,6 +165,17 @@ class RpcChannel:
     async def call(self, message_id: int, body: bytes, *, timeout: float = 5.0,
                    can_send: Callable[[], bool] | None = None, on_sent=None) -> bytes:
         """发送需要应答的请求。超时或断连时，调用可能已经执行。"""
+        error = None
+        try:
+            return await self._call(message_id, body, timeout, can_send, on_sent)
+        except BaseException as exc:
+            error = exc
+            raise
+        finally:
+            if outcome := _outcome(error):
+                _CALLS.inc(outcome=outcome)
+
+    async def _call(self, message_id: int, body: bytes, timeout: float, can_send, on_sent) -> bytes:
         self._ensure_open()
         if len(self._pending) >= self._max_pending:
             raise RpcBusy("too many outstanding RPC0 calls")

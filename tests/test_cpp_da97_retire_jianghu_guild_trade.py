@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from xuanming import metrics
 from xuanming.chat.model import ActorIdentity, CHANNEL_WORLD, ChatRules
 from xuanming.chat.store import ChatStoreCore, MemoryChatStore, detach_background_context
 from xuanming.data import ConfigTables, PlayerRowCodec, SqlitePlayerStore
@@ -17,18 +18,11 @@ from xuanming.guild.model import (
     ASSET_STREAM_GUILD_CREDIT,
     GuildTableCatalog,
     OP_KIND_SHOP,
-    OP_KIND_WAR_REWARD,
     OP_STATUS_ABORTED,
     OP_STATUS_PENDING,
     RoleOriginal,
-    TX_GUILD_WAR_REWARD,
-    WarCreditOwed,
 )
-from xuanming.guild.service import GuildService
-from xuanming.guild.sql_store import (
-    SQL_COUNT_WAR_CREDIT_OWED_CAPPED,
-    SQL_RESOLVE_ASSET_OP_QUIET,
-)
+from xuanming.guild.sql_store import SQL_RESOLVE_ASSET_OP_QUIET
 from xuanming.guild.store import (
     ManualResolution,
     MemoryGuildStore,
@@ -51,8 +45,6 @@ from xuanming.nodes.scene_jianghu import (
     _normalize_owner_revision,
 )
 from xuanming.nodes.scene_skill_craft import SceneSkillCraft
-from xuanming.player_inbox.errors import StoreUnavailableError as InboxStoreUnavailableError
-from xuanming.player_inbox.store import INBOX_REQUIRED_SCHEMA, verify_inbox_schema
 from xuanming.protocol import Protocol
 from xuanming.trade.commerce_engine import (
     MANUAL_REASON_APPLIED_PARTIAL,
@@ -219,7 +211,7 @@ def test_jianghu_pending_silver_fee_blocks_eligibility_and_prepare(tmp_path):
 
 def test_battle_freeze_hold_metrics_and_snapshot_fields(tmp_path):
     async def run():
-        assert len(FREEZE_HOLD_EVENT_NAMES) == len(FreezeHoldEvent) == 9
+        assert len(FREEZE_HOLD_EVENT_NAMES) == len(FreezeHoldEvent) == 10
         protocol = Protocol()
         tables = ConfigTables(fmt="json")
         store = SqlitePlayerStore(tmp_path / "battle.sqlite")
@@ -307,7 +299,7 @@ def test_battle_freeze_hold_metrics_and_snapshot_fields(tmp_path):
             assert battle.freeze_hold_event_count(FreezeHoldEvent.ITEM_HOLD_OVERDUE) == 1
             assert battle.freeze_hold_event_count(FreezeHoldEvent.DUEL_FEE_OVERDUE) == 1
 
-            metrics_text = battle.render_battle_freeze_metrics()
+            metrics_text = metrics.render()
             assert 'scene_battle_freeze_events_total{event="prepare_expired"} 1' in metrics_text
             assert 'scene_battle_freeze_events_total{event="held_complete"} 1' in metrics_text
             assert 'scene_battle_freeze_events_total{event="held_pending"} 1' in metrics_text
@@ -344,16 +336,10 @@ def test_afk_pass_projection_failures_counter_and_metrics(tmp_path):
                 raise ConnectionError("redis down")
 
         afk = SceneAfkPass(scene, tables, assets, player_redis=_BrokenRedis(), now_s=lambda: 1_800_000_000)
-        assert afk.projection_failures == 0
         ok1 = await afk.sync_projection(301, 1_800_086_400)
         ok2 = await afk.sync_projection(301, 0)
         assert ok1 is False and ok2 is False
-        assert afk.projection_failures == 2
-
-        text = afk.render_metrics({"probe": 5, "hosted": 2})
-        assert 'scene_afk_hosting_events_total{event="probe"} 5' in text
-        assert 'scene_afk_hosting_events_total{event="hosted"} 2' in text
-        assert "scene_afk_pass_projection_failures_total 2" in text
+        assert "scene_afk_pass_projection_failures_total 2" in metrics.render()
         await scene.close()
         await assets.close()
 
@@ -361,13 +347,12 @@ def test_afk_pass_projection_failures_counter_and_metrics(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 5. Guild：静默人工终结 attempts 见证 + 注销清帮战数据与释放灵脉 + 待入账积压 gauge
+# 5. Guild：静默人工终结 attempts 见证（注销清帮战数据、释放灵脉与待入账见 test_guild_war）
 # ---------------------------------------------------------------------------
 
 
 def test_guild_resolve_manually_if_quiet_checks_attempts_and_sql_contracts():
     assert "AND `lease_until_ms`=%s AND `last_send_ms`=%s AND `attempts`=%s" in SQL_RESOLVE_ASSET_OP_QUIET
-    assert "guild_war_credit_owed" in SQL_COUNT_WAR_CREDIT_OWED_CAPPED and "LIMIT %s" in SQL_COUNT_WAR_CREDIT_OWED_CAPPED
 
     async def run():
         protocol = Protocol()
@@ -396,18 +381,18 @@ def test_guild_resolve_manually_if_quiet_checks_attempts_and_sql_contracts():
         op_id = buy_op.op_id
 
         # 首次领取 + 按本地 NOT_HERE 重排（lease 回 0，last_send_ms 不推进，attempts=1）
-        p1 = await store.claim_asset_op(op_id, 1_001_000, 1_011_000, 1_060_000, 0xD00D)
+        p1 = await store.claim_asset_op(op_id, buy_op.player_id, 1_001_000, 1_011_000, 1_060_000, 0xD00D)
         assert p1 is not None
         await store.reschedule_asset_op(p1, 1_061_000, 3, 404, False, True, 1_001_001)
-        row1 = await store.get_asset_op(op_id)
+        row1 = await store.get_asset_op(op_id, buy_op.player_id)
         assert row1 is not None and row1.lease_until_ms == 0 and row1.attempts == 1
         witness = QuietWitness(lease_until_ms=row1.lease_until_ms, last_send_ms=row1.last_send_ms, attempts=row1.attempts)
 
         # 读证据之后再次领取并本地 NOT_HERE 重排：lease 又回 0、last_send_ms 仍不变，仅 attempts 变为 2
-        p2 = await store.claim_asset_op(op_id, 1_002_000, 1_012_000, 1_060_000, 0xD00E)
+        p2 = await store.claim_asset_op(op_id, buy_op.player_id, 1_002_000, 1_012_000, 1_060_000, 0xD00E)
         assert p2 is not None
         await store.reschedule_asset_op(p2, 1_121_000, 3, 404, False, True, 1_002_001)
-        row2 = await store.get_asset_op(op_id)
+        row2 = await store.get_asset_op(op_id, buy_op.player_id)
         assert row2 is not None
         assert row2.lease_until_ms == witness.lease_until_ms
         assert row2.last_send_ms == witness.last_send_ms
@@ -416,78 +401,16 @@ def test_guild_resolve_manually_if_quiet_checks_attempts_and_sql_contracts():
         manual = ManualResolution(op_id=op_id, final_status=OP_STATUS_ABORTED, operator="ops-dave", reason="账本证实从未应用")
         # 旧 witness 必须落空（靠 attempts 拦住）
         assert await store.resolve_manually_if_quiet(manual, witness, 1_002_002) is False
-        assert (await store.get_asset_op(op_id)).status == OP_STATUS_PENDING
+        assert (await store.get_asset_op(op_id, buy_op.player_id)).status == OP_STATUS_PENDING
 
         # 用最新 witness 人工终结成功，且保留 last_outcome/last_reason 并写入 resolved_by
         fresh = QuietWitness(lease_until_ms=row2.lease_until_ms, last_send_ms=row2.last_send_ms, attempts=row2.attempts)
         assert await store.resolve_manually_if_quiet(manual, fresh, 1_002_003) is True
-        done = await store.get_asset_op(op_id)
+        done = await store.get_asset_op(op_id, buy_op.player_id)
         assert done.status == OP_STATUS_ABORTED
         assert done.durable == 0
         assert done.last_outcome == 3 and done.last_reason == 404
         assert done.resolved_by == "ops-dave" and done.resolve_reason == "账本证实从未应用"
-
-    asyncio.run(run())
-
-
-def test_guild_role_fence_purge_cleans_war_rows_disbands_leyline_and_backlog_gauge():
-    async def run():
-        protocol = Protocol()
-        now_ms = 2_000_000
-        store = MemoryGuildStore(protocol, clock_ms=lambda: now_ms)
-        svc = GuildService(protocol, store, clock_ms=lambda: now_ms)
-
-        leader = RoleOriginal(player_id=2001, account="acc-2001", owner_revision=1)
-        other = RoleOriginal(player_id=2002, account="acc-2002", owner_revision=1)
-        guild = await store.create_guild(leader, name="单人占旗帮", name_norm="单人占旗帮", zone_id=1, now_ms=now_ms)
-
-        # 安排占领 1 号灵脉、挂守旗、写入两人的 war_credit_owed
-        ll = svc.war._ensure_leyline(1, 1, now_ms)
-        ll.owner_guild_id = guild.guild_id
-        ll.banner_hp = 850
-        svc.war._ensure_player(2001, 1, now_ms)
-        svc.war._ensure_player(2002, 1, now_ms)
-        for pid, oid in ((2001, 701), (2002, 702)):
-            await store._run_tx(
-                lambda tx, p=pid, o=oid: tx.insert_war_credit_owed(
-                    WarCreditOwed(
-                        player_id=p,
-                        op_id=o,
-                        guild_id=guild.guild_id,
-                        kind=OP_KIND_WAR_REWARD,
-                        tx_type=TX_GUILD_WAR_REWARD,
-                        ref_id=1,
-                        period_key=20261127,
-                        payload=b"\x01",
-                        source_id=o,
-                        created_ms=now_ms,
-                    )
-                )
-            )
-        # 校验积压 gauge 上报与上限截断
-        assert await store.count_war_credit_owed(1) == 1
-        assert await svc.war.report_war_credit_owed_backlog() == 2
-        assert svc.war.war_credit_owed_backlog == 2
-
-        # 读失败时 gauge 保留上一轮值
-        orig_count = store.count_war_credit_owed
-        store.count_war_credit_owed = AsyncMock(side_effect=RuntimeError("db blip"))
-        assert await svc.war.report_war_credit_owed_backlog() == 2
-        store.count_war_credit_owed = orig_count
-
-        # 执行墓碑删角（单人帮主 -> 整帮解散）：清 2001 的 war_credit_owed 与个人帮战态，释放灵脉，不动 2002
-        tombstone = protocol.message("rolefence.RoleFenceState", player_id=2001, account="", owner_revision=2, version=2)
-        res = await store.purge_removed_role(tombstone)
-        assert res is not None and res.disbanded is True and res.guild_id == guild.guild_id
-        await svc.war.purge_player_war_data(res.player_id)
-        await svc.war.on_guild_disbanded(res.guild_id)
-
-        assert ll.owner_guild_id == 0
-        assert 2001 not in svc.war._players
-        assert 2002 in svc.war._players
-        assert await svc.war.report_war_credit_owed_backlog() == 1
-        remaining = await store.list_war_credit_owed()
-        assert [r.player_id for r in remaining] == [2002]
 
     asyncio.run(run())
 
@@ -532,6 +455,7 @@ def test_trade_attempt_allowed_and_wanted_per_actor_cap():
                     account=acc,
                     owner_revision=1,
                     version=1,
+                    home_zone=1,
                 )
             )
         seq = [100]
@@ -618,6 +542,7 @@ def test_trade_rmb_delivery_partial_reissues_shortfall_and_never_refunds():
                     account=acc,
                     owner_revision=1,
                     version=1,
+                    home_zone=1,
                 )
             )
         seq = [500]
@@ -780,40 +705,6 @@ def test_trade_rmb_delivery_partial_reissues_shortfall_and_never_refunds():
 # ---------------------------------------------------------------------------
 # 7. PlayerInbox 启动表结构自检 + Chat/Login 后台上下文白名单解耦
 # ---------------------------------------------------------------------------
-
-
-def test_player_inbox_verify_schema_checks_tables_and_columns():
-    async def run():
-        all_rows = [
-            (table, col)
-            for table, cols in INBOX_REQUIRED_SCHEMA.items()
-            for col in cols
-        ]
-
-        class _FakeCursor:
-            def __init__(self, rows):
-                self._rows = rows
-
-            async def execute(self, _sql, _params=None):
-                return None
-
-            async def fetchall(self):
-                return list(self._rows)
-
-        # 全齐通过
-        await verify_inbox_schema(_FakeCursor(all_rows))
-
-        # 缺表拒启并提示 -migrate
-        missing_table = [(t, c) for t, c in all_rows if t != "player_inbox_audit"]
-        with pytest.raises(InboxStoreUnavailableError, match="-migrate"):
-            await verify_inbox_schema(_FakeCursor(missing_table))
-
-        # 缺核心列拒启
-        missing_col = [(t, c) for t, c in all_rows if not (t == "player_inbox_item" and c == "owner_revision")]
-        with pytest.raises(InboxStoreUnavailableError, match="owner_revision"):
-            await verify_inbox_schema(_FakeCursor(missing_col))
-
-    asyncio.run(run())
 
 
 def test_chat_world_window_and_login_enter_game_detach_request_context():

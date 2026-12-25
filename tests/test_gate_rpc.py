@@ -315,3 +315,50 @@ def test_runtime_advertises_distinct_gate_ports_and_flushes_admin_reply(tmp_path
             await asyncio.gather(serving, return_exceptions=True)
 
     asyncio.run(exercise())
+
+
+def test_scene_takes_over_the_same_gates_older_inbound_link():
+    async def exercise():
+        p, executed, release = Protocol(), [], asyncio.Event()
+        scene_info = _node(p, SCENE, 6, "scene")
+        links = SceneLinks(p, scene_info)
+
+        async def process(request, gate_uuid):
+            executed.append((gate_uuid, request.message_content.id))
+            await release.wait()
+            return p.message("ProcessClientPlayerMessageResponse", session_id=request.session_id)
+
+        links.bind(SimpleNamespace(process=process))
+
+        async def handshake(channel, uuid, node_id=7):
+            reply = await channel.call(p.message_ids["SceneNodeHandshake"], p.message(
+                "NodeHandshakeRequest", self_node=_node(p, GATE, node_id, uuid), expected_peer_uuid="scene",
+            ).SerializeToString(), timeout=2)
+            assert not p.parse("NodeHandshakeResponse", reply).error_message.id
+
+        def request(channel, number, node_id=7):
+            return channel.call(p.message_ids["SceneProcessClientPlayerMessage"], p.message(
+                "ProcessClientPlayerMessageRequest", session_id=node_id << 17 | 3, message_content=p.content(31, number),
+            ).SerializeToString(), timeout=2)
+
+        async with await asyncio.start_server(links.serve, "127.0.0.1", 0) as server:
+            older, other, newer = [await _dial(p, server) for _ in range(3)]
+            try:
+                await handshake(older, "gate")
+                await handshake(other, "other-gate", node_id=8)
+                stale = [asyncio.create_task(request(older, number)) for number in (1, 2)]
+                while not executed:
+                    await asyncio.sleep(.01)
+                await handshake(newer, "gate")
+                for outcome in await asyncio.gather(*stale, return_exceptions=True):
+                    assert isinstance(outcome, RpcDisconnected)
+                release.set()
+                await request(newer, 3)
+                await request(other, 4, node_id=8)  # 别的 gate 的连接不受影响
+                assert executed == [("gate", 1), ("gate", 3), ("other-gate", 4)]  # 旧连接上排着的 2 号没有执行
+            finally:
+                for channel in (older, other, newer):
+                    await channel.aclose()
+                await links.close()
+
+    asyncio.run(exercise())

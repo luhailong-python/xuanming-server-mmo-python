@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import grpc
 import pytest
+from inbox_fakes import sqlite_inbox_store
 
 from xuanming.grpc_runtime import (
     GrpcClient,
@@ -22,7 +23,6 @@ from xuanming.nodes.player_inbox import APPLIED, BATTLE, GM, InboxPeer, REJECTED
 from xuanming.player_inbox import (
     InboxRegistry,
     KafkaInboxNotifier,
-    MemoryInboxStore,
     NotifyResult,
     PlayerInboxConfig,
     PlayerInboxService,
@@ -230,7 +230,7 @@ async def running_inbox(
     directory = FakeDirectory(protocol)
     notifier = RecordingNotifier()
     registry = InboxRegistry(protocol)
-    store = MemoryInboxStore(
+    store = sqlite_inbox_store(
         protocol,
         registry,
         directory,
@@ -353,7 +353,7 @@ def _fake_settings(node_dict: dict) -> SimpleNamespace:
         release_track="stable",
         etcd="127.0.0.1:2379",
         data_service="127.0.0.1:9000",
-        redis="",
+        redis="redis://127.0.0.1:6379/0",
         kafka="",
         kafka_generation=1,
         kafka_partitions=256,
@@ -391,6 +391,18 @@ def test_config_validation_blocks_debt_and_weak_credentials() -> None:
     })
     with pytest.raises(ValueError, match="GM_ATTACH_CURRENCY_DEBT"):
         PlayerInboxConfig.from_settings(bad_settings, protocol, environ=base_env)
+
+    # 开了赠礼到账就必须同时开退款与收回，否则欠下的投不出去
+    credit = "PLAYER_INBOX_MSG_COSMETIC_GIFT_CREDIT"
+    for listed in ([credit], [credit, "PLAYER_INBOX_MSG_COSMETIC_GIFT_REFUND"]):
+        with pytest.raises(ValueError, match="COSMETIC_GIFT_REVOKE"):
+            PlayerInboxConfig.from_settings(
+                _fake_settings({"advertise_host": "127.0.0.1", "enqueue_types": listed}), protocol, environ=base_env)
+    for days in (-1, 3651):
+        with pytest.raises(ValueError, match="terminal_payload_retention_days"):
+            PlayerInboxConfig.from_settings(
+                _fake_settings({"advertise_host": "127.0.0.1", "terminal_payload_retention_days": days}),
+                protocol, environ=base_env)
 
     # 短 admin_token 拒启
     short_env = dict(base_env, **{DEFAULT_ADMIN_TOKEN_ENV: "too-short"})
@@ -968,7 +980,10 @@ def test_gm_sanction_void_force_void_reconcile_and_item_blocks() -> None:
             assert fv_ok.error_message.id == 0
             assert fv_ok.state == STATE_VOIDED
             assert fv_ok.force_verdict == FORCE_VOID_PROVEN
-            assert (row_shard(pid), pid, DOMAIN_GM_SANCTION, r3.seq, AUDIT_FORCE_VOID) in env.store.mem_state.audits
+            assert await env.store.driver.query(
+                "SELECT 1 FROM player_inbox_audit WHERE shard=%s AND player_id=%s AND domain=%s AND seq=%s AND action=%s",
+                (row_shard(pid), pid, DOMAIN_GM_SANCTION, r3.seq, AUDIT_FORCE_VOID),
+            )
 
             # 4) ReconcilePlayer 检测 FINAL_NOT_IN_LEDGER 与 PENDING_BUT_DECIDED
             rec = await env.admin_call(
@@ -1039,6 +1054,12 @@ def test_role_fence_freeze_apply_and_purge() -> None:
     async def scenario() -> None:
         async with running_inbox() as env:
             pid = 40001
+
+            async def fence():
+                ((version, freeze_token),) = await env.store.driver.query(
+                    "SELECT version,freeze_token FROM role_fence WHERE player_id=%s", (pid,))
+                return version, freeze_token
+
             env.directory.seed_player(pid, "acct_rf", owner_revision=1, version=1)
             player = env.make_player(pid, owner_revision=1, owner_epoch=1)
 
@@ -1075,7 +1096,7 @@ def test_role_fence_freeze_apply_and_purge() -> None:
             )
             assert prep_blocked.clean is False
             assert prep_blocked.blocker == ROLE_BLOCKER_ITEM
-            assert env.store.mem_state.role_fences[pid].freeze_token == 0  # 回滚验证
+            assert await fence() == (1, 0)  # 回滚验证
 
             # 消费并确认完毕后，dry_run 返回 clean=True 且不写副本
             await env.peer.fetch(player, GM, correlation=1, cursor=0)
@@ -1098,7 +1119,7 @@ def test_role_fence_freeze_apply_and_purge() -> None:
                 "rolefence.PrepareRoleFreezeResponse",
             )
             assert prep_dry.clean is True
-            assert env.store.mem_state.role_fences[pid].freeze_token == 0
+            assert await fence() == (1, 0)
 
             # 正式 PrepareRoleFreeze -> clean=True 并冻结副本；同步更新目录模拟真实冻结
             prep_ok = await env.coord_call(
@@ -1140,8 +1161,7 @@ def test_role_fence_freeze_apply_and_purge() -> None:
                 env.protocol.message("rolefence.ApplyRoleFenceRequest", state=unfreeze),
                 "rolefence.ApplyRoleFenceResponse",
             )
-            assert env.store.mem_state.role_fences[pid].version == 3
-            assert env.store.mem_state.role_fences[pid].freeze_token == 0
+            assert await fence() == (3, 0)
 
             # 过期 Prepare（version=2 < 3）返回 stale=True
             prep_stale = await env.coord_call(
@@ -1151,7 +1171,7 @@ def test_role_fence_freeze_apply_and_purge() -> None:
             )
             assert prep_stale.stale is True
 
-            # PurgeRemovedRole：墓碑清 stream 与 item，保留 audit！
+            # PurgeRemovedRole：清掉 stream 与条目里的载荷、身份，条目行与审计留作永久收据
             tombstone = env.protocol.message(
                 "rolefence.RoleFenceState",
                 player_id=pid,
@@ -1167,9 +1187,13 @@ def test_role_fence_freeze_apply_and_purge() -> None:
                 "rolefence.PurgeRemovedRoleResponse",
             )
             assert purge_resp.retry is False
-            assert not any(k[1] == pid for k in env.store.mem_state.streams)
-            assert not any(k[1] == pid for k in env.store.mem_state.items)
-            assert any(k[1] == pid and k[4] == AUDIT_SANCTION for k in env.store.mem_state.audits)
+            query = env.store.driver.query
+            assert not await query("SELECT 1 FROM player_inbox_stream WHERE player_id=%s", (pid,))
+            assert await query(
+                "SELECT payload,operator_name,note,owner_account,state,LENGTH(content_sha256) FROM player_inbox_item "
+                "WHERE player_id=%s", (pid,),
+            ) == [(b"", "", "", "", STATE_APPLIED, 32)]
+            assert await query("SELECT action FROM player_inbox_audit WHERE player_id=%s", (pid,)) == [(AUDIT_SANCTION,)]
 
     asyncio.run(scenario())
 

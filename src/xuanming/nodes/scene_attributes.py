@@ -1,7 +1,7 @@
 """角色属性面板、加点方案、战斗平滑升级曲线及存档入口。"""
 
 from bisect import bisect_right
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from inspect import isawaitable
 import logging
 import time
@@ -9,6 +9,16 @@ import time
 from ..data import client_request
 from ..data.asset_inventory import FEATURE_UNAVAILABLE, INSUFFICIENT, INVALID, UNAVAILABLE, clone
 from ..data.attribute_allocation import AllocationError, distribute_points, evaluate_pool, is_unlocked, validate_allocation
+from ..localization import encode, encode_table
+from .battle_dropin_effects import (
+    RETIRED_SKILLS,
+    BattleEffectOp,
+    BattleModifier,
+    BattleText,
+    ModifierSelection,
+    PetAndSupportEffects,
+)
+from .battle_effects import rank_factor
 from .scene_mission import LEVEL, effective_level
 from .scene_skills import _rescale
 from .scene_stats import (
@@ -16,10 +26,14 @@ from .scene_stats import (
     UINT32_MAX,
     UINT64_MAX,
     _equipment,
+    battle_skills,
     class_id,
+    default_loadout_scheme_name,
     free_loadout_schemes_for_level,
+    is_free_skill_for,
     player_stats,
     unlocked_skill_schemes,
+    validate_loadout_scheme_name,
 )
 
 logger = logging.getLogger(__name__)
@@ -39,6 +53,10 @@ _NO_PLAN = 25013
 _NO_CHANGE = 25014
 _LOADOUT_ATTRIBUTE_INVALID = 7034
 _LOADOUT_ATTRIBUTE_RESET_REQUIRED = 7035
+# ServerText 文本号
+_TEXT_UNIFIED_SAVE_COOLDOWN = 202110
+_TEXT_SYNC_LINKED_COOLDOWN = 202111
+_TEXT_LINKED_COOLDOWN, _TEXT_LINKED_NOT_FOUND, _TEXT_LINKED_UNAVAILABLE = 202112, 202113, 202114
 _ALLOCATION_TIPS = {
     AllocationError.POOL_LOCKED: _POOL_LOCKED,
     AllocationError.DIMENSION_NOT_IN_POOL: 25002,
@@ -50,14 +68,15 @@ _ALLOCATION_TIPS = {
 
 # 角色等级上限与全玩法战斗成长/银两周软上限纯规则常量（与 C++ battle_progression_rules.h 严格对齐）。
 MAX_PLAYER_LEVEL = 85
-LIGHT_CARD_BONUS_SCHEMES = 3
 WUXING_TOWER_LOOKUP_MODE = 99
 OUTCOME_TIER_WIN = 1
 OUTCOME_TIER_QUALIFIED_NON_WIN = 2
 PVP_MIN_ROUNDS_FOR_LOSS = 3
 PVP_MIN_MANUAL_ROUNDS_FOR_LOSS = 2
 PERMYRIAD_BASE = 10_000
+# 胜局和达标平负各有一档奖励的对人模式，以及只有胜局才有奖励的模式；奖励表缺行时场景拒绝启动。
 _PVP_PROGRESSION_MODES = frozenset({1, 3, 7, 8, 9, 11, 13})
+_WIN_ONLY_PROGRESSION_MODES = frozenset({4, 5, 10, WUXING_TOWER_LOOKUP_MODE})
 _MATCH_MODE_POLARITY_5V5 = 8
 _MATCH_MODE_SKILL_CLONE = 13
 _GUILD_WAR_MODES = frozenset({9, 10})
@@ -121,7 +140,6 @@ class BattleProgressionDelta:
     level_after: int = 0
     total_exp_after: int = 0
     next_level_total_exp: int = 0
-    weekly_silver_used_after: int = 0
     weekly_silver_soft_cap: int = 0
     silver_diminished: bool = False
     leveled_up: bool = False
@@ -249,19 +267,40 @@ def resolve_battle_lookup_key(settlement) -> tuple[bool, int, int, int]:
             return False, 0, 0, 0
         return True, WUXING_TOWER_LOOKUP_MODE, 0, OUTCOME_TIER_WIN
     if is_pvp_progression_mode(mode):
-        lookup_mode = _MATCH_MODE_POLARITY_5V5 if mode == _MATCH_MODE_SKILL_CLONE else mode
         if won:
-            return True, lookup_mode, 0, OUTCOME_TIER_WIN
+            return True, mode, 0, OUTCOME_TIER_WIN
         if (
             settlement.total_rounds >= PVP_MIN_ROUNDS_FOR_LOSS
             and int(getattr(settlement, "manual_action_rounds", 0)) >= PVP_MIN_MANUAL_ROUNDS_FOR_LOSS
             and bool(getattr(settlement, "effective_combat_contribution", False))
         ):
-            return True, lookup_mode, 0, OUTCOME_TIER_QUALIFIED_NON_WIN
+            return True, mode, 0, OUTCOME_TIER_QUALIFIED_NON_WIN
         return False, 0, 0, 0
     if not won:
         return False, 0, 0, 0
     return True, mode, int(getattr(settlement, "battle_difficulty", 0)), OUTCOME_TIER_WIN
+
+
+def load_mode_reward_rows(tables) -> list[ModeRewardRow]:
+    if "BattleProgressionReward" not in tables.tables:
+        return []
+    rows = [
+        ModeRewardRow(
+            match_mode=int(row.match_mode),
+            difficulty=int(row.difficulty),
+            outcome_tier=int(row.outcome_tier),
+            exp_gain=int(row.exp_gain),
+            silver_gain=int(row.silver_gain),
+        )
+        for row in tables["BattleProgressionReward"].rows()
+    ]
+    # shortcut: 手上的配表还没有单技克隆的两行，先照同口径的物法易势补上；重新同步到带这两行的配表后删掉这一段。
+    if all(row.match_mode != _MATCH_MODE_SKILL_CLONE for row in rows):
+        rows += [
+            replace(row, match_mode=_MATCH_MODE_SKILL_CLONE)
+            for row in rows if row.match_mode == _MATCH_MODE_POLARITY_5V5
+        ]
+    return rows
 
 
 def find_mode_reward(rows: list[ModeRewardRow], lookup_mode: int, difficulty: int, outcome_tier: int) -> ModeRewardRow | None:
@@ -370,7 +409,6 @@ def prepare_economy_ledger(
 
     credited_silver = raw_silver
     diminished = False
-    used_after = int(candidate.battle_silver_this_week)
     soft_cap = 0
 
     if rule_valid:
@@ -394,10 +432,9 @@ def prepare_economy_ledger(
         if table_silver > 0:
             ev = evaluate_weekly_silver_cap(raw_silver, int(candidate.battle_silver_this_week), effective_rule)
             credited_silver = ev.credited_silver
-            used_after = ev.used_after
             diminished = ev.diminished
             if credited_silver > 0:
-                candidate.battle_silver_this_week = used_after
+                candidate.battle_silver_this_week = ev.used_after
 
     if final_exp > 0:
         cur_week_exp = int(candidate.battle_exp_this_week)
@@ -405,21 +442,16 @@ def prepare_economy_ledger(
 
     delta.exp_gain = final_exp
     delta.silver_gain = credited_silver
-    delta.weekly_silver_used_after = used_after
     delta.weekly_silver_soft_cap = soft_cap
     delta.silver_diminished = diminished
     delta.ledger_changed = week_reset or final_exp > 0 or (table_silver > 0 and credited_silver > 0)
     return candidate, delta
 
 
-def _default_name(ordinal: int) -> str:
-    return f"方案{'一二三四五六七八九'[ordinal - 1] if 1 <= ordinal <= 9 else ordinal}"
-
-
 def initialize_attribute_schemes(data) -> None:
     comp = data.attribute_component
     if not comp.schemes:
-        comp.schemes.add(scheme_id=1, name=_default_name(1))
+        comp.schemes.add(scheme_id=1, name=default_loadout_scheme_name(1))
         comp.active_scheme_id = 1
     elif not comp.active_scheme_id:
         comp.active_scheme_id = comp.schemes[0].scheme_id
@@ -524,7 +556,7 @@ class SceneAttributes:
         existing = self._scheme(comp, scheme_id)
         if existing is not None:
             return existing
-        created = comp.schemes.add(scheme_id=scheme_id, name=fallback_name or _default_name(scheme_id))
+        created = comp.schemes.add(scheme_id=scheme_id, name=fallback_name or default_loadout_scheme_name(scheme_id))
         if comp.next_scheme_id <= scheme_id:
             comp.next_scheme_id = min(scheme_id + 1, UINT32_MAX)
         return created
@@ -663,7 +695,7 @@ class SceneAttributes:
             if self.rule and self.rule.switch_cooldown_seconds and (
                 comp.last_switch_time + self.rule.switch_cooldown_seconds > now
             ):
-                notice = "战法与加点方案已保存，但加点切换处于冷却中，冷却结束后可切换生效"
+                notice = encode(_TEXT_UNIFIED_SAVE_COOLDOWN)
             else:
                 comp.active_scheme_id = scheme_id
                 comp.last_switch_time = now
@@ -683,7 +715,7 @@ class SceneAttributes:
         if self.rule and self.rule.switch_cooldown_seconds and (
             comp.last_switch_time + self.rule.switch_cooldown_seconds > now
         ):
-            return "战法已切换；加点方案处于60秒切换冷却中，冷却结束后可重新切换同步"
+            return encode(_TEXT_SYNC_LINKED_COOLDOWN)
         comp.active_scheme_id = scheme_id
         comp.last_switch_time = now
         return ""
@@ -698,20 +730,6 @@ class SceneAttributes:
         rows.sort(key=lambda r: r.level)
         return rows
 
-    def load_battle_progression_rewards(self) -> list[ModeRewardRow]:
-        if "BattleProgressionReward" not in self.tables.tables:
-            return []
-        return [
-            ModeRewardRow(
-                match_mode=int(row.match_mode),
-                difficulty=int(row.difficulty),
-                outcome_tier=int(row.outcome_tier),
-                exp_gain=int(row.exp_gain),
-                silver_gain=int(row.silver_gain),
-            )
-            for row in self.tables["BattleProgressionReward"].rows()
-        ]
-
     def load_weekly_silver_rule(self) -> WeeklySilverRule | None:
         if "BattleProgressionRule" not in self.tables.tables:
             return None
@@ -724,12 +742,12 @@ class SceneAttributes:
             hard_cap=int(row.weekly_silver_hard_cap),
         )
 
-    def validate_progression_tables(self) -> bool:
+    def validate_tables(self) -> bool:
         exp_rows = self.load_level_exp_rows()
         if not validate_level_exp_rows(exp_rows):
             logger.error("PlayerLevelExp table validation failed: rows=%d", len(exp_rows))
             return False
-        rewards = self.load_battle_progression_rewards()
+        rewards = load_mode_reward_rows(self.tables)
         if not rewards:
             logger.error("BattleProgressionReward table is empty")
             return False
@@ -740,14 +758,24 @@ class SceneAttributes:
             if is_guild_war_mode(row.match_mode) and row.silver_gain != 0:
                 logger.error("BattleProgressionReward guild war mode must have silver_gain=0: mode=%d", row.match_mode)
                 return False
+        # 查不到奖励行时结算不报错，只是这一局经验、银两都是 0，玩家白打一场也没人知道，所以缺行在这里就拒绝。
+        required = {(mode, OUTCOME_TIER_WIN) for mode in _PVP_PROGRESSION_MODES | _WIN_ONLY_PROGRESSION_MODES}
+        required |= {(mode, OUTCOME_TIER_QUALIFIED_NON_WIN) for mode in _PVP_PROGRESSION_MODES}
+        missing = [key for key in sorted(required) if find_mode_reward(rewards, key[0], 0, key[1]) is None]
+        if missing:
+            logger.error("BattleProgressionReward rows missing for (match_mode, outcome_tier): %s", missing)
+            return False
         rule = self.load_weekly_silver_rule()
         if rule is None or not validate_weekly_silver_rule(rule):
             logger.error("BattleProgressionRule table (id=1) missing or invalid")
             return False
         return True
 
-    def apply_battle_exp_and_level_up(self, data, exp_gain: int) -> tuple[bool, LevelProgressResult]:
-        """推进战斗经验与升级，同步重算人物与宝宝二级属性（同步版；任务升级事件由调用方触发）。"""
+    def apply_battle_exp_and_level_up(self, data, exp_gain: int, *, old=None) -> tuple[bool, LevelProgressResult]:
+        """推进战斗经验与升级，同步重算人物与宝宝二级属性（同步版；任务升级事件由调用方触发）。
+
+        ``old`` 是补血蓝时比较的旧上限，不传就取升级前的。
+        """
         if not data.HasField("level_component"):
             return False, LevelProgressResult()
         stored_level = int(data.level_component.level)
@@ -758,7 +786,7 @@ class SceneAttributes:
         if exp_gain > 0:
             data.level_component.total_exp = res.total_exp_after
         if res.leveled_up:
-            old = player_stats(self.protocol, self.tables, data)
+            old = old or player_stats(self.protocol, self.tables, data)
             data.level_component.level = res.stored_level_after
             self._rescale(old, data, level_changed=True)
             pets = getattr(self.scene, "pets", None)
@@ -773,64 +801,92 @@ class SceneAttributes:
     def try_switch_linked_scheme(self, data, scheme_id: int) -> tuple[bool, str]:
         """供装备流派一键联动切换加点方案（原地修改 data，不破坏主装备切换）。"""
         if not self._present(data):
-            return False, "属性数据尚未就绪"
+            return False, encode(_TEXT_LINKED_UNAVAILABLE)
         comp = data.attribute_component
         if self._scheme(comp, scheme_id) is None:
-            return False, f"加点方案 {scheme_id} 不存在"
+            return False, encode(_TEXT_LINKED_NOT_FOUND)
         if comp.active_scheme_id == scheme_id:
             return True, ""
         now = int(self.now_s())
         if self.rule and self.rule.switch_cooldown_seconds:
             if comp.last_switch_time + self.rule.switch_cooldown_seconds > now:
-                return False, "加点方案切换冷却中"
+                return False, encode(_TEXT_LINKED_COOLDOWN)
         old = player_stats(self.protocol, self.tables, data)
         comp.active_scheme_id = scheme_id
         comp.last_switch_time = now
         self._rescale(old, data)
         return True, ""
 
-    def _fill_support_effects(self, effects, out) -> None:
+    def _fill_support_effects(self, data, stats, effects, out) -> None:
+        """治疗 / 护盾来源、总加成与技能参考值，算法与 C++ ``PlayerSupportEffectSystem::Build`` 一致。"""
         out.Clear()
-        out.in_battle = False
-        out.round_index = 0
-        healing = out.healing
-        shield = out.shield
-        complete = bool(effects.support_sources_complete)
-        healing.complete = complete
-        shield.complete = complete
-        healing.total_bonus_bps = float(effects.outgoing_heal_bps)
-        shield.total_bonus_bps = float(effects.shield_capacity_bps)
-        for src in effects.support_sources:
-            target = shield if src.effect_kind == 2 else healing
-            if src.source_cap_bps and (not target.equipment_cap_bps or src.source_cap_bps < target.equipment_cap_bps):
-                target.equipment_cap_bps = int(src.source_cap_bps)
-            target.sources.add().CopyFrom(src)
-        for art in effects.artifacts:
-            if art.effect_id in (5, 7):
-                s = healing.sources.add()
-                s.kind = 4
-                s.name = art.name
-                s.item_id = art.item_id
-                s.raw_bonus_bps = float(art.bonus_bps)
-                s.effective_bonus_bps = 0.0
-                s.conditional = True
-                s.effect_kind = 1
-            elif art.effect_id in (6, 8):
-                s = shield.sources.add()
-                s.kind = 4
-                s.name = art.name
-                s.item_id = art.item_id
-                s.raw_bonus_bps = float(art.bonus_bps)
-                s.effective_bonus_bps = 0.0
-                s.conditional = True
-                s.effect_kind = 2
+        PetAndSupportEffects.fill_equipment_sources(effects, out)
+        battle = self.scene.battle
+        out.in_battle = bool(battle and battle.frozen(data.player_id))
+        catalog = getattr(getattr(self.scene, "skills", None), "casts", None)
+        complete = bool(effects.support_sources_complete) and not out.in_battle
+        if catalog is None or not data.HasField("skill_list"):
+            out.healing.total_bonus_bps, out.shield.total_bonus_bps = effects.outgoing_heal_bps, effects.shield_capacity_bps
+            return
+        skills, buffs = catalog.battle_tables.skills, catalog.battle_tables.buffs
+        complete = complete and all(
+            entry.skill_table_id in skills or not entry.rank or entry.skill_table_id in RETIRED_SKILLS
+            for entry in data.skill_list.skill_list
+        )
+        season = getattr(self.scene, "season", None)
+        season_id = season.active_season_id() if season is not None else 0
+        snapshot = self.protocol.message("BattlePlayerSnapshot")
+        battle_skills(self.tables, data, snapshot, active_season_id=season_id)
+        healing, shield, mana = ModifierSelection(), ModifierSelection(), ModifierSelection()
+        passive_heal = 0.0
+        for skill_id, rank in sorted(snapshot.skill_ranks.items()):
+            skill = skills.get(skill_id)
+            if skill is None or not rank:
+                continue
+            name = encode_table("Skill", skill_id, "name")
+            if skill.passive_stat == "outgoingHeal":
+                value = skill.passive_percent * rank_factor(rank, 0.05)
+                passive_heal += value
+                out.healing.sources.add(kind=2, skill_table_id=skill_id, name=name, raw_bonus_bps=value * 10_000,
+                                        effective_bonus_bps=value * 10_000, infinite=True, effect_kind=1)
+            if skill.battle_model != 1 or skill.ability_kind != 2:
+                continue
+            for buff_id in skill.init_effects:
+                buff = buffs.get(buff_id)
+                if buff is None:
+                    complete = False
+                    continue
+                if buff.battle_op != BattleEffectOp.MODIFIER or buff.trigger_event:
+                    continue
+                if buff.modifier_stat == BattleModifier.MANA_COST:
+                    mana.consider(buff.ratio)
+                    continue
+                if buff.modifier_stat not in (BattleModifier.OUTGOING_HEAL, BattleModifier.OUTGOING_SHIELD):
+                    continue
+                is_shield = buff.modifier_stat == BattleModifier.OUTGOING_SHIELD
+                part, best = (out.shield, shield) if is_shield else (out.healing, healing)
+                best.consider(buff.ratio, len(part.sources))
+                part.sources.add(kind=2, skill_table_id=skill_id, name=name, raw_bonus_bps=buff.ratio * 10_000,
+                                 infinite=buff.infinite, effect_kind=2 if is_shield else 1,
+                                 reason=encode(BattleText.MODIFIER_STRONGER_OVERRIDE))
+        healing.project(out.healing)
+        shield.project(out.shield)
+        heal_bonus = passive_heal + healing.total() + effects.outgoing_heal_bps / 10_000
+        shield_bonus = effects.shield_capacity_bps / 10_000 + shield.total()
+        out.healing.total_bonus_bps, out.shield.total_bonus_bps = heal_bonus * 10_000, shield_bonus * 10_000
+        free = [(skill_id, skill) for skill_id, skill in sorted(skills.items())
+                if is_free_skill_for(skill, 1) and skill.season_id in (0, season_id)]
+        complete = complete and all(buff_id in buffs for _, skill in free for buff_id in skill.effects)
+        out.healing.complete = out.shield.complete = complete
+        level = effective_level(data)
+        for skill_id, skill in free:
+            PetAndSupportEffects.add_skill_preview(
+                out, skill_id, skill, buffs, effects, caster=stats, level=level, rank=snapshot.skill_ranks.get(skill_id, 0),
+                heal_bonus=heal_bonus, shield_bonus=shield_bonus, mana_modifier=mana.total(), complete=complete,
+            )
 
     def _valid_name(self, name) -> bool:
-        limit = (self.rule.scheme_name_max_len or 12) if self.rule else 12
-        if not 0 < len(name) <= limit or any(ord(char) < 0x20 or char == "\x7f" for char in name):
-            return False
-        invisible = {0x20, 0xA0, 0x2028, 0x2029, 0x202F, 0x205F, 0x2060, 0x3000, 0xFEFF}
-        return any(ord(char) not in invisible and not 0x2000 <= ord(char) <= 0x200F for char in name)
+        return validate_loadout_scheme_name(name, (self.rule.scheme_name_max_len or 12) if self.rule else 12)
 
     def _panel(self, response, data) -> None:
         if not self._present(data):
@@ -857,7 +913,7 @@ class SceneAttributes:
         for pool in self.pools.values():
             _, state = self._pool_state(comp, allocated, pool, level)
             effective[pool.id] = state.effective
-            panel.pools.add(pool_id=pool.id, name=pool.name, total=state.total, remaining=state.remaining,
+            panel.pools.add(pool_id=pool.id, total=state.total, remaining=state.remaining,
                             dimension_cap=pool.dimension_cap, unlocked=is_unlocked(pool, level),
                             unlock_level=pool.unlock_level, reset_cost_gold=self._reset_cost(pool, level, state))
         equipped, all_points, _, _ = _equipment(self.protocol, self.tables, data)
@@ -865,7 +921,7 @@ class SceneAttributes:
             points = allocated.get(dim.id, 0)
             bonus = comp.bonus_values.get(dim.id, 0) + equipped[dim.id] + all_points
             value = min(UINT64_MAX, dim.base_per_level * level + (points if effective[dim.pool_id] else 0) + bonus)
-            panel.dimensions.add(dimension_id=dim.id, pool_id=dim.pool_id, name=dim.name, desc=dim.desc,
+            panel.dimensions.add(dimension_id=dim.id, pool_id=dim.pool_id,
                                  allocated=points, value=value, cap=self.pools[dim.pool_id].dimension_cap,
                                  sort=dim.sort, bonus=min(UINT32_MAX, bonus))
         stats = player_stats(self.protocol, self.tables, data)
@@ -880,8 +936,6 @@ class SceneAttributes:
             panel.equipment_effects.support_sources_complete = True
         equip_fx = panel.equipment_effects
         for stat, row in sorted(self.combat_rows.items(), key=lambda item: (item[1].sort, item[0])):
-            if not row.name:
-                continue
             field = stats.combat.DESCRIPTOR.fields_by_number[stat]
             intrinsic = base.critchance if stat in (1, 2) else base.resistance if stat in (14, 15) else 0
             fixed_bps = (
@@ -891,8 +945,8 @@ class SceneAttributes:
                 equip_fx.physical_resist_bps if stat == 15 else 0
             )
             value = min(100 if row.percent else UINT64_MAX, intrinsic + getattr(stats.combat, field.name) + fixed_bps // 100)
-            panel.combat.add(combat_id=stat, name=row.name, value=value, percent=bool(row.percent), sort=row.sort)
-        self._fill_support_effects(equip_fx, panel.support_effects)
+            panel.combat.add(combat_id=stat, attribute_id=row.id, value=value, percent=bool(row.percent), sort=row.sort)
+        self._fill_support_effects(data, stats, equip_fx, panel.support_effects)
 
     def _rescale(self, old, data, *, level_changed=False):
         new = player_stats(self.protocol, self.tables, data)
@@ -1036,9 +1090,9 @@ class SceneAttributes:
         comp = data.attribute_component
         if len(comp.schemes) >= self._max_schemes_for(data):
             return self._reject(response, _SCHEME_LIMIT)
-        name = request.name or _default_name(len(comp.schemes) + 1)
-        if not self._valid_name(name):
+        if request.name and not self._valid_name(request.name):
             return self._reject(response, _INVALID_NAME)
+        name = request.name or default_loadout_scheme_name(len(comp.schemes) + 1)
         scheme_id = comp.next_scheme_id
         if not 0 < scheme_id < UINT32_MAX or self._scheme(comp, scheme_id) is not None:
             return self._reject(response, UNAVAILABLE)

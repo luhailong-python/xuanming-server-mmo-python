@@ -28,16 +28,11 @@ def _items(bag) -> dict[int, tuple[int, int, int, int]]:
     duplicates = set()
     for entries in (bag.items, *(part.items for part in bag.dynamic_bags)):
         for row in entries:
-            if row.HasField("instance"):
-                item = row.instance
-                guid, count = item.item_id, item.size
-            else:
-                item = row
-                guid, count = row.item_uuid, row.stack_size
-            if guid and item.config_id and count:
-                if guid in items:
-                    duplicates.add(guid)
-                items[guid] = (item.config_id, count, row.bag_type, item.acquire_seq)
+            item = row.instance
+            if item.item_id and item.config_id and item.size:
+                if item.item_id in items:
+                    duplicates.add(item.item_id)
+                items[item.item_id] = (item.config_id, item.size, row.bag_type, item.acquire_seq)
     for guid in duplicates:
         items[guid] = (0, 0, 0, 0)
     return items

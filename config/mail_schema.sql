@@ -16,12 +16,29 @@ CREATE TABLE IF NOT EXISTS `mail_message` (
   `expire_ms` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:12',
   `campaign_id` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:13',
   `manifest_generation` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:14',
-  PRIMARY KEY (`mail_id`) /*T![clustered_index] NONCLUSTERED */,
+  `approval_id` MEDIUMTEXT COMMENT 'pb:15',
+  `proposer` MEDIUMTEXT COMMENT 'pb:16',
+  `approver` MEDIUMTEXT COMMENT 'pb:17',
+  `work_shard` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:18',
+  PRIMARY KEY (`mail_id`) /*T![clustered_index] CLUSTERED */,
   UNIQUE KEY `uk_mail_message` (`sender_kind`,`request_id`),
-  INDEX `idx_mail_message_0` (`owner_player_id`,`mail_id`),
-  INDEX `idx_mail_message_1` (`kind`,`expire_ms`),
-  INDEX `idx_mail_message_2` (`guild_id`,`mail_id`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci /*T! SHARD_ROW_ID_BITS=4 PRE_SPLIT_REGIONS=4 */ COMMENT='mail_message';
+  INDEX `idx_mail_message_0` (`owner_player_id`,`guild_id`,`expire_ms`),
+  INDEX `idx_mail_message_1` (`work_shard`,`expire_ms`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='mail_message';
+
+-- 发件判重收据：过期清理与删角清理都不删它，见 mail/model.py 的 MailRequestReceiptRow。
+CREATE TABLE IF NOT EXISTS `mail_request_receipt` (
+  `sender_kind` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:1',
+  `request_id` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:2',
+  `mail_id` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:3',
+  `request_hash` MEDIUMTEXT COMMENT 'pb:4',
+  `kind` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:5',
+  `created_ms` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:6',
+  `approval_id` MEDIUMTEXT COMMENT 'pb:7',
+  `proposer` MEDIUMTEXT COMMENT 'pb:8',
+  `approver` MEDIUMTEXT COMMENT 'pb:9',
+  PRIMARY KEY (`sender_kind`,`request_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='mail_request_receipt';
 
 CREATE TABLE IF NOT EXISTS `mail_campaign` (
   `sender_kind` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:1',
@@ -43,6 +60,9 @@ CREATE TABLE IF NOT EXISTS `mail_campaign` (
   `sealed_ms` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:17',
   `kind` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:18',
   `guild_id` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:19',
+  `approval_id` MEDIUMTEXT COMMENT 'pb:20',
+  `proposer` MEDIUMTEXT COMMENT 'pb:21',
+  `approver` MEDIUMTEXT COMMENT 'pb:22',
   PRIMARY KEY (`sender_kind`,`campaign_id`,`manifest_generation`),
   UNIQUE KEY `uk_mail_campaign` (`sender_kind`,`request_id`),
   INDEX `idx_mail_campaign_0` (`mail_id`)
@@ -64,7 +84,10 @@ CREATE TABLE IF NOT EXISTS `mail_campaign_recipient` (
   `manifest_generation` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:3',
   `player_id` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:4',
   `shard_index` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:5',
-  PRIMARY KEY (`sender_kind`,`campaign_id`,`manifest_generation`,`player_id`)
+  `mail_id` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:6',
+  `expire_ms` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:7',
+  PRIMARY KEY (`sender_kind`,`campaign_id`,`manifest_generation`,`player_id`),
+  INDEX `idx_mail_campaign_recipient_0` (`player_id`,`expire_ms`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='mail_campaign_recipient';
 
 CREATE TABLE IF NOT EXISTS `mail_box` (
@@ -84,9 +107,8 @@ CREATE TABLE IF NOT EXISTS `mail_state` (
   `reason_tip_id` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:8',
   `updated_ms` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:9',
   PRIMARY KEY (`player_id`,`mail_id`),
-  INDEX `idx_mail_state_0` (`mail_id`,`claim_state`),
-  INDEX `idx_mail_state_1` (`claim_state`,`updated_ms`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='mail_state';
+  INDEX `idx_mail_state_0` (`mail_id`,`claim_state`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='mail_state' /*T! PARTITION BY HASH(`player_id`) PARTITIONS 64 */;
 
 CREATE TABLE IF NOT EXISTS `mail_player_op_seq` (
   `player_id` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:1',
@@ -121,13 +143,13 @@ CREATE TABLE IF NOT EXISTS `mail_asset_op` (
   `last_send_ms` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:21',
   `resolved_by` MEDIUMTEXT COMMENT 'pb:22',
   `resolve_reason` MEDIUMTEXT COMMENT 'pb:23',
-  PRIMARY KEY (`op_id`) /*T![clustered_index] NONCLUSTERED */,
+  PRIMARY KEY (`op_id`,`player_id`) /*T![clustered_index] CLUSTERED */,
   UNIQUE KEY `uk_mail_asset_op` (`player_id`,`stream`,`stream_epoch`,`seq`),
   INDEX `idx_mail_asset_op_0` (`status`,`next_attempt_ms`,`op_id`,`player_id`),
   INDEX `idx_mail_asset_op_1` (`player_id`,`stream`,`stream_epoch`,`status`,`seq`),
   INDEX `idx_mail_asset_op_2` (`player_id`,`mail_id`,`claim_version`),
   INDEX `idx_mail_asset_op_3` (`mail_id`,`status`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci /*T! SHARD_ROW_ID_BITS=4 PRE_SPLIT_REGIONS=4 */ COMMENT='mail_asset_op';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='mail_asset_op' /*T! PARTITION BY HASH(`player_id`) PARTITIONS 64 */;
 
 CREATE TABLE IF NOT EXISTS role_fence (
   player_id BIGINT UNSIGNED NOT NULL,
@@ -138,5 +160,5 @@ CREATE TABLE IF NOT EXISTS role_fence (
   version BIGINT UNSIGNED NOT NULL,
   home_zone INT UNSIGNED NOT NULL,
   updated_ms BIGINT UNSIGNED NOT NULL,
-  PRIMARY KEY(player_id) /*T![clustered_index] NONCLUSTERED */
-) ENGINE=InnoDB /*T! SHARD_ROW_ID_BITS=4 PRE_SPLIT_REGIONS=4 */;
+  PRIMARY KEY(player_id) /*T![clustered_index] CLUSTERED */
+) ENGINE=InnoDB;

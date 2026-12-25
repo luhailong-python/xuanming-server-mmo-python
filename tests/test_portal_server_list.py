@@ -8,8 +8,17 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from xuanming import portal_server_list as module
+from xuanming.grpc_runtime import ETCD_REQUIRE_LEADER
 from xuanming.portal_server_list import Health, HealthReader, HealthSnapshot, _decode_health, make_list, register_routes
 from xuanming.protocol import Protocol
+
+
+def opened(watch):
+    """每条 watch 都要求所连的 etcd 成员有 leader，不然成员被隔离时它会一直不给事件。"""
+    def open_watch(*, metadata):
+        assert metadata == ETCD_REQUIRE_LEADER
+        return watch()
+    return open_watch
 
 
 def test_recommendation_health_and_manual_status():
@@ -105,7 +114,7 @@ def test_concurrent_http_requests_share_periodic_health_snapshot(monkeypatch):
             def cancel(self): pass
 
         class Channel:
-            def stream_stream(self, path): return Watch
+            def stream_stream(self, path): return opened(Watch)
 
         class Directory:
             calls = 0
@@ -176,7 +185,7 @@ def test_watch_resumes_after_compaction_or_disconnect(compacted):
 
         class Directory:
             calls = 0
-            client = SimpleNamespace(channel=SimpleNamespace(stream_stream=lambda _: Watch))
+            client = SimpleNamespace(channel=SimpleNamespace(stream_stream=lambda _: opened(Watch)))
             protocol = None
             async def _rpc(self, service, method, **kwargs):
                 self.calls += 1
@@ -236,7 +245,7 @@ def test_compaction_during_watch_creation_restarts_from_new_range():
             def cancel(self): pass
 
         class Directory:
-            client = SimpleNamespace(channel=SimpleNamespace(stream_stream=lambda _: Watch))
+            client = SimpleNamespace(channel=SimpleNamespace(stream_stream=lambda _: opened(Watch)))
             protocol = None
             async def _rpc(self, *args, **kwargs):
                 revision = 10 if not calls else 20
@@ -275,7 +284,7 @@ def test_silent_watch_is_periodically_relisted(monkeypatch):
             def cancel(self): self.cancelled = True
 
         class Directory:
-            client = SimpleNamespace(channel=SimpleNamespace(stream_stream=lambda _: Watch))
+            client = SimpleNamespace(channel=SimpleNamespace(stream_stream=lambda _: opened(Watch)))
             protocol = None
             calls = 0
             async def _rpc(self, *args, **kwargs):

@@ -102,6 +102,12 @@ service MatchService {
   rpc BanTournamentLeyline(BanTournamentLeylineRequest) returns (BanTournamentLeylineResponse) {}
   rpc GetTournamentHighlights(GetTournamentHighlightsRequest) returns (GetTournamentHighlightsResponse) {}
 
+  // ---- 《群仙问道赛》开发期 GM:把当前赛季推进到下一阶段(docs/design/smoke-only-defect-gates.md 第 7 节 B) ----
+  // 只在 dev / test 运行模式放行,与 GmSetPlayerLevel 同一条放行链:gate 按消息号拦
+  // (cpp/nodes/gate/gate_gm_client_messages.h、SECURITY.md §3),match 再按 MATCH_RUN_MODE 拦一次。
+  // 生产两道都关,没有配置项能打开。
+  rpc GmAdvanceTournamentStage(GmAdvanceTournamentStageRequest) returns (GmAdvanceTournamentStageResponse) {}
+
   // ---- 江湖恩怨与天墉生死状一期(docs/design/battle-jianghu-grudge-duel-bounty-v1.md):请求只认会话本人 ----
   rpc CreateJianghuDuelInvite(CreateJianghuDuelInviteRequest) returns (CreateJianghuDuelInviteResponse) {}
   rpc ConfirmJianghuDuelMember(ConfirmJianghuDuelMemberRequest) returns (ConfirmJianghuDuelMemberResponse) {}
@@ -264,7 +270,7 @@ message RespondChallengeRequest {
   uint64 challenge_id = 2;
   bool accept = 3;
   uint32 responder_character_preset_id = 4; // 公平模板切磋时应战者所选人物预设（0=默认 101）
-  uint32 responder_pet_preset_id = 5;       // 公平模板切磋时应战者所选灵宠预设（0=默认 203）
+  uint32 responder_pet_preset_id = 5;       // 公平模板切磋时应战者所选灵宠预设（0=默认 201；切磋坊 1V1 不提供支援预设 203）
 }
 
 message RespondChallengeResponse {
@@ -519,19 +525,20 @@ enum RankedMatchRatingStatus {
   RANKED_MATCH_RATING_ZERO_ROUND = 4; // 0 回合结束,无评分与场次变化
 }
 
+// 名称、定位、说明不随视图下发：客户端按 preset_id 查本地 RankedPreset 表，表里的文字由 TableText.xlsx 按语种覆盖
+// (docs/design/localization-ui-text-system.md 第八节)。
 message RankedPresetView {
   uint32 preset_id = 1;
   uint32 role_kind = 2;            // 1 人物 / 2 宝宝
   string code = 3;
-  string name = 4;
-  string role_tag = 5;
-  uint32 pet_table_id = 6;         // 仅宝宝预设非 0 (3 金猊 / 1 灵狐 / 2 石灵)
+  reserved 4, 5, 12;               // 原 name / role_tag / desc(配置表中文原文,改由客户端查表)
+  reserved "name", "role_tag", "desc";
+  uint32 pet_table_id = 6;         // 仅宝宝预设非 0,值见 RankedPreset 表
   repeated uint32 weights = 7;     // [体质, 灵力, 力量, 敏捷]
   repeated uint32 skill_ids = 8;
   repeated uint32 pet_entry_ids = 9;
   repeated uint32 pet_entry_points = 10;
   uint32 sort = 11;
-  string desc = 12;
 }
 
 message RankedRewardEntitlement {
@@ -553,7 +560,8 @@ message RankedCosmeticLoadout {
 message RankedSeasonInfo {
   uint32 season_id = 1;
   string season_key = 2;            // 排行榜 RankBoardKey.period(如 "s1")
-  string season_name = 3;
+  reserved 3;                       // 原 season_name(服务端拼的中文赛季名);客户端按 season_id 本地化渲染
+  reserved "season_name";
   uint64 rank_generation = 4;       // 排行榜 RankBoardKey.generation
   uint32 rule_version = 5;
   RankedSeasonState state = 6;
@@ -673,7 +681,7 @@ message GetRankedProfileResponse {
   TipInfoMessage error_message = 1;
   RankedSeasonInfo current_season = 2;
   RankedPlayerSeasonSummary current_progress = 3;
-  RankedPresetSelection selected_presets = 4;        // 单排默认预设(默认 101 破阵 + 203 护主)
+  RankedPresetSelection selected_presets = 4;        // 单排默认预设(默认 101 破阵 + 201 破甲)
   RankedCosmeticLoadout cosmetic_loadout = 5;
   repeated RankedPresetView presets = 6;             // 当前生效的 6 套正式预设
   repeated RankedRewardEntitlement entitlements = 7; // 全部永久/赛季展示权益
@@ -790,7 +798,8 @@ enum TournamentRewardDeliveryState {
 message TournamentSeasonView {
   uint32 season_id = 1;
   string season_key = 2;
-  string season_name = 3;
+  reserved 3;                           // 原 season_name(服务端拼的中文赛季名);客户端按 season_id 本地化渲染
+  reserved "season_name";
   uint32 rule_version = 4;
   TournamentStage stage = 5;
   bool enabled = 6;
@@ -821,6 +830,15 @@ message TournamentSeasonView {
   string final_mvp_player_name = 31;                  // V3: 总决赛 MVP 角色名
   uint32 final_mvp_score = 32;                        // V3: 总决赛 MVP 综合战功分
   uint32 champion_honor_bits = 33;                    // V4: 冠军战队赛季荣耀铭牌位图(bit 0..5)
+  // 本季现在收不收免费助威,服务端判定(与 CheerTournamentSquad 拦截用同一个函数 tournamentCheerWindowOpenTx):
+  // 赛事总开关关着时不收;报名期、海选期收;淘汰赛期只在对阵树没有一局开打、结算没开工时收;结算以后与历届赛季都不收。
+  // 客户端只认它,不自己推规则。
+  bool cheer_window_open = 34;
+  // 热身约战、免费竞猜、灵脉禁选三个玩法开关,照抄 TournamentRule 的同名列(表热更即变)。关着时对应请求一律被拒,
+  // 客户端按它们不给按钮;赛事总开关仍看 enabled。
+  bool warmup_spar_enabled = 35;
+  bool prediction_enabled = 36;
+  bool leyline_ban_enabled = 37;
 }
 
 message TournamentMemberView {
@@ -898,7 +916,7 @@ message TournamentMatchView {
   repeated TournamentLeylineElement leyline_sequence = 27;   // V2: BO3 全部灵脉公示顺序(不重复)
   uint64 intermission_deadline_ms = 28;                      // V2: BO3 局间换阵截止时刻(Unix 毫秒)
   bool public_replay_available = 29;                         // V2: 是否向全服公开战报回放
-  repeated uint64 game_battle_ids = 30;                      // V2: 已开战各小局 battle_id 列表(按局序)
+  repeated uint64 game_battle_ids = 30;                      // V2: 各小局 battle_id,下标 = 局序 - 1;没开战的局(缺席判负)为 0
   uint32 squad_a_emblem_id = 31;                             // V3: A 队队徽(1..8)
   uint32 squad_b_emblem_id = 32;                             // V3: B 队队徽(1..8)
   bool is_third_place = 33;                                  // V3: true=季军争夺战(铜牌战)
@@ -930,7 +948,8 @@ message TournamentRewardTierView {
   repeated TournamentRewardItem items = 6;
   string title_code = 7;
   string badge_code = 8;
-  string desc = 9;
+  reserved 9;               // 原 desc(配置表中文原文);客户端按 tier_id 查本地 TournamentReward 表
+  reserved "desc";
 }
 
 message TournamentPlayerRewardView {
@@ -1063,7 +1082,7 @@ message TournamentSpectateCheerItem {
   uint64 seq = 1;         // 本场递增序号(客户端按 seq 去重飘字)
   uint32 phrase_id = 2;   // 严格白名单 1..6: 1道友加油/2稳住阵脚/3妙法天成/4配合无间/5逆转乾坤/6一战封神
   uint32 side = 3;        // 0=支持A队(玉绿), 1=支持B队(朱砂)
-  string sender_name = 4; // 发送者角色名
+  string sender_name = 4; // 发送者角色名;空串 = 名字缺失,客户端显示本地化占位「观战道友」
   uint64 created_ms = 5;
 }
 
@@ -1190,7 +1209,8 @@ message BanTournamentLeylineResponse {
 
 message TournamentHighlightEntry {
   TournamentHighlightTag tag = 1;
-  string tag_label = 2;
+  reserved 2;               // 原 tag_label(中文标签名);客户端按 tag 本地化渲染
+  reserved "tag_label";
   TournamentMatchView match = 3;
 }
 
@@ -1202,6 +1222,19 @@ message GetTournamentHighlightsResponse {
   uint32 season_id = 2;
   repeated TournamentHighlightEntry highlights = 3;
   uint64 server_time_ms = 4;
+}
+
+// ---- 《群仙问道赛》开发期 GM:推进赛季阶段(dev / test 运行模式专用) ----
+// 一次只走一步:REGISTRATION → QUALIFIER → KNOCKOUT → SETTLED → 下一赛季 REGISTRATION。
+// 做法是把赛季时钟拨到当前阶段的结束时刻,走的是定时推进同一段代码(权威层 AdvanceTournamentSeason)。
+message GmAdvanceTournamentStageRequest {
+  uint32 season_id = 1;               // 调用方看到的当前赛季
+  TournamentStage expected_stage = 2; // 调用方看到的当前阶段。与服务端现状不一致就不推进,回 kMatchTournamentStageClosed
+                                      // (防重发连推两步,也防定时推进先走了一步)
+}
+message GmAdvanceTournamentStageResponse {
+  TipInfoMessage error_message = 1;
+  TournamentSeasonView season = 2;    // 处理之后的当前赛季:推进成功是新阶段(或新赛季),被拒是没动过的现状
 }
 
 // ---- 江湖恩怨与天墉生死状一期协议(docs/design/battle-jianghu-grudge-duel-bounty-v1.md) ----
@@ -1224,7 +1257,7 @@ enum JianghuDuelInviteState {
 
 message JianghuDuelMemberView {
   uint64 player_id = 1;
-  string name = 2;
+  string name = 2;          // 空串 = 发战书时没查到昵称,客户端按 player_id 显示本地化占位;服务端不拼兜底名
   bool confirmed = 3;
 }
 
@@ -1234,9 +1267,9 @@ message JianghuDuelInviteView {
   uint32 team_size = 3;
   JianghuDuelInviteState state = 4;
   uint64 challenger_captain_id = 5;
-  string challenger_captain_name = 6;
+  string challenger_captain_name = 6; // 空串 = 昵称未知,客户端按 challenger_captain_id 显示本地化占位
   uint64 target_captain_id = 7;
-  string target_captain_name = 8;
+  string target_captain_name = 8;     // 同上
   uint64 side_a_guild_id = 9;
   string side_a_guild_name = 10;
   uint64 side_b_guild_id = 11;
@@ -1422,8 +1455,9 @@ message TacticalPuzzleProfileView {
   uint32 draft_count = 2;            // 本人草稿题数
   uint32 total_cleared_count = 3;    // 本人累计破局数
   uint32 total_likes_received = 4;   // 本人出题累计获赞数
-  uint32 honor_tier = 5;             // 0=无 1=初试棋局 2=妙手破局 3=破局国手 4=奇局宗师（零属性纯展示）
-  string honor_title = 6;            // 当前佩戴/解锁的纯展示称谓
+  uint32 honor_tier = 5;             // 0=无 1=初试棋局 2=妙手破局 3=破局国手 4=奇局宗师（零属性纯展示，客户端按档位本地化渲染称谓）
+  reserved 6;                        // 原 honor_title(服务端拼的中文称谓)
+  reserved "honor_title";
 }
 
 message ListTacticalPuzzlesRequest {
@@ -1512,7 +1546,7 @@ enum BattleSpectateChatRole {
 message BattleSpectateChatMessage {
   uint64 seq = 1;                      // 本场战斗单调递增序号
   uint64 sender_player_id = 2;         // 发言玩家 ID（供客户端黑名单过滤与举报）
-  string sender_name = 3;              // 服务端权威公开展示名（已截断）
+  string sender_name = 3;              // 服务端权威公开展示名（已截断）；空串 = 名字缺失，客户端按 role 显示本地化占位
   BattleSpectateChatRole role = 4;     // 服务端权威身份标签（参战者 / 观战者）
   string content = 5;                  // 经 ContentGuard 审核/打码后的正文
   uint64 created_ms = 6;               // 服务端权威落盘时间戳（Unix 毫秒）

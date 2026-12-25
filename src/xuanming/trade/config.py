@@ -65,7 +65,7 @@ def load_optional_secret(environ, env_name: str) -> bytes:
 class TradeConfig:
     """trade 节点配置：由 ``[trade_node]`` 与环境变量组装。"""
 
-    node_id: int = 109
+    node_id: int = 0  # 0 = 登记到 etcd 时自动占号
     host: str = "0.0.0.0"
     grpc_port: int = DEFAULT_GRPC_PORT
     advertise_host: str = ""
@@ -85,7 +85,8 @@ class TradeConfig:
     request_budget_sec: float = 3.5
     data_service: str = ""
     redis: str = ""
-    bootstrap_schema: bool = False
+    scene_control_redis: str = ""  # 场景在这里发落地唤醒；留空就不订，离线玩家的指令照旧每分钟重投
+    redis_cluster: bool = False  # 两处都是 Redis Cluster
     market: MarketLimits = field(default_factory=MarketLimits)
     asset_op_enabled: bool = True
     asset_loop_interval_sec: float = 2.0
@@ -94,7 +95,6 @@ class TradeConfig:
     commerce_tick_interval_sec: float = 1.0
     merged_zones_refresh_sec: float = 60.0
     commerce_items: tuple[int, ...] = ()
-    commerce_item_titles: dict[int, str] = field(default_factory=dict)
     commerce_pets: tuple[int, ...] = ()
     commerce_currencies: tuple[int, ...] = (CURRENCY_GOLD,)
     commerce_allow_instances: bool = False
@@ -133,7 +133,6 @@ class TradeConfig:
     def policy(self) -> TradePolicy:
         return TradePolicy(
             items=tuple(self.commerce_items),
-            item_titles=dict(self.commerce_item_titles),
             pets=tuple(self.commerce_pets),
             currencies=tuple(self.commerce_currencies),
             allow_instances=bool(self.commerce_allow_instances),
@@ -172,17 +171,15 @@ class TradeConfig:
             raw["commerce_currencies"] = tuple(int(x) for x in raw["commerce_currencies"])
         if "rmb_currencies" in raw:
             raw["rmb_currencies"] = tuple(int(x) for x in raw["rmb_currencies"])
-        if "commerce_item_titles" in raw and isinstance(raw["commerce_item_titles"], dict):
-            raw["commerce_item_titles"] = {int(k): str(v) for k, v in raw["commerce_item_titles"].items()}
         raw.setdefault("zone_id", settings.zone_id)
         raw.setdefault("physical_region", settings.physical_region)
         raw.setdefault("release_track", settings.release_track)
         raw.setdefault("data_service", settings.data_service)
         raw.setdefault("redis", settings.redis)
-        if not raw.get("advertise_host"):
-            pod_ip = environ.get("POD_IP", "").strip()
-            if pod_ip:
-                raw["advertise_host"] = pod_ip
+        raw.setdefault("scene_control_redis", settings.scene_control_redis)
+        raw.setdefault("redis_cluster", settings.redis_cluster)
+        if pod_ip := environ.get("POD_IP", "").strip():  # 副本各登记各的地址；advertise_host 写的是几个副本共用的服务名
+            raw["advertise_host"] = pod_ip
 
         asset_enabled = bool(raw.get("asset_op_enabled", True))
         asset_secret = load_required_secret(environ, ASSET_OP_SECRET_ENV) if asset_enabled else b""
@@ -217,7 +214,7 @@ class TradeConfig:
         return config
 
     def validate(self, *, settings: Settings | None = None) -> None:
-        if not 0 < self.node_id < (1 << 17):
+        if not 0 <= self.node_id < (1 << 17):
             raise ValueError(f"trade node_id invalid: {self.node_id}")
         if not 0 <= self.grpc_port <= 65535:
             raise ValueError(f"trade grpc_port invalid: {self.grpc_port}")
@@ -243,9 +240,8 @@ class TradeConfig:
                 raise ValueError("trade commerce write surface requires market.scope='global'")
             if len(self.asset_op_secret) < MIN_HMAC_SECRET_BYTES:
                 raise ValueError(f"{ASSET_OP_SECRET_ENV} must be at least {MIN_HMAC_SECRET_BYTES} bytes")
-            for cfg_id in self.commerce_items:
-                if cfg_id == 0 or not self.commerce_item_titles.get(cfg_id, "").strip():
-                    raise ValueError(f"tradable item {cfg_id} requires non-empty title")
+            if 0 in self.commerce_items:
+                raise ValueError("commerce_items must not contain item id 0")
             for cur in self.commerce_currencies:
                 if not is_tradable_currency(cur):
                     raise ValueError(f"non-tradable currency in commerce_currencies: {cur}")

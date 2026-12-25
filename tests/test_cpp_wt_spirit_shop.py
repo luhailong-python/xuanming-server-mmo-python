@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 from contextlib import AsyncExitStack
+from types import SimpleNamespace
 
 from test_monopoly import TOKEN, _enter, _settings
 from xuanming.data import ConfigTables, PlayerRowCodec, PlayerRowKind, SqlitePlayerStore
-from xuanming.data.asset_inventory import INVALID, UNAVAILABLE, balance, clone
+from xuanming.data.asset_inventory import INVALID, UNAVAILABLE, AssetInventory, balance, clone
 from xuanming.data.id_segments import IdSegments
 from xuanming.grpc_runtime import verify_service_call
 from xuanming.nodes.scene import SceneNode
@@ -23,6 +24,7 @@ from xuanming.nodes.scene_spirit_shop import (
     CURRENCY_BIND_DIAMOND,
     CURRENCY_DIAMOND,
     MAX_BUY_COUNT_PER_REQUEST,
+    MAX_GOODS_RECORDS,
     MAX_LIMIT_GROUP_WEIGHT,
     MAX_UNIT_PRICE,
     RESET_LIFETIME,
@@ -223,7 +225,7 @@ def test_spirit_shop_shelf_shared_group_cap_bound_isolation_and_audit(tmp_path):
             assert shop.validate_tables() is True
             assert shop.buy_tx == TX_SPIRIT_SHOP_BUY == 44
 
-            # 509 查询货架与双余额，核对 11 款非限时窗口商品定案单价（含 305/306 江湖/道籍商品）
+            # 509 查询货架与双余额：一级角色看得到全部在售、不限时、不限等级的商品，单价照表
             info_resp = await _dispatch(scene, player, "GetSpiritShopInfo", protocol.message("GetSpiritShopInfoRequest"))
             assert not info_resp.error_message.id
             info = info_resp.info
@@ -231,9 +233,10 @@ def test_spirit_shop_shelf_shared_group_cap_bound_isolation_and_audit(tmp_path):
             assert info.bind_diamond_balance == 500
             assert len(info.limit_groups) == 1
             assert (info.limit_groups[0].group_id, info.limit_groups[0].max_weight, info.limit_groups[0].used_weight) == (1, 300, 0)
-            assert len(info.goods) == 23
-            prices = {g.goods_id: g.unit_price for g in info.goods}
-            assert prices == {101: 60, 102: 180, 103: 300, 201: 60, 202: 180, 203: 60, 204: 120, 205: 60, 206: 300, 207: 60, 301: 100, 302: 100, 303: 120, 304: 180, 305: 20, 306: 10, 307: 80, 308: 20, 309: 50, 310: 60, 311: 10, 312: 60, 313: 300}
+            assert {g.goods_id: g.unit_price for g in info.goods} == {
+                row.id: row.price for row in tables["SpiritShopGoods"].rows()
+                if row.enabled and not (row.start_time_ms or row.end_time_ms or row.min_level or row.max_level)
+            }
 
             # 预先放入 10 份可交易打造材料（3001, bound=False），验证购买绑定提速包绝不与之合堆洗白
             data = scene.rows.assemble(player.snapshot)
@@ -450,7 +453,7 @@ def test_spirit_shop_real_tcp_local_runtime_persistence_across_restart(tmp_path)
                 assert not info_reply.error_message.id
                 assert info_reply.info.diamond_balance == 500
                 assert info_reply.info.bind_diamond_balance == 200
-                assert len(info_reply.info.goods) == 17
+                assert {101, 201} <= {goods.goods_id for goods in info_reply.info.goods}
 
                 req_101 = _build_buy_req_from_info(runtime.protocol, info_reply.info, 101, 1, 77001)
                 buy_101 = await client.rpc(
@@ -490,6 +493,67 @@ def test_spirit_shop_real_tcp_local_runtime_persistence_across_restart(tmp_path)
                 assert not replay_resp.error_message.id and replay_resp.replayed is True
                 assert replay_resp.info.diamond_balance == 320
                 assert sum(it.count for it in replay_resp.bag.items if it.config_id == 3001) == 30
+
+    asyncio.run(exercise())
+
+
+def test_startup_check_counts_limited_goods_even_when_off_shelf():
+    """限购记录每个商品一人一条、不回收：限购商品（停售的也算）多过玩家身上能记的条数，启动校验就要拦住。"""
+    tables = ConfigTables()
+    goods_table = tables["SpiritShopGoods"]
+
+    def shop_with(extra):
+        base = goods_table.get(201)
+        rows = list(goods_table.rows())
+        limited = sum(row.limit_count > 0 for row in rows)
+        for index in range(MAX_GOODS_RECORDS - limited + extra):
+            row = clone(base)
+            row.id, row.enabled, row.limit_count = 10_000 + index, 0, 1
+            rows.append(row)
+        scene = SimpleNamespace(protocol=Protocol())
+        shop = SceneSpiritShop(scene, tables, AssetInventory(scene.protocol, tables))
+        patched = SimpleNamespace(rows=lambda: tuple(rows), get=goods_table.get)
+        shop._table = lambda name: patched if name == "SpiritShopGoods" else tables[name]
+        return shop
+
+    assert shop_with(0).validate_tables() is True
+    assert shop_with(1).validate_tables() is False
+
+
+def test_choose_one_goods_quote_only_the_chosen_item(tmp_path):
+    """多选一商品：客户端报价只带选中的那一项（与 C++ 同一核对），带全部选项或带错项都算报价不符。"""
+
+    async def exercise():
+        row = ConfigTables()["SpiritShopGoods"].get(402)
+        now = row.start_time_ms + 1 if row.start_time_ms else _NOW_MS
+        protocol, _, scene, assets, _, player, _ = await _make_scene_harness(
+            tmp_path, diamond=5000, clock_box=[now],
+        )
+        try:
+            data = scene.rows.assemble(player.snapshot)
+            data.level_component.level = max(row.min_level, 1)
+            await scene.commit_player_data(player, data)
+            info = (await _dispatch(scene, player, "GetSpiritShopInfo", protocol.message("GetSpiritShopInfoRequest"))).info
+            options = next(goods.items for goods in info.goods if goods.goods_id == 402)
+
+            def quote(req_id, *indexes):
+                req = _build_buy_req_from_info(protocol, info, 402, 1, req_id)
+                req.ClearField("expected_items")
+                req.expected_items.extend(options[index] for index in indexes)
+                req.chosen_item_index = 1
+                return req
+
+            for req_id, indexes in ((1, range(len(options))), (2, (0,))):
+                refused = await _dispatch(scene, player, "BuySpiritShopGoods", quote(req_id, *indexes))
+                assert refused.error_message.id == SPIRIT_SHOP_PRICE_CHANGED
+            bought = await _dispatch(scene, player, "BuySpiritShopGoods", quote(3, 1))
+            assert not bought.error_message.id
+            assert {(item.config_id, item.count) for item in bought.bag.items} == {
+                (options[1].item_config_id, options[1].item_count),
+            }
+        finally:
+            await assets.close()
+            await scene.close()
 
     asyncio.run(exercise())
 

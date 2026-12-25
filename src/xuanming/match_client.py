@@ -14,6 +14,8 @@ _RETRYABLE = {grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED}
 _IDEMPOTENT_METHODS = {
     "/match.MatchInternal/CommitBattleOutcome",
     "/match.MatchInternal/GetBattleTerminalDecision",
+    # scene 发起的瑞兽迎春开局：Match 按发起人和 128 位请求号去重，换副本重投还是同一局。
+    "/match.MatchInternal/StartActivityBattle",
     "/teampb.TeamAuthority/ReadMembership",
 }
 

@@ -6,19 +6,24 @@ import asyncio
 import copy
 import hashlib
 import logging
+import operator
 import secrets
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, replace
-from typing import Protocol as TypingProtocol, TypeVar
+from typing import Any, Protocol as TypingProtocol, TypeVar
 
 from google.protobuf.message import DecodeError, Message
 
+from ..data.id_segments import work_shard
 from ..grpc_runtime import sign_service_call
 from ..protocol import Protocol
+from . import metrics
 from .errors import (
     AssetOpLeaseLostError,
     AssetOpPoisonRowError,
+    ERR_GUILD_EMBLEM_INVALID,
+    ERR_GUILD_NOT_FOUND,
     ERR_GUILD_TRIAL_BATTLE_ABORTED,
     ERR_GUILD_TRIAL_INVITE_DECLINED,
     ERR_GUILD_TRIAL_INVITE_EXPIRED,
@@ -39,6 +44,7 @@ from .errors import (
     GuildDonateLimitError,
     GuildEmblemAlreadyUnlockedError,
     GuildEmblemNotUnlockedError,
+    GuildEmblemUnlockPendingError,
     GuildFullError,
     GuildFundsInsufficientError,
     GuildLeaderCantLeaveError,
@@ -88,11 +94,14 @@ from .model import (
     COUNTER_KIND_DONATE,
     COUNTER_KIND_SHOP,
     DisbandResult,
+    EMBLEM_REFUND_OWED,
+    EmblemRefundOwed,
     FinalizedAssetOp,
     GuildData,
     GuildTableCatalog,
     MAX_APPLIED_OPS_PAGE_LIMIT,
     MAX_APPLIED_OPS_PLAYER_IDS,
+    MAX_GUILD_EMBLEM_ID,
     MAX_RANK_VERSION,
     MAX_TRIAL_LOBBY_ROSTER,
     MIN_TRIAL_LOBBY_ROSTER,
@@ -101,7 +110,9 @@ from .model import (
     MemberWriteResult,
     MergedZones,
     OP_KIND_ACTIVITY_REWARD,
+    OP_KIND_BOUNTY_ESCROW,
     OP_KIND_DONATE,
+    OP_KIND_EMBLEM_REFUND,
     OP_KIND_EMBLEM_UNLOCK,
     OP_KIND_SHOP,
     OP_STATUS_ABANDONED,
@@ -111,9 +122,11 @@ from .model import (
     OP_STATUS_PENDING,
     OP_STATUS_REJECTED,
     PendingAssetOp,
+    PlayerGuild,
     PrepareFreezeOutcome,
     REJECTED_REWARD_WINDOW_MS,
     ROLE_BLOCKER_ASSET_OP,
+    ROLE_BLOCKER_EMBLEM_REFUND_OWED,
     ROLE_BLOCKER_GUILD_LEADER,
     ROLE_BLOCKER_GUILD_MEMBER,
     ROLE_BLOCKER_TRIAL_LAUNCH_ROLE,
@@ -155,6 +168,7 @@ from .model import (
     TRIAL_SETTLE_RESULT_WIN,
     TX_GUILD_ACTIVITY_REWARD,
     TX_GUILD_DONATE,
+    TX_GUILD_EMBLEM_REFUND,
     TX_GUILD_EMBLEM_UNLOCK,
     TX_GUILD_SHOP,
     TrialBattleKey,
@@ -192,6 +206,16 @@ from .model import (
     trial_funds_counted,
     valid_role_fence_state,
 )
+from .war_rows import BOUNTY, FEUD, GARRISON, LEYLINE, PLAYER_STATE, FeudRow, WarTable
+from .war_rules import (
+    BOUNTY_STATUS_ACTIVE,
+    BOUNTY_STATUS_ESCROW_FAILED,
+    BOUNTY_STATUS_ESCROW_PENDING,
+    FEUD_STATUS_FINISHED,
+    OPEN_FEUD_STATUSES,
+    SETTLED_ROW_RETENTION_MS,
+    forfeit_feud,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -202,6 +226,18 @@ _ID_ALLOC_TIMEOUT_SEC = 2.0
 _HOME_ZONE_TIMEOUT_SEC = 1.5
 _NAME_LOOKUP_TIMEOUT_SEC = 0.8
 _CONTENT_GUARD_TIMEOUT_SEC = 1.0
+
+# 按周期计数的行（活动进度、每人每日 / 每周次数）至少这么旧才许清：周期刚换时，在途的请求和迟到的历练结算还会写上一期，
+# 清早了次数与当天的胜场从 0 重数，奖励和帮会资金多发。
+PERIOD_ROW_MIN_AGE_MS = 8 * MS_PER_DAY
+# 开新一期活动进度时顺手清同一活动的旧期，一次至多清这么多行。
+ACTIVITY_PROGRESS_CLEANUP_ROWS = 10
+# 过了保留期可以清掉的终态；部分到账的不在里面，它是人工补偿的线索。
+PURGEABLE_OP_STATUSES = (OP_STATUS_APPLIED, OP_STATUS_REJECTED, OP_STATUS_ABORTED, OP_STATUS_ABANDONED)
+# 删角收尾一批至多逐行删这么多行（同 Go rolefence.PurgeBatchStatements）。
+PURGE_BATCH_STATEMENTS = 200
+# 认领一个到点的大厅之后隔多久别的副本才会再碰它；盖住一次处理。
+TRIAL_LOBBY_CLAIM_MS = 30_000
 
 T = TypeVar("T")
 
@@ -230,7 +266,8 @@ class ManualResolution:
 
 
 def _validate_manual_resolution(res: ManualResolution) -> None:
-    if res.final_status not in (OP_STATUS_APPLIED, OP_STATUS_REJECTED, OP_STATUS_ABORTED, OP_STATUS_ABANDONED):
+    # ABANDONED 不收：它只能凭租约令牌由重投循环写，人工写它会在扣款还在途时就把对侧账退掉。
+    if res.final_status not in (OP_STATUS_APPLIED, OP_STATUS_REJECTED, OP_STATUS_ABORTED, OP_STATUS_APPLIED_PARTIAL):
         raise ValueError(f"manual resolve op {res.op_id}: status {res.final_status} is not terminal")
     if not res.operator.strip() or len(res.operator) > RESOLVED_BY_MAX_RUNES:
         raise ValueError(f"manual resolve op {res.op_id}: operator must be 1..{RESOLVED_BY_MAX_RUNES} chars")
@@ -252,6 +289,22 @@ class _TxRollbackReturn(Exception):
     def __init__(self, value) -> None:
         super().__init__("rollback_return")
         self.value = value
+
+
+@dataclass(frozen=True, slots=True)
+class _CounterpartyOutcome:
+    """一次终结在对侧账上的结论。"""
+
+    orphan: tuple[str, str] | None = None  # 没有去处的账：(哪一类, 为什么)
+    emblem_not_placed_tip: int = 0  # 非 0：买断的灵石已扣而徽记没置上的原因，同一事务已记一笔待退款
+
+
+class _CreditFenceStaleError(Exception):
+    """入账目标的护栏副本要先向权威目录自愈，事务回滚后重来。"""
+
+    def __init__(self, player_id: int) -> None:
+        super().__init__(f"credit fence stale player={player_id}")
+        self.player_id = player_id
 
 
 class _DuplicateKeyError(Exception):
@@ -293,6 +346,10 @@ class GuildNotifier(TypingProtocol):
     async def notify(
         self, kind: int, guild_id: int, actor_player_id: int, target_player_id: int, recipients: Sequence[int]
     ) -> None: ...
+
+    async def notify_war_alert(self, alert: Message, recipients: Sequence[int]) -> None:
+        """给这些玩家推一条帮战警报（GuildWarAlertS2C）。"""
+        ...
 
 
 class IdSegmentAllocator:
@@ -397,7 +454,7 @@ class GrpcMergedZoneDirectory:
         self._call = call
 
     async def get_merged_zones(self) -> MergedZones:
-        req = self._protocol.message("data_service.GetMergedZonesRequest")
+        req = self._protocol.message("google.protobuf.Empty")
         raw = await self._call(
             _DATA_SERVICE_PREFIX + "GetMergedZones",
             req.SerializeToString(deterministic=True),
@@ -479,6 +536,9 @@ class NullGuildNotifier:
     ) -> None:
         return None
 
+    async def notify_war_alert(self, alert: Message, recipients: Sequence[int]) -> None:
+        return None
+
 
 def default_id_generator(start: int = 1) -> Callable[[], Awaitable[int]]:
     """进程内单调递增发号器（用于单测或 MemoryGuildStore）。"""
@@ -549,9 +609,13 @@ class GuildTx(TypingProtocol):
     ) -> bool: ...
     async def set_guild_funds(self, guild_id: int, new_funds: int) -> None: ...
     async def credit_guild_funds(self, guild_id: int, delta: int) -> bool: ...
-    async def unlock_guild_emblem_bit(self, guild_id: int, emblem_id: int) -> None: ...
+    async def unlock_guild_emblem_bit(self, guild_id: int, emblem_id: int) -> None:
+        """置解锁位并立刻换上这枚徽记。"""
+        ...
+
     async def set_guild_emblem(self, guild_id: int, emblem_id: int) -> None: ...
     async def delete_guild(self, guild_id: int) -> bool: ...
+    async def get_guild_names(self, guild_ids: Collection[int]) -> dict[int, str]: ...
     async def list_guild_zones(self) -> list[int]: ...
     async def list_rank_rows(self) -> list[tuple[int, int, int, int]]: ...
 
@@ -561,6 +625,7 @@ class GuildTx(TypingProtocol):
 
     # guild_member
     async def get_player_guild_id(self, player_id: int) -> int: ...
+    async def get_guilds_of_players(self, player_ids: Collection[int]) -> dict[int, PlayerGuild]: ...
     async def get_member_role(self, guild_id: int, player_id: int) -> int | None: ...
     async def get_member_contribution(self, guild_id: int, player_id: int) -> tuple[int, int] | None: ...
     async def lock_member(self, guild_id: int, player_id: int) -> MemberData | None: ...
@@ -597,18 +662,23 @@ class GuildTx(TypingProtocol):
     async def lock_seq_guard(self, player_id: int, stream: int) -> bool: ...
     async def allocate_seq(self, player_id: int, stream: int, now_ms: int) -> tuple[int, int]: ...
     async def insert_asset_op(self, op: AssetOpRow) -> None: ...
-    async def get_asset_op(self, op_id: int) -> AssetOpRow | None: ...
-    async def lock_asset_op(self, op_id: int) -> AssetOpRow | None: ...
+    async def find_asset_op_owners(self, op_id: int) -> list[int]: ...
+    async def get_asset_op(self, op_id: int, player_id: int) -> AssetOpRow | None: ...
+    async def lock_asset_op(self, op_id: int, player_id: int) -> AssetOpRow | None: ...
     async def list_due_asset_ops(
         self, now_ms: int, limit: int, owned_shards: frozenset[int] | None = None
-    ) -> list[int]: ...
+    ) -> list[tuple[int, int]]: ...  # (op_id, player_id)：guild_asset_op 的完整主键
+    async def list_pending_asset_ops(self, player_id: int, limit: int) -> list[int]: ...
     async def claim_asset_op(
-        self, op_id: int, now_ms: int, lease_until_ms: int, lease_token: int
+        self, op_id: int, player_id: int, now_ms: int, lease_until_ms: int, lease_token: int
     ) -> AssetOpRow | None: ...
-    async def mark_asset_op_poison(self, op_id: int, lease_token: int, poison_until_ms: int, now_ms: int) -> None: ...
+    async def mark_asset_op_poison(
+        self, op_id: int, player_id: int, lease_token: int, poison_until_ms: int, now_ms: int
+    ) -> None: ...
     async def reschedule_asset_op(
         self,
         op_id: int,
+        player_id: int,
         lease_token: int,
         next_attempt_ms: int,
         outcome: int,
@@ -620,16 +690,22 @@ class GuildTx(TypingProtocol):
     async def finalize_asset_op_cas(
         self,
         op_id: int,
+        player_id: int,
         final_status: int,
         last_outcome: int,
         last_reason: int,
         reason_tip_id: int,
         now_ms: int,
     ) -> bool: ...
-    async def abandon_asset_op_cas(self, op_id: int, lease_token: int, now_ms: int) -> bool: ...
+    async def list_abandon_candidates(
+        self, created_before_ms: int, after_op_id: int, limit: int
+    ) -> list[tuple[int, int]]: ...
+    async def abandon_asset_op_cas(self, op_id: int, player_id: int, lease_token: int, now_ms: int) -> bool: ...
+    async def release_asset_op_lease(self, op_id: int, player_id: int, lease_token: int, now_ms: int) -> None: ...
     async def resolve_asset_op_manual_cas(
         self,
         op_id: int,
+        player_id: int,
         final_status: int,
         operator: str,
         reason: str,
@@ -638,7 +714,14 @@ class GuildTx(TypingProtocol):
     ) -> bool: ...
     async def list_pending_ops(self, player_id: int, stream: int, limit: int) -> list[AssetOpRow]: ...
     async def list_recent_ops(self, player_id: int, stream: int, limit: int) -> list[AssetOpRow]: ...
-    async def accelerate_donation_deadlines(self, guild_id: int, player_ids: Sequence[int], now_ms: int) -> None: ...
+    async def accelerate_donation_deadlines(
+        self, guild_id: int, player_ids: Sequence[int], now_ms: int, *, emblem_unlocks: bool = False
+    ) -> None:
+        """把这些人在本帮的未决捐献提前到现在截止；`emblem_unlocks` 时本帮在途的徽记买断也一起，不分是谁下的单。"""
+        ...
+
+    async def emblem_unlock_pending(self, guild_id: int, emblem_id: int) -> bool: ...
+    async def set_asset_op_reason_tip(self, op_id: int, player_id: int, reason_tip_id: int) -> None: ...
     async def get_client_request_op_id(self, player_id: int, client_request_id: int) -> int | None: ...
     async def insert_client_request(self, player_id: int, client_request_id: int, op_id: int, now_ms: int) -> None: ...
     async def upsert_counter_with_limit(
@@ -682,7 +765,20 @@ class GuildTx(TypingProtocol):
     async def delete_activity_progress_of_guild(self, guild_id: int) -> None: ...
     async def delete_started_trial_battles_of_guild(self, guild_id: int) -> None: ...
     async def get_activity_reward_statuses(self, player_id: int, now_ms: int) -> dict[int, ActivityRewardStatus]: ...
-    async def purge_player_personal_tables(self, player_id: int) -> None: ...
+    async def purge_player_rows(self, player_id: int, limit: int) -> bool:
+        """按全库锁序找到第一张还有他的个人数据的表，删掉至多 `limit` 行；全都没有了才返回 False。"""
+        ...
+
+    # 保留期清理：只清 owned_shards 那几片玩家的（None 是全部），各删至多 limit 行，返回删了几行，不到 limit 就是清完了
+    async def purge_client_requests(self, before_ms: int, limit: int, owned_shards: frozenset[int] | None = None) -> int: ...
+    async def purge_terminal_asset_ops(self, before_ms: int, limit: int, owned_shards: frozenset[int] | None = None) -> int:
+        """部分到账的不删，它是人工补偿的线索。"""
+        ...
+
+    async def purge_counters(
+        self, first_period: int, last_period: int, limit: int, owned_shards: frozenset[int] | None = None
+    ) -> int: ...
+
 
     # guild_trial_lobby / slot / launch / launch_role / battle / reward_owed
     async def get_trial_lobby(self, lobby_id: int) -> TrialLobbyRecord | None: ...
@@ -698,7 +794,20 @@ class GuildTx(TypingProtocol):
         battle_id: int,
         updated_ms: int,
     ) -> None: ...
-    async def list_expired_pending_lobbies(self, now_ms: int, limit: int) -> list[TrialLobbyRecord]: ...
+    async def list_due_trial_lobbies(
+        self, states: Sequence[int], now_ms: int, limit: int, *, oldest_first: bool
+    ) -> list[tuple[int, int, int]]:
+        """轮到后台处理的大厅 (lobby_id, state, due_ms)。"""
+        ...
+
+    async def claim_due_trial_lobby(self, lobby_id: int, due_ms: int, next_due_ms: int) -> bool:
+        """到期时刻还是 `due_ms` 才推后；别的副本先认领了，或者这期间状态变了，都返回 False。"""
+        ...
+
+    async def delete_ended_trial(self, request_id: int, battle_id: int) -> None:
+        """删掉一次历练的名单投影、对局行、开局原件与大厅，并清空还指着这个大厅的占位。"""
+        ...
+
     async def get_trial_lobby_slot(self, player_id: int) -> TrialLobbySlotRecord | None: ...
     async def lock_trial_lobby_slot(self, player_id: int) -> TrialLobbySlotRecord | None: ...
     async def upsert_trial_lobby_slot(self, player_id: int, lobby_id: int, cooldown_until_ms: int) -> None: ...
@@ -731,14 +840,37 @@ class GuildTx(TypingProtocol):
     async def list_overdue_trial_battles(self, created_before_ms: int, limit: int) -> list[TrialBattleRecord]: ...
     async def insert_trial_reward_owed(self, rec: TrialOwedRewardRecord) -> None: ...
     async def delete_trial_reward_owed(self, player_id: int, battle_id: int) -> bool: ...
-    async def list_trial_rewards_owed(self, limit: int) -> list[TrialOwedRewardRecord]: ...
+    async def list_trial_rewards_owed(self, after: tuple[int, int, int], limit: int) -> list[TrialOwedRewardRecord]:
+        """从 `after` 之后接着翻页，次序是 (created_ms, battle_id, player_id)。"""
+        ...
+
     async def count_trial_rewards_owed_by_player(self, player_id: int) -> dict[int, int]: ...
     async def increment_trial_reward_owed_attempts(self, player_id: int, battle_id: int) -> None: ...
     async def insert_war_credit_owed(self, rec: WarCreditOwed) -> None: ...
     async def delete_war_credit_owed(self, player_id: int, op_id: int) -> bool: ...
-    async def war_credit_owed_exists(self, player_id: int, op_id: int) -> bool: ...
     async def list_war_credit_owed(self, after: WarCreditOwedCursor, limit: int) -> list[WarCreditOwed]: ...
-    async def count_war_credit_owed(self, limit: int) -> int: ...
+    async def list_emblem_refund_owed(self, after: tuple[int, int, int], limit: int) -> list[EmblemRefundOwed]: ...
+
+    # 帮战各表（war_rows.WAR_TABLES）。where 是若干个 (列, "="|"in"|">"|">="|"<"|"<=", 值)，条件之间是「且」；
+    # order 是列名，前面带 - 表示倒序；omit 是不取的大列，返回的行里留默认值。
+    async def war_get(self, table: WarTable, *key: int, lock: bool = False) -> Any | None: ...
+    async def war_find(
+        self,
+        table: WarTable,
+        *where: tuple[str, str, Any],
+        order: Sequence[str] = (),
+        limit: int | None = None,
+        omit: Sequence[str] = (),
+    ) -> list[Any]: ...
+    async def war_insert(self, table: WarTable, row: Any) -> bool:
+        """插一行；主键或唯一键已被占用时返回 False，事务照常继续。"""
+        ...
+
+    async def war_update(self, table: WarTable, row: Any) -> None:
+        """按主键整行写回。只能写同一事务里锁着读过的行，否则会盖掉别人刚提交的列。"""
+        ...
+
+    async def war_delete(self, table: WarTable, *key: int) -> bool: ...
 
 
 # -- 核心领域存储引擎（SqlGuildStore 与 MemoryGuildStore 复用全部业务逻辑） ----------------------
@@ -884,6 +1016,14 @@ class GuildStoreCore:
             return await tx.load_guild(gid)
 
         return await self._run_tx(_op, read_only=True)
+
+    async def get_guilds_of_players(self, player_ids: Collection[int]) -> dict[int, PlayerGuild]:
+        """一批玩家各自所在的帮；没有帮的人不在结果里。"""
+        return await self._run_tx(lambda tx: tx.get_guilds_of_players(player_ids), read_only=True)
+
+    async def get_guild_names(self, guild_ids: Collection[int]) -> dict[int, str]:
+        """一批帮会的名字；已经解散的帮不在结果里。"""
+        return await self._run_tx(lambda tx: tx.get_guild_names(guild_ids), read_only=True)
 
     async def count_live_applications(self, guild_id: int, now_ms: int) -> int:
         return await self._run_tx(lambda tx: tx.count_live_applications_of_guild(guild_id, now_ms), read_only=True)
@@ -1042,6 +1182,7 @@ class GuildStoreCore:
                 raise GuildNotInGuildError("not a member of the guild")
             await tx.delete_applications_of_player(actor.player_id)
             await tx.accelerate_donation_deadlines(guild_id, (actor.player_id,), now_ms)
+            await self.delete_garrison_of_member(tx, guild_id, actor.player_id)
             snap = await tx.load_guild(guild_id)
             if snap is None:
                 raise GuildNotFoundError("guild not found")
@@ -1065,12 +1206,15 @@ class GuildStoreCore:
                 if role is None:
                     raise GuildNotInGuildError("not a member of the guild")
                 raise GuildRankTooLowError("not guild leader")
-            member_ids = await self._disband_locked_guild(tx, guild_id, now_ms)
-            return DisbandResult(zone_id=locked.zone_id, member_ids=tuple(member_ids))
+            member_ids, forfeited_feud = await self._disband_locked_guild(tx, guild_id, now_ms)
+            return DisbandResult(locked.zone_id, tuple(member_ids), forfeited_feud)
 
         return await self._run_write_tx(_op, actor=actor)
 
-    async def _disband_locked_guild(self, tx: GuildTx, guild_id: int, now_ms: int) -> list[int]:
+    async def _disband_locked_guild(
+        self, tx: GuildTx, guild_id: int, now_ms: int
+    ) -> tuple[list[int], FeudRow | None]:
+        """删掉已锁住的帮会和它名下的一切，返回 (解散前的成员, 随解散判给对手的约战)。"""
         member_ids = sorted(await tx.list_member_ids(guild_id))
         for pid in member_ids:
             if not await tx.lock_player_state(pid):
@@ -1086,12 +1230,52 @@ class GuildStoreCore:
         await tx.delete_applications_of_guild(guild_id)
         for pid in member_ids:
             await tx.delete_applications_of_player(pid)
-        await tx.accelerate_donation_deadlines(guild_id, member_ids, now_ms)
+        # 帮会行删掉之后，在途买断扣到了账也没有解锁位可置：截止提前到现在，还没扣的那笔下一轮就改发中止。
+        await tx.accelerate_donation_deadlines(guild_id, member_ids, now_ms, emblem_unlocks=True)
         await tx.delete_activity_progress_of_guild(guild_id)
         await tx.delete_started_trial_battles_of_guild(guild_id)
+        await self._release_war_positions(tx, guild_id, now_ms)
+        forfeited_feud = await self._close_open_feuds(tx, guild_id, now_ms)
         if not await tx.delete_guild(guild_id):
             raise GuildNotFoundError("guild already disbanded")
-        return member_ids
+        return member_ids, forfeited_feud
+
+    @staticmethod
+    async def delete_garrison_of_member(tx: GuildTx, guild_id: int, player_id: int) -> None:
+        """撤下一名成员的守旗阵。调用前必须已锁住本帮行：守旗阵的写者都先锁它，锁住后读到的槽位才是全部。"""
+        for slot in await tx.war_find(GARRISON, ("guild_id", "=", guild_id), ("player_id", "=", player_id)):
+            await tx.war_delete(GARRISON, guild_id, slot.slot_index)
+
+    @staticmethod
+    async def _release_war_positions(tx: GuildTx, guild_id: int, now_ms: int) -> None:
+        """帮会解散：占着的灵脉回归无主（旗势留着给下一家打），守旗阵全部撤下。"""
+        for seen in await tx.war_find(
+            LEYLINE, ("owner_guild_id", "=", guild_id), order=("zone_id", "leyline_id")
+        ):
+            leyline = await tx.war_get(LEYLINE, seen.zone_id, seen.leyline_id, lock=True)
+            if leyline is not None and leyline.owner_guild_id == guild_id:
+                await tx.war_update(
+                    LEYLINE, replace(leyline, owner_guild_id=0, shield_until_ms=0, updated_ms=now_ms)
+                )
+        for slot in await tx.war_find(GARRISON, ("guild_id", "=", guild_id), order=("slot_index",)):
+            await tx.war_delete(GARRISON, guild_id, slot.slot_index)
+
+    @staticmethod
+    async def _close_open_feuds(tx: GuildTx, guild_id: int, now_ms: int) -> FeudRow | None:
+        """帮会解散：没打完的约战随之了结，不然对手一直占着「已有约战」。返回当场判给对手的那一场。
+
+        发战书要先锁两帮的行，本帮这一行正锁着，所以读到的就是全部；应战和收官只锁约战行，锁住后再判。
+        """
+        forfeited = None
+        for column in ("issuer_guild_id", "target_guild_id"):
+            for seen in await tx.war_find(FEUD, (column, "=", guild_id), ("status", "in", OPEN_FEUD_STATUSES)):
+                feud = await tx.war_get(FEUD, seen.feud_id, lock=True)
+                closed = forfeit_feud(feud, guild_id, now_ms)
+                if closed != feud:
+                    await tx.war_update(FEUD, closed)
+                    if closed.status == FEUD_STATUS_FINISHED:
+                        forfeited = closed
+        return forfeited
 
     # -- 成员管理 --------------------------------------------------------------------------------
 
@@ -1166,6 +1350,7 @@ class GuildStoreCore:
                 raise GuildTargetNotMemberError("target not member")
             await tx.delete_applications_of_player(target_id)
             await tx.accelerate_donation_deadlines(guild_id, (target_id,), now_ms)
+            await self.delete_garrison_of_member(tx, guild_id, target_id)
             snap = await tx.load_guild(guild_id)
             assert snap is not None
             return MemberWriteResult(guild=snap, changed=True)
@@ -1403,7 +1588,7 @@ class GuildStoreCore:
             op_id = await tx.get_client_request_op_id(player_id, client_request_id)
             if op_id is None:
                 return False, 0, None
-            row = await tx.get_asset_op(op_id)
+            row = await tx.get_asset_op(op_id, player_id)
             return True, op_id, row
 
         return await self._run_tx(_op, read_only=True)
@@ -1509,19 +1694,22 @@ class GuildStoreCore:
             locked_g = await tx.lock_guild(guild_id)
             if locked_g is None:
                 raise GuildNotFoundError("guild not found")
-            if locked_g.leader_id != actor.player_id:
-                raise GuildNotLeaderError("only leader can unlock guild emblem")
             member = await tx.lock_member(guild_id, actor.player_id)
             if member is None:
                 raise GuildNotInGuildError("not a member of the guild")
-            if member.role != ROLE_LEADER:
+            if locked_g.leader_id != actor.player_id or member.role != ROLE_LEADER:
                 raise GuildNotLeaderError("only leader can unlock guild emblem")
-            if (locked_g.unlocked_emblem_bits & (1 << (emblem_id - 1))) != 0:
-                raise GuildEmblemAlreadyUnlockedError("guild emblem already unlocked")
+            # 重放排在「已解锁」之前：首次已经到账的那一单，重发要回它自己的结局，而不是一句「已解锁」。
             if client_request_id != 0:
                 existing_op = await tx.get_client_request_op_id(actor.player_id, client_request_id)
                 if existing_op is not None:
                     raise GuildClientRequestReplayedError(existing_op)
+            if (locked_g.unlocked_emblem_bits & (1 << (emblem_id - 1))) != 0:
+                raise GuildEmblemAlreadyUnlockedError("guild emblem already unlocked")
+            # 解锁位到账才置上：在途时再下一单（重复点击、交接后新帮主再买），两笔都会扣到真实灵石。
+            # 预留都先锁帮会行，所以这里的普通读看得见前一笔已提交的指令。
+            if await tx.emblem_unlock_pending(guild_id, emblem_id):
+                raise GuildEmblemUnlockPendingError("guild emblem unlock already pending")
             seq, epoch = await tx.allocate_seq(actor.player_id, ASSET_STREAM_GUILD_DEBIT, now_ms)
             op = AssetOpRow(
                 op_id=op_id,
@@ -1569,12 +1757,10 @@ class GuildStoreCore:
             locked_g = await tx.lock_guild(guild_id)
             if locked_g is None:
                 raise GuildNotFoundError("guild not found")
-            if locked_g.leader_id != actor.player_id:
-                raise GuildNotLeaderError("only leader can equip guild emblem")
             member = await tx.lock_member(guild_id, actor.player_id)
             if member is None:
                 raise GuildNotInGuildError("not a member of the guild")
-            if member.role != ROLE_LEADER:
+            if locked_g.leader_id != actor.player_id or member.role != ROLE_LEADER:
                 raise GuildNotLeaderError("only leader can equip guild emblem")
             if emblem_id != 0 and (locked_g.unlocked_emblem_bits & (1 << (emblem_id - 1))) == 0:
                 raise GuildEmblemNotUnlockedError("guild emblem not unlocked")
@@ -1846,33 +2032,47 @@ class GuildStoreCore:
             last_send_ms=op.last_send_ms,
         )
 
-    async def get_asset_op(self, op_id: int) -> AssetOpRow | None:
-        return await self._run_tx(lambda tx: tx.get_asset_op(op_id), read_only=True)
+    async def get_asset_op(self, op_id: int, player_id: int) -> AssetOpRow | None:
+        return await self._run_tx(lambda tx: tx.get_asset_op(op_id, player_id), read_only=True)
+
+    async def find_asset_op(self, op_id: int) -> AssetOpRow | None:
+        """人工入口只有 op_id，先查它属于哪个玩家。查到两个人说明 op_id 已不唯一：报错，不替人挑一行。"""
+        owners = await self._run_tx(lambda tx: tx.find_asset_op_owners(op_id), read_only=True)
+        if len(owners) > 1:
+            raise StoreUnavailableError(f"guild_asset_op {op_id} belongs to more than one player")
+        return await self.get_asset_op(op_id, owners[0]) if owners else None
 
     async def list_due_asset_ops(
         self, now_ms: int, limit: int, *, owned_shards: frozenset[int] | None = None
-    ) -> list[int]:
+    ) -> list[tuple[int, int]]:
         if limit <= 0:
             return []
         return await self._run_tx(
             lambda tx: tx.list_due_asset_ops(now_ms, limit, owned_shards), read_only=True
         )
 
+    async def list_pending_asset_ops(self, player_id: int, limit: int) -> list[int]:
+        """这名玩家没了结的指令号，老的在前，落地唤醒用。不看下次投递时刻和租约：唤醒就是要提前，租约由随后的认领判。"""
+        return await self._run_tx(lambda tx: tx.list_pending_asset_ops(player_id, limit), read_only=True)
+
     async def claim_asset_op(
         self,
         op_id: int,
+        player_id: int,
         now_ms: int,
         lease_until_ms: int,
         poison_until_ms: int,
         lease_token: int,
     ) -> PendingAssetOp | None:
-        row = await self._run_tx(lambda tx: tx.claim_asset_op(op_id, now_ms, lease_until_ms, lease_token))
+        row = await self._run_tx(lambda tx: tx.claim_asset_op(op_id, player_id, now_ms, lease_until_ms, lease_token))
         if row is None:
             return None
         try:
             return self.op_to_pending(row)
         except AssetOpPoisonRowError:
-            await self._run_tx(lambda tx: tx.mark_asset_op_poison(op_id, lease_token, poison_until_ms, now_ms))
+            await self._run_tx(
+                lambda tx: tx.mark_asset_op_poison(op_id, player_id, lease_token, poison_until_ms, now_ms)
+            )
             raise
 
     async def reschedule_asset_op(
@@ -1887,7 +2087,7 @@ class GuildStoreCore:
     ) -> None:
         ok = await self._run_tx(
             lambda tx: tx.reschedule_asset_op(
-                op.op_id, op.lease_token, next_attempt_ms, outcome, reason, durable, local, now_ms
+                op.op_id, op.player_id, op.lease_token, next_attempt_ms, outcome, reason, durable, local, now_ms
             )
         )
         if not ok:
@@ -1910,20 +2110,21 @@ class GuildStoreCore:
     async def _terminate_asset_op(
         self,
         op_id: int,
+        player_id: int,
         final_status: int,
         *,
         cas_fn: Callable[[GuildTx], Awaitable[bool]],
         now_ms: int,
     ) -> bool:
-        row = await self.get_asset_op(op_id)
+        row = await self.get_asset_op(op_id, player_id)
         if row is None:
             return False
 
         refund_spec = self._counter_refund(row, final_status)
         refunded = self._refunds_counterparty(final_status)
 
-        async def _op(tx: GuildTx) -> bool:
-            # 按全库锁序：guild -> guild_member -> guild_player_op_seq -> guild_asset_op -> guild_daily_counter
+        async def _op(tx: GuildTx) -> _CounterpartyOutcome | None:
+            # 按全库锁序：guild -> guild_member -> guild_player_op_seq -> guild_asset_op -> guild_daily_counter -> 待退款表
             guild_ok = False
             member_ok = False
             if row.kind == OP_KIND_DONATE and final_status == OP_STATUS_APPLIED:
@@ -1940,64 +2141,73 @@ class GuildStoreCore:
             if refund_spec is not None:
                 await tx.lock_seq_guard(row.player_id, row.stream)
 
-            locked_op = await tx.lock_asset_op(op_id)
-            if locked_op is None:
-                return False
-            if not await cas_fn(tx):
-                return False
+            locked_op = await tx.lock_asset_op(op_id, player_id)
+            if locked_op is None or not await cas_fn(tx):
+                return None
+
+            if row.kind == OP_KIND_BOUNTY_ESCROW:
+                await self._finish_bounty_escrow(tx, op_id, final_status, now_ms)
 
             # APPLIED_PARTIAL 绝不做对侧账（人工补偿线索留存）
             if final_status == OP_STATUS_APPLIED_PARTIAL:
-                return True
+                return _CounterpartyOutcome()
 
+            orphan: tuple[str, str] | None = None
+            not_placed_tip = 0
             if row.kind == OP_KIND_DONATE and final_status == OP_STATUS_APPLIED:
                 if not guild_ok:
-                    logger.info(
-                        "guild asset orphan kind=donate what=guild_gone op_id=%d guild=%d player=%d",
-                        op_id,
-                        row.guild_id,
-                        row.player_id,
-                    )
+                    orphan = ("donate", "guild_gone")
                 else:
                     if row.funds_delta > 0:
                         await tx.credit_guild_funds(row.guild_id, row.funds_delta)
                     if not member_ok:
-                        logger.info(
-                            "guild asset orphan kind=donate what=member_gone op_id=%d guild=%d player=%d",
-                            op_id,
-                            row.guild_id,
-                            row.player_id,
-                        )
+                        orphan = ("donate", "member_gone")
                     elif row.contribution_delta > 0:
                         await tx.credit_member_contribution(row.guild_id, row.player_id, row.contribution_delta)
             elif row.kind == OP_KIND_EMBLEM_UNLOCK and final_status == OP_STATUS_APPLIED:
                 if not guild_ok:
-                    logger.info(
-                        "guild asset orphan kind=emblem_unlock what=guild_gone op_id=%d guild=%d player=%d",
-                        op_id,
-                        row.guild_id,
-                        row.player_id,
-                    )
-                elif row.ref_id > 0:
+                    orphan, not_placed_tip = ("emblem_unlock", "guild_gone"), ERR_GUILD_NOT_FOUND
+                elif not 1 <= row.ref_id <= MAX_GUILD_EMBLEM_ID:
+                    orphan, not_placed_tip = ("emblem_unlock", "emblem_unknown"), ERR_GUILD_EMBLEM_INVALID
+                else:
                     await tx.unlock_guild_emblem_bit(row.guild_id, row.ref_id)
+            elif row.kind == OP_KIND_EMBLEM_REFUND and refunded:
+                orphan = ("emblem_refund", "not_delivered")
             elif row.kind == OP_KIND_SHOP and refunded:
                 if not member_ok:
-                    logger.info(
-                        "guild asset orphan kind=shop what=refund_member_gone op_id=%d guild=%d player=%d",
-                        op_id,
-                        row.guild_id,
-                        row.player_id,
-                    )
+                    orphan = ("shop", "refund_member_gone")
                 elif row.contribution_delta > 0:
                     await tx.refund_member_contribution(row.guild_id, row.player_id, row.contribution_delta)
 
+            if not_placed_tip:
+                # 只看状态，这一单与真的解锁了没有区别：把原因写进指令行，首次回包与重放都照它说真话
+                # （待退款行转成退款指令后就删了，不能靠它判断）。
+                await tx.set_asset_op_reason_tip(op_id, row.player_id, not_placed_tip)
+                await self._owe_emblem_refund(tx, row, now_ms)
             if refund_spec is not None:
                 c_kind, delta = refund_spec
                 await tx.refund_counter(row.player_id, c_kind, row.ref_id, row.period_key, delta, now_ms)
-            return True
+            return _CounterpartyOutcome(orphan, not_placed_tip)
 
-        finalized = await self._run_tx(_op)
-        if finalized and self.on_asset_finalized is not None:
+        outcome = await self._run_tx(_op)
+        if outcome is None:
+            return False
+        if outcome.orphan is not None:
+            metrics.ASSET_ORPHANS.inc(kind=outcome.orphan[0], what=outcome.orphan[1])
+            # 退款也没送到：欠玩家的真实灵石只剩人工补偿，必须让人看见。
+            level = logging.ERROR if row.kind == OP_KIND_EMBLEM_REFUND else logging.INFO
+            logger.log(
+                level,
+                "guild asset orphan kind=%s what=%s op_id=%d guild=%d player=%d ref_id=%d status=%d refund_queued=%s",
+                *outcome.orphan,
+                op_id,
+                row.guild_id,
+                row.player_id,
+                row.ref_id,
+                final_status,
+                outcome.emblem_not_placed_tip != 0,
+            )
+        if self.on_asset_finalized is not None:
             try:
                 await self.on_asset_finalized(
                     FinalizedAssetOp(
@@ -2006,11 +2216,45 @@ class GuildStoreCore:
                         guild_id=row.guild_id,
                         kind=row.kind,
                         status=final_status,
+                        emblem_refund_owed=outcome.emblem_not_placed_tip != 0,
                     )
                 )
             except Exception as exc:
                 logger.error("guild asset on_finalized callback failed op_id=%d err=%s", op_id, exc)
-        return finalized
+        return True
+
+    @staticmethod
+    async def _owe_emblem_refund(tx: GuildTx, purchase: AssetOpRow, now_ms: int) -> None:
+        """记下欠下单人的一笔原额退款，与买断指令离开 PENDING 同一次提交。
+
+        扣款包为空就让终结失败、留着重投并报错：空包转成的退款会被场景判坏包，这笔灵石就再也退不回来。
+        """
+        if not purchase.payload or now_ms <= 0:
+            raise StoreUnavailableError(f"emblem refund of purchase op {purchase.op_id} needs a payload and a clock")
+        owed = EmblemRefundOwed(
+            player_id=purchase.player_id,
+            purchase_op_id=purchase.op_id,
+            guild_id=purchase.guild_id,
+            emblem_id=purchase.ref_id,
+            payload=purchase.payload,
+            created_ms=now_ms,
+        )
+        if not await tx.war_insert(EMBLEM_REFUND_OWED, owed):
+            raise StoreUnavailableError(f"emblem refund of purchase op {purchase.op_id} is already owed")
+
+    @staticmethod
+    async def _finish_bounty_escrow(tx: GuildTx, op_id: int, final_status: int, now_ms: int) -> None:
+        """追杀令的托管银两有了结果：扣到了就生效；没扣到（部分扣到也算，留给人工）就作废。"""
+        for seen in await tx.war_find(BOUNTY, ("escrow_op_id", "=", op_id)):
+            bounty = await tx.war_get(BOUNTY, seen.bounty_id, lock=True)
+            if bounty is None or bounty.status != BOUNTY_STATUS_ESCROW_PENDING:
+                continue
+            if final_status == OP_STATUS_APPLIED:
+                await tx.war_update(BOUNTY, replace(bounty, status=BOUNTY_STATUS_ACTIVE))
+            else:
+                await tx.war_update(
+                    BOUNTY, replace(bounty, status=BOUNTY_STATUS_ESCROW_FAILED, resolved_at_ms=now_ms)
+                )
 
     async def finalize_asset_op(
         self,
@@ -2030,20 +2274,34 @@ class GuildStoreCore:
         reason_tip = last_reason if final_status == OP_STATUS_REJECTED else 0
         return await self._terminate_asset_op(
             op.op_id,
+            op.player_id,
             final_status,
             cas_fn=lambda tx: tx.finalize_asset_op_cas(
-                op.op_id, final_status, last_outcome, last_reason, reason_tip, now_ms
+                op.op_id, op.player_id, final_status, last_outcome, last_reason, reason_tip, now_ms
             ),
             now_ms=now_ms,
         )
+
+    async def list_abandon_candidates(
+        self, created_before_ms: int, after_op_id: int, limit: int
+    ) -> list[tuple[int, int]]:
+        """创建早于某一刻还没结局的指令的主键，按指令号翻页；能不能放弃由领到租约的人逐条判。"""
+        return await self._run_tx(
+            lambda tx: tx.list_abandon_candidates(created_before_ms, after_op_id, limit), read_only=True
+        )
+
+    async def release_asset_op_lease(self, op: PendingAssetOp, now_ms: int) -> None:
+        """只还租约，不算投过一次；行已被别人接管或已终结就什么都不做。"""
+        await self._run_tx(lambda tx: tx.release_asset_op_lease(op.op_id, op.player_id, op.lease_token, now_ms))
 
     async def abandon_asset_op(self, op: PendingAssetOp, now_ms: int) -> None:
         if op.lease_token == 0:
             raise ValueError(f"abandon asset op {op.op_id}: lease token is zero")
         done = await self._terminate_asset_op(
             op.op_id,
+            op.player_id,
             OP_STATUS_ABANDONED,
-            cas_fn=lambda tx: tx.abandon_asset_op_cas(op.op_id, op.lease_token, now_ms),
+            cas_fn=lambda tx: tx.abandon_asset_op_cas(op.op_id, op.player_id, op.lease_token, now_ms),
             now_ms=now_ms,
         )
         if not done:
@@ -2051,20 +2309,7 @@ class GuildStoreCore:
 
     async def resolve_manually(self, resolution: ManualResolution, now_ms: int) -> bool:
         """人工终结未决资产指令并同步对侧账（对齐 Go GuildAssetStore.ResolveManually）。"""
-        _validate_manual_resolution(resolution)
-        return await self._terminate_asset_op(
-            resolution.op_id,
-            resolution.final_status,
-            cas_fn=lambda tx: tx.resolve_asset_op_manual_cas(
-                resolution.op_id,
-                resolution.final_status,
-                resolution.operator,
-                resolution.reason,
-                now_ms,
-                None,
-            ),
-            now_ms=now_ms,
-        )
+        return await self._resolve_manually(resolution, None, now_ms)
 
     async def resolve_manually_if_quiet(
         self,
@@ -2073,12 +2318,23 @@ class GuildStoreCore:
         now_ms: int,
     ) -> bool:
         """静默条件人工终结（对齐 Go GuildAssetStore.ResolveManuallyIfQuiet）：须租约、last_send_ms 与 attempts 全一致。"""
+        return await self._resolve_manually(resolution, witness, now_ms)
+
+    async def _resolve_manually(
+        self, resolution: ManualResolution, witness: QuietWitness | None, now_ms: int
+    ) -> bool:
         _validate_manual_resolution(resolution)
+        row = await self.find_asset_op(resolution.op_id)
+        if row is None:
+            return False
+        player_id = row.player_id
         return await self._terminate_asset_op(
             resolution.op_id,
+            player_id,
             resolution.final_status,
             cas_fn=lambda tx: tx.resolve_asset_op_manual_cas(
                 resolution.op_id,
+                player_id,
                 resolution.final_status,
                 resolution.operator,
                 resolution.reason,
@@ -2388,23 +2644,68 @@ class GuildStoreCore:
 
         return await self._run_tx(_op)
 
-    async def expire_pending_trial_lobbies(self, now_ms: int, limit: int = 50) -> list[tuple[int, tuple[int, ...]]]:
-        """关闭已过期的 PENDING 大厅，返回需释放占用的 (lobby_id, player_ids) 列表。"""
-        expired = await self._run_tx(lambda tx: tx.list_expired_pending_lobbies(now_ms, limit), read_only=True)
+    async def _claim_due_trial_lobbies(
+        self, states: Sequence[int], now_ms: int, limit: int, *, oldest_first: bool = False
+    ) -> AsyncIterator[tuple[int, int]]:
+        """逐个认领到点的大厅，给出 (lobby_id, state)。认领把到期时刻推后，别的副本就不会同时处理，处理失败的也不占住队头。"""
+        due = await self._run_tx(
+            lambda tx: tx.list_due_trial_lobbies(states, now_ms, limit, oldest_first=oldest_first), read_only=True
+        )
+        for lobby_id, state, due_ms in due:
+            if await self._run_tx(
+                lambda tx, i=lobby_id, at=due_ms: tx.claim_due_trial_lobby(i, at, now_ms + TRIAL_LOBBY_CLAIM_MS)
+            ):
+                yield lobby_id, state
+
+    async def expire_due_trial_lobbies(self, now_ms: int, limit: int = 32) -> list[tuple[int, tuple[int, ...]]]:
+        """关掉超时的大厅，返回需释放占用的 (lobby_id, player_ids)；一个出错不挡后面的。
+
+        等确认的过了确认截止是邀请过期；等开局的过了开局截止而开局原件始终没写下，是开局那一步中途断了。
+        写下了原件的不归这里管，只能沿原件的终局关。
+        """
         released: list[tuple[int, tuple[int, ...]]] = []
-        for lob in expired:
-            orig = self.protocol.parse("guildpb.GuildTrialLobbyOriginal", lob.original_proto)
-            pids = tuple(int(r.player_id) for r in orig.roster)
-            moved, _ = await self.finish_trial_lobby(
-                lob.lobby_id,
-                expected_state=TRIAL_LOBBY_STATE_PENDING,
-                new_state=TRIAL_LOBBY_STATE_ENDED,
-                end_tip_id=ERR_GUILD_TRIAL_INVITE_EXPIRED,
-                now_ms=now_ms,
-            )
-            if moved:
-                released.append((lob.lobby_id, pids))
+        async for lobby_id, state in self._claim_due_trial_lobbies(
+            (TRIAL_LOBBY_STATE_PENDING, TRIAL_LOBBY_STATE_LAUNCHING), now_ms, limit, oldest_first=True
+        ):
+            pending = state == TRIAL_LOBBY_STATE_PENDING
+            try:
+                moved, row = await self.finish_trial_lobby(
+                    lobby_id,
+                    expected_state=state,
+                    new_state=TRIAL_LOBBY_STATE_ENDED,
+                    end_tip_id=ERR_GUILD_TRIAL_INVITE_EXPIRED if pending else ERR_GUILD_TRIAL_SERVICE_BUSY,
+                    now_ms=now_ms,
+                )
+            except Exception:
+                logger.error("guild trial lobby expiry failed lobby=%d", lobby_id, exc_info=True)
+                continue
+            if moved and row is not None:
+                orig = self.protocol.parse("guildpb.GuildTrialLobbyOriginal", row.original_proto)
+                released.append((lobby_id, tuple(int(r.player_id) for r in orig.roster)))
         return released
+
+    async def purge_ended_trials(self, now_ms: int, limit: int = 50) -> int:
+        """以大厅为单位整组清掉结束满保留期的历练，返回清了几次；一个出错不挡后面的。"""
+        purged = 0
+        async for lobby_id, _ in self._claim_due_trial_lobbies((TRIAL_LOBBY_STATE_ENDED,), now_ms, limit):
+            try:
+                purged += await self._purge_ended_trial(lobby_id)
+            except Exception:
+                logger.error("guild trial purge failed lobby=%d", lobby_id, exc_info=True)
+        return purged
+
+    async def _purge_ended_trial(self, lobby_id: int) -> bool:
+        async def _op(tx: GuildTx) -> bool:
+            lobby = await tx.lock_trial_lobby(lobby_id)
+            if lobby is None or lobby.state != TRIAL_LOBBY_STATE_ENDED:
+                return False  # 别的副本清掉了
+            launch = await tx.lock_trial_launch(lobby_id)  # 没开成的大厅没有开局原件，也没有对局行
+            if launch is not None and launch.state != TRIAL_LAUNCH_STATE_TERMINAL:
+                raise GuildWriteConflictError(f"trial lobby {lobby_id} ended but its launch is in state {launch.state}")
+            await tx.delete_ended_trial(lobby_id, launch.battle_id if launch is not None else 0)
+            return True
+
+        return await self._run_tx(_op)
 
     async def prepare_trial_launch(
         self,
@@ -2999,8 +3300,10 @@ class GuildStoreCore:
 
         return await self._run_tx(_op)
 
-    async def list_trial_rewards_owed(self, limit: int = 50) -> list[TrialOwedRewardRecord]:
-        return await self._run_tx(lambda tx: tx.list_trial_rewards_owed(limit), read_only=True)
+    async def list_trial_rewards_owed(
+        self, after: tuple[int, int, int] = (0, 0, 0), limit: int = 50
+    ) -> list[TrialOwedRewardRecord]:
+        return await self._run_tx(lambda tx: tx.list_trial_rewards_owed(after, limit), read_only=True)
 
     async def count_trial_rewards_owed_by_player(self, player_id: int) -> dict[int, int]:
         return await self._run_tx(lambda tx: tx.count_trial_rewards_owed_by_player(player_id), read_only=True)
@@ -3056,86 +3359,100 @@ class GuildStoreCore:
 
     # -- 帮战待入账行 guild_war_credit_owed（r2-gw#5 / #6）----------------------------------------
 
-    async def credit_or_owe_war_op(
+    async def run_credit_tx(
         self,
+        fn: Callable[[GuildTx, Callable[[Iterable[int]], Awaitable[dict[int, int]]]], Awaitable[T]],
+    ) -> T:
+        """给玩家入账的写事务。`fn(tx, lock_fences)` 必须先用 `lock_fences(player_ids)` 锁住入账目标的护栏副本，再锁别的行。
+
+        返回值是每人的 `CreditFenceVerdict`：一个人收不了不拖累同一笔里的其他人，由 `fn` 按人分流。
+        副本缺行，或者第一次看到冻结（可能只是解冻通知丢了），就整笔回滚、读一次权威状态后重来；每人至多一次。
+        """
+        healed: set[int] = set()
+        while True:
+            try:
+                return await self._run_tx(
+                    lambda tx: fn(tx, lambda player_ids: self._lock_credit_fences(tx, player_ids, healed))
+                )
+            except _CreditFenceStaleError as stale:
+                healed.add(stale.player_id)
+                await self._heal_role_fence(stale.player_id)
+
+    async def _lock_credit_fences(
+        self, tx: GuildTx, player_ids: Iterable[int], healed: Collection[int]
+    ) -> dict[int, int]:
+        can_heal = self._role_directory is not None
+        verdicts: dict[int, int] = {}
+        for player_id in sorted({pid for pid in player_ids if pid > 0}):
+            fence = await tx.lock_role_fence(player_id)
+            verdict, need_heal = classify_credit_fence(
+                fence,
+                healed=player_id in healed or not can_heal,
+                # 没装配权威目录时，本地已有的护栏行照样算数。
+                fence_enabled=can_heal or fence is not None,
+            )
+            if need_heal:
+                if player_id in healed:
+                    raise GuildWriteConflictError(f"credit target {player_id} is missing from the role directory")
+                raise _CreditFenceStaleError(player_id)
+            verdicts[player_id] = verdict
+        return verdicts
+
+    async def insert_war_credit(
+        self,
+        tx: GuildTx,
         credit: WarCreditOwed,
+        verdict: int,
         now_ms: int,
         *,
+        ref_count: int = 1,
         lease_until_ms: int = 0,
         lease_token: int = 0,
-    ) -> tuple[AssetOpRow | None, WarCreditOwed | None, int]:
-        """帮战入账分流：正常插 GUILD_CREDIT 指令；冻结或本流未决已满则记 guild_war_credit_owed；墓碑则放弃。"""
-        if credit.player_id <= 0 or credit.op_id <= 0 or not credit.payload or now_ms <= 0:
-            raise ValueError("war credit requires non-zero player_id, op_id, payload, and now_ms")
-        healed = False
-        fence_enabled = self._role_directory is not None
+    ) -> tuple[AssetOpRow | None, WarCreditOwed | None]:
+        """给一名没删除的玩家插 GUILD_CREDIT 指令，返回 `(指令行, None)`；此刻收不了就返回 `(None, 待入账行)`。
 
-        while True:
-            need_heal_pid = 0
-
-            async def _op(tx: GuildTx) -> tuple[AssetOpRow | None, WarCreditOwed | None, int]:
-                nonlocal need_heal_pid
-                fence = await tx.lock_role_fence(credit.player_id)
-                # 独立内存夹具未装配目录时，若已显式写入本地护栏行仍遵守护栏状态。
-                effective_enabled = fence_enabled or (fence is not None)
-                verdict, need_heal = classify_credit_fence(
-                    fence, healed=healed, fence_enabled=effective_enabled,
-                )
-                if need_heal and fence_enabled:
-                    need_heal_pid = credit.player_id
-                    raise _TxRollbackReturn((None, None, CreditFenceVerdict.OPEN))
-                if need_heal and not fence_enabled:
-                    # 无外部目录可自愈：本地已有冻结令牌直接按 FROZEN 分流。
-                    verdict = CreditFenceVerdict.FROZEN if (fence is not None and fence.freeze_token != 0) else CreditFenceVerdict.OPEN
-                if verdict == CreditFenceVerdict.REMOVED:
-                    return None, None, CreditFenceVerdict.REMOVED
-                stamped = replace(credit, created_ms=now_ms)
-                if verdict == CreditFenceVerdict.FROZEN:
-                    await tx.insert_war_credit_owed(stamped)
-                    return None, stamped, CreditFenceVerdict.FROZEN
-                try:
-                    seq, epoch = await tx.allocate_seq(credit.player_id, ASSET_STREAM_GUILD_CREDIT, now_ms)
-                except GuildAssetPendingError:
-                    await tx.insert_war_credit_owed(stamped)
-                    return None, stamped, CreditFenceVerdict.OPEN
-                row = AssetOpRow(
-                    op_id=credit.op_id,
-                    player_id=credit.player_id,
-                    stream=ASSET_STREAM_GUILD_CREDIT,
-                    seq=seq,
-                    guild_id=credit.guild_id,
-                    kind=credit.kind,
-                    status=OP_STATUS_PENDING,
-                    durable=0,
-                    attempts=0,
-                    next_attempt_ms=now_ms,
-                    deadline_ms=0,
-                    payload=credit.payload,
-                    ref_id=credit.ref_id,
-                    ref_count=1,
-                    period_key=credit.period_key,
-                    contribution_delta=0,
-                    funds_delta=0,
-                    reason_tip_id=0,
-                    created_ms=now_ms,
-                    updated_ms=now_ms,
-                    lease_until_ms=lease_until_ms,
-                    lease_token=lease_token,
-                    tx_type=credit.tx_type,
-                    last_outcome=0,
-                    last_reason=0,
-                    stream_epoch=epoch,
-                    last_send_ms=0,
-                )
-                await tx.insert_asset_op(row)
-                return row, None, CreditFenceVerdict.OPEN
-
-            result = await self._run_tx(_op)
-            if need_heal_pid:
-                healed = True
-                await self._heal_role_fence(need_heal_pid)
-                continue
-            return result
+        收不了有两种：护栏冻结（不分序号，免得他的流上留洞），或本流未决指令已满。待入账行由调用方在事务末尾插入。
+        带租约的指令由提交者当场投递，不带租约的立刻可被重投循环领走。
+        """
+        owed = replace(credit, created_ms=now_ms)
+        if verdict == CreditFenceVerdict.FROZEN:
+            await tx.ensure_and_lock_seq(credit.player_id, ASSET_STREAM_GUILD_CREDIT, now_ms)
+            return None, owed
+        try:
+            seq, epoch = await tx.allocate_seq(credit.player_id, ASSET_STREAM_GUILD_CREDIT, now_ms)
+        except GuildAssetPendingError:
+            return None, owed
+        row = AssetOpRow(
+            op_id=credit.op_id,
+            player_id=credit.player_id,
+            stream=ASSET_STREAM_GUILD_CREDIT,
+            seq=seq,
+            guild_id=credit.guild_id,
+            kind=credit.kind,
+            status=OP_STATUS_PENDING,
+            durable=0,
+            attempts=0,
+            next_attempt_ms=lease_until_ms or now_ms,
+            deadline_ms=0,
+            payload=credit.payload,
+            ref_id=credit.ref_id,
+            ref_count=ref_count,
+            period_key=credit.period_key,
+            contribution_delta=0,
+            funds_delta=0,
+            reason_tip_id=0,
+            created_ms=now_ms,
+            updated_ms=now_ms,
+            lease_until_ms=lease_until_ms,
+            lease_token=lease_token,
+            tx_type=credit.tx_type,
+            last_outcome=0,
+            last_reason=0,
+            stream_epoch=epoch,
+            last_send_ms=0,
+        )
+        await tx.insert_asset_op(row)
+        return row, None
 
     async def list_war_credit_owed(
         self, after: WarCreditOwedCursor = WarCreditOwedCursor(), limit: int = 64
@@ -3144,87 +3461,68 @@ class GuildStoreCore:
             return []
         return await self._run_tx(lambda tx: tx.list_war_credit_owed(after, limit), read_only=True)
 
-    async def count_war_credit_owed(self, limit: int = 10_000) -> int:
-        """普通读帮战待入账积压行数，至多数到 limit（对齐 Go WarRepo.CountWarCreditOwed）。"""
-        if limit <= 0:
-            return 0
-        return await self._run_tx(lambda tx: tx.count_war_credit_owed(limit), read_only=True)
-
     async def convert_war_credit_owed(self, owed: WarCreditOwed, now_ms: int) -> tuple[int, AssetOpRow | None]:
-        """将一行 guild_war_credit_owed 原子转为 guild_asset_op（保留原 op_id 幂等防重）并点删待入账行。"""
+        """把一行待入账原子地转成资产指令（指令号就是原来那个，同一笔不会入账两次）并删掉待入账行。"""
         if owed.player_id <= 0 or owed.op_id <= 0 or not owed.payload or now_ms <= 0:
             raise ValueError("war credit owed requires non-zero player_id, op_id, payload, and now_ms")
-        healed = False
-        fence_enabled = self._role_directory is not None
 
-        while True:
-            need_heal_pid = 0
-
-            async def _op(tx: GuildTx) -> tuple[int, AssetOpRow | None]:
-                nonlocal need_heal_pid
-                fence = await tx.lock_role_fence(owed.player_id)
-                effective_enabled = fence_enabled or (fence is not None)
-                verdict, need_heal = classify_credit_fence(
-                    fence, healed=healed, fence_enabled=effective_enabled,
-                )
-                if need_heal and fence_enabled:
-                    need_heal_pid = owed.player_id
-                    raise _TxRollbackReturn((0, None))
-                if need_heal and not fence_enabled:
-                    verdict = CreditFenceVerdict.FROZEN if (fence is not None and fence.freeze_token != 0) else CreditFenceVerdict.OPEN
-                if verdict == CreditFenceVerdict.REMOVED:
-                    removed = await tx.delete_war_credit_owed(owed.player_id, owed.op_id)
-                    if not removed:
-                        raise _TxRollbackReturn((WarOwedConvertStatus.GONE, None))
-                    return WarOwedConvertStatus.ABANDONED, None
-                if verdict == CreditFenceVerdict.FROZEN:
-                    raise _TxRollbackReturn((WarOwedConvertStatus.FROZEN, None))
-                try:
-                    seq, epoch = await tx.allocate_seq(owed.player_id, ASSET_STREAM_GUILD_CREDIT, now_ms)
-                except GuildAssetPendingError:
-                    raise _TxRollbackReturn((WarOwedConvertStatus.STILL_FULL, None))
-                if not await tx.war_credit_owed_exists(owed.player_id, owed.op_id):
-                    raise _TxRollbackReturn((WarOwedConvertStatus.GONE, None))
-                row = AssetOpRow(
-                    op_id=owed.op_id,
-                    player_id=owed.player_id,
-                    stream=ASSET_STREAM_GUILD_CREDIT,
-                    seq=seq,
-                    guild_id=owed.guild_id,
-                    kind=owed.kind,
-                    status=OP_STATUS_PENDING,
-                    durable=0,
-                    attempts=0,
-                    next_attempt_ms=now_ms,
-                    deadline_ms=0,
-                    payload=owed.payload,
-                    ref_id=owed.ref_id,
-                    ref_count=1,
-                    period_key=owed.period_key,
-                    contribution_delta=0,
-                    funds_delta=0,
-                    reason_tip_id=0,
-                    created_ms=now_ms,
-                    updated_ms=now_ms,
-                    lease_until_ms=0,
-                    lease_token=0,
-                    tx_type=owed.tx_type,
-                    last_outcome=0,
-                    last_reason=0,
-                    stream_epoch=epoch,
-                    last_send_ms=0,
-                )
-                await tx.insert_asset_op(row)
+        async def _op(tx: GuildTx, lock_fences) -> tuple[int, AssetOpRow | None]:
+            verdict = (await lock_fences((owed.player_id,)))[owed.player_id]
+            if verdict == CreditFenceVerdict.REMOVED:
                 if not await tx.delete_war_credit_owed(owed.player_id, owed.op_id):
                     raise _TxRollbackReturn((WarOwedConvertStatus.GONE, None))
-                return WarOwedConvertStatus.CONVERTED, row
+                return WarOwedConvertStatus.ABANDONED, None
+            if verdict == CreditFenceVerdict.FROZEN:
+                raise _TxRollbackReturn((WarOwedConvertStatus.FROZEN, None))
+            row, still_owed = await self.insert_war_credit(tx, owed, verdict, now_ms)
+            if still_owed is not None:
+                raise _TxRollbackReturn((WarOwedConvertStatus.STILL_FULL, None))
+            if not await tx.delete_war_credit_owed(owed.player_id, owed.op_id):
+                raise _TxRollbackReturn((WarOwedConvertStatus.GONE, None))
+            return WarOwedConvertStatus.CONVERTED, row
 
-            status, op_row = await self._run_tx(_op)
-            if need_heal_pid:
-                healed = True
-                await self._heal_role_fence(need_heal_pid)
-                continue
-            return status, op_row
+        return await self.run_credit_tx(_op)
+
+    # -- 帮徽买断待退款行 guild_emblem_refund_owed -----------------------------------------------
+
+    async def list_emblem_refund_owed(
+        self, after: tuple[int, int, int] = (0, 0, 0), limit: int = 50
+    ) -> list[EmblemRefundOwed]:
+        return await self._run_tx(lambda tx: tx.list_emblem_refund_owed(after, limit), read_only=True)
+
+    async def convert_emblem_refund_owed(self, owed: EmblemRefundOwed, refund_op_id: int, now_ms: int) -> int:
+        """把一行待退款原子地转成 GUILD_CREDIT 退款指令并删掉本行，返回 `WarOwedConvertStatus`。
+
+        指令号由调用方在事务外现发，没转成就作废。同一笔买断至多退一次靠的是本行的主键：删它的人（转换、删角清理）
+        都先持他的护栏副本，持锁后删到了这一行，就证明没有别人退过。
+        """
+        if not (owed.player_id > 0 and owed.purchase_op_id > 0 and owed.payload and refund_op_id > 0 and now_ms > 0):
+            raise ValueError("emblem refund owed requires player_id, purchase_op_id, payload, refund op id and now_ms")
+        refund = WarCreditOwed(
+            player_id=owed.player_id,
+            op_id=refund_op_id,
+            guild_id=owed.guild_id,
+            kind=OP_KIND_EMBLEM_REFUND,
+            tx_type=TX_GUILD_EMBLEM_REFUND,
+            ref_id=owed.emblem_id,
+            payload=owed.payload,
+        )
+
+        async def _op(tx: GuildTx, lock_fences) -> int:
+            verdict = (await lock_fences((owed.player_id,)))[owed.player_id]
+            if verdict == CreditFenceVerdict.FROZEN:
+                raise _TxRollbackReturn(WarOwedConvertStatus.FROZEN)
+            status = WarOwedConvertStatus.ABANDONED
+            if verdict != CreditFenceVerdict.REMOVED:
+                _, still_owed = await self.insert_war_credit(tx, refund, verdict, now_ms)
+                if still_owed is not None:
+                    raise _TxRollbackReturn(WarOwedConvertStatus.STILL_FULL)
+                status = WarOwedConvertStatus.CONVERTED
+            if not await tx.war_delete(EMBLEM_REFUND_OWED, owed.player_id, owed.purchase_op_id):
+                raise _TxRollbackReturn(WarOwedConvertStatus.GONE)
+            return status
+
+        return await self.run_credit_tx(_op)
 
     # -- GuildInternal.ListAppliedAssetOpsSince --------------------------------------------------
 
@@ -3280,14 +3578,18 @@ class GuildStoreCore:
         await self._run_tx(lambda tx: tx.apply_role_fence(state, now_ms))
 
     async def purge_removed_role(self, state_msg: Message) -> RolePurgeResult | None:
-        """删角收尾清数据：墓碑版本合并后若为成员则退帮/自动让位/单人解散，返回提交结果；未达墓碑返回 None。"""
+        """删角收尾清一批，一批一个事务；`more` 为真就再调一次。未达墓碑返回 None。
+
+        第一批是离帮（自动让位、单人解散），单独提交：它带着只做一次的提交后动作，不能被后面清得久的批次拖着回滚。
+        个人数据随游玩越积越多，每批只清有限的几行，已提交的批次不会重来。
+        """
         state = role_fence_from_proto(state_msg)
         if not valid_role_fence_state(state) or state.account != "":
             raise InvalidRoleFenceStateError("PurgeRemovedRole requires tombstone RoleFenceState (empty account)")
         now_ms = self._clock_ms()
-        await self._run_tx(lambda tx: tx.apply_role_fence(state, now_ms))
 
         async def _op(tx: GuildTx) -> RolePurgeResult | None:
+            await tx.apply_role_fence(state, now_ms)
             fence = await tx.lock_role_fence(state.player_id)
             if fence is None or fence.account != "":
                 return None
@@ -3348,8 +3650,10 @@ class GuildStoreCore:
 
             await tx.delete_player_state(player_id)
             await tx.delete_applications_of_player(player_id)
-            await tx.purge_player_personal_tables(player_id)
-            return res
+            if res.guild_id != 0:
+                await self.delete_garrison_of_member(tx, res.guild_id, player_id)
+                return replace(res, more=True)
+            return replace(res, more=await tx.purge_player_rows(player_id, PURGE_BATCH_STATEMENTS))
 
         return await self._run_tx(_op)
 
@@ -3367,14 +3671,16 @@ class _MemoryState:
     seqs: dict[tuple[int, int], tuple[int, int, int]]  # (player_id, stream) -> (next_seq, epoch, updated_ms)
     asset_ops: dict[int, AssetOpRow]
     daily_counters: dict[tuple[int, int, int, int], tuple[int, int]]  # (pid, kind, ref, period) -> (used, updated_ms)
-    activity_progress: dict[tuple[int, int, int], ActivityProgress]  # (gid, act_id, period) -> progress
+    activity_progress: dict[tuple[int, int, int], tuple[ActivityProgress, int]]  # (gid, act_id, period) -> (progress, updated_ms)
     trial_lobbies: dict[int, TrialLobbyRecord]  # lobby_id -> record
+    trial_lobby_due: dict[int, int]  # lobby_id -> due_ms（下一次该由后台处理的时刻，0 = 不归后台管）
     trial_lobby_slots: dict[int, TrialLobbySlotRecord]  # player_id -> slot
     trial_launches: dict[int, TrialLaunchRecord]  # request_id -> record
     trial_launch_roles: dict[tuple[int, int], TrialLaunchRoleRecord]  # (player_id, request_id) -> record
     trial_battles: dict[int, TrialBattleRecord]  # battle_id -> record
     trial_reward_owed: dict[tuple[int, int], TrialOwedRewardRecord]  # (player_id, battle_id) -> record
     war_credit_owed: dict[tuple[int, int], WarCreditOwed]  # (player_id, op_id) -> record
+    war_rows: dict[str, dict[tuple[int, ...], Any]]  # 帮战表名 -> 主键 -> 行（行模型见 war_rows）
     client_requests: dict[tuple[int, int], tuple[int, int]]  # (player_id, req_id) -> (op_id, created_ms)
     name_holds: dict[str, tuple[int, int, int]]  # name_norm -> (hold_id, guild_id, held_until_ms)
 
@@ -3391,15 +3697,27 @@ class _MemoryState:
             daily_counters={},
             activity_progress={},
             trial_lobbies={},
+            trial_lobby_due={},
             trial_lobby_slots={},
             trial_launches={},
             trial_launch_roles={},
             trial_battles={},
             trial_reward_owed={},
             war_credit_owed={},
+            war_rows={},
             client_requests={},
             name_holds={},
         )
+
+
+_WAR_COMPARE: dict[str, Callable[[Any, Any], bool]] = {
+    "=": operator.eq,
+    "in": lambda value, candidates: value in candidates,
+    ">": operator.gt,
+    ">=": operator.ge,
+    "<": operator.lt,
+    "<=": operator.le,
+}
 
 
 class _MemoryTx:
@@ -3442,12 +3760,8 @@ class _MemoryTx:
         for owed_pid, _ in self._s.trial_reward_owed:
             if owed_pid == pid:
                 return ROLE_BLOCKER_TRIAL_REWARD_OWED
-        for (l_pid, req_id), role_rec in self._s.trial_launch_roles.items():
-            if l_pid != pid:
-                continue
-            launch = self._s.trial_launches.get(req_id)
-            if role_rec.state != TRIAL_LAUNCH_ROLE_RELEASED or launch is None or launch.state != TRIAL_LAUNCH_STATE_TERMINAL:
-                return ROLE_BLOCKER_TRIAL_LAUNCH_ROLE
+        if await self.has_active_trial_launch_role(pid):
+            return ROLE_BLOCKER_TRIAL_LAUNCH_ROLE
         slot = self._s.trial_lobby_slots.get(pid)
         if slot is not None and slot.lobby_id != 0:
             lob = self._s.trial_lobbies.get(slot.lobby_id)
@@ -3456,6 +3770,8 @@ class _MemoryTx:
         for owed_pid, _ in self._s.war_credit_owed:
             if owed_pid == pid:
                 return ROLE_BLOCKER_WAR_CREDIT_OWED
+        if await self.war_find(EMBLEM_REFUND_OWED, ("player_id", "=", pid), limit=1):
+            return ROLE_BLOCKER_EMBLEM_REFUND_OWED
         return ""
 
     # guild_player_state
@@ -3557,8 +3873,7 @@ class _MemoryTx:
         if g is None or emblem_id <= 0:
             return
         new_bits = g.unlocked_emblem_bits | (1 << (emblem_id - 1))
-        new_skin = emblem_id if g.emblem_skin_id == 0 else g.emblem_skin_id
-        self._s.guilds[guild_id] = replace(g, emblem_skin_id=new_skin, unlocked_emblem_bits=new_bits)
+        self._s.guilds[guild_id] = replace(g, emblem_skin_id=emblem_id, unlocked_emblem_bits=new_bits)
 
     async def set_guild_emblem(self, guild_id: int, emblem_id: int) -> None:
         g = self._s.guilds.get(guild_id)
@@ -3575,6 +3890,9 @@ class _MemoryTx:
 
     async def delete_guild(self, guild_id: int) -> bool:
         return self._s.guilds.pop(guild_id, None) is not None
+
+    async def get_guild_names(self, guild_ids: Collection[int]) -> dict[int, str]:
+        return {gid: self._s.guilds[gid].name for gid in guild_ids if gid in self._s.guilds}
 
     async def list_guild_zones(self) -> list[int]:
         return sorted({g.zone_id for g in self._s.guilds.values() if g.zone_id > 0})
@@ -3602,6 +3920,14 @@ class _MemoryTx:
     async def get_player_guild_id(self, player_id: int) -> int:
         pair = self._s.members_by_player.get(player_id)
         return 0 if pair is None else pair[0]
+
+    async def get_guilds_of_players(self, player_ids: Collection[int]) -> dict[int, PlayerGuild]:
+        guilds = {
+            pid: self._s.guilds[self._s.members_by_player[pid][0]]
+            for pid in player_ids
+            if pid in self._s.members_by_player
+        }
+        return {pid: PlayerGuild(guild.guild_id, guild.name, guild.zone_id) for pid, guild in guilds.items()}
 
     async def get_member_role(self, guild_id: int, player_id: int) -> int | None:
         pair = self._s.members_by_player.get(player_id)
@@ -3811,15 +4137,20 @@ class _MemoryTx:
             raise _DuplicateKeyError("duplicate op_id", "PRIMARY")
         self._s.asset_ops[op.op_id] = op
 
-    async def get_asset_op(self, op_id: int) -> AssetOpRow | None:
-        return self._s.asset_ops.get(op_id)
+    async def find_asset_op_owners(self, op_id: int) -> list[int]:
+        op = self._s.asset_ops.get(op_id)
+        return [] if op is None else [op.player_id]
 
-    async def lock_asset_op(self, op_id: int) -> AssetOpRow | None:
-        return self._s.asset_ops.get(op_id)
+    async def get_asset_op(self, op_id: int, player_id: int) -> AssetOpRow | None:
+        op = self._s.asset_ops.get(op_id)
+        return op if op is not None and op.player_id == player_id else None
+
+    async def lock_asset_op(self, op_id: int, player_id: int) -> AssetOpRow | None:
+        return await self.get_asset_op(op_id, player_id)
 
     async def list_due_asset_ops(
         self, now_ms: int, limit: int, owned_shards: frozenset[int] | None = None
-    ) -> list[int]:
+    ) -> list[tuple[int, int]]:
         if limit <= 0:
             return []
         eligible = [
@@ -3835,28 +4166,31 @@ class _MemoryTx:
         fresh.sort(key=lambda o: (o.next_attempt_ms, o.op_id))
         aged.sort(key=lambda o: (o.next_attempt_ms, o.op_id))
         half = max(1, limit // 2)
-        out: list[int] = [o.op_id for o in fresh[:half]]
-        rem = limit - len(out)
-        if rem > 0:
-            out.extend(o.op_id for o in aged[:rem])
-        rem = limit - len(out)
-        if rem > 0:
-            picked = set(out)
-            for o in fresh[half:]:
-                if o.op_id not in picked:
-                    out.append(o.op_id)
-                    if len(out) >= limit:
-                        break
-        return out
+        picked = fresh[:half]
+        picked += aged[: limit - len(picked)]
+        picked += fresh[half : half + limit - len(picked)]
+        return [(o.op_id, o.player_id) for o in picked]
+
+    async def list_pending_asset_ops(self, player_id: int, limit: int) -> list[int]:
+        return [
+            op_id
+            for _, op_id in sorted(
+                (op.created_ms, op.op_id)
+                for op in self._s.asset_ops.values()
+                if op.player_id == player_id and op.status == OP_STATUS_PENDING
+            )
+        ][:limit]
 
     async def claim_asset_op(
-        self, op_id: int, now_ms: int, lease_until_ms: int, lease_token: int
+        self, op_id: int, player_id: int, now_ms: int, lease_until_ms: int, lease_token: int
     ) -> AssetOpRow | None:
-        op = self._s.asset_ops.get(op_id)
+        op = await self.get_asset_op(op_id, player_id)
         if op is None or op.status != OP_STATUS_PENDING or op.lease_until_ms > now_ms:
             return None
         updated = replace(
             op,
+            # 最后一次可能的发送：上一个租约没正常收尾（发完请求就崩溃）时到期时刻还留着，那次发送一定早于它。
+            last_send_ms=max(op.last_send_ms or max(op.created_ms, op.updated_ms), op.lease_until_ms),
             lease_until_ms=lease_until_ms,
             lease_token=lease_token,
             updated_ms=now_ms,
@@ -3864,8 +4198,10 @@ class _MemoryTx:
         self._s.asset_ops[op_id] = updated
         return updated
 
-    async def mark_asset_op_poison(self, op_id: int, lease_token: int, poison_until_ms: int, now_ms: int) -> None:
-        op = self._s.asset_ops.get(op_id)
+    async def mark_asset_op_poison(
+        self, op_id: int, player_id: int, lease_token: int, poison_until_ms: int, now_ms: int
+    ) -> None:
+        op = await self.get_asset_op(op_id, player_id)
         if op is None or op.status != OP_STATUS_PENDING or op.lease_token != lease_token:
             return
         self._s.asset_ops[op_id] = replace(
@@ -3879,6 +4215,7 @@ class _MemoryTx:
     async def reschedule_asset_op(
         self,
         op_id: int,
+        player_id: int,
         lease_token: int,
         next_attempt_ms: int,
         outcome: int,
@@ -3887,7 +4224,7 @@ class _MemoryTx:
         local: bool,
         now_ms: int,
     ) -> bool:
-        op = self._s.asset_ops.get(op_id)
+        op = await self.get_asset_op(op_id, player_id)
         if op is None or op.status != OP_STATUS_PENDING or op.lease_token != lease_token:
             return False
         self._s.asset_ops[op_id] = replace(
@@ -3899,7 +4236,7 @@ class _MemoryTx:
             durable=1 if durable else 0,
             lease_until_ms=0,
             lease_token=0,
-            last_send_ms=op.last_send_ms if local else now_ms,
+            last_send_ms=op.last_send_ms if local else max(op.last_send_ms, now_ms),
             updated_ms=now_ms,
         )
         return True
@@ -3907,13 +4244,14 @@ class _MemoryTx:
     async def finalize_asset_op_cas(
         self,
         op_id: int,
+        player_id: int,
         final_status: int,
         last_outcome: int,
         last_reason: int,
         reason_tip_id: int,
         now_ms: int,
     ) -> bool:
-        op = self._s.asset_ops.get(op_id)
+        op = await self.get_asset_op(op_id, player_id)
         if op is None or op.status != OP_STATUS_PENDING:
             return False
         self._s.asset_ops[op_id] = replace(
@@ -3930,29 +4268,45 @@ class _MemoryTx:
         )
         return True
 
-    async def abandon_asset_op_cas(self, op_id: int, lease_token: int, now_ms: int) -> bool:
-        op = self._s.asset_ops.get(op_id)
+    async def abandon_asset_op_cas(self, op_id: int, player_id: int, lease_token: int, now_ms: int) -> bool:
+        op = await self.get_asset_op(op_id, player_id)
         if op is None or op.status != OP_STATUS_PENDING or op.lease_token != lease_token:
             return False
         self._s.asset_ops[op_id] = replace(
             op,
             status=OP_STATUS_ABANDONED,
+            next_attempt_ms=now_ms,
             lease_until_ms=0,
             lease_token=0,
             updated_ms=now_ms,
         )
         return True
 
+    async def list_abandon_candidates(
+        self, created_before_ms: int, after_op_id: int, limit: int
+    ) -> list[tuple[int, int]]:
+        return sorted(
+            (op.op_id, op.player_id)
+            for op in self._s.asset_ops.values()
+            if op.status == OP_STATUS_PENDING and op.created_ms < created_before_ms and op.op_id > after_op_id
+        )[:limit]
+
+    async def release_asset_op_lease(self, op_id: int, player_id: int, lease_token: int, now_ms: int) -> None:
+        op = await self.get_asset_op(op_id, player_id)
+        if op is not None and op.status == OP_STATUS_PENDING and op.lease_token == lease_token:
+            self._s.asset_ops[op_id] = replace(op, lease_until_ms=0, lease_token=0, updated_ms=now_ms)
+
     async def resolve_asset_op_manual_cas(
         self,
         op_id: int,
+        player_id: int,
         final_status: int,
         operator: str,
         reason: str,
         now_ms: int,
         witness: QuietWitness | None = None,
     ) -> bool:
-        op = self._s.asset_ops.get(op_id)
+        op = await self.get_asset_op(op_id, player_id)
         if op is None or op.status != OP_STATUS_PENDING:
             return False
         if witness is not None and (
@@ -3987,16 +4341,19 @@ class _MemoryTx:
         rows.sort(key=lambda o: (o.stream_epoch, o.seq), reverse=True)
         return rows[:limit]
 
-    async def accelerate_donation_deadlines(self, guild_id: int, player_ids: Sequence[int], now_ms: int) -> None:
+    async def accelerate_donation_deadlines(
+        self, guild_id: int, player_ids: Sequence[int], now_ms: int, *, emblem_unlocks: bool = False
+    ) -> None:
         pids = set(player_ids)
         for op_id, op in list(self._s.asset_ops.items()):
             if (
-                op.player_id in pids
-                and op.stream == ASSET_STREAM_GUILD_DEBIT
-                and op.status == OP_STATUS_PENDING
+                op.status == OP_STATUS_PENDING
                 and op.guild_id == guild_id
-                and op.kind == OP_KIND_DONATE
                 and op.deadline_ms > now_ms
+                and (
+                    (op.kind == OP_KIND_DONATE and op.player_id in pids)
+                    or (emblem_unlocks and op.kind == OP_KIND_EMBLEM_UNLOCK)
+                )
             ):
                 self._s.asset_ops[op_id] = replace(
                     op,
@@ -4004,6 +4361,18 @@ class _MemoryTx:
                     next_attempt_ms=min(op.next_attempt_ms, now_ms),
                     updated_ms=now_ms,
                 )
+
+    async def emblem_unlock_pending(self, guild_id: int, emblem_id: int) -> bool:
+        return any(
+            op.guild_id == guild_id
+            and op.kind == OP_KIND_EMBLEM_UNLOCK
+            and op.ref_id == emblem_id
+            and op.status == OP_STATUS_PENDING
+            for op in self._s.asset_ops.values()
+        )
+
+    async def set_asset_op_reason_tip(self, op_id: int, player_id: int, reason_tip_id: int) -> None:
+        self._s.asset_ops[op_id] = replace(self._s.asset_ops[op_id], reason_tip_id=reason_tip_id)
 
     async def get_client_request_op_id(self, player_id: int, client_request_id: int) -> int | None:
         rec = self._s.client_requests.get((player_id, client_request_id))
@@ -4090,19 +4459,24 @@ class _MemoryTx:
         for act_id, pk in keys:
             val = self._s.activity_progress.get((guild_id, act_id, pk))
             if val is not None:
-                out[(act_id, pk)] = val
+                out[(act_id, pk)] = val[0]
         return out
 
     async def upsert_and_lock_activity_progress(
         self, guild_id: int, activity_id: int, period_key_val: int, *, increment: bool, now_ms: int
     ) -> ActivityProgress:
         key = (guild_id, activity_id, period_key_val)
-        cur = self._s.activity_progress.get(key)
-        if cur is None:
-            nxt = ActivityProgress(count=1 if increment else 0, threshold_reached_ms=0, funds_granted=False)
-        else:
-            nxt = replace(cur, count=cur.count + (1 if increment else 0))
-        self._s.activity_progress[key] = nxt
+        if key not in self._s.activity_progress:
+            stale = sorted(
+                old
+                for old, (_, updated_ms) in self._s.activity_progress.items()
+                if old[:2] == key[:2] and old < key and updated_ms < now_ms - PERIOD_ROW_MIN_AGE_MS
+            )
+            for old in stale[:ACTIVITY_PROGRESS_CLEANUP_ROWS]:
+                del self._s.activity_progress[old]
+        cur, _ = self._s.activity_progress.get(key, (ActivityProgress(), 0))
+        nxt = replace(cur, count=cur.count + (1 if increment else 0))
+        self._s.activity_progress[key] = (nxt, now_ms)
         return nxt
 
     async def latch_activity_progress(
@@ -4115,20 +4489,18 @@ class _MemoryTx:
         now_ms: int,
     ) -> None:
         key = (guild_id, activity_id, period_key_val)
-        cur = self._s.activity_progress[key]
-        self._s.activity_progress[key] = replace(
-            cur, threshold_reached_ms=threshold_reached_ms, funds_granted=funds_granted
+        cur, _ = self._s.activity_progress[key]
+        self._s.activity_progress[key] = (
+            replace(cur, threshold_reached_ms=threshold_reached_ms, funds_granted=funds_granted),
+            now_ms,
         )
 
     async def set_trial_progress_count(
         self, guild_id: int, activity_id: int, period_key_val: int, count: int, now_ms: int
     ) -> None:
         key = (guild_id, activity_id, period_key_val)
-        cur = self._s.activity_progress.get(key)
-        if cur is None:
-            self._s.activity_progress[key] = ActivityProgress(count=count, threshold_reached_ms=0, funds_granted=False)
-        else:
-            self._s.activity_progress[key] = replace(cur, count=count)
+        cur, _ = self._s.activity_progress[key]
+        self._s.activity_progress[key] = (replace(cur, count=count), now_ms)
 
     async def delete_activity_progress_of_guild(self, guild_id: int) -> None:
         for key in [k for k in self._s.activity_progress if k[0] == guild_id]:
@@ -4173,16 +4545,57 @@ class _MemoryTx:
             for aid in all_ids
         }
 
-    async def purge_player_personal_tables(self, player_id: int) -> None:
-        for key in [k for k in self._s.seqs if k[0] == player_id]:
-            del self._s.seqs[key]
-        for key in [k for k in self._s.daily_counters if k[0] == player_id]:
-            del self._s.daily_counters[key]
-        for key in [k for k in self._s.client_requests if k[0] == player_id]:
+    async def purge_client_requests(self, before_ms: int, limit: int, owned_shards: frozenset[int] | None = None) -> int:
+        keys = [
+            key
+            for key, (_, created_ms) in self._s.client_requests.items()
+            if created_ms < before_ms and (owned_shards is None or work_shard(key[0]) in owned_shards)
+        ][:limit]
+        for key in keys:
             del self._s.client_requests[key]
-        # 注销删角同步清理帮战待入账行（对齐 Go role_fence_purge.go purgeWarRowsOfPlayer）。
-        for key in [k for k in self._s.war_credit_owed if k[0] == player_id]:
-            del self._s.war_credit_owed[key]
+        return len(keys)
+
+    async def purge_terminal_asset_ops(self, before_ms: int, limit: int, owned_shards: frozenset[int] | None = None) -> int:
+        op_ids = [
+            op.op_id
+            for op in self._s.asset_ops.values()
+            if op.status in PURGEABLE_OP_STATUSES and op.next_attempt_ms < before_ms
+            and (owned_shards is None or work_shard(op.player_id) in owned_shards)
+        ][:limit]
+        for op_id in op_ids:
+            del self._s.asset_ops[op_id]
+        return len(op_ids)
+
+    async def purge_counters(
+        self, first_period: int, last_period: int, limit: int, owned_shards: frozenset[int] | None = None
+    ) -> int:
+        keys = [
+            key
+            for key in self._s.daily_counters
+            if first_period <= key[3] <= last_period and (owned_shards is None or work_shard(key[0]) in owned_shards)
+        ][:limit]
+        for key in keys:
+            del self._s.daily_counters[key]
+        return len(keys)
+
+    async def purge_player_rows(self, player_id: int, limit: int) -> bool:
+        war_rows = self._s.war_rows
+        for table in (
+            self._s.seqs,
+            self._s.daily_counters,
+            self._s.client_requests,
+            war_rows.get(GARRISON.name, {}),
+            war_rows.get(PLAYER_STATE.name, {}),
+            self._s.war_credit_owed,
+            war_rows.get(EMBLEM_REFUND_OWED.name, {}),
+        ):
+            # 前三张的行是元组、主键以玩家号打头；其余的行自带 player_id。
+            keys = sorted(key for key, row in table.items() if getattr(row, "player_id", key[0]) == player_id)[:limit]
+            for key in keys:
+                del table[key]
+            if keys:
+                return True
+        return False
 
     # guild_trial_lobby / slot / launch / launch_role / battle / reward_owed
     async def get_trial_lobby(self, lobby_id: int) -> TrialLobbyRecord | None:
@@ -4195,6 +4608,7 @@ class _MemoryTx:
         if rec.lobby_id in self._s.trial_lobbies:
             raise _DuplicateKeyError("duplicate lobby_id", "PRIMARY")
         self._s.trial_lobbies[rec.lobby_id] = rec
+        self._s.trial_lobby_due[rec.lobby_id] = rec.expires_ms
 
     async def update_trial_lobby(
         self,
@@ -4216,15 +4630,40 @@ class _MemoryTx:
             battle_id=battle_id,
             updated_ms=updated_ms,
         )
+        self._s.trial_lobby_due[lobby_id] = {
+            TRIAL_LOBBY_STATE_PENDING: cur.expires_ms,
+            TRIAL_LOBBY_STATE_LAUNCHING: launch_deadline_ms,
+            TRIAL_LOBBY_STATE_ENDED: updated_ms + SETTLED_ROW_RETENTION_MS,
+        }.get(state, 0)
 
-    async def list_expired_pending_lobbies(self, now_ms: int, limit: int) -> list[TrialLobbyRecord]:
-        rows = [
-            lob
-            for lob in self._s.trial_lobbies.values()
-            if lob.state == TRIAL_LOBBY_STATE_PENDING and lob.expires_ms <= now_ms
+    async def list_due_trial_lobbies(
+        self, states: Sequence[int], now_ms: int, limit: int, *, oldest_first: bool
+    ) -> list[tuple[int, int, int]]:
+        due = [
+            (lobby_id, self._s.trial_lobbies[lobby_id].state, due_ms)
+            for lobby_id, due_ms in self._s.trial_lobby_due.items()
+            if 1 <= due_ms <= now_ms and self._s.trial_lobbies[lobby_id].state in states
         ]
-        rows.sort(key=lambda r: (r.expires_ms, r.lobby_id))
-        return rows[:limit]
+        if oldest_first:
+            due.sort(key=lambda row: (row[2], row[0]))
+        return due[:limit]
+
+    async def claim_due_trial_lobby(self, lobby_id: int, due_ms: int, next_due_ms: int) -> bool:
+        if self._s.trial_lobby_due.get(lobby_id) != due_ms:
+            return False
+        self._s.trial_lobby_due[lobby_id] = next_due_ms
+        return True
+
+    async def delete_ended_trial(self, request_id: int, battle_id: int) -> None:
+        for key in [k for k in self._s.trial_launch_roles if k[1] == request_id]:
+            del self._s.trial_launch_roles[key]
+        self._s.trial_battles.pop(battle_id, None)
+        self._s.trial_launches.pop(request_id, None)
+        for player_id, slot in self._s.trial_lobby_slots.items():
+            if slot.lobby_id == request_id:
+                self._s.trial_lobby_slots[player_id] = replace(slot, lobby_id=0)
+        self._s.trial_lobbies.pop(request_id, None)
+        self._s.trial_lobby_due.pop(request_id, None)
 
     async def get_trial_lobby_slot(self, player_id: int) -> TrialLobbySlotRecord | None:
         return self._s.trial_lobby_slots.get(player_id)
@@ -4255,6 +4694,8 @@ class _MemoryTx:
         if rec.request_id in self._s.trial_launches:
             raise _DuplicateKeyError("duplicate request_id", "PRIMARY")
         self._s.trial_launches[rec.request_id] = rec
+        # 从这里起大厅只由开局原件的终局来关，不再归「开局超时」的后台收尾管。
+        self._s.trial_lobby_due[rec.request_id] = 0
 
     async def update_trial_launch(
         self,
@@ -4318,10 +4759,7 @@ class _MemoryTx:
 
     async def has_active_trial_launch_role(self, player_id: int, exclude_request_id: int = 0) -> bool:
         for (pid, req_id), role_rec in self._s.trial_launch_roles.items():
-            if pid != player_id or req_id == exclude_request_id:
-                continue
-            launch = self._s.trial_launches.get(req_id)
-            if role_rec.state != TRIAL_LAUNCH_ROLE_RELEASED or launch is None or launch.state != TRIAL_LAUNCH_STATE_TERMINAL:
+            if pid == player_id and req_id != exclude_request_id and role_rec.state != TRIAL_LAUNCH_ROLE_RELEASED:
                 return True
         return False
 
@@ -4369,9 +4807,9 @@ class _MemoryTx:
     async def delete_trial_reward_owed(self, player_id: int, battle_id: int) -> bool:
         return self._s.trial_reward_owed.pop((player_id, battle_id), None) is not None
 
-    async def list_trial_rewards_owed(self, limit: int) -> list[TrialOwedRewardRecord]:
-        rows = sorted(self._s.trial_reward_owed.values(), key=lambda r: (r.created_ms, r.battle_id, r.player_id))
-        return rows[:limit]
+    async def list_trial_rewards_owed(self, after: tuple[int, int, int], limit: int) -> list[TrialOwedRewardRecord]:
+        keyed = {(r.created_ms, r.battle_id, r.player_id): r for r in self._s.trial_reward_owed.values()}
+        return [keyed[key] for key in sorted(key for key in keyed if key > after)[:limit]]
 
     async def count_trial_rewards_owed_by_player(self, player_id: int) -> dict[int, int]:
         counts: dict[int, int] = {}
@@ -4395,9 +4833,6 @@ class _MemoryTx:
     async def delete_war_credit_owed(self, player_id: int, op_id: int) -> bool:
         return self._s.war_credit_owed.pop((player_id, op_id), None) is not None
 
-    async def war_credit_owed_exists(self, player_id: int, op_id: int) -> bool:
-        return (player_id, op_id) in self._s.war_credit_owed
-
     async def list_war_credit_owed(self, after: WarCreditOwedCursor, limit: int) -> list[WarCreditOwed]:
         cursor = (after.created_ms, after.player_id, after.op_id)
         rows = [
@@ -4408,8 +4843,52 @@ class _MemoryTx:
         rows.sort(key=lambda r: (r.created_ms, r.player_id, r.op_id))
         return rows[:limit]
 
-    async def count_war_credit_owed(self, limit: int) -> int:
-        return min(len(self._s.war_credit_owed), max(0, int(limit)))
+    async def list_emblem_refund_owed(self, after: tuple[int, int, int], limit: int) -> list[EmblemRefundOwed]:
+        rows = (row for row in self._s.war_rows.get(EMBLEM_REFUND_OWED.name, {}).values() if row.cursor() > after)
+        return sorted(rows, key=EmblemRefundOwed.cursor)[:limit]
+
+    # 帮战各表
+    async def war_get(self, table: WarTable, *key: int, lock: bool = False) -> Any | None:
+        return self._s.war_rows.get(table.name, {}).get(key)
+
+    async def war_find(
+        self,
+        table: WarTable,
+        *where: tuple[str, str, Any],
+        order: Sequence[str] = (),
+        limit: int | None = None,
+        omit: Sequence[str] = (),
+    ) -> list[Any]:
+        rows = [
+            row
+            for row in self._s.war_rows.get(table.name, {}).values()
+            if all(_WAR_COMPARE[op](getattr(row, column), value) for column, op, value in where)
+        ]
+        for column in reversed(order):  # 稳定排序，从最次要的列排起
+            rows.sort(key=operator.attrgetter(column.removeprefix("-")), reverse=column.startswith("-"))
+        blank = {column: getattr(table.row_type(), column) for column in omit}
+        return [replace(row, **blank) if blank else row for row in rows[:limit]]
+
+    async def war_insert(self, table: WarTable, row: Any) -> bool:
+        rows = self._s.war_rows.setdefault(table.name, {})
+        key = table.key_of(row)
+        if key in rows or (
+            table.unique
+            and any(all(getattr(other, c) == getattr(row, c) for c in table.unique) for other in rows.values())
+        ):
+            return False
+        rows[key] = row
+        return True
+
+    async def war_update(self, table: WarTable, row: Any) -> None:
+        rows = self._s.war_rows.get(table.name, {})
+        key = table.key_of(row)
+        if key not in rows:
+            raise StoreUnavailableError(f"{table.name} row {key} does not exist")
+        rows[key] = row
+
+    async def war_delete(self, table: WarTable, *key: int) -> bool:
+        return self._s.war_rows.get(table.name, {}).pop(key, None) is not None
 
 
 class MemoryGuildStore(GuildStoreCore):

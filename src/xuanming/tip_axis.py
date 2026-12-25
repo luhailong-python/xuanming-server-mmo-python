@@ -9,13 +9,14 @@ import json
 from pathlib import Path
 
 _AXIS = json.loads((Path(__file__).parent / "data" / "tables" / "tip_axis.json").read_bytes())
-_FAULTS = frozenset(row["code"] for row in _AXIS["faults"])
+SUCCESS_TIP = 1000  # kSuccess；多数回包成功时留 0，排行榜等几个服务写它
+FAULT_TIPS = frozenset(row["code"] for row in _AXIS["faults"])
 _ALLOCATED = tuple(range(row["lo"], row["hi"] + 1) for row in _AXIS["segments"] if row["count"])
 
 
 def is_fault_tip(code: int) -> bool:
     """服务端内部故障码（``Tip.xlsx`` 的 ``fault`` 列）；其余是业务拒绝。"""
-    return code in _FAULTS
+    return code in FAULT_TIPS
 
 
 def is_allocated_tip(code: int) -> bool:

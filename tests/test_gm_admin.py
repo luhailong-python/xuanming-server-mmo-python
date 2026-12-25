@@ -7,7 +7,8 @@
 4. GET /gm/overview（真实回环网关区服代理）与 GET /gm/players/{playerId}（真实 gRPC DataService + PlayerLocator）；
 5. 个人邮件 / 系统邮件 / 三段式活动邮件完整生命周期（草稿 -> 签名发送 -> 幂等重放 -> 分页/详情/审计 -> 失败与重试）；
 6. 全部 7 项在线玩家 GM 命令目录、草稿、签名执行（含静态映射与 etcd 动态发现）、5 分钟过期与未知结果禁重发；
-7. SqlGmJournal 事务与参数绑定测试。
+7. SqlGmJournal 正式 SQL（内存 sqlite）；
+8. 运营处置的双人复核，以及赠礼收回从两名管理员一路到收件箱台账。
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import base64
 import functools
 import hashlib
 import hmac
+import itertools
 import json
 import time
 import uuid
@@ -28,11 +30,16 @@ import aiohttp
 import grpc
 import pytest
 from aiohttp import web
+from sqlite_mysql import SqlitePool
 
+from xuanming.dualcontrol import validate_admin_approval
 from xuanming.gm_admin import (
     READY_STATE_KEY,
+    CallFailure,
+    GameOpsClient,
     GameServicesClient,
     GmAdminConfig,
+    GmHttpError,
     MailCampaignManifest,
     MemoryGmJournal,
     SqlGmJournal,
@@ -202,6 +209,7 @@ class _MockBackend:
 
     async def send_personal_mail(self, request, context, path):
         await self._check_mail_auth(request, context, path)
+        validate_admin_approval(request.approval, request_id=request.request_id)  # 没有合格的批准记录就抛错，邮件服不收
         self.mail_calls.append(("SendPersonalMail", request))
         err = await self._maybe_fail_mail("SendPersonalMail", context, "mailpb.SendMailResponse")
         if err is not None:
@@ -211,6 +219,7 @@ class _MockBackend:
 
     async def send_system_mail(self, request, context, path):
         await self._check_mail_auth(request, context, path)
+        validate_admin_approval(request.approval, request_id=request.request_id)
         self.mail_calls.append(("SendSystemMail", request))
         err = await self._maybe_fail_mail("SendSystemMail", context, "mailpb.SendMailResponse")
         if err is not None:
@@ -361,8 +370,10 @@ async def _start_harness(
         journal = MemoryGmJournal(clock_ms=clock)
         services = GameServicesClient(protocol, config, clock_ms=clock)
         stack.push_async_callback(services.close)
+        ops = GameOpsClient(protocol, config, clock_ms=clock)
+        stack.push_async_callback(ops.close)
 
-        gm_app = create_gm_app(journal, services, config, clock_ms=clock)
+        gm_app = create_gm_app(journal, services, config, ops, clock_ms=clock)
         gm_runner = web.AppRunner(gm_app, access_log=None)
         await gm_runner.setup()
         stack.push_async_callback(gm_runner.cleanup)
@@ -381,6 +392,7 @@ async def _start_harness(
             "clock": clock,
             "journal": journal,
             "services": services,
+            "ops": ops,
             "app": gm_app,
             "grpc_port": grpc_port,
         }
@@ -408,7 +420,7 @@ def test_gm_admin_schema_parses_with_schemamigrate():
     plan = parse_schema_file(REPO_ROOT / "config" / "gm_admin_schema.sql")
     assert plan.db_name == "gm_admin"
     table_names = [table.table_name for table in plan.tables]
-    assert table_names == ["gm_command", "gm_command_audit"]
+    assert table_names == ["gm_command", "gm_oidc_attempt", "gm_session", "gm_command_audit"]
 
     cmd_table = plan.tables[0]
     assert cmd_table.primary_key == ("id",)
@@ -418,7 +430,7 @@ def test_gm_admin_schema_parses_with_schemamigrate():
     assert idx_map["idx_gm_command_type_player_created"] == (False, ("command_type", "player_id", "created_ms", "id"))
     assert idx_map["idx_gm_command_type_status_created"] == (False, ("command_type", "status", "created_ms", "id"))
 
-    audit_table = plan.tables[1]
+    audit_table = plan.tables[3]
     assert audit_table.primary_key == ("id",)
     assert any(idx.name == "idx_gm_command_audit_command" for idx in audit_table.indexes)
 
@@ -630,18 +642,18 @@ async def test_personal_mail_draft_send_idempotent_replay_and_audit():
         async with session.post(f"{base}/gm/mail/drafts", json=tampered, headers=_auth_headers(operator="gm_alice")) as resp:
             assert resp.status == 409
 
-        # 非创建者尝试发送 -> 403
-        async with session.post(
-            f"{base}/gm/mail/commands/{cmd_id}/send",
-            headers=_auth_headers(operator="gm_bob"),
-        ) as resp:
-            assert resp.status == 403
-
-        # 首次发送因网络故障变为 UNKNOWN，随后重试成功 -> DELIVERED
-        env["backend"].mail_fail_once = ("SendPersonalMail", grpc.StatusCode.UNAVAILABLE)
+        # 发起人不能批准自己的申请 -> 403
         async with session.post(
             f"{base}/gm/mail/commands/{cmd_id}/send",
             headers=_auth_headers(operator="gm_alice"),
+        ) as resp:
+            assert resp.status == 403
+
+        # 另一人批准，首次发送因网络故障变为 UNKNOWN，随后重试成功 -> DELIVERED
+        env["backend"].mail_fail_once = ("SendPersonalMail", grpc.StatusCode.UNAVAILABLE)
+        async with session.post(
+            f"{base}/gm/mail/commands/{cmd_id}/send",
+            headers=_auth_headers(operator="gm_bob"),
         ) as resp:
             assert resp.status == 200
             first_send = (await resp.json())["result"]
@@ -685,7 +697,7 @@ async def test_personal_mail_draft_send_idempotent_replay_and_audit():
         async with session.get(f"{base}/gm/mail/commands/{cmd_id}/audit", headers=_auth_headers()) as resp:
             assert resp.status == 200
             events = [row["event"] for row in (await resp.json())["result"]["records"]]
-            assert events == ["DRAFT", "SENDING", "UNKNOWN", "SENDING", "DELIVERED"]
+            assert events == ["DRAFT", "APPROVED", "SENDING", "UNKNOWN", "SENDING", "DELIVERED"]
 
         # 用系统邮件入口读取个人邮件 ID -> 409
         async with session.get(f"{base}/gm/system-mail/commands/{cmd_id}", headers=_auth_headers()) as resp:
@@ -710,7 +722,7 @@ async def test_system_mail_and_campaign_three_stage_flow():
             assert resp.status == 200
             sys_id = (await resp.json())["result"]["id"]
 
-        async with session.post(f"{base}/gm/system-mail/commands/{sys_id}/send", headers=_auth_headers()) as resp:
+        async with session.post(f"{base}/gm/system-mail/commands/{sys_id}/send", headers=_auth_headers(operator="approver")) as resp:
             assert resp.status == 200
             assert (await resp.json())["result"]["status"] == "DELIVERED"
 
@@ -720,7 +732,7 @@ async def test_system_mail_and_campaign_three_stage_flow():
             assert (await resp.json())["result"]["commandType"] == "SYSTEM_MAIL"
         async with session.get(f"{base}/gm/system-mail/commands/{sys_id}/audit", headers=_auth_headers()) as resp:
             events = [r["event"] for r in (await resp.json())["result"]["records"]]
-            assert events == ["DRAFT", "SENDING", "DELIVERED"]
+            assert events == ["DRAFT", "APPROVED", "SENDING", "DELIVERED"]
 
         # 2. 三段式活动邮件（1005 名不重复玩家 -> 2 个分片，样本截断 20，中途导入故障后安全重试）
         recipients = [str(20000 + i) for i in range(1005)] + ["20000", "20001"]
@@ -745,11 +757,11 @@ async def test_system_mail_and_campaign_three_stage_flow():
 
         # 阶段 2 导入分片失败 -> 标记 UNKNOWN，可安全重发完成三段式封存
         env["backend"].mail_fail_once = ("ImportMailRecipients", grpc.StatusCode.DEADLINE_EXCEEDED)
-        async with session.post(f"{base}/gm/mail-campaigns/commands/{camp_id}/send", headers=_auth_headers()) as resp:
+        async with session.post(f"{base}/gm/mail-campaigns/commands/{camp_id}/send", headers=_auth_headers(operator="approver")) as resp:
             assert resp.status == 200
             assert (await resp.json())["result"]["status"] == "UNKNOWN"
 
-        async with session.post(f"{base}/gm/mail-campaigns/commands/{camp_id}/send", headers=_auth_headers()) as resp:
+        async with session.post(f"{base}/gm/mail-campaigns/commands/{camp_id}/send", headers=_auth_headers(operator="approver")) as resp:
             assert resp.status == 200
             sealed = (await resp.json())["result"]
             assert sealed["status"] == "DELIVERED"
@@ -763,7 +775,7 @@ async def test_system_mail_and_campaign_three_stage_flow():
             assert (await resp.json())["result"]["status"] == "DELIVERED"
         async with session.get(f"{base}/gm/mail-campaigns/commands/{camp_id}/audit", headers=_auth_headers()) as resp:
             events = [r["event"] for r in (await resp.json())["result"]["records"]]
-            assert events == ["DRAFT", "SENDING", "UNKNOWN", "SENDING", "DELIVERED"]
+            assert events == ["DRAFT", "APPROVED", "SENDING", "UNKNOWN", "SENDING", "DELIVERED"]
 
 
 # -- 4. 全部 7 项在线玩家 GM 命令与故障防护 -----------------------------------------------------------
@@ -817,7 +829,7 @@ async def test_player_commands_catalog_and_all_seven_operations():
                 cmd_id = draft["id"]
                 created_ids.append(cmd_id)
 
-            async with session.post(f"{base}/gm/player-commands/{cmd_id}/send", headers=_auth_headers()) as resp:
+            async with session.post(f"{base}/gm/player-commands/{cmd_id}/send", headers=_auth_headers(operator="approver")) as resp:
                 assert resp.status == 200, await resp.text()
                 executed = (await resp.json())["result"]
                 assert executed["status"] == "EXECUTED"
@@ -839,7 +851,7 @@ async def test_player_commands_catalog_and_all_seven_operations():
         async with session.get(f"{base}/gm/player-commands/{last_id}/audit", headers=_auth_headers()) as resp:
             assert resp.status == 200
             events = [r["event"] for r in (await resp.json())["result"]["records"]]
-            assert events == ["DRAFT", "SENDING", "EXECUTED"]
+            assert events == ["DRAFT", "APPROVED", "SENDING", "EXECUTED"]
 
 
 @_async_test
@@ -876,7 +888,7 @@ async def test_player_command_guards_offline_expired_unknown_no_resend_and_rejec
         ) as resp:
             expired_id = (await resp.json())["result"]["id"]
         env["clock"].advance(301_000)
-        async with session.post(f"{base}/gm/player-commands/{expired_id}/send", headers=_auth_headers()) as resp:
+        async with session.post(f"{base}/gm/player-commands/{expired_id}/send", headers=_auth_headers(operator="approver")) as resp:
             assert resp.status == 409
 
         # 场景返回非零 tip -> UNKNOWN 且禁止再次发送（409）
@@ -894,7 +906,7 @@ async def test_player_command_guards_offline_expired_unknown_no_resend_and_rejec
             unknown_id = (await resp.json())["result"]["id"]
 
         env["backend"].scene_failure = 4201
-        async with session.post(f"{base}/gm/player-commands/{unknown_id}/send", headers=_auth_headers()) as resp:
+        async with session.post(f"{base}/gm/player-commands/{unknown_id}/send", headers=_auth_headers(operator="approver")) as resp:
             assert resp.status == 200
             body = (await resp.json())["result"]
             assert body["status"] == "UNKNOWN"
@@ -902,7 +914,7 @@ async def test_player_command_guards_offline_expired_unknown_no_resend_and_rejec
             assert body["result"]["tipId"] == 4201
 
         env["backend"].scene_failure = None
-        async with session.post(f"{base}/gm/player-commands/{unknown_id}/send", headers=_auth_headers()) as resp:
+        async with session.post(f"{base}/gm/player-commands/{unknown_id}/send", headers=_auth_headers(operator="approver")) as resp:
             assert resp.status == 409
 
         # 场景明确拒绝（PERMISSION_DENIED）-> REJECTED
@@ -920,7 +932,7 @@ async def test_player_command_guards_offline_expired_unknown_no_resend_and_rejec
             rejected_id = (await resp.json())["result"]["id"]
 
         env["backend"].scene_failure = grpc.StatusCode.PERMISSION_DENIED
-        async with session.post(f"{base}/gm/player-commands/{rejected_id}/send", headers=_auth_headers()) as resp:
+        async with session.post(f"{base}/gm/player-commands/{rejected_id}/send", headers=_auth_headers(operator="approver")) as resp:
             assert resp.status == 200
             body = (await resp.json())["result"]
             assert body["status"] == "REJECTED"
@@ -930,129 +942,10 @@ async def test_player_command_guards_offline_expired_unknown_no_resend_and_rejec
 # -- 5. SqlGmJournal 事务与 SQL 绑定单元测试 ----------------------------------------------------------
 
 
-class _FakeCursor:
-    def __init__(self, state: dict[str, Any]) -> None:
-        self._state = state
-        self._rows: list[tuple[Any, ...]] = []
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *_exc):
-        return False
-
-    async def execute(self, sql: str, args=None) -> int:
-        self._state["queries"].append((sql, args))
-        normalized = " ".join(sql.split())
-        if "FROM information_schema.tables" in normalized:
-            self._rows = [("gm_command",), ("gm_command_audit",)]
-            return 2
-        if normalized.startswith("CREATE TABLE"):
-            return 0
-        if normalized.startswith("SELECT id,command_type,operator_name,client_request_id") and "WHERE operator_name=" in normalized:
-            key = (bytes.fromhex(args[0]).decode("utf-8"), bytes.fromhex(args[1]).decode("utf-8"))
-            cmd_id = self._state["by_key"].get(key)
-            self._rows = [self._state["commands"][cmd_id]] if cmd_id else []
-            return len(self._rows)
-        if normalized.startswith("INSERT INTO gm_command "):
-            cmd_id, kind, op_hex, req_hex, pid, reason, in_j, req_j, c_ms, u_ms = args
-            row = (
-                cmd_id, kind, bytes.fromhex(op_hex), bytes.fromhex(req_hex),
-                pid, reason, in_j, req_j, None, "DRAFT", 0, c_ms, u_ms,
-            )
-            self._state["commands"][cmd_id] = row
-            self._state["by_key"][(bytes.fromhex(op_hex).decode("utf-8"), bytes.fromhex(req_hex).decode("utf-8"))] = cmd_id
-            return 1
-        if normalized.startswith("INSERT INTO gm_command_audit"):
-            cmd_id, op_hex, event, attempt, res_j, c_ms = args
-            self._state["audit_seq"] += 1
-            self._state["audits"].append(
-                (self._state["audit_seq"], cmd_id, bytes.fromhex(op_hex), event, attempt, res_j, c_ms)
-            )
-            return 1
-        if normalized.startswith("SELECT id,command_type,operator_name,client_request_id") and "WHERE id=%s" in normalized:
-            row = self._state["commands"].get(args[0])
-            self._rows = [row] if row else []
-            return len(self._rows)
-        if normalized.startswith("UPDATE gm_command SET status='SENDING'"):
-            now_ms, cmd_id, attempt = args[0], args[1], args[2]
-            row = self._state["commands"][cmd_id]
-            if row[10] != attempt or row[9] not in ("DRAFT", "UNKNOWN"):
-                return 0
-            self._state["commands"][cmd_id] = (*row[:9], "SENDING", attempt + 1, row[11], now_ms)
-            return 1
-        if normalized.startswith("UPDATE gm_command SET status=%s,result_json=%s"):
-            final_state, res_j, now_ms, cmd_id, attempt = args
-            row = self._state["commands"][cmd_id]
-            if row[9] != "SENDING" or row[10] != attempt:
-                return 0
-            self._state["commands"][cmd_id] = (*row[:8], res_j, final_state, attempt, row[11], now_ms)
-            return 1
-        if normalized.startswith("SELECT id,operator_name,event,attempt,result_json,created_ms FROM gm_command_audit"):
-            self._rows = [
-                (a[0], a[2], a[3], a[4], a[5], a[6])
-                for a in self._state["audits"]
-                if a[1] == args[0]
-            ]
-            return len(self._rows)
-        raise AssertionError(f"Unhandled SQL in mock: {normalized}")
-
-    async def fetchone(self):
-        return self._rows[0] if self._rows else None
-
-    async def fetchall(self):
-        return list(self._rows)
-
-
-class _FakeConn:
-    def __init__(self, state: dict[str, Any]) -> None:
-        self._state = state
-
-    def cursor(self) -> _FakeCursor:
-        return _FakeCursor(self._state)
-
-    async def commit(self) -> None:
-        self._state["commits"] += 1
-
-    async def rollback(self) -> None:
-        self._state["rollbacks"] += 1
-
-
-class _FakeAcquire:
-    def __init__(self, state: dict[str, Any]) -> None:
-        self._state = state
-
-    async def __aenter__(self) -> _FakeConn:
-        return _FakeConn(self._state)
-
-    async def __aexit__(self, *_exc):
-        return False
-
-
-class _FakePool:
-    def __init__(self) -> None:
-        self.state: dict[str, Any] = {
-            "commands": {},
-            "by_key": {},
-            "audits": [],
-            "audit_seq": 0,
-            "queries": [],
-            "commits": 0,
-            "rollbacks": 0,
-        }
-
-    def acquire(self) -> _FakeAcquire:
-        return _FakeAcquire(self.state)
-
-
 @_async_test
-async def test_sql_gm_journal_bootstrap_prepare_send_and_audit():
-    pool = _FakePool()
+async def test_sql_gm_journal_prepare_send_and_audit():
     clock = _FakeClock(start_ms=1_760_000_000_000)
-    journal = SqlGmJournal(pool, clock_ms=clock, id_generator=lambda: 123456)  # type: ignore[arg-type]
-
-    await journal.bootstrap()
-    await journal.verify_schema()
+    journal = SqlGmJournal(SqlitePool("gm_admin"), clock_ms=clock, id_generator=lambda: 123456)
 
     draft = await journal.prepare(
         "admin",
@@ -1068,13 +961,136 @@ async def test_sql_gm_journal_bootstrap_prepare_send_and_audit():
         assert frozen["requestId"] == "123456"
         return {"mailId": "8888", "duplicated": False}
 
-    sent = await journal.send("123456", "admin", _fake_sender)
+    sent = await journal.send("123456", "approver", _fake_sender)
     assert sent["status"] == "DELIVERED"
     assert sent["result"]["mailId"] == "8888"
 
     audit = await journal.audit_history("123456", "MAIL")
-    assert [r["event"] for r in audit["records"]] == ["DRAFT", "SENDING", "DELIVERED"]
-    assert pool.state["rollbacks"] == 0
+    assert [r["event"] for r in audit["records"]] == ["DRAFT", "APPROVED", "SENDING", "DELIVERED"]
+    assert (await journal.list_mails())["records"] == [sent]
+
+
+@pytest.mark.parametrize("backend", ["memory", "sql"])
+@_async_test
+async def test_ops_command_is_approved_by_someone_else_and_retried_with_the_same_approval(backend):
+    clock, ids = _FakeClock(start_ms=1_760_000_000_000), itertools.count(777)
+    options = {"clock_ms": clock, "id_generator": lambda: next(ids)}
+    journal = MemoryGmJournal(**options) if backend == "memory" else SqlGmJournal(SqlitePool("gm_admin"), **options)
+    seen, failure = [], [CallFailure("UNAVAILABLE", "", outcome_unknown=True)]
+
+    async def sender(frozen: dict[str, Any]) -> dict[str, Any]:
+        seen.append(frozen)
+        if failure:
+            raise failure.pop()
+        return {"newlyRequested": 1}
+
+    async def draft(reason="渠道拒付 CB-1"):
+        return await journal.prepare_ops("alice", str(uuid.uuid4()), reason, {
+            "target": "inbox", "command": "X", "body": {"giftIds": ["1"]}, "retryable": True})
+
+    async def refused(command_id, operator):
+        with pytest.raises(GmHttpError) as error:
+            await journal.send_ops(command_id, operator, sender)
+        return error.value.status
+
+    command = await draft()
+    assert (command["status"], command["approver"], command["approvedAt"]) == ("DRAFT", None, None)
+    assert await refused(command["id"], "alice") == 403 and not seen  # 自己不能批自己
+    clock.advance(1_000)
+    assert (await journal.send_ops(command["id"], "bob", sender))["status"] == "UNKNOWN"
+    clock.advance(48 * 3_600_000)  # 批过之后的重试不看批准时限，谁来都不改批准人
+    done = await journal.send_ops(command["id"], "alice", sender)
+    assert (done["status"], done["approver"]) == ("EXECUTED", "bob") and "approval" not in done["request"]
+    assert seen[0] == seen[1] and seen[0]["requestId"] == command["id"]
+    assert seen[0]["approval"] == {
+        "approvalId": command["id"], "proposer": "alice", "approver": "bob", "approvedAtMs": str(1_760_000_001_000)}
+    assert (await journal.send_ops(command["id"], "carol", sender)) == done and len(seen) == 2  # 执行过的不再执行
+    events = [(row["event"], row["operator"]) for row in (await journal.audit_history(command["id"], "OPS"))["records"]]
+    assert events == [("DRAFT", "alice"), ("APPROVED", "bob"), ("SENDING", "bob"), ("UNKNOWN", "bob"),
+                      ("SENDING", "alice"), ("EXECUTED", "alice")]
+
+    stale = await draft("放过夜了")
+    clock.advance(24 * 3_600_000 + 1)
+    assert await refused(stale["id"], "bob") == 409 and len(seen) == 2
+    assert [row["id"] for row in (await journal.list_ops(status="DRAFT"))["records"]] == [stale["id"]]
+
+    async def declined(command_id, operator, own_only):
+        try:
+            return await journal.decline(command_id, operator, "不用了", "OPS", own_only=own_only)
+        except GmHttpError as error:
+            return error.status
+
+    assert await declined(stale["id"], "bob", True) == 403  # 只有发起权限的人只能撤回自己的
+    withdrawn = await declined(stale["id"], "alice", True)
+    assert (withdrawn["status"], withdrawn["result"]) == ("DECLINED", {"declinedBy": "alice", "reason": "不用了"})
+    assert await declined(stale["id"], "bob", False) == 409 and await declined(done["id"], "bob", False) == 409
+    clock.advance(-24 * 3_600_000)
+    assert await refused(stale["id"], "bob") == 409 and len(seen) == 2  # 驳回的永远不会发出
+    assert [row["event"] for row in (await journal.audit_history(stale["id"], "OPS"))["records"]] == ["DRAFT", "DECLINED"]
+
+
+@_async_test
+async def test_without_dual_control_only_the_creator_sends_and_nothing_is_approved():
+    journal, seen = MemoryGmJournal(dual_control=False), []
+
+    async def sender(frozen: dict[str, Any]) -> dict[str, Any]:
+        seen.append(frozen)
+        return {}
+
+    command = await journal.prepare_ops("alice", str(uuid.uuid4()), "本机联调", {
+        "target": "inbox", "command": "X", "body": {}, "retryable": False})
+    with pytest.raises(GmHttpError) as error:
+        await journal.send_ops(command["id"], "bob", sender)
+    assert error.value.status == 403 and not seen
+    done = await journal.send_ops(command["id"], "alice", sender)
+    assert (done["status"], done["approver"]) == ("EXECUTED", None) and "approval" not in seen[0]
+
+
+@_async_test
+async def test_gift_revoke_goes_from_two_admins_to_the_gift_ledger():
+    from test_player_inbox_gifts import SENDER, _env
+    from test_player_inbox_service import ADMIN_TOKEN as INBOX_TOKEN
+
+    from xuanming.gm_admin.ops import _Channel
+
+    async with _start_harness() as h, _env() as inbox:
+        inbox.service._allow_unapproved = False
+        await inbox.credit(1)
+        await inbox.credit(2)
+
+        async def post(path, operator, permissions=None, **body):
+            headers = _auth_headers(operator=operator, permissions=permissions)
+            async with h["session"].post(f"{h['base_url']}/gm/ops/{path}", json=body, headers=headers) as response:
+                return response.status, (await response.json()).get("result")
+
+        command = {"target": "inbox", "command": "RevokeCosmeticGifts", "body": {"senderPlayerId": str(SENDER)}}
+        assert (await post("preview", "alice", **command))[0] == 502  # 管理通道没配置
+        h["ops"]._channels["inbox"] = _Channel(inbox.client, INBOX_TOKEN)
+        _, preview = await post("preview", "alice", **command)
+        assert preview["plannedGiftIds"] == ["1", "2"] and len(preview["gifts"]) == 2
+
+        command["body"]["expectedPlanDigest"] = preview["planDigest"]
+        order = {**command, "clientRequestId": str(uuid.uuid4()), "reason": "渠道拒付 CB-1"}
+        for broken in ({"command": "Nope"}, {"body": {"dryRun": False}}, {"body": {"approval": {}}}, {"reason": "换\n行"}):
+            assert (await post("drafts", "alice", **{**order, **broken}))[0] == 400, broken
+        assert (await post("drafts", "alice", "gm:inbox:read", **order))[0] == 403
+        _, draft = await post("drafts", "alice", **order)
+        send = f"commands/{draft['id']}/send"
+        assert (await post(send, "alice"))[0] == 403
+        assert (await post(send, "bob", "gm:inbox:prepare"))[0] == 403
+        _, sent = await post(send, "bob", "gm:inbox:approve")
+        assert (sent["status"], sent["result"]["newlyRequested"], sent["approver"]) == ("EXECUTED", 2, "bob")
+        assert await inbox.query(
+            "SELECT gift_id,revoke_state,revoke_request_id,revoke_operator,revoke_approver,revoke_reason "
+            "FROM player_inbox_gift_ledger ORDER BY gift_id") == [
+                (gift_id, 1, int(draft["id"]), "alice", "bob", "渠道拒付 CB-1") for gift_id in (1, 2)]
+
+        # 计划过时（礼单已经在收回了）：下游拒绝，记成拒绝，不算结果未知。
+        _, again = await post("drafts", "alice", **{**order, "clientRequestId": str(uuid.uuid4())})
+        _, refused = await post(f"commands/{again['id']}/send", "bob")
+        assert (refused["status"], refused["result"]["tipId"]) == ("REJECTED", 29013)
+        async with h["session"].get(f"{h['base_url']}/gm/ops/commands", headers=_auth_headers()) as response:
+            assert (await response.json())["result"]["total"] == 2
 
 
 @_async_test
@@ -1174,12 +1190,12 @@ async def test_mail_lease_takeover_after_stuck_sending():
         await release.wait()
         return {"mailId": "1"}
 
-    first_task = asyncio.create_task(journal.send(cmd_id, "admin", _hanging_sender))
+    first_task = asyncio.create_task(journal.send(cmd_id, "approver", _hanging_sender))
     await started.wait()
 
     # 租约期内并发重试必须被拒绝（409）
     with pytest.raises(Exception) as exc_info:
-        await journal.send(cmd_id, "admin", lambda _req: asyncio.sleep(0, result={"mailId": "2"}))
+        await journal.send(cmd_id, "approver", lambda _req: asyncio.sleep(0, result={"mailId": "2"}))
     assert getattr(exc_info.value, "status", None) == 409
 
     # 超过 60s 租约后可安全接管并落盘 DELIVERED（attempt=2）
@@ -1188,7 +1204,7 @@ async def test_mail_lease_takeover_after_stuck_sending():
     async def _recovery_sender(_req):
         return {"mailId": "222", "duplicated": False}
 
-    recovered = await journal.send(cmd_id, "admin", _recovery_sender)
+    recovered = await journal.send(cmd_id, "approver", _recovery_sender)
     assert recovered["status"] == "DELIVERED"
     assert recovered["result"]["mailId"] == "222"
 

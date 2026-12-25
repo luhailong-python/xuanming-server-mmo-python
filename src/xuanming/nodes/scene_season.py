@@ -7,6 +7,7 @@ import time
 
 from ..data import StoreRejected, StoreUnavailable, client_request
 from ..data.asset_inventory import INSUFFICIENT, INVALID, UNAVAILABLE, balance, clone
+from ..localization import encode
 from .battle_dropin_effects import (
     DEFAULT_FAIR_CHAR_PRESET_ID,
     DEFAULT_FAIR_PET_PRESET_ID,
@@ -43,7 +44,7 @@ from .battle_dropin_effects import (
     wuxing_week_key,
 )
 from .scene_mission import effective_level, now_ms
-from .scene_stats import rank_limit
+from .scene_stats import rank_limit, validate_loadout_scheme_name
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +52,9 @@ _SERVICE = "SceneSeasonClientPlayer"
 _CLIENT_REQUEST_KIND_CATCHUP = 9
 _MAX_UINT64 = (1 << 64) - 1
 _MAX_CACHED_RECEIPTS = 256
+# ServerText 文本号
+_TEXT_NO_ACTIVE_SEASON, _TEXT_ACTION_IN_BATTLE, _TEXT_ACTION_UNAVAILABLE = 202191, 202192, 202193
+_TEXT_BOOKMARK_DEFAULT_TITLE = 202194
 _MAX_BOOKMARK_TITLE_BYTES = 48
 _MAX_BOOKMARK_SKILLS = 12
 _MAX_BOOKMARK_SIGILS = 10
@@ -62,7 +66,7 @@ _FEATURE_UNAVAILABLE = 1006
 HARD_STAT_CAP_BPS = 500
 HARD_MAX_PROGRESS_POINTS = 1000
 HARD_MAX_CATCHUP_PRICE_PER_POINT = 1_000_000_000
-MAX_VALID_CURRENCY_TYPE = 3
+MAX_VALID_CURRENCY_TYPE = 2  # 0 银两 / 1 灵石 / 2 绑定灵石
 MIN_CYCLE_DURATION_DAYS = 7
 MAX_CYCLE_DURATION_DAYS = 180
 _MS_PER_DAY = 24 * 3600 * 1000
@@ -455,11 +459,7 @@ def find_active_season_rule(tables, now_ms_val: int):
 
 def _truncate_utf8(text: str, max_bytes: int) -> str:
     """按 UTF-8 字节上限安全截断字符串，避免截断多字节字符。"""
-    cleaned = text.strip()
-    raw = cleaned.encode("utf-8")
-    if len(raw) <= max_bytes:
-        return cleaned
-    return raw[:max_bytes].decode("utf-8", errors="ignore").strip()
+    return text.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
 
 
 def _copy_bookmark_to_view(src, dst) -> None:
@@ -493,28 +493,6 @@ WEEKLY_AFFIX_SHARP_TEMPO = 4
 WEEKLY_AFFIX_COUNT = 4
 _MS_PER_WEEK = 7 * 24 * 3600 * 1000
 _MONDAY_05_CST_OFFSET_MS = (3 * 24 - 3) * 3600 * 1000
-_WEEKLY_AFFIX_TEXT = {
-    WEEKLY_AFFIX_SHIELD_OVERLOAD: (
-        "护盾过载周",
-        "全员对称：本季常规对局中双方技能施加的护盾量额外 +15%。",
-        "推荐搭配破盾赛季印与破甲/护盾技能抢占节奏。",
-    ),
-    WEEKLY_AFFIX_SPIRIT_RECOVERY: (
-        "灵息充盈周",
-        "全员对称：本季常规对局中双方执行普通防御额外回复 3% 最大法力。",
-        "推荐搭配聚息援印或固阵守印打稳守蓄蓝反击。",
-    ),
-    WEEKLY_AFFIX_OPENING_GUARD: (
-        "先机守势周",
-        "全员对称：本季常规对局前 2 回合双方受到的直伤降低 8%。",
-        "前两回合爆发更克制，推荐蓄势增益或固阵守印后发制人。",
-    ),
-    WEEKLY_AFFIX_SHARP_TEMPO: (
-        "锋芒竞速周",
-        "全员对称：本季常规对局中攻击无护盾目标的直伤提升 5%。",
-        "先破盾再集火收益更高，推荐破阵锐印/玄印联动群攻技。",
-    ),
-}
 
 
 def compute_season_week_index(starts_at_ms: int, now_ms_val: int) -> int:
@@ -577,6 +555,47 @@ def realm_leaderboard_zset_key(week_key: int, use_free_preset: bool) -> str:
 def realm_leaderboard_meta_key(week_key: int, use_free_preset: bool) -> str:
     """水平扩展周榜 Redis Cluster 元信息 HASH 键（与 ZSET 共享 {week_key} hash-tag）。"""
     return f"wuxing:realm:lb_meta:{{{int(week_key)}}}:{'preset' if use_free_preset else 'self'}"
+
+
+def _effective_seal_id(tables, rule, record) -> int:
+    if record is not None and record.equipped_seal_id:
+        if find_valid_seal(tables, rule.id, record.equipped_seal_id) is not None:
+            return record.equipped_seal_id
+    return rule.default_seal_id
+
+
+def collect_season_effects(tables, data, effects, stamp: int) -> None:
+    """汇总当前活跃赛季印的轻属性与战斗机制至 EquipmentEffects。"""
+    effects.ClearField("season_seal")
+    effects.season_max_health_bps = 0
+    effects.season_defense_bps = 0
+    if not data.HasField("season_component"):
+        return
+    active = resolve_active_season(tables, stamp)
+    if active is None:
+        return
+    rule, season_term, *_ = active
+    record = _find_record(data.season_component, rule.id)
+    seal_id = _effective_seal_id(tables, rule, record)
+    seal = find_valid_seal(tables, rule.id, seal_id)
+    if seal is None:
+        return
+    progress, _, _ = read_effective_term_progress(record, season_term, int(rule.seal_max_points))
+    effects.season_max_health_bps = scaled_bonus_bps(progress, rule.seal_max_points, rule.max_health_bps_cap)
+    effects.season_defense_bps = scaled_bonus_bps(progress, rule.seal_max_points, rule.defense_bps_cap)
+    dst = effects.season_seal
+    dst.season_id = rule.id
+    dst.seal_id = seal.id
+    dst.effect_id = seal.effect_id
+    dst.bonus_bps = seal.bonus_bps
+    dst.cap_bps = seal.cap_bps
+    dst.per_round_limit = seal.per_round_limit
+    dst.battle_limit = seal.battle_limit
+    dst.active_rounds = seal.active_rounds
+    dst.health_threshold_bps = seal.health_threshold_bps
+    dst.resonance_skill_id = int(getattr(seal, "resonance_skill_id", 0))
+    dst.resonance_kind = int(getattr(seal, "resonance_kind", 0))
+    dst.resonance_param = int(getattr(seal, "resonance_param", 0))
 
 
 class SceneSeason:
@@ -646,12 +665,6 @@ class SceneSeason:
         stamp = self.clock() if now_ms_val is None else now_ms_val
         rule = find_active_season_rule(self.tables, stamp)
         return rule.id if rule is not None else 0
-
-    def _effective_seal_id(self, rule, record) -> int:
-        if record is not None and record.equipped_seal_id:
-            if find_valid_seal(self.tables, rule.id, record.equipped_seal_id) is not None:
-                return record.equipped_seal_id
-        return rule.default_seal_id
 
     def _writable_error(self, player) -> int:
         if not self.scene.mutable(player):
@@ -803,41 +816,6 @@ class SceneSeason:
         )
         return int(delta["points_added"])
 
-    def collect_effects(self, data, effects, *, now_ms_val: int | None = None) -> None:
-        """汇总当前活跃赛季印的轻属性与战斗机制至 EquipmentEffects。"""
-        effects.ClearField("season_seal")
-        effects.season_max_health_bps = 0
-        effects.season_defense_bps = 0
-        if not data.HasField("season_component"):
-            return
-        stamp = self.clock() if now_ms_val is None else now_ms_val
-        active = resolve_active_season(self.tables, stamp)
-        if active is None:
-            return
-        rule, season_term, *_ = active
-        record = _find_record(data.season_component, rule.id)
-        seal_id = self._effective_seal_id(rule, record)
-        seal = find_valid_seal(self.tables, rule.id, seal_id)
-        if seal is None:
-            return
-        progress, _, _ = read_effective_term_progress(record, season_term, int(rule.seal_max_points))
-        effects.season_max_health_bps = scaled_bonus_bps(progress, rule.seal_max_points, rule.max_health_bps_cap)
-        effects.season_defense_bps = scaled_bonus_bps(progress, rule.seal_max_points, rule.defense_bps_cap)
-        dst = effects.season_seal
-        dst.season_id = rule.id
-        dst.seal_id = seal.id
-        dst.effect_id = seal.effect_id
-        dst.bonus_bps = seal.bonus_bps
-        dst.cap_bps = seal.cap_bps
-        dst.per_round_limit = seal.per_round_limit
-        dst.battle_limit = seal.battle_limit
-        dst.active_rounds = seal.active_rounds
-        dst.health_threshold_bps = seal.health_threshold_bps
-        dst.name = seal.name
-        dst.resonance_skill_id = int(getattr(seal, "resonance_skill_id", 0))
-        dst.resonance_kind = int(getattr(seal, "resonance_kind", 0))
-        dst.resonance_param = int(getattr(seal, "resonance_param", 0))
-
     def _fill_honors(
         self,
         comp,
@@ -863,8 +841,6 @@ class SceneSeason:
                 progress = retro_pts
             out.honors.add(
                 season_id=sid,
-                season_name=rule.name,
-                honor_title_name=getattr(rule, "honor_title_name", ""),
                 honor_badge_icon_key=getattr(rule, "honor_badge_icon_key", ""),
                 progress_points=progress,
                 max_points=max_pts,
@@ -881,12 +857,10 @@ class SceneSeason:
         affix_seed = season_term if pool_size > 0 else int(rule.id)
         week_idx = compute_season_week_index(int(term_start_ms), stamp)
         affix_id = weekly_affix_for_week(affix_seed, week_idx)
-        text = _WEEKLY_AFFIX_TEXT.get(affix_id)
-        if text is None:
+        if affix_id == WEEKLY_AFFIX_NONE:
             return
         out.week_index = week_idx
         out.affix_id = affix_id
-        out.name, out.description, out.strategy_tip = text
         for seal in valid_seals:
             if is_seal_effect_recommended_for_affix(affix_id, int(seal.effect_id)):
                 out.recommended_seal_ids.append(int(seal.id))
@@ -917,19 +891,17 @@ class SceneSeason:
         if active is None:
             self._fill_honors(comp, 0, 0, retro_target_id, out)
             out.available = False
-            out.unavailable_reason = "当前暂无进行中的赛季"
+            out.unavailable_reason = encode(_TEXT_NO_ACTIVE_SEASON)
             return 0
 
         rule, season_term, cycle_index, cycle_pool_size, term_start_ms, term_end_ms = active
         self._fill_honors(comp, rule.id, season_term, retro_target_id, out)
         record = _find_record(data.season_component, rule.id)
-        equipped_id = self._effective_seal_id(rule, record)
+        equipped_id = _effective_seal_id(self.tables, rule, record)
         progress, battle_pts, catchup_pts = read_effective_term_progress(record, season_term, int(rule.seal_max_points))
 
         out.available = True
         out.season_id = rule.id
-        out.season_name = rule.name
-        out.season_desc = rule.desc
         out.starts_at_ms = term_start_ms
         out.ends_at_ms = term_end_ms
         out.season_term = season_term
@@ -960,9 +932,9 @@ class SceneSeason:
         out.can_switch_seal = writable_err == 0
         out.can_catchup = writable_err == 0 and full_plan is not None
         if writable_err == SEASON_IN_BATTLE:
-            out.action_unavailable_reason = "战斗中暂不能更换或追赶赛季印，请在结算后重试"
+            out.action_unavailable_reason = encode(_TEXT_ACTION_IN_BATTLE)
         elif writable_err:
-            out.action_unavailable_reason = "当前角色状态暂时不能操作赛季印，请稍后再试"
+            out.action_unavailable_reason = encode(_TEXT_ACTION_UNAVAILABLE)
 
         seals = [
             seal for seal in self.tables["SeasonSeal"].rows()
@@ -973,8 +945,6 @@ class SceneSeason:
         for seal in seals:
             out.seals.add(
                 seal_id=seal.id,
-                name=seal.name,
-                description=seal.description,
                 icon_key=seal.icon_key,
                 effect_id=seal.effect_id,
                 bonus_bps=seal.bonus_bps,
@@ -987,7 +957,6 @@ class SceneSeason:
                 resonance_skill_id=int(getattr(seal, "resonance_skill_id", 0)),
                 resonance_kind=int(getattr(seal, "resonance_kind", 0)),
                 resonance_param=int(getattr(seal, "resonance_param", 0)),
-                resonance_desc=str(getattr(seal, "resonance_desc", "")),
             )
 
         level = effective_level(data)
@@ -1000,10 +969,7 @@ class SceneSeason:
             eff_rank = rank_limit(level, skill)
             out.season_skills.add(
                 skill_table_id=skill.id,
-                name=skill.name,
-                description=skill.description,
                 icon_key=skill.icon_key,
-                category=skill.category,
                 target_team=skill.target_team,
                 max_targets=skill.max_targets,
                 mana_percent=skill.mana_percent,
@@ -1053,7 +1019,7 @@ class SceneSeason:
         if writable_err := self._writable_error(player):
             return self._finish(response, player, data, stamp, writable_err)
 
-        current_seal_id = self._effective_seal_id(rule, _find_record(data.season_component, rule.id))
+        current_seal_id = _effective_seal_id(self.tables, rule, _find_record(data.season_component, rule.id))
         if current_seal_id == request.seal_id:
             return self._finish(response, player, data, stamp, SEASON_SEAL_ALREADY_EQUIPPED)
 
@@ -1149,7 +1115,7 @@ class SceneSeason:
         if balance(data, rule.catchup_currency_type) < total_price:
             return self._finish(response, player, data, stamp, SEASON_CATCHUP_CURRENCY_NOT_ENOUGH)
 
-        before = clone(data) if self.assets.audit_enabled else None
+        before = clone(data)
         deduct_err = self.assets.deduct_currency(data, rule.catchup_currency_type, total_price)
         if deduct_err:
             return self._finish(response, player, self.scene.rows.assemble(player.snapshot), stamp, deduct_err)
@@ -1168,12 +1134,10 @@ class SceneSeason:
         if record.revision < _MAX_UINT64:
             record.revision += 1
 
+        self.assets._update_worn_stats(before, data)  # 点数抬高了气血上限，当前血蓝按比例跟上
         client_request.remember(ledger, request.client_request_id, _CLIENT_REQUEST_KIND_CATCHUP, fingerprint)
-        audit = (
-            self.assets.make_audit_callback(
-                player, before, data, self._debit_tx, correlation=request.client_request_id,
-            )
-            if before is not None else None
+        audit = self.assets.make_audit_callback(
+            player, before, data, self._debit_tx, correlation=request.client_request_id,
         )
         attributes = getattr(self.scene, "attributes", None)
 
@@ -1888,6 +1852,11 @@ class SceneSeason:
             return _finish_bm(INVALID)
 
         incoming = request.bookmark
+        title = _truncate_utf8(incoming.title, _MAX_BOOKMARK_TITLE_BYTES)
+        if not is_valid_formation_id(incoming.formation_id) or (
+            title and not validate_loadout_scheme_name(title, _MAX_BOOKMARK_TITLE_BYTES)
+        ):
+            return _finish_bm(INVALID)
         existing = (
             next((b for b in comp.saved_builds if b.bookmark_id == incoming.bookmark_id), None)
             if incoming.bookmark_id
@@ -1900,17 +1869,17 @@ class SceneSeason:
             target = existing
             bookmark_id = existing.bookmark_id
         else:
-            bookmark_id = incoming.bookmark_id or (max((b.bookmark_id for b in comp.saved_builds), default=0) + 1)
+            bookmark_id = max((b.bookmark_id for b in comp.saved_builds), default=0) + 1
             target = comp.saved_builds.add()
 
         target.Clear()
         target.bookmark_id = bookmark_id
-        target.title = _truncate_utf8(incoming.title, _MAX_BOOKMARK_TITLE_BYTES) or "配装方案"
+        target.title = title or encode(_TEXT_BOOKMARK_DEFAULT_TITLE)
         target.source_battle_id = incoming.source_battle_id
         target.source_player_id = incoming.source_player_id
         target.source_player_name = _truncate_utf8(incoming.source_player_name, _MAX_BOOKMARK_TITLE_BYTES)
         target.class_id = incoming.class_id
-        target.formation_id = incoming.formation_id if is_valid_formation_id(incoming.formation_id) else 0
+        target.formation_id = incoming.formation_id
         target.season_seal_id = incoming.season_seal_id
         target.active_pet_table_id = incoming.active_pet_table_id
         target.active_pet_name = _truncate_utf8(incoming.active_pet_name, _MAX_BOOKMARK_TITLE_BYTES)
@@ -1929,7 +1898,7 @@ class SceneSeason:
                 if len(target.wuxing_sigil_ids) >= _MAX_BOOKMARK_SIGILS:
                     break
         target.saved_at_ms = stamp
-        target.pin_replay = bool(incoming.pin_replay)
+        target.pin_replay = bool(incoming.pin_replay and incoming.source_battle_id)
 
         try:
             await self.scene.commit_player_data(player, data)

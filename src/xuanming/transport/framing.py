@@ -17,6 +17,7 @@ _MAX_WIRE_SIZE = (1 << 31) - 1
 _RPC_TAG = b"RPC0"
 _MIN_PACKET_SIZE = 2 * _WORD_SIZE + 2
 _MIN_RPC_SIZE = len(_RPC_TAG) + _WORD_SIZE
+_STALL_SECONDS = 2
 DEFAULT_GATE_FRAME_SIZE = 64 * 1024
 DEFAULT_RPC_FRAME_SIZE = 64 * 1024 * 1024
 _Message = TypeVar("_Message", bound=Message)
@@ -24,6 +25,10 @@ _Message = TypeVar("_Message", bound=Message)
 
 class FrameError(ValueError):
     """长度、校验和、类型名或消息体无效。"""
+
+
+class FrameTooLarge(FrameError):
+    """帧头写明的长度超过接收上限；正文还没有读。"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,7 +61,9 @@ def message_frame_size(message: Message) -> int:
 
 
 def _validate_size(size: int, min_size: int, max_size: int) -> None:
-    if not min_size <= size <= min(max_size, _MAX_WIRE_SIZE):
+    if size > min(max_size, _MAX_WIRE_SIZE):
+        raise FrameTooLarge(f"invalid frame size {size}")
+    if size < min_size:
         raise FrameError(f"invalid frame size {size}")
 
 
@@ -166,6 +173,33 @@ async def read_packet(
     """读取一个客户端帧。只有帧间的正常 EOF 返回 None。"""
     data = await _read_body(reader, _MIN_PACKET_SIZE, max_size)
     return _parse_packet(data) if data is not None else None
+
+
+async def read_packet_before(
+    reader: asyncio.StreamReader,
+    due: float,
+    *,
+    max_size: int = DEFAULT_GATE_FRAME_SIZE,
+) -> Packet | None:
+    """在 ``due``（事件循环时钟）之前读一帧，过了抛 ``TimeoutError``。
+
+    到点时已经迟了两秒以上，说明本端事件循环刚卡过，客户端的数据可能早就到了、只是还没读，再等一秒才下结论。
+    """
+    loop = asyncio.get_running_loop()
+    reading = asyncio.create_task(read_packet(reader, max_size=max_size))
+    try:
+        while True:
+            try:
+                async with asyncio.timeout_at(due):
+                    return await asyncio.shield(reading)
+            except TimeoutError:
+                now = loop.time()
+                if now - due <= _STALL_SECONDS:
+                    raise
+                due = now + 1
+    finally:
+        reading.cancel()
+        await asyncio.gather(reading, return_exceptions=True)
 
 
 async def write_packet(

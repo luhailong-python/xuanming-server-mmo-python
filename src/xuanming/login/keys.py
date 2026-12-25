@@ -177,3 +177,25 @@ def real_name_pending_key(account: str) -> str:
 def real_name_attempts_key(account: str, day: str) -> str:
     """账号当日（北京日期 YYYY-MM-DD）实名提交次数键，与 Go ``redisslot.RealNameAttemptsKey`` 一致。"""
     return f"login_realname_attempts:{{{account_tag(account)}}}:{account}:{day}"
+
+
+NPPA_LEDGER_SHARDS = 16
+
+
+def nppa_quota_key(api: str) -> str:
+    """国家系统某个接口的全服调用额度，与 Go ``redisslot.NppaQuotaKey`` 一致。"""
+    return "login_nppa_quota:{nppa}:" + api
+
+
+def nppa_shard(conn: str) -> int:
+    return crc16(conn) % NPPA_LEDGER_SHARDS
+
+
+def nppa_ledger_keys(shard: int) -> tuple[str, str, str, str]:
+    """防沉迷会话账本一片的四把键：会话表、租约、待发事件、清扫记录。"""
+    return tuple(f"login_nppa_{name}:{{nppa:{shard}}}" for name in ("sess", "live", "outbox", "sweep"))
+
+
+def id_token_used_key(channel: str, digest: str) -> str:
+    """一枚已经用过的身份令牌，digest 是令牌原文的 SHA-256 十六进制，与 Go ``redisslot.IdTokenUsedKey`` 一致。"""
+    return f"login:idtoken:used:v1:{channel}:{{{digest}}}"

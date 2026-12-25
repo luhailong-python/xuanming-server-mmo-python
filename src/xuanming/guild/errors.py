@@ -13,6 +13,14 @@ ERR_INVALID_PARAMETER = 1005
 ERR_FEATURE_UNAVAILABLE = 1006
 ERR_RATE_LIMIT_EXCEEDED = 1008
 
+# 组队错误码（TeamError）：只有队长能带队开帮战
+ERR_TEAM_NOT_LEADER = 4018
+
+# 匹配错误码（MatchError）：发起人自己此刻开不了战时用。帮战自己的码说的都是「目标」
+ERR_MATCH_IN_BATTLE = 16000
+ERR_MATCH_ALREADY_QUEUED = 16001
+ERR_MATCH_NOT_IN_SCENE = 16020
+
 # 帮会段错误码（GuildError，base=14000，与 Tip.xlsx 及 Go constants.go 逐项一致）
 ERR_GUILD_ALREADY_IN_GUILD = 14000
 ERR_GUILD_NOT_FOUND = 14001
@@ -266,8 +274,21 @@ class GuildEmblemNotUnlockedError(GuildError):
     tip_id = ERR_GUILD_EMBLEM_NOT_UNLOCKED
 
 
+class GuildEmblemUnlockPendingError(GuildAssetPendingError):
+    """本帮这枚徽记已有一笔买断在途，等它有了结局才能再买。"""
+
+
 class GuildEmblemPriceChangedError(GuildError):
     tip_id = ERR_GUILD_EMBLEM_PRICE_CHANGED
+
+
+class GuildWarRejectedError(GuildError):
+    """全天帮战按规则拒绝的操作；具体提示码由抛出处给出。开不了战时还带上因为谁、他正在打哪一局（没有就是 0）。"""
+
+    def __init__(self, tip_id: int, offender_player_id: int = 0, offender_battle_id: int = 0) -> None:
+        super().__init__(f"guild war request rejected tip={tip_id} offender={offender_player_id}", tip_id=tip_id)
+        self.offender_player_id = offender_player_id
+        self.offender_battle_id = offender_battle_id
 
 
 class GuildShopGoodsNotFoundError(GuildError):
@@ -419,11 +440,15 @@ class TrialActivityPoisonError(GuildError):
 
 
 def tip_for_error(protocol, error: BaseException | None):
-    """将领域异常转换为带内 TipInfoMessage（GuildService 永不将业务/写冲突异常转为 gRPC 错误）。"""
+    """将领域异常转换为带内 TipInfoMessage（GuildService 永不将业务/写冲突异常转为 gRPC 错误）。
+
+    `parameters` 只放文案要用的数字；英文说明只进日志，不下发给玩家。
+    """
     if error is None:
         return None
-    if isinstance(error, GuildError):
-        params = list(error.parameters) if error.parameters else [str(error)]
-        return protocol.message("TipInfoMessage", id=error.tip_id, parameters=params)
-    logger.error("guild unexpected internal error err=%s", error, exc_info=True)
-    return protocol.message("TipInfoMessage", id=ERR_SERVICE_UNAVAILABLE, parameters=["guild service unavailable"])
+    if not isinstance(error, GuildError):
+        logger.error("guild unexpected internal error err=%s", error, exc_info=True)
+        return protocol.message("TipInfoMessage", id=ERR_SERVICE_UNAVAILABLE)
+    if error.tip_id in (ERR_SERVICE_UNAVAILABLE, ERR_GUILD_BUSY_RETRY):
+        logger.warning("guild request failed tip=%d err=%s", error.tip_id, error)
+    return protocol.message("TipInfoMessage", id=error.tip_id, parameters=error.parameters)

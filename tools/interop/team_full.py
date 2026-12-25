@@ -7,6 +7,7 @@ from uuid import uuid4
 import login_full
 from scene_full import _read_push, entry
 from xuanming.nodes.scene import vector
+from xuanming.nodes.team_follow_formation import SPACING
 
 
 async def team_reply(client, method, call_id, **fields):
@@ -54,7 +55,7 @@ async def verify_team(leader_session, leader, gate, runtime, ingress):
 
         start = leader.transform.position
         direction = next((dx, dy) for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1))
-                         if world.nav.validate_move(start, (start[0] + 7*dx, start[1] + 7*dy, start[2]))[0])
+                         if world.nav.validate_move(start, (start[0] + 9*dx, start[1] + 9*dy, start[2]))[0])
         await move(leader_client, "MoveStart", start_location=vector(start),
                    velocity=vector((100.0*direction[0], 100.0*direction[1], 0.0)), input_seq=1)
         _, leader_motion = await _read_push(client, "SceneMovementClientPlayerNotifyActorMove", timeout=5)
@@ -64,7 +65,7 @@ async def verify_team(leader_session, leader, gate, runtime, ingress):
             while math.dist(start, follower.transform.position) < 2:
                 await asyncio.sleep(0.03)
         gap = math.dist(leader.transform.position, follower.transform.position)
-        assert 1.35 <= gap <= 1.55, gap
+        assert SPACING - 0.05 <= gap <= SPACING + 0.15, gap
         async with asyncio.timeout(5):
             while True:
                 _, attributes = await _read_push(client, "ScenePlayerSyncSyncBaseAttribute", timeout=5)

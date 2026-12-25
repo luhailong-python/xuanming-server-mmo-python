@@ -56,7 +56,7 @@ def test_missing_required_navigation_fences_movement_and_team_follow(tmp_path):
             scene._move_position(world, follower, origin)
             team._attach(world, follower, leader, _Membership(20, (1, 1), 1, 2), True)
             assert team.driven(2)
-            scene._move_position(world, leader, (origin[0] + 3, origin[1], origin[2]))
+            scene._move_position(world, leader, (origin[0] + 3.5, origin[1], origin[2]))
             team.tick(.5)
             assert not team.driven(2) and follower.transform.position == origin
 
@@ -116,12 +116,12 @@ def test_strict_navigation_guards_teleport_and_team_follow(tmp_path):
             scene._move_position(world, follower, leader.transform.position)
             team._attach(world, follower, leader, _Membership(20, (1, 1), 1, 2), True)
             assert team.driven(2)
-            scene._move_position(world, leader, (origin[0] + 4., origin[1], 0.))
+            scene._move_position(world, leader, (origin[0] + 5.5, origin[1], 0.))
             team.tick(.2)
             moved = follower.transform.position
             assert moved[0] > origin[0] + 2.
             nav.walkable = False
-            scene._move_position(world, leader, (origin[0] + 6., origin[1], 0.))
+            scene._move_position(world, leader, (origin[0] + 7.5, origin[1], 0.))
             team.tick(.2)
             assert not team.driven(2) and follower.transform.position == moved
         finally:

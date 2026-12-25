@@ -39,7 +39,7 @@ def build_platform_router(
     protocol: Protocol,
     config: ContentGuardConfig,
     *,
-    lookup: IdentityLookup | Callable[[int], Awaitable[Identity]] | None = None,
+    lookup: IdentityLookup | Callable[[int, str], Awaitable[Identity]] | None = None,
     session: aiohttp.ClientSession | None = None,
 ) -> PlatformRouter | None:
     """根据可选外部平台配置装配审核路由器；未配置任一渠道时返回 ``None``（仅运行本地词库层）。"""
@@ -81,6 +81,7 @@ def build_platform_router(
         resolved_lookup = GrpcIdentityLookup(
             protocol,
             config.data_service,
+            config.identity_secret,
             timeout_sec=timeout_ms / 1000.0,
         )
     return PlatformRouter(
@@ -140,7 +141,7 @@ async def run(
     *,
     reviewer: PlatformReviewer | None = None,
 ) -> None:
-    """运行 content_guard 节点直至收到 SIGTERM 或 etcd 租约失效。"""
+    """运行 content_guard 节点直至收到 SIGTERM，或节点号被别的进程接走。"""
     protocol = Protocol()
     config = ContentGuardConfig.from_settings(settings)
     loop = asyncio.get_running_loop()
@@ -229,7 +230,7 @@ async def run(
                 "content_guard ready node_id=%d zone=%d grpc=%s:%d ttl=%d "
                 "lexicon_prefix=%s require_lexicon=%s lexicon_version=%d max_text_bytes=%d "
                 "platform_providers=%s",
-                config.node_id,
+                info.node_id,
                 config.zone_id,
                 config.advertise_host,
                 port,

@@ -51,7 +51,7 @@ def load_required_secret(environ, env_name: str = ROLE_FENCE_SECRET_ENV) -> byte
 class ChatConfig:
     """chat 节点配置：由 ``[chat_node]`` 与环境变量组装（无 Redis 依赖）。"""
 
-    node_id: int = 108
+    node_id: int = 0  # 0 = 登记到 etcd 时自动占号
     host: str = "0.0.0.0"
     grpc_port: int = DEFAULT_GRPC_PORT
     advertise_host: str = ""
@@ -74,7 +74,6 @@ class ChatConfig:
     kafka: str = ""
     kafka_generation: int = 1
     kafka_partitions: int = 256
-    bootstrap_schema: bool = False
     role_fence_secret: bytes = b""
     admin_token: str = ""
 
@@ -110,10 +109,8 @@ class ChatConfig:
         raw.setdefault("kafka", settings.kafka)
         raw.setdefault("kafka_generation", settings.kafka_generation)
         raw.setdefault("kafka_partitions", settings.kafka_partitions)
-        if not raw.get("advertise_host"):
-            pod_ip = environ.get("POD_IP", "").strip()
-            if pod_ip:
-                raw["advertise_host"] = pod_ip
+        if pod_ip := environ.get("POD_IP", "").strip():  # 副本各登记各的地址；advertise_host 写的是几个副本共用的服务名
+            raw["advertise_host"] = pod_ip
         config = cls(
             **raw,
             mysql_password=environ.get(MYSQL_PASSWORD_ENV, ""),
@@ -143,7 +140,7 @@ class ChatConfig:
         )
 
     def validate(self, *, settings: Settings | None = None) -> None:
-        if not 0 < self.node_id < (1 << 17):
+        if not 0 <= self.node_id < (1 << 17):
             raise ValueError(f"chat node_id invalid: {self.node_id}")
         if not 0 <= self.grpc_port <= 65535:
             raise ValueError(f"chat grpc_port invalid: {self.grpc_port}")

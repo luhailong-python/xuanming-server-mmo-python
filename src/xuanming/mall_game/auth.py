@@ -1,7 +1,7 @@
 """mall_game HTTP v1 HMAC 签名、角色路由映射与防重放中间件。
 
 严格对齐 Java ``HmacAuthentication``、Go ``payment/trade`` 客户端及 Python ``payment/mall_client.py``、
-``trade/mall_adapter.py``、``portal_mall_admin.py``：
+``trade/mall_adapter.py``、``gm_admin/ops.py``：
 - 规范串：``v1\\n{role}\\n{subject}\\n{timestamp}\\n{nonce}\\n{METHOD}\\n{path}\\n{sha256_hex(body)}``；
 - 角色由路由路径静态绑定，不依赖客户端自报；若调用方额外传入 ``X-Commerce-Role`` 则必须与路由角色一致；
 - 请求头：``X-Commerce-Subject``、``X-Commerce-Timestamp``、``X-Commerce-Nonce``、``X-Commerce-Signature``；
@@ -81,6 +81,7 @@ INTERNAL_ROLES: dict[str, str] = {
     "/internal/admin/manual/orders/resolve": "admin",
     "/internal/admin/manual/refunds/resolve": "admin",
     "/internal/admin/manual/consignments/resolve": "admin",
+    "/internal/admin/manual/incomes/dispute": "admin",
 }
 
 REQ_SUBJECT_KEY = web.RequestKey("commerce_subject", str)

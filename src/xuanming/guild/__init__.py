@@ -155,7 +155,7 @@ from .service import (
     SERVICE_GUILD_INTERNAL,
     SERVICE_ROLE_FENCE,
 )
-from .sql_store import REQUIRED_TABLES, SCHEMA_FILE, SqlGuildStore, load_schema_statements, open_pool
+from .sql_store import REQUIRED_TABLES, SqlGuildStore, open_pool
 from .store import (
     GrpcContentGuardChecker,
     GrpcHomeZoneDirectory,
@@ -302,7 +302,6 @@ __all__ = [
     "RedisGuildRankStore",
     "RoleFenceRow",
     "RoleOriginal",
-    "SCHEMA_FILE",
     "SERVICE_GUILD",
     "SERVICE_GUILD_INTERNAL",
     "SERVICE_ROLE_FENCE",
@@ -315,7 +314,6 @@ __all__ = [
     "guild_name_norm",
     "is_removal_token",
     "is_terminal_cancel_receipt",
-    "load_schema_statements",
     "normalize_guild_name",
     "normalize_trial_roster",
     "open_pool",

@@ -239,6 +239,10 @@ class InboxRegistry:
             if num not in self._types:
                 raise ValueError(f"unregistered type in enqueue_types: {name!r}")
             out.add(num)
+        # 到账落空要退款，付款被渠道撤销要收回：开了到账却没开这两种，欠下的投不出去。
+        if MSG_COSMETIC_GIFT_CREDIT in out and not {MSG_COSMETIC_GIFT_REFUND, MSG_COSMETIC_GIFT_REVOKE} <= out:
+            raise ValueError("enqueue_types lists COSMETIC_GIFT_CREDIT, so it must also list COSMETIC_GIFT_REFUND "
+                             "and COSMETIC_GIFT_REVOKE")
         return frozenset(out)
 
     def check_allowlist(self, allowed: frozenset[int]) -> None:

@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -152,13 +153,20 @@ class SceneIdGenerator:
 class SceneControlStore(Protocol):
     async def upsert_scene_node(
         self, zone_id: int, node_id: str, *, score: float, scene_node_type: int, preserve_death_at: bool = False,
-    ) -> None: ...
-    async def remove_scene_node(self, zone_id: int, node_id: str, *, death_at_unix_sec: int | None = None) -> None: ...
+        leader_token: str | None = None,
+    ) -> bool:
+        """把在册节点写进负载集。``leader_token`` 是本任期写进选主锁的值（None = 没接选主）；锁已不是它时不写、返回 False。"""
+        ...
+    async def mark_node_death(self, zone_id: int, node_id: str, death_at_unix_sec: int) -> None:
+        """记下判死时刻，再入屏障从它起算。必须先写成它，再把节点摘出负载集（enqueue_dead_node_reconcile）。"""
+        ...
     async def get_node_load_pairs(self, zone_id: int) -> list[tuple[str, float]]: ...
     async def is_node_in_load_set(self, zone_id: int, node_id: str) -> bool: ...
     async def get_node_scene_type(self, zone_id: int, node_id: str) -> int | None: ...
     async def get_node_scene_count(self, zone_id: int, node_id: str) -> int | None: ...
-    async def get_node_death_at(self, zone_id: int, node_id: str) -> int | None: ...
+    async def get_node_death_at(self, zone_id: int, node_id: str) -> int | None:
+        """判死时刻（Unix 秒）；没有标记为 None。标记写坏了抛 ValueError：当成「没死过」会让屏障失效。"""
+        ...
     async def get_scene_node(self, zone_id: int, scene_id: int) -> str: ...
     async def scene_node_exists(self, zone_id: int, scene_id: int) -> bool: ...
     async def get_scene_mirrors(self, zone_id: int, source_scene_id: int) -> list[str]: ...
@@ -169,8 +177,41 @@ class SceneControlStore(Protocol):
     async def get_scene_placement_gen(self, zone_id: int, scene_id: int) -> int: ...
     async def allocate_placement_generation(self, zone_id: int) -> int: ...
     async def reassign_scene_node(
-        self, *, zone_id: int, scene_id: int, old_node_id: str, new_node_id: str, placement_generation: int,
-    ) -> bool: ...
+        self, *, zone_id: int, conf_id: int, scene_id: int, old_node_id: str, new_node_id: str, placement_generation: int,
+    ) -> bool:
+        """世界频道换节点。属主已不是 ``old_node_id``、频道已不在役或代次过期时什么都不写，返回 False。"""
+        ...
+    async def fence_world_channel_reclaim(
+        self, *, zone_id: int, conf_id: int, scene_id: int, placement_generation: int,
+    ) -> str:
+        """拆预建实体之前抬高代次水位，返回频道此刻的属主（没有为空串）。"""
+        ...
+    async def get_world_channel_line_numbers(self, zone_id: int, conf_id: int) -> dict[int, int]: ...
+    async def list_desired_world_confs(self, zone_id: int) -> list[str]:
+        """期望频道数哈希里出现过的地图：建过频道的地图都在里面，孤儿清理靠它发现已下架的地图。"""
+        ...
+    async def delete_world_channel_group(self, zone_id: int, conf_id: int) -> None:
+        """删一张图名下的全部频道索引；期望数字段最后删，中途断掉下一轮还发现得了。"""
+        ...
+    async def delete_channel_placement(self, zone_id: int, scene_id: int) -> None:
+        """删频道的排空标记与代次高水位（后者没有 TTL）。"""
+        ...
+    async def in_world_scale_cooldown(self, zone_id: int, conf_id: int) -> bool: ...
+    async def commit_world_scale_out(
+        self, *, zone_id: int, conf_id: int, desired: int, new_desired: int, cooldown_sec: int,
+    ) -> int:
+        """返回码见 lua._LUA_WORLD_SCALE_GUARD。"""
+        ...
+    async def begin_drain_world_channel(
+        self, *, zone_id: int, conf_id: int, scene_id: int, desired: int, new_desired: int, cooldown_sec: int,
+        drain_ttl_sec: int,
+    ) -> int: ...
+    async def publish_node_holder(self, zone_id: int, node_id: str, node_uuid: str, mod_revision: int) -> None: ...
+    async def get_etcd_revision_seen(self, zone_id: int) -> str: ...
+    async def raise_etcd_revision_seen(self, zone_id: int, revision: int) -> None: ...
+    async def start_new_etcd_epoch(self, zone_id: int, seen_raw: str, revision: int) -> int:
+        """换纪元，返回新纪元；水位已被别的写者改过时返回 0、什么都不写。"""
+        ...
     async def get_world_channels(self, zone_id: int, conf_id: int) -> list[str]: ...
     async def get_world_draining_channels(self, zone_id: int, conf_id: int) -> list[str]: ...
     async def is_world_channel_active(self, zone_id: int, conf_id: int, scene_id: int) -> bool: ...
@@ -198,15 +239,28 @@ class SceneControlStore(Protocol):
     async def remove_scene_member_keys(self, zone_id: int, scene_id: int, node_id: str, player_id: int) -> None: ...
     async def get_scene_member_count(self, zone_id: int, scene_id: int) -> int: ...
     async def reserve_best_world_channel(
-        self, candidates: Sequence[WorldChannelCandidate], player_id: int,
-    ) -> tuple[int, str, int] | None: ...
+        self, candidates: Sequence[WorldChannelCandidate], player_id: int, soft_cap: int = 0,
+    ) -> tuple[int, str, int] | None:
+        """按 ``candidates`` 的顺序取第一条人数不到 ``soft_cap`` 的，全到了或 ``soft_cap`` 为 0 就取人数最少的。"""
+        ...
+    async def get_node_scenes(self, zone_id: int, node_id: str) -> list[str]: ...
+    async def scan_scene_members(
+        self, zone_id: int, scene_id: int, node_id: str, cursor: int,
+    ) -> tuple[int, list[str]]:
+        """分批扫一个成员集合（``scene_id`` 为 0 时扫节点的），返回下一个游标与这批成员；游标回到 0 就是扫完了。"""
+        ...
+    async def remove_member_text(self, zone_id: int, scene_id: int, node_id: str, member: str) -> None:
+        """摘掉不是合法玩家号的成员。"""
+        ...
     async def atomic_destroy_instance(
         self, *, zone_id: int, scene_id: int, expected_owner: str, now_unix_sec: int | None = None,
     ) -> SceneClaimResult: ...
     async def atomic_destroy_instance_force(
         self, *, zone_id: int, scene_id: int, expected_owner: str, kind: str, reason: str,
-        count_owner: bool = True, now_unix_sec: int | None = None,
-    ) -> SceneClaimResult: ...
+        count_owner: bool = True, now_unix_sec: int | None = None, world_conf_id: int = 0,
+    ) -> SceneClaimResult:
+        """``world_conf_id`` 非 0 时同一步把频道摘出这张图的在役集合与排空集合。"""
+        ...
     async def atomic_destroy_orphan_of_dead_node(
         self, *, zone_id: int, scene_id: int, dead_node: str, task_fence: DeadNodeTaskFence,
         now_unix_sec: int | None = None,
@@ -233,11 +287,21 @@ class SceneControlStore(Protocol):
 # ── 玩家域存储协议 ─────────────────────────────────────────────────────────────
 
 class PlayerPlacementStore(Protocol):
+    async def read_locations(self, player_ids: Sequence[int]) -> list[bytes]:
+        """按顺序返回每名玩家的 location 原文，没有的为空；任何一个读失败就整批报错。"""
+        ...
     async def observe_location_revision(self, player_id: int, revision: int) -> int: ...
     async def read_location_snapshot(self, player_id: int) -> tuple[bytes, str]: ...
     async def get_owner_epoch(self, player_id: int) -> int: ...
     async def setnx_owner_epoch(self, player_id: int, epoch: int) -> bool: ...
+    async def get_store_observed_owner_epoch(self, player_id: int) -> int: ...
     async def get_handoff_marker(self, player_id: int) -> str: ...
+    async def get_handoff_fence(self, player_id: int) -> bytes:
+        """交接资格原文；不存在为空。"""
+        ...
+    async def read_location_and_handoff(self, player_id: int) -> tuple[bytes, str]:
+        """同一刻读到的 location 原文与交接标记。"""
+        ...
     async def get_holder_lease(self, player_id: int) -> str: ...
     async def mint_epoch_and_set_location(
         self, *, player_id: int, observed_epoch: int, location_bytes: bytes,
@@ -260,6 +324,12 @@ class PlayerPlacementStore(Protocol):
         expected_tag: str, owner_revision: int,
     ) -> int: ...
     async def note_leave_release_wait(self, player_id: int, scope: str, ttl_sec: int) -> int: ...
+    async def revoke_unqualified_holder(
+        self, *, player_id: int, location_raw: bytes, epoch: int, observed_fence: bytes, revision_tag: str,
+        owner_revision: int,
+    ) -> int:
+        """返回码见 lua.LUA_REVOKE_UNQUALIFIED_HOLDER。"""
+        ...
     async def has_channel_switch_cooldown(self, player_id: int) -> bool: ...
     async def set_channel_switch_cooldown(self, player_id: int, ttl_sec: int) -> None: ...
     async def setnx_enter_dedupe(self, player_id: int, request_id: str, value: str, ttl_sec: int) -> bool: ...
@@ -308,6 +378,18 @@ def _parse_scene_claim_reply(raw, token: str) -> SceneClaimResult:
     return SceneClaimResult()
 
 
+def _parse_store_observed_epoch(player_id: int, raw) -> int:
+    """坏值只打日志、按 0 处理：它只决定 Redis 回退之后多快恢复，不参与围栏判定，不该把这名玩家挡在门外。"""
+    try:
+        return keys.parse_epoch(raw)
+    except ValueError as exc:
+        logger.error(
+            "[OwnerEpochMint] player=%d store-observed owner_epoch %r is not a decimal number; ignored: %s",
+            player_id, raw, exc,
+        )
+        return 0
+
+
 def _sorted_unique_scene_ids(scene_ids: Sequence[int]) -> list[int]:
     """去重并过滤非正数，按 uint64 数值升序排列（与 Go sortedUniqueSceneIDs 一致）。"""
     return sorted({int(sid) for sid in scene_ids if int(sid) > 0})
@@ -332,11 +414,31 @@ def _parse_line_numbers_reply(raw, ids: Sequence[int]) -> dict[int, int]:
     return line_nos
 
 
+def _parse_line_number_table(table) -> dict[int, int]:
+    """线号表原文 → ``scene_id: 线号``；认不出的字段跳过（下一次分配会清掉）。"""
+    line_nos = {}
+    for field, value in table.items():
+        field, value = _as_text(field), _as_text(value)
+        if field.isascii() and field.isdigit() and value.isascii() and value.isdigit() and int(value) > 0:
+            line_nos[int(field)] = int(value)
+    return line_nos
+
+
+def _world_channel_group_keys(zone_id: int, conf_id: int) -> tuple[str, ...]:
+    return (
+        keys.world_draining_set_key(zone_id, conf_id),
+        keys.world_channel_lineno_key(zone_id, conf_id),
+        keys.world_channel_directory_key(zone_id, conf_id),
+        keys.world_channels_key(zone_id, conf_id),
+    )
+
+
 class RedisSceneControlStore:
     """基于 redis.asyncio 与控制域 Lua 脚本的 SceneControlStore 生产实现。"""
 
     def __init__(self, redis_client) -> None:
         self.redis = redis_client
+        self._upsert_node_script = redis_client.register_script(lua.LUA_UPSERT_SCENE_NODE)
         self._register_instance_script = redis_client.register_script(lua.LUA_REGISTER_INSTANCE)
         self._register_world_script = redis_client.register_script(lua.LUA_REGISTER_WORLD_CHANNEL)
         self._abort_reg_script = redis_client.register_script(lua.LUA_ABORT_SCENE_REGISTRATION)
@@ -351,6 +453,12 @@ class RedisSceneControlStore:
         self._drop_dangling_teardown_script = redis_client.register_script(lua.LUA_DROP_DANGLING_TEARDOWN)
         self._release_init_lock_script = redis_client.register_script(lua.LUA_RELEASE_WORLD_INIT_LOCK)
         self._reassign_scene_script = redis_client.register_script(lua.LUA_REASSIGN_SCENE_NODE)
+        self._fence_reclaim_script = redis_client.register_script(lua.LUA_FENCE_WORLD_CHANNEL_RECLAIM)
+        self._scale_out_script = redis_client.register_script(lua.LUA_COMMIT_WORLD_SCALE_OUT)
+        self._begin_drain_script = redis_client.register_script(lua.LUA_BEGIN_DRAIN_WORLD_CHANNEL)
+        self._publish_holder_script = redis_client.register_script(lua.LUA_PUBLISH_NODE_HOLDER)
+        self._raise_revision_script = redis_client.register_script(lua.LUA_RAISE_ETCD_REVISION_SEEN)
+        self._new_epoch_script = redis_client.register_script(lua.LUA_START_NEW_ETCD_EPOCH)
         self._alloc_lineno_script = redis_client.register_script(lua.LUA_ALLOC_WORLD_CHANNEL_LINE_NUMBERS)
         self._enqueue_dead_node_script = redis_client.register_script(lua.LUA_ENQUEUE_DEAD_NODE_RECONCILE)
         self._withdraw_dead_node_script = redis_client.register_script(lua.LUA_WITHDRAW_DEAD_NODE_FOR_RETURNING_INSTANCE)
@@ -358,23 +466,24 @@ class RedisSceneControlStore:
 
     async def upsert_scene_node(
         self, zone_id: int, node_id: str, *, score: float, scene_node_type: int, preserve_death_at: bool = False,
-    ) -> None:
-        load_k = keys.node_load_key(zone_id)
-        type_k = keys.node_scene_node_type_key(zone_id, node_id)
-        death_k = keys.node_death_at_key(zone_id, node_id)
-        keys.assert_control_domain_keys((load_k, type_k, death_k))
-        await self.redis.zadd(load_k, {node_id: float(score)})
-        await self.redis.set(type_k, str(scene_node_type))
-        if not preserve_death_at:
-            await self.redis.delete(death_k)
+        leader_token: str | None = None,
+    ) -> bool:
+        script_keys = [
+            keys.node_load_key(zone_id),
+            keys.node_scene_node_type_key(zone_id, node_id),
+            keys.node_death_at_key(zone_id, node_id),
+        ]
+        args = [repr(float(score)), node_id, str(scene_node_type), "1" if preserve_death_at else "0"]
+        if leader_token is not None:
+            script_keys.append(keys.leader_lock_key(zone_id))
+            args.append(leader_token)
+        keys.assert_control_domain_keys(script_keys)
+        return _as_int(await self._upsert_node_script(keys=script_keys, args=args)) == 1
 
-    async def remove_scene_node(self, zone_id: int, node_id: str, *, death_at_unix_sec: int | None = None) -> None:
-        load_k = keys.node_load_key(zone_id)
+    async def mark_node_death(self, zone_id: int, node_id: str, death_at_unix_sec: int) -> None:
         death_k = keys.node_death_at_key(zone_id, node_id)
-        keys.assert_control_domain_keys((load_k, death_k))
-        if death_at_unix_sec is not None:
-            await self.redis.set(death_k, str(death_at_unix_sec))
-        await self.redis.zrem(load_k, node_id)
+        keys.assert_control_domain_keys((death_k,))
+        await self.redis.set(death_k, str(death_at_unix_sec))
 
     async def get_node_load_pairs(self, zone_id: int) -> list[tuple[str, float]]:
         load_k = keys.node_load_key(zone_id)
@@ -413,12 +522,7 @@ class RedisSceneControlStore:
         death_k = keys.node_death_at_key(zone_id, node_id)
         keys.assert_control_domain_keys((death_k,))
         raw = await self.redis.get(death_k)
-        if not raw:
-            return None
-        try:
-            return int(_as_text(raw))
-        except ValueError:
-            return None
+        return int(_as_text(raw)) if raw else None
 
     async def get_scene_node(self, zone_id: int, scene_id: int) -> str:
         k = keys.scene_node_key(zone_id, scene_id)
@@ -466,8 +570,94 @@ class RedisSceneControlStore:
         keys.assert_control_domain_keys((k,))
         return int(await self.redis.incr(k))
 
+    async def fence_world_channel_reclaim(
+        self, *, zone_id: int, conf_id: int, scene_id: int, placement_generation: int,
+    ) -> str:
+        script_keys = [
+            keys.scene_node_key(zone_id, scene_id),
+            keys.scene_placement_gen_key(zone_id, scene_id),
+            keys.world_channels_key(zone_id, conf_id),
+        ]
+        keys.assert_control_domain_keys(script_keys)
+        return _as_text(await self._fence_reclaim_script(keys=script_keys, args=[str(placement_generation), str(scene_id)]))
+
+    async def get_world_channel_line_numbers(self, zone_id: int, conf_id: int) -> dict[int, int]:
+        k = keys.world_channel_lineno_key(zone_id, conf_id)
+        keys.assert_control_domain_keys((k,))
+        return _parse_line_number_table(await self.redis.hgetall(k))
+
+    async def list_desired_world_confs(self, zone_id: int) -> list[str]:
+        k = keys.world_desired_channels_key(zone_id)
+        keys.assert_control_domain_keys((k,))
+        return sorted(_as_text(field) for field in await self.redis.hkeys(k))
+
+    async def delete_world_channel_group(self, zone_id: int, conf_id: int) -> None:
+        group = _world_channel_group_keys(zone_id, conf_id)
+        desired_k = keys.world_desired_channels_key(zone_id)
+        keys.assert_control_domain_keys((*group, desired_k))
+        await self.redis.delete(*group)
+        await self.redis.hdel(desired_k, str(conf_id))
+
+    async def delete_channel_placement(self, zone_id: int, scene_id: int) -> None:
+        targets = (keys.scene_draining_key(zone_id, scene_id), keys.scene_placement_gen_key(zone_id, scene_id))
+        keys.assert_control_domain_keys(targets)
+        await self.redis.delete(*targets)
+
+    async def in_world_scale_cooldown(self, zone_id: int, conf_id: int) -> bool:
+        k = keys.world_autoscale_cooldown_key(zone_id, conf_id)
+        keys.assert_control_domain_keys((k,))
+        return int(await self.redis.exists(k)) == 1
+
+    async def commit_world_scale_out(
+        self, *, zone_id: int, conf_id: int, desired: int, new_desired: int, cooldown_sec: int,
+    ) -> int:
+        script_keys = [keys.world_autoscale_cooldown_key(zone_id, conf_id), keys.world_desired_channels_key(zone_id)]
+        keys.assert_control_domain_keys(script_keys)
+        args = [str(conf_id), str(desired), str(new_desired), cooldown_sec, str(uuid.uuid4())]
+        return _as_int(await self._scale_out_script(keys=script_keys, args=args))
+
+    async def begin_drain_world_channel(
+        self, *, zone_id: int, conf_id: int, scene_id: int, desired: int, new_desired: int, cooldown_sec: int,
+        drain_ttl_sec: int,
+    ) -> int:
+        script_keys = [
+            keys.world_autoscale_cooldown_key(zone_id, conf_id),
+            keys.world_desired_channels_key(zone_id),
+            keys.world_channels_key(zone_id, conf_id),
+            keys.world_draining_set_key(zone_id, conf_id),
+            keys.scene_draining_key(zone_id, scene_id),
+        ]
+        keys.assert_control_domain_keys(script_keys)
+        args = [str(conf_id), str(desired), str(new_desired), cooldown_sec, str(uuid.uuid4()), str(scene_id), drain_ttl_sec]
+        return _as_int(await self._begin_drain_script(keys=script_keys, args=args))
+
+    async def publish_node_holder(self, zone_id: int, node_id: str, node_uuid: str, mod_revision: int) -> None:
+        script_keys = [
+            keys.node_holder_key(zone_id, node_id),
+            keys.node_holder_epoch_key(zone_id, node_id),
+            keys.etcd_epoch_key(zone_id),
+        ]
+        keys.assert_control_domain_keys(script_keys)
+        await self._publish_holder_script(
+            keys=script_keys, args=[str(mod_revision), node_uuid, config.NODE_HOLDER_TTL_SEC])
+
+    async def get_etcd_revision_seen(self, zone_id: int) -> str:
+        k = keys.etcd_revision_seen_key(zone_id)
+        keys.assert_control_domain_keys((k,))
+        return _as_text(await self.redis.get(k))
+
+    async def raise_etcd_revision_seen(self, zone_id: int, revision: int) -> None:
+        k = keys.etcd_revision_seen_key(zone_id)
+        keys.assert_control_domain_keys((k,))
+        await self._raise_revision_script(keys=[k], args=[str(revision)])
+
+    async def start_new_etcd_epoch(self, zone_id: int, seen_raw: str, revision: int) -> int:
+        script_keys = [keys.etcd_revision_seen_key(zone_id), keys.etcd_epoch_key(zone_id)]
+        keys.assert_control_domain_keys(script_keys)
+        return _as_int(await self._new_epoch_script(keys=script_keys, args=[seen_raw, str(revision)]))
+
     async def reassign_scene_node(
-        self, *, zone_id: int, scene_id: int, old_node_id: str, new_node_id: str, placement_generation: int,
+        self, *, zone_id: int, conf_id: int, scene_id: int, old_node_id: str, new_node_id: str, placement_generation: int,
     ) -> bool:
         script_keys = [
             keys.scene_node_key(zone_id, scene_id),
@@ -476,6 +666,7 @@ class RedisSceneControlStore:
             keys.node_scenes_key(zone_id, new_node_id),
             keys.node_scene_count_key(zone_id, new_node_id),
             keys.scene_placement_gen_key(zone_id, scene_id),
+            keys.world_channels_key(zone_id, conf_id),
         ]
         keys.assert_control_domain_keys(script_keys)
         res = await self._reassign_scene_script(
@@ -553,11 +744,19 @@ class RedisSceneControlStore:
     async def acquire_world_init_lock(self, zone_id: int, token: str, ttl_sec: int) -> bool:
         k = keys.world_init_lock_key(zone_id)
         keys.assert_control_domain_keys((k,))
-        ok = await self.redis.set(k, token, ex=ttl_sec, nx=True)
-        if ok:
-            return True
-        holder = _as_text(await self.redis.get(k))
-        return holder == token
+        try:
+            if await self.redis.set(k, token, ex=ttl_sec, nx=True):
+                return True
+            # 「已存在」不一定是别人持锁：客户端重发了首发已写入、回包丢了的 SET NX 时，看到的正是自己的值。
+            return _as_text(await self.redis.get(k)) == token
+        except BaseException:
+            # 结局不明（报错，或请求在途被取消）：可能已经写进去。按令牌放一次，免得没人持有的锁空占到 TTL；放不掉就等过期。
+            try:
+                async with asyncio.timeout(2.0):
+                    await self.release_world_init_lock(zone_id, token)
+            except Exception as exc:
+                logger.error("[World] Zone %d: release init lock of unknown outcome failed: %r", zone_id, exc)
+            raise
 
     async def release_world_init_lock(self, zone_id: int, token: str) -> bool:
         k = keys.world_init_lock_key(zone_id)
@@ -666,8 +865,26 @@ class RedisSceneControlStore:
         keys.assert_control_domain_keys((k,))
         return int(await self.redis.scard(k))
 
+    async def get_node_scenes(self, zone_id: int, node_id: str) -> list[str]:
+        k = keys.node_scenes_key(zone_id, node_id)
+        keys.assert_control_domain_keys((k,))
+        return sorted(_as_text(m) for m in await self.redis.smembers(k))
+
+    async def scan_scene_members(
+        self, zone_id: int, scene_id: int, node_id: str, cursor: int,
+    ) -> tuple[int, list[str]]:
+        (k,) = _member_keys(zone_id, scene_id, node_id)
+        keys.assert_control_domain_keys((k,))
+        next_cursor, members = await self.redis.sscan(k, cursor=cursor, count=config.MEMBER_SCAN_COUNT)
+        return int(next_cursor), [_as_text(m) for m in members]
+
+    async def remove_member_text(self, zone_id: int, scene_id: int, node_id: str, member: str) -> None:
+        (k,) = _member_keys(zone_id, scene_id, node_id)
+        keys.assert_control_domain_keys((k,))
+        await self.redis.srem(k, member)
+
     async def reserve_best_world_channel(
-        self, candidates: Sequence[WorldChannelCandidate], player_id: int,
+        self, candidates: Sequence[WorldChannelCandidate], player_id: int, soft_cap: int = 0,
     ) -> tuple[int, str, int] | None:
         if not candidates:
             return None
@@ -678,7 +895,7 @@ class RedisSceneControlStore:
         for cand in candidates:
             script_keys.append(keys.node_members_key(cand.zone_id, cand.node_id))
         keys.assert_control_domain_keys(script_keys)
-        args = [cand.node_id for cand in candidates] + [str(player_id)]
+        args = [cand.node_id for cand in candidates] + [str(player_id), soft_cap]
         raw = await self._reserve_best_script(keys=script_keys, args=args)
         if not raw or len(raw) < 3:
             return None
@@ -706,7 +923,7 @@ class RedisSceneControlStore:
 
     def _build_claim_keys(
         self, zone_id: int, scene_id: int, expected_owner: str,
-        *, task_fence: DeadNodeTaskFence | None = None,
+        *, task_fence: DeadNodeTaskFence | None = None, world_conf_id: int = 0,
     ) -> list[str]:
         script_keys = [
             keys.scene_node_key(zone_id, scene_id),
@@ -723,6 +940,9 @@ class RedisSceneControlStore:
                 keys.node_scenes_key(zone_id, expected_owner),
                 keys.node_scene_count_key(zone_id, expected_owner),
             ))
+        if world_conf_id:
+            script_keys.extend((
+                keys.world_channels_key(zone_id, world_conf_id), keys.world_draining_set_key(zone_id, world_conf_id)))
         if task_fence is not None:
             script_keys.append(task_fence.tasks_key)
         return script_keys
@@ -740,11 +960,11 @@ class RedisSceneControlStore:
 
     async def atomic_destroy_instance_force(
         self, *, zone_id: int, scene_id: int, expected_owner: str, kind: str, reason: str,
-        count_owner: bool = True, now_unix_sec: int | None = None,
+        count_owner: bool = True, now_unix_sec: int | None = None, world_conf_id: int = 0,
     ) -> SceneClaimResult:
         token = str(uuid.uuid4())
         now_sec = int(time.time()) if now_unix_sec is None else int(now_unix_sec)
-        script_keys = self._build_claim_keys(zone_id, scene_id, expected_owner)
+        script_keys = self._build_claim_keys(zone_id, scene_id, expected_owner, world_conf_id=world_conf_id)
         keys.assert_control_domain_keys(script_keys)
         args = [
             str(scene_id), token, now_sec, kind, reason, expected_owner,
@@ -928,8 +1148,16 @@ class RedisPlayerPlacementStore:
         self._rollback_script = redis_client.register_script(lua.LUA_ROLLBACK_PLAYER_PLACEMENT)
         self._delete_loc_script = redis_client.register_script(lua.LUA_DELETE_PLAYER_LOCATION_IF_UNCHANGED)
         self._note_wait_script = redis_client.register_script(lua.LUA_NOTE_LEAVE_RELEASE_WAIT)
+        self._revoke_script = redis_client.register_script(lua.LUA_REVOKE_UNQUALIFIED_HOLDER)
         self._del_dedupe_script = redis_client.register_script(lua.LUA_DELETE_ENTER_SCENE_DEDUPE_IF_VALUE)
         self._complete_dedupe_script = redis_client.register_script(lua.LUA_COMPLETE_ENTER_SCENE_DEDUPE)
+
+    async def read_locations(self, player_ids: Sequence[int]) -> list[bytes]:
+        # 每名玩家的键各在各的槽，集群上不能一条 MGET 读完。
+        async with self.redis.pipeline(transaction=False) as pipe:
+            for player_id in player_ids:
+                pipe.get(keys.location_key(player_id))
+            return [_as_bytes(raw) for raw in await pipe.execute()]
 
     async def observe_location_revision(self, player_id: int, revision: int) -> int:
         k = keys.location_revision_floor_key(player_id)
@@ -954,10 +1182,26 @@ class RedisPlayerPlacementStore:
         keys.assert_player_domain_keys((k,))
         return bool(await self.redis.set(k, str(epoch), nx=True))
 
+    async def get_store_observed_owner_epoch(self, player_id: int) -> int:
+        k = keys.owner_epoch_store_observed_key(player_id)
+        keys.assert_player_domain_keys((k,))
+        return _parse_store_observed_epoch(player_id, await self.redis.get(k))
+
     async def get_handoff_marker(self, player_id: int) -> str:
         k = keys.handoff_key(player_id)
         keys.assert_player_domain_keys((k,))
         return _as_text(await self.redis.get(k))
+
+    async def get_handoff_fence(self, player_id: int) -> bytes:
+        k = keys.handoff_fence_key(player_id)
+        keys.assert_player_domain_keys((k,))
+        return _as_bytes(await self.redis.hget(k, keys.HANDOFF_FENCE_FIELD))
+
+    async def read_location_and_handoff(self, player_id: int) -> tuple[bytes, str]:
+        read_keys = (keys.location_key(player_id), keys.handoff_key(player_id))
+        keys.assert_player_domain_keys(read_keys)
+        location, marker = await self.redis.mget(read_keys)
+        return _as_bytes(location), _as_text(marker)
 
     async def get_holder_lease(self, player_id: int) -> str:
         k = keys.holder_lease_key(player_id)
@@ -1046,6 +1290,15 @@ class RedisPlayerPlacementStore:
         k = keys.leave_release_wait_key(player_id)
         keys.assert_player_domain_keys((k,))
         return _as_int(await self._note_wait_script(keys=[k], args=[scope, str(ttl_sec)]))
+
+    async def revoke_unqualified_holder(
+        self, *, player_id: int, location_raw: bytes, epoch: int, observed_fence: bytes, revision_tag: str,
+        owner_revision: int,
+    ) -> int:
+        script_keys = list(keys.unqualified_revoke_keys(player_id))
+        keys.assert_player_domain_keys(script_keys)
+        args = [location_raw, str(epoch), observed_fence, revision_tag, keys.optional_revision_text(owner_revision)]
+        return _as_int(await self._revoke_script(keys=script_keys, args=args))
 
     async def has_channel_switch_cooldown(self, player_id: int) -> bool:
         k = keys.channel_switch_cooldown_key(player_id)
@@ -1185,23 +1438,25 @@ class MemorySceneControlStore:
     # ── Protocol 方法实现 ─────────────────────────────────────────────────────
     async def upsert_scene_node(
         self, zone_id: int, node_id: str, *, score: float, scene_node_type: int, preserve_death_at: bool = False,
-    ) -> None:
+        leader_token: str | None = None,
+    ) -> bool:
         load_k = keys.node_load_key(zone_id)
         type_k = keys.node_scene_node_type_key(zone_id, node_id)
         death_k = keys.node_death_at_key(zone_id, node_id)
-        keys.assert_control_domain_keys((load_k, type_k, death_k))
+        lock_k = keys.leader_lock_key(zone_id)
+        keys.assert_control_domain_keys((load_k, type_k, death_k, lock_k))
+        if leader_token is not None and self._get_str(lock_k) != leader_token:
+            return False
         self._zadd(load_k, node_id, score)
         self._set_str(type_k, str(scene_node_type))
         if not preserve_death_at:
             self._del(death_k)
+        return True
 
-    async def remove_scene_node(self, zone_id: int, node_id: str, *, death_at_unix_sec: int | None = None) -> None:
-        load_k = keys.node_load_key(zone_id)
+    async def mark_node_death(self, zone_id: int, node_id: str, death_at_unix_sec: int) -> None:
         death_k = keys.node_death_at_key(zone_id, node_id)
-        keys.assert_control_domain_keys((load_k, death_k))
-        if death_at_unix_sec is not None:
-            self._set_str(death_k, str(death_at_unix_sec))
-        self._zrem(load_k, node_id)
+        keys.assert_control_domain_keys((death_k,))
+        self._set_str(death_k, str(death_at_unix_sec))
 
     async def get_node_load_pairs(self, zone_id: int) -> list[tuple[str, float]]:
         load_k = keys.node_load_key(zone_id)
@@ -1240,12 +1495,7 @@ class MemorySceneControlStore:
         death_k = keys.node_death_at_key(zone_id, node_id)
         keys.assert_control_domain_keys((death_k,))
         val = self._get_str(death_k)
-        if not val:
-            return None
-        try:
-            return int(val)
-        except ValueError:
-            return None
+        return int(val) if val else None
 
     async def get_scene_node(self, zone_id: int, scene_id: int) -> str:
         k = keys.scene_node_key(zone_id, scene_id)
@@ -1293,8 +1543,119 @@ class MemorySceneControlStore:
         self._set_str(k, str(nxt))
         return nxt
 
+    async def fence_world_channel_reclaim(
+        self, *, zone_id: int, conf_id: int, scene_id: int, placement_generation: int,
+    ) -> str:
+        gen_k = keys.scene_placement_gen_key(zone_id, scene_id)
+        channels_k = keys.world_channels_key(zone_id, conf_id)
+        keys.assert_control_domain_keys((gen_k, channels_k))
+        owner = await self.get_scene_node(zone_id, scene_id)
+        if owner or str(scene_id) in self.sets.get(channels_k, set()):
+            if placement_generation > int(self._get_str(gen_k) or "0"):
+                self._set_str(gen_k, str(placement_generation))
+        return owner
+
+    async def get_world_channel_line_numbers(self, zone_id: int, conf_id: int) -> dict[int, int]:
+        k = keys.world_channel_lineno_key(zone_id, conf_id)
+        keys.assert_control_domain_keys((k,))
+        return _parse_line_number_table(self.hashes.get(k, {}))
+
+    async def list_desired_world_confs(self, zone_id: int) -> list[str]:
+        k = keys.world_desired_channels_key(zone_id)
+        keys.assert_control_domain_keys((k,))
+        return sorted(self.hashes.get(k, {}))
+
+    async def delete_world_channel_group(self, zone_id: int, conf_id: int) -> None:
+        group = _world_channel_group_keys(zone_id, conf_id)
+        desired_k = keys.world_desired_channels_key(zone_id)
+        keys.assert_control_domain_keys((*group, desired_k))
+        self._del(*group)
+        self.hashes.get(desired_k, {}).pop(str(conf_id), None)
+
+    async def delete_channel_placement(self, zone_id: int, scene_id: int) -> None:
+        targets = (keys.scene_draining_key(zone_id, scene_id), keys.scene_placement_gen_key(zone_id, scene_id))
+        keys.assert_control_domain_keys(targets)
+        self._del(*targets)
+
+    async def in_world_scale_cooldown(self, zone_id: int, conf_id: int) -> bool:
+        k = keys.world_autoscale_cooldown_key(zone_id, conf_id)
+        keys.assert_control_domain_keys((k,))
+        return self._get_str(k) is not None
+
+    def _world_scale_refused(self, zone_id: int, conf_id: int, desired: int) -> int:
+        if self._get_str(keys.world_autoscale_cooldown_key(zone_id, conf_id)) is not None:
+            return 2
+        stored = self.hashes.get(keys.world_desired_channels_key(zone_id), {}).get(str(conf_id))
+        return 0 if _as_text(stored) == str(desired) else 3
+
+    def _commit_world_scale(self, zone_id: int, conf_id: int, new_desired: int, cooldown_sec: int) -> int:
+        self.hashes[keys.world_desired_channels_key(zone_id)][str(conf_id)] = str(new_desired).encode()
+        self._set_str(keys.world_autoscale_cooldown_key(zone_id, conf_id), str(uuid.uuid4()), ex=cooldown_sec)
+        return 1
+
+    async def commit_world_scale_out(
+        self, *, zone_id: int, conf_id: int, desired: int, new_desired: int, cooldown_sec: int,
+    ) -> int:
+        keys.assert_control_domain_keys(
+            (keys.world_autoscale_cooldown_key(zone_id, conf_id), keys.world_desired_channels_key(zone_id)))
+        return (self._world_scale_refused(zone_id, conf_id, desired)
+                or self._commit_world_scale(zone_id, conf_id, new_desired, cooldown_sec))
+
+    async def begin_drain_world_channel(
+        self, *, zone_id: int, conf_id: int, scene_id: int, desired: int, new_desired: int, cooldown_sec: int,
+        drain_ttl_sec: int,
+    ) -> int:
+        channels_k = keys.world_channels_key(zone_id, conf_id)
+        draining_k = keys.world_draining_set_key(zone_id, conf_id)
+        flag_k = keys.scene_draining_key(zone_id, scene_id)
+        keys.assert_control_domain_keys((channels_k, draining_k, flag_k))
+        if refused := self._world_scale_refused(zone_id, conf_id, desired):
+            return refused
+        if str(scene_id) not in self.sets.get(channels_k, set()):
+            return 0
+        self._srem(channels_k, str(scene_id))
+        self._sadd(draining_k, str(scene_id))
+        self._set_str(flag_k, "1", ex=drain_ttl_sec)
+        return self._commit_world_scale(zone_id, conf_id, new_desired, cooldown_sec)
+
+    async def publish_node_holder(self, zone_id: int, node_id: str, node_uuid: str, mod_revision: int) -> None:
+        holder_k = keys.node_holder_key(zone_id, node_id)
+        epoch_k = keys.node_holder_epoch_key(zone_id, node_id)
+        zone_epoch_k = keys.etcd_epoch_key(zone_id)
+        keys.assert_control_domain_keys((holder_k, epoch_k, zone_epoch_k))
+        epoch = self._get_str(zone_epoch_k) or "0"
+        current = self._get_str(holder_k)
+        if current is not None and (self._get_str(epoch_k) or "0") == epoch:
+            revision, sep, _ = current.partition(":")
+            if sep and (len(revision), revision) > (len(str(mod_revision)), str(mod_revision)):
+                return
+        self._set_str(holder_k, f"{mod_revision}:{node_uuid}", ex=config.NODE_HOLDER_TTL_SEC)
+        self._set_str(epoch_k, epoch, ex=config.NODE_HOLDER_TTL_SEC)
+
+    async def get_etcd_revision_seen(self, zone_id: int) -> str:
+        k = keys.etcd_revision_seen_key(zone_id)
+        keys.assert_control_domain_keys((k,))
+        return self._get_str(k) or ""
+
+    async def raise_etcd_revision_seen(self, zone_id: int, revision: int) -> None:
+        k = keys.etcd_revision_seen_key(zone_id)
+        keys.assert_control_domain_keys((k,))
+        current = self._get_str(k) or ""
+        if not (current.isascii() and current.isdigit() and int(current) >= revision):
+            self._set_str(k, str(revision))
+
+    async def start_new_etcd_epoch(self, zone_id: int, seen_raw: str, revision: int) -> int:
+        seen_k, epoch_k = keys.etcd_revision_seen_key(zone_id), keys.etcd_epoch_key(zone_id)
+        keys.assert_control_domain_keys((seen_k, epoch_k))
+        if self._get_str(seen_k) != seen_raw:
+            return 0
+        epoch = int(self._get_str(epoch_k) or "0") + 1
+        self._set_str(epoch_k, str(epoch))
+        self._set_str(seen_k, str(revision))
+        return epoch
+
     async def reassign_scene_node(
-        self, *, zone_id: int, scene_id: int, old_node_id: str, new_node_id: str, placement_generation: int,
+        self, *, zone_id: int, conf_id: int, scene_id: int, old_node_id: str, new_node_id: str, placement_generation: int,
     ) -> bool:
         node_k = keys.scene_node_key(zone_id, scene_id)
         old_scenes_k = keys.node_scenes_key(zone_id, old_node_id)
@@ -1302,19 +1663,21 @@ class MemorySceneControlStore:
         new_scenes_k = keys.node_scenes_key(zone_id, new_node_id)
         new_cnt_k = keys.node_scene_count_key(zone_id, new_node_id)
         gen_k = keys.scene_placement_gen_key(zone_id, scene_id)
-        keys.assert_control_domain_keys((node_k, old_scenes_k, old_cnt_k, new_scenes_k, new_cnt_k, gen_k))
-        if self._get_str(node_k) != old_node_id:
+        channels_k = keys.world_channels_key(zone_id, conf_id)
+        keys.assert_control_domain_keys((node_k, old_scenes_k, old_cnt_k, new_scenes_k, new_cnt_k, gen_k, channels_k))
+        if ((self._get_str(node_k) or "") != old_node_id or str(scene_id) not in self.sets.get(channels_k, set())
+                or placement_generation <= int(self._get_str(gen_k) or "0")):
             return False
         self._set_str(node_k, new_node_id)
-        self._srem(old_scenes_k, str(scene_id))
-        old_cnt = int(self._get_str(old_cnt_k) or "0")
-        if old_cnt > 0:
-            self._set_str(old_cnt_k, str(old_cnt - 1))
+        self._set_str(gen_k, str(placement_generation))
+        if old_node_id:
+            self._srem(old_scenes_k, str(scene_id))
+            old_cnt = int(self._get_str(old_cnt_k) or "0")
+            if old_cnt > 0:
+                self._set_str(old_cnt_k, str(old_cnt - 1))
         self._sadd(new_scenes_k, str(scene_id))
         new_cnt = int(self._get_str(new_cnt_k) or "0")
         self._set_str(new_cnt_k, str(new_cnt + 1))
-        if placement_generation > 0:
-            self._set_str(gen_k, str(placement_generation))
         return True
 
     async def get_world_channels(self, zone_id: int, conf_id: int) -> list[str]:
@@ -1533,8 +1896,28 @@ class MemorySceneControlStore:
         keys.assert_control_domain_keys((k,))
         return len(self.sets.get(k, set()))
 
+    async def get_node_scenes(self, zone_id: int, node_id: str) -> list[str]:
+        k = keys.node_scenes_key(zone_id, node_id)
+        keys.assert_control_domain_keys((k,))
+        return sorted(self.sets.get(k, set()))
+
+    async def scan_scene_members(
+        self, zone_id: int, scene_id: int, node_id: str, cursor: int,
+    ) -> tuple[int, list[str]]:
+        (k,) = _member_keys(zone_id, scene_id, node_id)
+        keys.assert_control_domain_keys((k,))
+        members = sorted(self.sets.get(k, set()))
+        batch = members[cursor:cursor + config.MEMBER_SCAN_COUNT]
+        following = cursor + len(batch)
+        return (following if following < len(members) else 0), batch
+
+    async def remove_member_text(self, zone_id: int, scene_id: int, node_id: str, member: str) -> None:
+        (k,) = _member_keys(zone_id, scene_id, node_id)
+        keys.assert_control_domain_keys((k,))
+        self._srem(k, member)
+
     async def reserve_best_world_channel(
-        self, candidates: Sequence[WorldChannelCandidate], player_id: int,
+        self, candidates: Sequence[WorldChannelCandidate], player_id: int, soft_cap: int = 0,
     ) -> tuple[int, str, int] | None:
         if not candidates:
             return None
@@ -1545,6 +1928,9 @@ class MemorySceneControlStore:
         for cand in candidates:
             if self._get_str(keys.scene_node_key(cand.zone_id, cand.scene_id)) == cand.node_id:
                 cnt = len(self.sets.get(keys.instance_members_key(cand.zone_id, cand.scene_id), set()))
+                if cnt < soft_cap:
+                    best = cand
+                    break
                 if best_count is None or cnt < best_count:
                     best = cand
                     best_count = cnt
@@ -1586,6 +1972,7 @@ class MemorySceneControlStore:
         require_idle: bool,
         task_fence: DeadNodeTaskFence | None,
         now_unix_sec: int | None,
+        world_conf_id: int = 0,
     ) -> SceneClaimResult:
         token = str(uuid.uuid4())
         now_sec = (self._clock_ms() // 1000) if now_unix_sec is None else int(now_unix_sec)
@@ -1644,6 +2031,9 @@ class MemorySceneControlStore:
                 cur_cnt = int(self._get_str(cnt_k) or "0")
                 if cur_cnt > 0:
                     self._set_str(cnt_k, str(cur_cnt - 1))
+        if world_conf_id:
+            self._srem(keys.world_channels_key(zone_id, world_conf_id), str(scene_id))
+            self._srem(keys.world_draining_set_key(zone_id, world_conf_id), str(scene_id))
         reply = ["claimed", owner_val, agones_gs, source, mirror_flag, *members]
         self.hashes[td_k] = {
             "token": token.encode("utf-8"),
@@ -1672,7 +2062,7 @@ class MemorySceneControlStore:
 
     async def atomic_destroy_instance_force(
         self, *, zone_id: int, scene_id: int, expected_owner: str, kind: str, reason: str,
-        count_owner: bool = True, now_unix_sec: int | None = None,
+        count_owner: bool = True, now_unix_sec: int | None = None, world_conf_id: int = 0,
     ) -> SceneClaimResult:
         return self._claim_scene_teardown(
             zone_id=zone_id,
@@ -1684,6 +2074,7 @@ class MemorySceneControlStore:
             require_idle=False,
             task_fence=None,
             now_unix_sec=now_unix_sec,
+            world_conf_id=world_conf_id,
         )
 
     async def atomic_destroy_orphan_of_dead_node(
@@ -1922,6 +2313,9 @@ class MemoryPlayerPlacementStore:
         self._set(k, rev_txt.encode("ascii"))
         return 1
 
+    async def read_locations(self, player_ids: Sequence[int]) -> list[bytes]:
+        return [self._get(keys.location_key(player_id)) or b"" for player_id in player_ids]
+
     async def read_location_snapshot(self, player_id: int) -> tuple[bytes, str]:
         loc_k, rev_k = keys.location_snapshot_keys(player_id)
         keys.assert_player_domain_keys((loc_k, rev_k))
@@ -1940,10 +2334,25 @@ class MemoryPlayerPlacementStore:
         self._set(k, str(epoch).encode("ascii"))
         return True
 
+    async def get_store_observed_owner_epoch(self, player_id: int) -> int:
+        k = keys.owner_epoch_store_observed_key(player_id)
+        keys.assert_player_domain_keys((k,))
+        return _parse_store_observed_epoch(player_id, self._get(k))
+
     async def get_handoff_marker(self, player_id: int) -> str:
         k = keys.handoff_key(player_id)
         keys.assert_player_domain_keys((k,))
         return self._get_str(k) or ""
+
+    async def get_handoff_fence(self, player_id: int) -> bytes:
+        k = keys.handoff_fence_key(player_id)
+        keys.assert_player_domain_keys((k,))
+        return self.hashes.get(k, {}).get(keys.HANDOFF_FENCE_FIELD, b"")
+
+    async def read_location_and_handoff(self, player_id: int) -> tuple[bytes, str]:
+        loc_k, handoff_k = keys.location_key(player_id), keys.handoff_key(player_id)
+        keys.assert_player_domain_keys((loc_k, handoff_k))
+        return self._get(loc_k) or b"", self._get_str(handoff_k) or ""
 
     async def get_holder_lease(self, player_id: int) -> str:
         k = keys.holder_lease_key(player_id)
@@ -2163,6 +2572,41 @@ class MemoryPlayerPlacementStore:
                 return max(0, now_ms - int(first_str))
         self._set(k, f"{scope}:{now_ms}".encode("utf-8"), ex=ttl_sec)
         return 0
+
+    async def revoke_unqualified_holder(
+        self, *, player_id: int, location_raw: bytes, epoch: int, observed_fence: bytes, revision_tag: str,
+        owner_revision: int,
+    ) -> int:
+        script_keys = keys.unqualified_revoke_keys(player_id)
+        keys.assert_player_domain_keys(script_keys)
+        loc_k, epoch_k, fence_k, handoff_k, wait_k, rev_k, floor_k = script_keys
+        if epoch <= 0:
+            raise ValueError("UNQUALIFIED_REVOKE shape")
+        cur = self._get(loc_k)
+        if cur is None:
+            return 0
+        if cur != location_raw or (self._get_str(rev_k) or "") != revision_tag:
+            return -1
+        floor = keys.optional_revision_text(owner_revision)
+        if floor and self._get_str(floor_k) != floor:
+            return -1
+        if self._get_str(epoch_k) != str(epoch):
+            return -2
+        held = self.hashes.get(fence_k, {}).get(keys.HANDOFF_FENCE_FIELD, b"")
+        if held != observed_fence:
+            return -3
+        if held:
+            parsed = keys.parse_handoff_fence(held)
+            if parsed is None or parsed.owner_epoch >= epoch:
+                return -4
+        marker = self._get_str(handoff_k)
+        if marker is not None:
+            head, sep, saved_at = marker.partition(":")
+            if not (sep and head.isdigit() and saved_at.isdigit()) or int(head) == epoch:
+                return -5
+        self._set(epoch_k, str(epoch + 1).encode("ascii"))
+        self._del(loc_k, wait_k, rev_k)
+        return 1
 
     async def has_channel_switch_cooldown(self, player_id: int) -> bool:
         k = keys.channel_switch_cooldown_key(player_id)

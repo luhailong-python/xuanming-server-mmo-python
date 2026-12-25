@@ -14,6 +14,8 @@ import grpc
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from sqlite_mysql import SqlitePool
+
 
 def _async_test(fn):
     @functools.wraps(fn)
@@ -22,6 +24,7 @@ def _async_test(fn):
 
     return wrapper
 
+from xuanming import metrics
 from xuanming.chat import (
     ActorIdentity,
     CHAT_NODE_TYPE,
@@ -83,7 +86,14 @@ from xuanming.chat.model import (
     TEXT_VERDICT_REJECT,
     normalize_spam_hash,
 )
-from xuanming.chat.sql_store import SCHEMA_FILE, has_retention_attributes
+from xuanming.chat.sql_store import has_retention_attributes
+from xuanming.chat.store import (
+    PLATFORM_RECHECK_LATE_COMMIT_MS,
+    PLATFORM_RECHECK_LEASE_MS,
+    RECHECK_GAVE_UP,
+    RECHECK_PASSED,
+    RECHECK_RETRACTED,
+)
 from xuanming.grpc_runtime import GrpcClient, serve_grpc, session_metadata, verify_service_call
 from xuanming.login.caller_auth import CallerVerifier, SESSION_DETAIL
 from xuanming.protocol import Protocol
@@ -579,9 +589,16 @@ async def test_world_window_single_flight_cancel_isolation_and_epoch_guard():
 
 
 @_async_test
-async def test_report_retract_and_async_platform_recheck():
+async def test_report_retract_and_async_platform_recheck(monkeypatch):
     reviewer = FakeReviewer()
     stack, protocol, client, store, signer, producer, clock = await start_chat_fixture(reviewer=reviewer)
+    service = ChatService(
+        protocol,
+        store,
+        CallerVerifier([signer.public_key()]),
+        world_pusher=KafkaWorldPusher(protocol, producer, generation=2),
+        platform_reviewer=reviewer,
+    )
     async with stack:
         # 1) 正常世界消息 -> 举报 -> 内部撤回
         req = protocol.message(
@@ -691,9 +708,12 @@ async def test_report_retract_and_async_platform_recheck():
             await client.call(CHAT_SVC_PREFIX + "SendChat", req_async.SerializeToString(), metadata=md_async),
         )
         assert resp_async.error_message.id == 0
+        # 节点里由每秒一拍的循环做；循环停下时手上这一批照常做完
+        monkeypatch.setattr("xuanming.chat.service._RECHECK_INTERVAL_SEC", 0)
+        loop = asyncio.create_task(service.run_platform_recheck_loop())
         await asyncio.wait_for(reviewer.platform_done.wait(), timeout=2.0)
-        # 等待后台任务完成撤回与广播
-        await asyncio.sleep(0.05)
+        loop.cancel()
+        await service.close()
 
         assert (102, clock.now_ms()) in store.retracted
         last_bcast = protocol.parse("contracts.kafka.BroadcastToAllEvent", producer.records[-1][2])
@@ -1032,8 +1052,8 @@ async def test_sql_store_policy_hash_unhex_bindings_and_schema_sql():
     assert "UNHEX(%s)" in insert_rep[0][0]
     assert bytes.fromhex(insert_rep[0][1][5]) == b"spam link"
 
-    # 4) 验证 config/chat_schema.sql 包含全部 6 张表且 TTL 属性可识别
-    schema_text = SCHEMA_FILE.read_text("utf-8")
+    # 4) 验证 config/chat_schema.sql 包含全部 9 张表且 TTL 属性可识别
+    schema_text = (Path(__file__).resolve().parents[1] / "config" / "chat_schema.sql").read_text("utf-8")
     for table in (
         "chat_send_authority",
         "chat_policy",
@@ -1041,6 +1061,9 @@ async def test_sql_store_policy_hash_unhex_bindings_and_schema_sql():
         "chat_report",
         "chat_repeat_event",
         "chat_private_daily_target",
+        "chat_platform_recheck",
+        "chat_platform_recheck_claim",
+        "chat_platform_recheck_done",
     ):
         assert f"CREATE TABLE IF NOT EXISTS {table}" in schema_text
     assert has_retention_attributes(schema_text)
@@ -1203,7 +1226,7 @@ async def test_kafka_best_effort_failure_and_actor_rejection_and_limit_clamp():
 
 
 @_async_test
-async def test_sql_store_bootstrap_and_verify_schema():
+async def test_sql_store_verify_schema():
     from xuanming.chat.sql_store import _EXPECTED_COLUMNS, _EXPECTED_INDEXES
 
     class _SchemaCursor:
@@ -1211,7 +1234,6 @@ async def test_sql_store_bootstrap_and_verify_schema():
             self._missing_index = missing_index
             self._nullable_count = nullable_count
             self._rows: list[tuple] = []
-            self.ddls: list[str] = []
 
         async def __aenter__(self):
             return self
@@ -1221,9 +1243,7 @@ async def test_sql_store_bootstrap_and_verify_schema():
 
         async def execute(self, sql: str, params=None) -> None:
             self._rows = []
-            if sql.upper().startswith("CREATE TABLE"):
-                self.ddls.append(sql)
-            elif "FROM information_schema.statistics" in sql:
+            if "FROM information_schema.statistics" in sql:
                 for key, cols_csv in _EXPECTED_INDEXES.items():
                     if self._missing_index and key == "chat_send_authority/idx_chat_rate":
                         continue
@@ -1279,8 +1299,6 @@ async def test_sql_store_bootstrap_and_verify_schema():
     protocol = Protocol()
     cur_ok = _SchemaCursor()
     store_ok = SqlChatStore(_SchemaPool(cur_ok), protocol, FakeActorVerifier(), ChatRules(world_history_cache_ms=0))
-    await store_ok.bootstrap()
-    assert len(cur_ok.ddls) == 6
     await store_ok.verify_schema()
 
     store_bad_idx = SqlChatStore(
@@ -1295,3 +1313,104 @@ async def test_sql_store_bootstrap_and_verify_schema():
     with pytest.raises(RuntimeError, match="NOT NULL"):
         await store_nullable.verify_schema()
 
+
+
+# ---------------------------------------------------------------------------
+# 7. 世界频道平台补审待办：认领、租期、重试、扫描起点
+# ---------------------------------------------------------------------------
+
+
+def _recheck_store(kind: str, protocol: Protocol, clock: FakeClock):
+    options = {"reviewer": FakeReviewer()}
+    options["reviewer"].sync_handler = lambda *_: ReviewResult(verdict=REVIEW_PASS, pending_platform_review=True)
+    rules = ChatRules(world_channel_cooldown_ms=0, world_history_cache_ms=0)
+    if kind == "memory":
+        return MemoryChatStore(protocol, FakeActorVerifier(), rules, clock_ms=clock.now_ms, **options)
+    pool = SqlitePool("chat")
+    pool.db.create_function("now_ms", 0, clock.now_ms)
+    return SqlChatStore(pool, protocol, FakeActorVerifier(), rules, **options)
+
+
+async def _send_world(store, protocol: Protocol, player_id: int, content: str) -> int:
+    request = protocol.message(
+        "chatpb.SendChatRequest",
+        request_id=f"recheck-{player_id}",
+        message=protocol.message("chatpb.ChatMessage", channel=CHANNEL_WORLD, content=content),
+    )
+    return int((await store.send(ActorIdentity(player_id, f"acc_{player_id}", 1), request)).message.send_time_ms)
+
+
+@pytest.mark.parametrize("kind", ["memory", "sql"])
+@_async_test
+async def test_platform_recheck_claims_retries_and_scan_start(kind, monkeypatch, caplog):
+    monkeypatch.setattr("xuanming.chat.store.PLATFORM_RECHECK_PAGE_ROWS", 2)  # 每两条翻一页
+    protocol = Protocol()
+    clock = FakeClock()
+    store = _recheck_store(kind, protocol, clock)
+
+    def seen(tasks):
+        return [(t.sender_player_id, t.attempt, t.content) for t in tasks]
+
+    # 同一毫秒里的几条也按键翻页，不漏不重；送的是去掉首尾空白的原文
+    at = [await _send_world(store, protocol, player, f" text {player} ") for player in (5, 3, 4, 1)]
+    clock.advance_ms(7)
+    late = await _send_world(store, protocol, 2, "late one")
+    assert seen(await store.claim_platform_rechecks(2)) == [(1, 0, "text 1"), (3, 0, "text 3")]
+    # 前面的在租期里就跳过去，后面的新消息照样认领得到；同时来的两次认领各拿各的
+    first, second = await asyncio.gather(store.claim_platform_rechecks(16), store.claim_platform_rechecks(16))
+    assert sorted(seen(first + second)) == [(2, 0, "late one"), (4, 0, "text 4"), (5, 0, "text 5")]
+    assert await store.claim_platform_rechecks(16) == []
+
+    await store.finish_platform_recheck(1, at[3], RECHECK_PASSED)
+    await store.finish_platform_recheck(1, at[3], RECHECK_GAVE_UP)  # 记过就不再改
+    await store.finish_platform_recheck(3, at[1], RECHECK_PASSED)
+    await store.finish_platform_recheck(4, at[2], RECHECK_PASSED)
+    assert await store.retract_world(5, at[0], "ops") == (True, 0)
+
+    # 租期过了：运维撤掉的不再送平台，没做完的再试；第四次只报用完
+    for attempt in (1, 2):
+        clock.advance_ms(PLATFORM_RECHECK_LEASE_MS)
+        tasks = await store.claim_platform_rechecks(16)
+        assert seen(tasks) == [(5, attempt, ""), (2, attempt, "late one")]
+        assert [t.already_retracted for t in tasks] == [True, False]
+    clock.advance_ms(PLATFORM_RECHECK_LEASE_MS)
+    for _ in range(2):  # 用完的不占租期，直到记下结局
+        tasks = await store.claim_platform_rechecks(16)
+        assert [(t.sender_player_id, t.attempt, t.exhausted) for t in tasks] == [(5, 3, True), (2, 3, True)]
+    assert store._recheck_scan_from_ms <= at[0]
+    await store.finish_platform_recheck(5, at[0], RECHECK_RETRACTED)
+    await store.finish_platform_recheck(2, late, RECHECK_GAVE_UP)
+
+    # 都有结局了：起点往前挪，最近一分钟的每轮重看（晚提交的才不会漏），再早的不再读
+    clock.advance_ms(10 * 60_000)
+    assert await store.claim_platform_rechecks(16) == []
+    assert store._recheck_scan_from_ms == clock.now_ms() - PLATFORM_RECHECK_LATE_COMMIT_MS
+    await _send_world(store, protocol, 9, "new one")
+    assert seen(await store.claim_platform_rechecks(16)) == [(9, 0, "new one")]
+
+    # 三分钟还没有结局就告警，一分钟最多一条
+    clock.advance_ms(181_000)
+    assert "backlog" not in caplog.text
+    assert seen(await store.claim_platform_rechecks(16)) == [(9, 1, "new one")]
+    await store.claim_platform_rechecks(16)
+    assert caplog.text.count("without a verdict has waited 181s") == 1
+    assert "chat_world_platform_recheck_lag_seconds 181.0\n" in metrics.render()
+
+
+@_async_test
+async def test_platform_recheck_checks_a_batch_at_once():
+    protocol = Protocol()
+    store = _recheck_store("memory", protocol, FakeClock())
+    everyone_in = asyncio.Barrier(3)
+
+    class _Slow:
+        async def check_platform_text(self, scene, player_id, text, *, account=""):
+            await everyone_in.wait()  # 一条一条做的话永远等不齐
+            return ReviewResult(verdict=REVIEW_PASS)
+
+    for player in (1, 2, 3):
+        await _send_world(store, protocol, player, f"text {player}")
+    service = ChatService(protocol, store, CallerVerifier([]), platform_reviewer=_Slow())
+    results = await asyncio.wait_for(service.run_platform_recheck_once(), timeout=2.0)
+    assert [(player, outcome) for player, _, outcome in results] == [(p, RECHECK_PASSED) for p in (1, 2, 3)]
+    assert await service.run_platform_recheck_once() == []

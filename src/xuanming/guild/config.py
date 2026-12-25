@@ -20,8 +20,9 @@ DEFAULT_GRPC_PORT = 50310
 DEFAULT_LEASE_TTL_SEC = 60
 MIN_HMAC_SECRET_BYTES = 32
 DEFAULT_TERMINAL_RETENTION_DAYS = 30
-MIN_TERMINAL_RETENTION_DAYS = 7
-MAX_TERMINAL_RETENTION_DAYS = 365
+MIN_RETENTION_DAYS = 7
+MAX_RETENTION_DAYS = 365
+MAX_CLEANUP_INTERVAL_MINUTES = 1440
 MAX_APPLICATION_QUOTA_PER_MINUTE = 600
 
 _TOML_FORBIDDEN_FIELDS = frozenset((
@@ -55,7 +56,7 @@ def load_optional_secret(environ, env_name: str, *, required: bool) -> bytes:
 class GuildConfig:
     """guild 节点配置：由 ``[guild_node]`` 与环境变量组装。"""
 
-    node_id: int = 109
+    node_id: int = 0  # 0 = 登记到 etcd 时自动占号
     host: str = "0.0.0.0"
     grpc_port: int = DEFAULT_GRPC_PORT
     advertise_host: str = ""
@@ -76,12 +77,20 @@ class GuildConfig:
     content_guard: str = ""
     content_guard_optional: bool = False
     redis: str = ""
+    player_redis: str = ""  # 玩家域：会话、位置、同步摘要；留空与 redis 同一个
+    scene_control_redis: str = ""  # 场景控制域：分线目录、落地唤醒；留空时分线目录读 redis，唤醒不订
+    redis_cluster: bool = False  # 三处都是 Redis Cluster
+    kafka: str = ""
+    kafka_generation: int = 1
+    kafka_partitions: int = 256
+    result_topic: str = "match-results"
     tables_dir: str = ""
-    bootstrap_schema: bool = False
     application_quota_per_minute: int = 10
     asset_op_enabled: bool = False
     asset_op_lease_ms: int = 10_000
     terminal_retention_days: int = DEFAULT_TERMINAL_RETENTION_DAYS
+    counter_retention_days: int = 30
+    cleanup_interval_minutes: int = 10
     trials_enabled: bool = False
     match_service: str = ""
     asset_op_secret: bytes = b""
@@ -107,10 +116,15 @@ class GuildConfig:
         raw.setdefault("release_track", settings.release_track)
         raw.setdefault("data_service", settings.data_service)
         raw.setdefault("redis", settings.redis)
-        if not raw.get("advertise_host"):
-            pod_ip = environ.get("POD_IP", "").strip()
-            if pod_ip:
-                raw["advertise_host"] = pod_ip
+        raw.setdefault("player_redis", settings.redis)
+        raw.setdefault("scene_control_redis", settings.scene_control_redis)
+        raw.setdefault("redis_cluster", settings.redis_cluster)
+        raw.setdefault("kafka", settings.kafka)
+        raw.setdefault("kafka_generation", settings.kafka_generation)
+        raw.setdefault("kafka_partitions", settings.kafka_partitions)
+        raw.setdefault("match_service", settings.match)
+        if pod_ip := environ.get("POD_IP", "").strip():  # 副本各登记各的地址；advertise_host 写的是几个副本共用的服务名
+            raw["advertise_host"] = pod_ip
 
         asset_op_enabled = bool(raw.get("asset_op_enabled", False))
         trials_enabled = bool(raw.get("trials_enabled", False))
@@ -126,7 +140,7 @@ class GuildConfig:
         return config
 
     def validate(self, *, settings: Settings | None = None) -> None:
-        if not 0 < self.node_id < (1 << 17):
+        if not 0 <= self.node_id < (1 << 17):
             raise ValueError(f"guild node_id invalid: {self.node_id}")
         if not 0 <= self.grpc_port <= 65535:
             raise ValueError(f"guild grpc_port invalid: {self.grpc_port}")
@@ -148,10 +162,13 @@ class GuildConfig:
             raise ValueError(
                 f"guild application_quota_per_minute must be within [1, {MAX_APPLICATION_QUOTA_PER_MINUTE}]"
             )
-        if not MIN_TERMINAL_RETENTION_DAYS <= self.terminal_retention_days <= MAX_TERMINAL_RETENTION_DAYS:
-            raise ValueError(
-                f"guild terminal_retention_days must be within [{MIN_TERMINAL_RETENTION_DAYS}, {MAX_TERMINAL_RETENTION_DAYS}]"
-            )
+        for name in ("terminal_retention_days", "counter_retention_days"):
+            if not MIN_RETENTION_DAYS <= getattr(self, name) <= MAX_RETENTION_DAYS:
+                raise ValueError(f"guild {name} must be within [{MIN_RETENTION_DAYS}, {MAX_RETENTION_DAYS}]")
+        if not 1 <= self.cleanup_interval_minutes <= MAX_CLEANUP_INTERVAL_MINUTES:
+            raise ValueError(f"guild cleanup_interval_minutes must be within [1, {MAX_CLEANUP_INTERVAL_MINUTES}]")
+        if self.kafka_generation < 1 or self.kafka_partitions < 1:
+            raise ValueError("guild kafka generation/partitions must be >= 1")
         if self.asset_op_enabled and len(self.asset_op_secret) < MIN_HMAC_SECRET_BYTES:
             raise ValueError(f"{ASSET_OP_SECRET_ENV} must be at least {MIN_HMAC_SECRET_BYTES} bytes")
         if self.trials_enabled:

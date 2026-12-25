@@ -9,6 +9,7 @@ import random
 import grpc
 import pytest
 
+from xuanming import metrics
 from xuanming.client_rpc_router.breaker import EndpointCircuitBreaker
 from xuanming.client_rpc_router.config import RouterConfig, parse_release_track
 from xuanming.client_rpc_router.discovery import NodeEntry, TargetDirectory, aperture_subset_indices
@@ -144,6 +145,10 @@ def test_router_forward_end_to_end_with_gate_forwarder_and_metadata_echo():
             with pytest.raises(grpc.aio.AioRpcError) as exc_info:
                 await client.call("/client_rpc_router.ClientRpcRouter/Forward", fwd_req.SerializeToString())
             assert exc_info.value.code() == grpc.StatusCode.UNAUTHENTICATED
+            text = metrics.render()
+            assert 'client_rpc_router_forward_by_track_total{release_track="stable",outcome="ok"} 1\n' in text
+            assert 'client_rpc_router_forward_by_track_total{release_track="stable",outcome="missing_session"} 1\n' in text
+            assert 'client_rpc_router_forward_by_track_seconds_count{release_track="stable"} 2\n' in text
 
             # 3) 错误业务包（未知消息、非客户端消息、非法 release_track、无目标区）都必须回显 x-session-detail-bin
             session_bytes = base64.b64encode(b"session-payload")

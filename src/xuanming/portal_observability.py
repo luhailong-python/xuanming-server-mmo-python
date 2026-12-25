@@ -1,4 +1,4 @@
-"""Honest portal health, bounded metrics and local W3C trace propagation."""
+"""Honest portal health, HTTP metrics and local W3C trace propagation."""
 
 import asyncio
 import contextvars
@@ -6,14 +6,17 @@ import importlib.metadata
 import logging
 import secrets
 import time
-from collections import Counter, defaultdict
 
 from aiohttp import web
 
+from .metrics import Counter, render
 from .portal_sql import connection
 
 _LOG = logging.getLogger(__name__)
 _trace_id = contextvars.ContextVar("portal_trace_id", default=None)
+_HTTP_REQUESTS = Counter("portal_http_requests_total", "HTTP requests handled by the portal.", ("method", "route", "status"))
+_HTTP_SECONDS = Counter(
+    "portal_http_request_seconds_total", "Time spent handling portal requests.", ("method", "route", "status"))
 
 
 def trace_metadata():
@@ -25,12 +28,9 @@ def trace_metadata():
 
 
 class Metrics:
-    def __init__(self):
-        self.http_count = Counter()
-        self.http_seconds = defaultdict(float)
-        self.rate_decisions = Counter()
-        self.rate_fail_open = Counter()
-        self.ready = False
+    """Whether this portal serves traffic, plus the middleware that counts it. The numbers live in the process-wide registry."""
+
+    ready = False
 
     @web.middleware
     async def instrument(self, request, handler):
@@ -52,43 +52,12 @@ class Metrics:
             resource = request.match_info.route.resource
             route = resource.canonical if resource else "UNKNOWN"
             method = request.method if request.method in {"GET", "POST", "PUT", "DELETE", "HEAD"} else "OTHER"
-            key = method, route, status
-            self.http_count[key] += 1
-            self.http_seconds[key] += elapsed
+            labels = dict(method=method, route=route, status=status)
+            _HTTP_REQUESTS.inc(**labels)
+            _HTTP_SECONDS.inc(elapsed, **labels)
             _LOG.info("portal request method=%s route=%s status=%d trace_id=%s duration_ms=%.1f",
                       method, route, status, trace, elapsed * 1000)
             _trace_id.reset(token)
-
-    def render(self, db):
-        lines = [
-            "# HELP portal_http_requests_total HTTP requests handled by the portal.",
-            "# TYPE portal_http_requests_total counter",
-        ]
-        for (method, route, status), value in sorted(self.http_count.items()):
-            labels = f'method="{method}",route="{_label(route)}",status="{status}"'
-            lines.append(f"portal_http_requests_total{{{labels}}} {value}")
-        lines.extend(("# HELP portal_http_request_seconds_total Time spent handling portal requests.",
-                      "# TYPE portal_http_request_seconds_total counter"))
-        for (method, route, status), value in sorted(self.http_seconds.items()):
-            labels = f'method="{method}",route="{_label(route)}",status="{status}"'
-            lines.append(f"portal_http_request_seconds_total{{{labels}}} {value:.9f}")
-        lines.extend(("# HELP gateway_rate_limit_decisions_total Portal rate limit decisions.",
-                      "# TYPE gateway_rate_limit_decisions_total counter"))
-        for outcome, value in sorted(self.rate_decisions.items()):
-            lines.append(f'gateway_rate_limit_decisions_total{{outcome="{outcome}"}} {value}')
-        lines.extend(("# HELP gateway_rate_limit_fail_open_total Portal Redis limiter bypass decisions.",
-                      "# TYPE gateway_rate_limit_fail_open_total counter"))
-        for reason, value in sorted(self.rate_fail_open.items()):
-            lines.append(f'gateway_rate_limit_fail_open_total{{reason="{reason}"}} {value}')
-        # aiomysql exposes actual pool counts. Do not present fabricated
-        # Hikari statistics under the old JVM metric names.
-        for name, value in (("size", db.size), ("free", db.freesize), ("max", db.maxsize)):
-            lines.append(f"portal_mysql_pool_connections{{state=\"{name}\"}} {value}")
-        return "\n".join(lines) + "\n"
-
-
-def _label(value):
-    return value.replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
 
 
 async def _mysql_health(db):
@@ -131,7 +100,7 @@ def create_management_app(deps):
         return web.json_response({"build": {"version": version}})
 
     async def prometheus(_request):
-        return web.Response(text=deps.metrics.render(deps.db), content_type="text/plain")
+        return web.Response(text=render(), content_type="text/plain")
 
     app.router.add_get("/actuator/health/liveness", live)
     app.router.add_get("/actuator/health/readiness", ready)

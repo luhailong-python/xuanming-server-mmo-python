@@ -24,7 +24,8 @@ def test_drain_lease_routes_ticket_and_closes_lingering_connection():
         ticket = protocol.message("GateTokenPayload", gate_node_id=2, zone_id=2,
                                   player_id=45, expire_timestamp=int(time.time()) + 60)
         response = protocol.message("loginpb.GateMigrationResponse", result=1, target_gate_ip="127.0.0.1",
-                                    target_gate_port=1234, token_payload=ticket.SerializeToString(),
+                                    target_gate_port=1234, target_gate_ws_url="wss://play.example.com/10.0.0.9/8616",
+                                    token_payload=ticket.SerializeToString(),
                                     token_signature=b"signature", token_deadline=int(time.time()) + 60)
         calls = []
 
@@ -57,6 +58,7 @@ def test_drain_lease_routes_ticket_and_closes_lingering_connection():
             assert content.message_id == protocol.message_ids["SceneClientPlayerCommonRedirectToGate"]
             notify = protocol.parse("RedirectToGateNotify", content.serialized_message)
             assert notify.target_port == 1234 and notify.token_payload == ticket.SerializeToString()
+            assert notify.target_ws_url == "wss://play.example.com/10.0.0.9/8616"
             now[0] += 60
             drain.tick()
             assert session.writer.closed

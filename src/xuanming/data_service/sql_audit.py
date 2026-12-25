@@ -1,8 +1,15 @@
-"""快照元数据、交易流水查询与 GM 批量回收的 SQL 存储混入（对齐 Go ``snapshot_store.go`` / ``transaction_log_store.go`` / ``recall_store.go``）。"""
+"""快照、流水与 GM 批量回收的 SQL 存储混入（对齐 Go ``snapshot_store.go`` / ``transaction_log_store.go`` / ``recall_store.go``）。
 
+这几张表都在流水库 ``self.ledger``，不跟目录分片。
+"""
+
+import asyncio
 import logging
+import random
+
 import pymysql
 
+from .. import portal_sql
 from .errors import RecallBatchExists, RecallBatchNotFound, RecallOpNotFound, RecallSourceConsumed
 from .model import (
     RECALL_BATCH_FINISHED,
@@ -18,6 +25,18 @@ from .model import (
 from .recall import RECALL_AUDIT_TYPE, RECALL_STREAM_GM_RECALL, RECALL_TX_TYPE
 
 logger = logging.getLogger(__name__)
+
+# transaction_log、player_snapshot 的分桶列 shard = 行号 % 16，按时间的索引都有它打头，写入才不全挤在末尾一段。
+# 没有玩家条件的查询要把 16 个桶都列出来，否则那些索引用不上；按玩家查不带它。上线后不能改
+# （docs/design/launch-irreversible-parameters.md 1.7）。
+AUDIT_SHARDS = 16
+_EVERY_AUDIT_SHARD = f"shard IN ({','.join(map(str, range(AUDIT_SHARDS)))})"
+
+TRANSACTION_LOG_COLUMNS = ("tx_id,timestamp_sec,tx_type,from_player,to_player,item_uuid,item_config_id,item_quantity,"
+                           "currency_type,currency_delta,balance_before,balance_after,correlation_id,extra,zone_id,shard")
+PLAYER_SNAPSHOT_COLUMNS = ("id,player_id,zone_id,snapshot_type,created_at,reason,operator,data,snapshot_guid,source,shard")
+_PURGE_TIME_COLUMN = {"player_snapshot": ("snap", "created_at"), "transaction_log": ("txlog", "timestamp_sec")}
+_PURGE_BATCH_ROWS, _PURGE_BATCHES_PER_SHARD, _PURGE_PAUSE_SEC = 500, 128, 0.05
 
 _DUP_ENTRY = 1062
 _SOURCE_CHUNK = 500
@@ -59,7 +78,7 @@ class _SqlAuditMixin:
                 "ORDER BY created_at DESC LIMIT %s"
             )
             args = (player_id, limit)
-        _, rows = await self._one(sql, args)
+        _, rows = await self._one(self.ledger, sql, args)
         return [
             {
                 "snapshot_id": int(r[0]),
@@ -74,7 +93,61 @@ class _SqlAuditMixin:
             for r in rows
         ]
 
+    async def insert_player_snapshots(self, rows: list[tuple]) -> None:
+        """落一批存档快照。行号直接用 snapshot_guid：它和别的行号出自同一个发号计数器，不会撞；重放撞主键，什么也不改。"""
+        for row in rows:
+            data = row[7]
+            await self._one(
+                self.ledger, f"INSERT INTO player_snapshot({PLAYER_SNAPSHOT_COLUMNS}) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,UNHEX(%s),%s,%s,%s) ON DUPLICATE KEY UPDATE id=id",
+                (*row[:7], data.hex(), *row[8:], row[0] % AUDIT_SHARDS))
+
     # -- transaction log -----------------------------------------------------------------------------
+    async def insert_transaction_logs(self, rows: list[tuple]) -> None:
+        """落一批流水，重放的被主键忽略。按 tx_id 升序拼：两个副本手里的批重叠时按同一个顺序取锁，不会互等成死锁。"""
+        values = [value for row in sorted(rows) for value in (*row, row[0] % AUDIT_SHARDS)]
+        marks = ",".join([f"({_marks(len(rows[0]) + 1)})"] * len(rows))
+        await self._one(self.ledger, f"INSERT IGNORE INTO transaction_log({TRANSACTION_LOG_COLUMNS}) VALUES {marks}", values)
+
+    async def purge_expired_audit(self, table: str, older_than_sec: int) -> tuple[int, bool]:
+        """删一张审计表里早于 ``older_than_sec`` 的行，返回 (删了几行, 这一轮的名额用完了没有)。
+
+        按桶删，每批拿一次这个桶的命名锁：几个副本同时在清时各删各的桶，不会都挤在同一批最老的行上互相等。锁只为不重复干活。
+        """
+        code, column = _PURGE_TIME_COLUMN[table]
+        start, deleted, behind = random.randrange(AUDIT_SHARDS), 0, False
+        for offset in range(AUDIT_SHARDS):
+            shard = (start + offset) % AUDIT_SHARDS
+            for _ in range(_PURGE_BATCHES_PER_SHARD):
+                count = await self._purge_batch(table, column, f"ds_audit_retention.{code}.{shard:02d}", shard, older_than_sec)
+                deleted += count
+                if count < _PURGE_BATCH_ROWS:
+                    break
+                await asyncio.sleep(_PURGE_PAUSE_SEC)
+            else:
+                behind = True
+        return deleted, behind
+
+    async def oldest_audit_time(self, table: str) -> int | None:
+        """这张审计表里最老一行的时刻（秒），空表是 None。逐桶取，每桶只碰索引的第一条。"""
+        _, column = _PURGE_TIME_COLUMN[table]
+        found = [rows[0][0] for shard in range(AUDIT_SHARDS)
+                 for _, rows in [await self._one(self.ledger, f"SELECT MIN({column}) FROM {table} WHERE shard=%s", (shard,))]]
+        return min((oldest for oldest in found if oldest is not None), default=None)
+
+    async def _purge_batch(self, table: str, column: str, lock: str, shard: int, older_than_sec: int) -> int:
+        async with portal_sql.connection(self.ledger) as conn, conn.cursor() as cursor:
+            await cursor.execute("SELECT GET_LOCK(%s, 0)", (lock,))
+            if (await cursor.fetchone())[0] != 1:
+                return 0
+            await cursor.execute(f"DELETE FROM {table} WHERE shard=%s AND {column}<%s LIMIT %s",
+                                 (shard, older_than_sec, _PURGE_BATCH_ROWS))
+            count = cursor.rowcount
+            # 出错时不走到这里：连接会被丢弃，锁随会话结束由服务端放掉。
+            await cursor.execute("SELECT RELEASE_LOCK(%s)", (lock,))
+            await cursor.fetchone()
+            return count
+
     async def query_transaction_log(
         self,
         *,
@@ -102,6 +175,8 @@ class _SqlAuditMixin:
         elif player_id > 0:
             conds.append("(from_player=%s OR to_player=%s)")
             args.extend([player_id, player_id])
+        else:
+            conds.append(_EVERY_AUDIT_SHARD)
         if time_start > 0:
             conds.append("timestamp_sec>=%s")
             args.append(time_start)
@@ -125,10 +200,10 @@ class _SqlAuditMixin:
             args.append(currency_type)
 
         where = (" WHERE " + " AND ".join(conds)) if conds else ""
-        _, cnt_rows = await self._one(f"SELECT COUNT(*) FROM transaction_log{where}", args)
+        _, cnt_rows = await self._one(self.ledger, f"SELECT COUNT(*) FROM transaction_log{where}", args)
         total = int(cnt_rows[0][0]) if cnt_rows else 0
         _, rows = await self._one(
-            "SELECT tx_id, timestamp_sec, tx_type, from_player, to_player, item_uuid, item_config_id, "
+            self.ledger, "SELECT tx_id, timestamp_sec, tx_type, from_player, to_player, item_uuid, item_config_id, "
             "item_quantity, currency_type, currency_delta, balance_before, balance_after, correlation_id, extra "
             f"FROM transaction_log{where} ORDER BY timestamp_sec DESC LIMIT %s OFFSET %s",
             [*args, limit, offset],
@@ -187,14 +262,14 @@ class _SqlAuditMixin:
         }
 
     async def read_recall_batch(self, request_id: int) -> dict:
-        _, rows = await self._one(f"SELECT {_BATCH_COLUMNS} FROM gm_recall_batch WHERE request_id=%s", (request_id,))
+        _, rows = await self._one(self.ledger, f"SELECT {_BATCH_COLUMNS} FROM gm_recall_batch WHERE request_id=%s", (request_id,))
         if not rows:
             raise RecallBatchNotFound(request_id)
         return self._row_to_batch(rows[0])
 
     async def list_recall_ops(self, request_id: int) -> list[dict]:
         _, rows = await self._one(
-            "SELECT op_id,player_id,status,currency_type,item_config_id,requested,taken,debt,shortfall,"
+            self.ledger, "SELECT op_id,player_id,status,currency_type,item_config_id,requested,taken,debt,shortfall,"
             "last_reason,attempts FROM gm_recall_op WHERE request_id=%s ORDER BY op_id",
             (request_id,),
         )
@@ -219,7 +294,7 @@ class _SqlAuditMixin:
         consumed: set[int] = set()
         for chunk in _chunks(list(dict.fromkeys(tx_ids)), _SOURCE_CHUNK):
             _, rows = await self._one(
-                f"SELECT tx_id FROM gm_recall_source WHERE tx_id IN ({_marks(len(chunk))})", chunk,
+                self.ledger, f"SELECT tx_id FROM gm_recall_source WHERE tx_id IN ({_marks(len(chunk))})", chunk,
             )
             consumed.update(int(r[0]) for r in rows)
         return consumed
@@ -229,7 +304,7 @@ class _SqlAuditMixin:
         manual, batch = False, False
         for chunk in _chunks(list(dict.fromkeys(tx_ids)), _SOURCE_CHUNK):
             _, rows = await self._one(
-                f"SELECT op_id FROM gm_recall_source WHERE tx_id IN ({_marks(len(chunk))})", chunk,
+                self.ledger, f"SELECT op_id FROM gm_recall_source WHERE tx_id IN ({_marks(len(chunk))})", chunk,
             )
             for (op_id,) in rows:
                 if int(op_id) == 0:
@@ -241,12 +316,87 @@ class _SqlAuditMixin:
     async def insert_recall_audit(self, target_time: int, affected: int, failed: int, reason: str,
                                   operator: str, now_ms: int) -> None:
         audit_id, _ = await self.allocate(1)
-        await self._one(
+        await self._tx(self.ledger, lambda cursor: self._write_recall_audit(
+            cursor, audit_id, target_time, affected, failed, reason, operator, now_ms))
+
+    @staticmethod
+    async def _write_recall_audit(cursor, audit_id: int, target_time: int, affected: int, failed: int, reason: str,
+                                  operator: str, now_ms: int) -> None:
+        await cursor.execute(
             "INSERT INTO rollback_audit_log(id,player_id,zone_id,rollback_type,snapshot_id_used,"
             "pre_rollback_snapshot_id,target_time,players_affected,players_failed,orphans_cleaned,"
             "reason,operator,created_at) VALUES (%s,0,0,%s,0,0,%s,%s,%s,0,%s,%s,%s)",
             (audit_id, RECALL_AUDIT_TYPE, target_time, affected, failed, reason, operator, now_ms // 1000),
         )
+
+    async def _lock_recall_batch(self, cursor, request_id: int) -> dict:
+        await cursor.execute(f"SELECT {_BATCH_COLUMNS} FROM gm_recall_batch WHERE request_id=%s FOR UPDATE",
+                             (request_id,))
+        row = await cursor.fetchone()
+        if row is None:
+            raise RecallBatchNotFound(request_id)
+        return self._row_to_batch(row)
+
+    async def _advance_recall_batch(self, cursor, batch: dict, audit_id: int, now_ms: int, closed: int, *,
+                                    complete: int = 0, with_shortfall: int = 0, failed: int = 0,
+                                    taken: int = 0, debt: int = 0, shortfall: int = 0) -> None:
+        """批次行上未结束的指令减 closed、累计结果；减到 0 就结束批次并写结束审计。调用方持批次行锁。"""
+        if batch["open_ops"] < closed:  # 只可能是人动过库，停在这里，不把计数减成负的
+            raise RuntimeError(f"recall batch {batch['request_id']} open_ops={batch['open_ops']} smaller than {closed}")
+        left = batch["open_ops"] - closed
+        await cursor.execute(
+            "UPDATE gm_recall_batch SET open_ops=%s,state=%s,finished_ms=%s,updated_ms=%s,"
+            "ops_complete=ops_complete+%s,ops_shortfall=ops_shortfall+%s,ops_failed=ops_failed+%s,"
+            "amount_taken=amount_taken+%s,amount_debt=amount_debt+%s,amount_shortfall=amount_shortfall+%s "
+            "WHERE request_id=%s",
+            (left, batch["state"] if left else RECALL_BATCH_FINISHED, batch["finished_ms"] if left else now_ms, now_ms,
+             complete, with_shortfall, failed, taken, debt, shortfall, batch["request_id"]))
+        if left:
+            return
+        await cursor.execute(
+            "SELECT COUNT(DISTINCT CASE WHEN taken>0 OR debt>0 THEN player_id END),"
+            "COUNT(DISTINCT CASE WHEN shortfall>0 THEN player_id END) FROM gm_recall_op WHERE request_id=%s",
+            (batch["request_id"],))
+        affected, short = await cursor.fetchone()
+        await self._write_recall_audit(
+            cursor, audit_id, batch["time_start"], int(affected), int(short),
+            f"batch_recall FINISHED request_id={batch['request_id']} ops={batch['op_count']}: {batch['reason']}",
+            batch["operator"], now_ms)
+
+    async def _settle_recall_op(self, cursor, op_id: int, source: int, target: int, audit_id: int, now_ms: int, *,
+                                line=None, answer: tuple[int, int] | None = None, resolved_by: str = "",
+                                resolution: str = "", witness: tuple[int, int, int] | None = None) -> bool:
+        """一行走到终局：批次行 → 指令行 → 批次计数，同一个事务。行已经不在 source 状态就什么都不改，回 False。
+
+        line 是 scene 的回收明细，没有就整行算缺口。answer 是终结所凭的 scene 答复（结局、原因码）；人工终结与角色已删
+        不是 scene 的答复，那三列留着最后一次投递时实际回的是什么。witness 只有人工终结带：读证据之后有人领过、发过或
+        排过这一行，那一次投递可能已经让 scene 扣了，证据作废。
+        """
+        await cursor.execute("SELECT request_id FROM gm_recall_op WHERE op_id=%s", (op_id,))
+        row = await cursor.fetchone()
+        if row is None:
+            raise RecallOpNotFound(op_id)
+        batch = await self._lock_recall_batch(cursor, int(row[0]))
+        await cursor.execute("SELECT status,requested,lease_until_ms,last_send_ms,attempts FROM gm_recall_op "
+                             "WHERE op_id=%s FOR UPDATE", (op_id,))
+        status, requested, *quiet = (int(value) for value in await cursor.fetchone())
+        if status != source or witness is not None and tuple(quiet) != witness:
+            return False
+        taken, debt, shortfall = (line.taken, line.debt, line.shortfall) if line is not None else (0, 0, requested)
+        if target in (RECALL_OP_REJECTED, RECALL_OP_ABORTED, RECALL_OP_ROLE_GONE):
+            # 确定没回收到东西，流水放回去。部分应用的不放：可能已经扣过了，再回收一遍就是重复
+            await cursor.execute("DELETE FROM gm_recall_source WHERE op_id=%s", (op_id,))
+        answered = "durable=1,last_outcome=%s,last_reason=%s," if answer is not None else ""
+        await cursor.execute(
+            f"UPDATE gm_recall_op SET status=%s,{answered}lease_until_ms=0,updated_ms=%s,taken=%s,debt=%s,shortfall=%s,"
+            "resolved_by=%s,resolve_reason=%s WHERE op_id=%s",
+            (target, *(answer or ()), now_ms, taken, debt, shortfall, resolved_by, resolution, op_id))
+        applied = target == RECALL_OP_APPLIED
+        await self._advance_recall_batch(
+            cursor, batch, audit_id, now_ms, 1, complete=int(applied and not shortfall),
+            with_shortfall=int(applied and shortfall > 0), failed=int(not applied),
+            taken=taken, debt=debt, shortfall=shortfall)
+        return True
 
     async def create_recall_batch(self, batch: dict, ops: list[dict], now_ms: int) -> None:
         """原子冻结批次、全部指令行、消费来源流水与受理审计。"""
@@ -296,14 +446,9 @@ class _SqlAuditMixin:
                 f"batch_recall ACCEPTED request_id={batch['request_id']} plan={batch['plan_digest'].hex()} "
                 f"ops={batch['op_count']} players={batch['player_count']}: {batch['reason']}"
             )
-            await cursor.execute(
-                "INSERT INTO rollback_audit_log(id,player_id,zone_id,rollback_type,snapshot_id_used,"
-                "pre_rollback_snapshot_id,target_time,players_affected,players_failed,orphans_cleaned,"
-                "reason,operator,created_at) VALUES (%s,0,0,%s,0,0,%s,0,0,0,%s,%s,%s)",
-                (audit_id, RECALL_AUDIT_TYPE, batch["time_start"], reason, batch["operator"], now_ms // 1000),
-            )
+            await self._write_recall_audit(cursor, audit_id, batch["time_start"], 0, 0, reason, batch["operator"], now_ms)
 
-        await self._tx(work)
+        await self._tx(self.ledger, work)
 
     async def cancel_recall_batch(self, request_id: int, operator: str, reason: str, now_ms: int) -> None:
         """取消批次：PLANNED 直接置 CANCELLED 并释放来源流水，PENDING 设置 deadline_ms=now_ms。"""
@@ -311,16 +456,10 @@ class _SqlAuditMixin:
         finish_audit, _ = await self.allocate(1)
 
         async def work(cursor):
-            await cursor.execute(
-                f"SELECT {_BATCH_COLUMNS} FROM gm_recall_batch WHERE request_id=%s FOR UPDATE",
-                (request_id,),
-            )
-            row = await cursor.fetchone()
-            if row is None:
-                raise RecallBatchNotFound(request_id)
-            batch = self._row_to_batch(row)
+            batch = await self._lock_recall_batch(cursor, request_id)
             if batch["cancelled_ms"] != 0 or batch["state"] == RECALL_BATCH_FINISHED:
                 return
+            # 先改后数：派发不碰批次行，批次行锁挡不住它。先数的话会把正被派发走的行也算进去，批次提前结束
             await cursor.execute(
                 "UPDATE gm_recall_op SET status=%s,shortfall=requested,updated_ms=%s "
                 "WHERE request_id=%s AND status=%s",
@@ -346,32 +485,13 @@ class _SqlAuditMixin:
                 (now_ms, now_ms, request_id),
             )
             audit_reason = f"batch_recall CANCELLED request_id={request_id} unsent={unsent}: {reason}"
-            await cursor.execute(
-                "INSERT INTO rollback_audit_log(id,player_id,zone_id,rollback_type,snapshot_id_used,"
-                "pre_rollback_snapshot_id,target_time,players_affected,players_failed,orphans_cleaned,"
-                "reason,operator,created_at) VALUES (%s,0,0,%s,0,0,%s,0,%s,0,%s,%s,%s)",
-                (cancel_audit, RECALL_AUDIT_TYPE, batch["time_start"], unsent, audit_reason, operator, now_ms // 1000),
-            )
+            await self._write_recall_audit(cursor, cancel_audit, batch["time_start"], 0, unsent, audit_reason, operator,
+                                           now_ms)
             if unsent > 0:
-                new_open = max(0, batch["open_ops"] - unsent)
-                new_state = RECALL_BATCH_FINISHED if new_open == 0 else batch["state"]
-                finished_ms = now_ms if new_open == 0 else batch["finished_ms"]
-                await cursor.execute(
-                    "UPDATE gm_recall_batch SET open_ops=%s,state=%s,finished_ms=%s,updated_ms=%s,"
-                    "ops_failed=ops_failed+%s,amount_shortfall=amount_shortfall+%s WHERE request_id=%s",
-                    (new_open, new_state, finished_ms, now_ms, unsent, unsent_amount, request_id),
-                )
-                if new_open == 0:
-                    fin_reason = f"batch_recall FINISHED request_id={request_id} ops={batch['op_count']}: {batch['reason']}"
-                    await cursor.execute(
-                        "INSERT INTO rollback_audit_log(id,player_id,zone_id,rollback_type,snapshot_id_used,"
-                        "pre_rollback_snapshot_id,target_time,players_affected,players_failed,orphans_cleaned,"
-                        "reason,operator,created_at) VALUES (%s,0,0,%s,0,0,%s,0,%s,0,%s,%s,%s)",
-                        (finish_audit, RECALL_AUDIT_TYPE, batch["time_start"], unsent, fin_reason,
-                         batch["operator"], now_ms // 1000),
-                    )
+                await self._advance_recall_batch(cursor, batch, finish_audit, now_ms, unsent, failed=unsent,
+                                                 shortfall=unsent_amount)
 
-        await self._tx(work)
+        await self._tx(self.ledger, work)
 
     async def register_recall_review_handled(
         self, player_id: int, correlation_id: int, tx_ids: list[int],
@@ -410,20 +530,15 @@ class _SqlAuditMixin:
                 f"batch_recall REVIEW_HANDLED player={player_id} correlation={correlation_id} "
                 f"sources={len(tx_ids)} {detail}: {reason}"
             )
-            await cursor.execute(
-                "INSERT INTO rollback_audit_log(id,player_id,zone_id,rollback_type,snapshot_id_used,"
-                "pre_rollback_snapshot_id,target_time,players_affected,players_failed,orphans_cleaned,"
-                "reason,operator,created_at) VALUES (%s,0,0,%s,0,0,0,0,0,0,%s,%s,%s)",
-                (audit_id, RECALL_AUDIT_TYPE, audit_reason, operator, now_ms // 1000),
-            )
+            await self._write_recall_audit(cursor, audit_id, 0, 0, 0, audit_reason, operator, now_ms)
             return True
 
-        return await self._tx(work)
+        return await self._tx(self.ledger, work)
 
     async def read_recall_op_state(self, op_id: int) -> dict:
         _, rows = await self._one(
-            "SELECT op_id,request_id,player_id,stream,seq,stream_epoch,status,requested,"
-            "lease_until_ms,last_send_ms,last_reason FROM gm_recall_op WHERE op_id=%s",
+            self.ledger, "SELECT op_id,request_id,player_id,stream,seq,stream_epoch,status,requested,"
+            "lease_until_ms,last_send_ms,last_reason,attempts FROM gm_recall_op WHERE op_id=%s",
             (op_id,),
         )
         if not rows:
@@ -441,58 +556,17 @@ class _SqlAuditMixin:
             "lease_until_ms": int(r[8]),
             "last_send_ms": int(r[9]),
             "last_reason": int(r[10]),
+            "attempts": int(r[11]),
         }
 
     async def resolve_recall_op_manually(
-        self, op_id: int, final_status: int, operator: str, reason: str,
-        witness_lease_ms: int, witness_last_send_ms: int, now_ms: int,
+        self, op_id: int, final_status: int, operator: str, reason: str, witness: tuple[int, int, int], now_ms: int,
     ) -> bool:
-        """带安静见证原子终结 PENDING 回收指令（对齐 Go ResolveManuallyIfQuiet）。"""
+        """带安静见证终结一条 PENDING 回收指令（Go ``ResolveManuallyIfQuiet``）。
+
+        witness 是读证据那一刻行上的 lease_until_ms、last_send_ms、attempts；对不上就不终结，调用方重新读证据。
+        """
         audit_id, _ = await self.allocate(1)
-
-        async def work(cursor):
-            await cursor.execute("SELECT request_id FROM gm_recall_op WHERE op_id=%s", (op_id,))
-            req_row = await cursor.fetchone()
-            if req_row is None:
-                raise RecallOpNotFound(op_id)
-            request_id = int(req_row[0])
-            await cursor.execute(
-                f"SELECT {_BATCH_COLUMNS} FROM gm_recall_batch WHERE request_id=%s FOR UPDATE",
-                (request_id,),
-            )
-            batch = self._row_to_batch(await cursor.fetchone())
-            await cursor.execute(
-                "SELECT status,requested,lease_until_ms,last_send_ms FROM gm_recall_op WHERE op_id=%s FOR UPDATE",
-                (op_id,),
-            )
-            status, requested, lease_until, last_send = await cursor.fetchone()
-            if int(status) != RECALL_OP_PENDING:
-                return False
-            if int(lease_until) != witness_lease_ms or int(last_send) != witness_last_send_ms:
-                return False
-            if final_status in (RECALL_OP_REJECTED, RECALL_OP_ABORTED, RECALL_OP_ROLE_GONE):
-                await cursor.execute("DELETE FROM gm_recall_source WHERE op_id=%s", (op_id,))
-            await cursor.execute(
-                "UPDATE gm_recall_op SET status=%s,lease_until_ms=0,updated_ms=%s,"
-                "taken=0,debt=0,shortfall=%s,resolved_by=%s,resolve_reason=%s WHERE op_id=%s",
-                (final_status, now_ms, requested, operator, reason, op_id),
-            )
-            new_open = max(0, batch["open_ops"] - 1)
-            new_state = RECALL_BATCH_FINISHED if new_open == 0 else batch["state"]
-            finished_ms = now_ms if new_open == 0 else batch["finished_ms"]
-            await cursor.execute(
-                "UPDATE gm_recall_batch SET open_ops=%s,state=%s,finished_ms=%s,updated_ms=%s,"
-                "ops_failed=ops_failed+1,amount_shortfall=amount_shortfall+%s WHERE request_id=%s",
-                (new_open, new_state, finished_ms, now_ms, requested, request_id),
-            )
-            if new_open == 0:
-                fin_reason = f"batch_recall FINISHED request_id={request_id} ops={batch['op_count']}: {batch['reason']}"
-                await cursor.execute(
-                    "INSERT INTO rollback_audit_log(id,player_id,zone_id,rollback_type,snapshot_id_used,"
-                    "pre_rollback_snapshot_id,target_time,players_affected,players_failed,orphans_cleaned,"
-                    "reason,operator,created_at) VALUES (%s,0,0,%s,0,0,%s,0,1,0,%s,%s,%s)",
-                    (audit_id, RECALL_AUDIT_TYPE, batch["time_start"], fin_reason, batch["operator"], now_ms // 1000),
-                )
-            return True
-
-        return await self._tx(work)
+        return await self._tx(self.ledger, lambda cursor: self._settle_recall_op(
+            cursor, op_id, RECALL_OP_PENDING, final_status, audit_id, now_ms,
+            resolved_by=operator, resolution=reason, witness=witness))

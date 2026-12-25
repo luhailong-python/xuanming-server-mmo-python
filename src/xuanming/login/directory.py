@@ -6,6 +6,7 @@ import time
 
 from ..data.id_segments import IdSegments
 from ..grpc_runtime import sign_service_call
+from .metrics import HOME_ZONE_FALLBACK
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +61,7 @@ class DataService:
         self.mint_player_id = IdSegments.remote(protocol, call, "player")
         self.mint_player_id.size = id_step
 
-    async def _signed(self, method: str, request, response_type: str, *, create=False):
+    async def _signed(self, method: str, request, response_type: str | None, *, create=False):
         path = _PATH + method
         try:
             sign_service_call(path, request, "login", time.time_ns() // 1_000_000, self.secret)
@@ -70,7 +71,7 @@ class DataService:
             if not status_name(error):
                 raise
             raise _classify(error, create=create) from error
-        return self.protocol.parse(f"data_service.{response_type}", raw)
+        return self.protocol.parse(f"data_service.{response_type}", raw) if response_type else None
 
     async def read_account_with_lifecycle(self, account: str, create: bool):
         """读取账号目录，同时返回角色列表、实名 pi 与注销生命周期（Go ``ReadWithLifecycle``）。"""
@@ -92,8 +93,10 @@ class DataService:
             raise DirectoryError("directory reply has no players")
         return list(response.players.players)
 
-    async def lookup_role(self, player_id: int):
-        request = self.protocol.message("data_service.LookupAccountRoleRequest", player_id=player_id)
+    async def lookup_role(self, player_id: int, *, include_account_state: bool = False):
+        """强读角色归属；``include_account_state`` 顺带读所属账号的注销状态（进游戏的入口闸门要用）。"""
+        request = self.protocol.message("data_service.LookupAccountRoleRequest", player_id=player_id,
+                                        include_account_state=include_account_state)
         owned = await self._signed("LookupAccountRole", request, "AccountRoleOwnership")
         if (owned.role.player_id != player_id or not owned.owner_revision
                 or not 0 < len(owned.account.encode()) <= 191):
@@ -107,14 +110,13 @@ class DataService:
             for pid, rev in roles
         ]
         request = self.protocol.message("data_service.RemoveAccountRolesRequest", account=account, roles=role_versions)
-        path = _PATH + "RemoveAccountRoles"
-        try:
-            sign_service_call(path, request, "login", time.time_ns() // 1_000_000, self.secret)
-            await self.call(path, request.SerializeToString(deterministic=True), timeout=_DIRECTORY_TIMEOUT)
-        except Exception as error:
-            if not status_name(error):
-                raise
-            raise _classify(error) from error
+        await self._signed("RemoveAccountRoles", request, None)
+
+    async def upsert_channel_identity(self, account: str, channel: str, open_id: str) -> None:
+        """登记第三方登录的渠道与渠道内用户标识，供内容审核调平台接口（Go ``UpsertChannelIdentity``）。"""
+        request = self.protocol.message("data_service.UpsertAccountChannelIdentityRequest", account=account,
+                                        channel=channel, open_id=open_id)
+        await self._signed("UpsertAccountChannelIdentity", request, None)
 
     async def set_real_name(self, account: str, real_name_pi: str) -> str:
         """写入账号实名 pi（只写一次，返回库中实际存留的 pi，Go ``SetAccountRealName``）。"""
@@ -138,6 +140,26 @@ class DataService:
         """撤销冷静期内的账号注销（Go ``CancelAccountDeletion``）。"""
         request = self.protocol.message("data_service.CancelAccountDeletionRequest", account=account)
         return await self._signed("CancelAccountDeletion", request, "AccountDeletionResponse")
+
+    async def claim_account_deletions(self, limit: int) -> list[str]:
+        """认领一批到期的账号注销，认领后不可撤销（Go ``ClaimAccountDeletions``）。"""
+        request = self.protocol.message("data_service.ClaimAccountDeletionsRequest", limit=limit)
+        return list((await self._signed("ClaimAccountDeletions", request, "ClaimAccountDeletionsResponse")).accounts)
+
+    async def finish_account_deletion(self, account: str) -> tuple[bool, int]:
+        """收尾账号注销，返回 (账号行删掉没有, 还剩几名角色没清完)（Go ``FinishAccountDeletion``）。"""
+        request = self.protocol.message("data_service.FinishAccountDeletionRequest", account=account)
+        reply = await self._signed("FinishAccountDeletion", request, "FinishAccountDeletionResponse")
+        return reply.done, reply.remaining_refs
+
+    async def project_role_appearance(self, player_id: int, seen_appearance: str) -> bool:
+        """请 data_service 把存档里已提交的外观投影到目录，返回目录副本改写了没有。
+
+        ``seen_appearance`` 只当触发；写进去的是 data_service 自己从存档读到的值（Go ``ProjectRoleAppearance``）。
+        """
+        request = self.protocol.message("data_service.UpdateRoleAppearanceRequest", player_id=player_id,
+                                        appearance_id=seen_appearance)
+        return (await self._signed("UpdateRoleAppearance", request, "UpdateRoleAppearanceResponse")).updated
 
     async def count_zone_roles(self, zone_id: int) -> int:
         """查询本区（含合服最终归属）累计创建角色数（Go ``CountZoneRoles``）。"""
@@ -216,6 +238,7 @@ class DataService:
                     if zones.get(player.player_id):
                         player.zone_id = zones[player.player_id]
             except Exception:
+                HOME_ZONE_FALLBACK.inc()
                 logger.info("角色列表归属区查询失败，按建角区返回", exc_info=True)
         unnamed = [player.player_id for player in players if not player.name]
         if unnamed:

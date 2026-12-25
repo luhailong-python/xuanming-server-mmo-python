@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from xuanming.cluster import GATE, SCENE, LocalDirectory
-from xuanming.data import PlayerRowCodec, SqlitePlayerStore
+from xuanming.data import PlayerRowCodec, SqlitePlayerStore, StoreRejected
 from xuanming.node_link import GateLinks, SceneLinks
 from xuanming.nodes.scene import SceneNode
 from xuanming.protocol import Protocol
@@ -177,5 +177,115 @@ def test_entry_fence_rejects_before_published_handoff_has_any_side_effect(tmp_pa
             assert replacement.owner_revision == 2 and replacement.snapshot.owner_epoch == 2
             assert calls == ["admit", "confirm", "superseded", "retire", "confirm", "confirm"]
             assert scene.sessions == {("enter-gate", session + 1): replacement}
+
+    asyncio.run(exercise())
+
+
+class _Store:
+    """包一层真存储，记下认领与释放；refuse 非空时下一次认领按它拒绝。"""
+
+    def __init__(self, inner) -> None:
+        self.inner, self.calls, self.refuse = inner, [], None
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+    async def load_and_claim(self, player_id, owner, owner_epoch=0):
+        self.calls.append(("claim", owner_epoch))
+        if self.refuse is not None:
+            refusal, self.refuse = self.refuse, None
+            raise refusal
+        return await self.inner.load_and_claim(player_id, owner, owner_epoch)
+
+    async def release(self, snapshot):
+        return await self.commit(snapshot, snapshot.rows, release=True)
+
+    async def commit(self, snapshot, rows, *, release=False, **options):
+        if release:
+            self.calls.append(("release", snapshot.owner_epoch))
+        return await self.inner.commit(snapshot, rows, release=release, **options)
+
+
+def _travel(calls, confirm=None):
+    async def record(name, *args, **kwargs):
+        calls.append(name)
+
+    async def admit(_request):
+        calls.append("admit")
+        return SimpleNamespace(identity=None)
+
+    async def report(player_id, error):
+        calls.append(("report", player_id, error.result, error.row_owner_epoch))
+
+    return SimpleNamespace(
+        sealed=lambda _: False, published=lambda _: False, frozen=lambda _: False, handoff_frozen=lambda _: False,
+        admit=admit, confirm=confirm or (lambda *_: record("confirm")), report_refused_claim=report,
+        retire=lambda *_args, **_kwargs: record("retire"),
+    )
+
+
+def test_a_new_client_reclaims_the_row_before_reusing_the_actor(tmp_path):
+    async def exercise():
+        async with _edge(tmp_path) as (_, scene, _, enter):
+            session, calls = (5 << 17) | 1, []
+            store = scene.store = _Store(scene.store)
+            scene.travel = _travel(calls)
+            actor = await enter(session, 8, epoch=3)
+            assert store.calls == [("claim", 3)]
+            await enter(session, 8, epoch=3)  # 同一次登录的重复路由：不认领
+            assert store.calls == [("claim", 3)]
+            x, y, z = actor.transform.position
+            actor.transform.position = (x + 1, y, z)
+            assert await enter(session + 1, 9, epoch=3) is actor  # 换了客户端：先认领，内存里的进度照用
+            assert store.calls == [("claim", 3), ("claim", 3)] and actor.transform.position == (x + 1, y, z)
+            await scene.commit_player_rows(actor, scene._position_rows(actor))  # 认领之后照常能存
+
+            # 写权已经被围掉：本地角色作废，报上行里的代次，玩家重登从库里载入。
+            calls.clear()
+            store.refuse = StoreRejected("LOAD_AND_CLAIM_NOT_HOLDER", row_owner_epoch=3)
+            with pytest.raises(RpcError):
+                await enter(session + 2, 10, epoch=3)
+            assert 1 not in scene.locations and not scene.sessions
+            assert calls[-2:] == [("report", 1, "LOAD_AND_CLAIM_NOT_HOLDER", 3), "retire"]
+            replacement = await enter(session + 2, 11, epoch=4)
+            assert replacement is not actor and replacement.transform.position[0] == x + 1
+
+    asyncio.run(exercise())
+
+
+def test_a_claim_that_ends_without_an_actor_is_given_back(tmp_path):
+    async def exercise():
+        async with _edge(tmp_path) as (_, scene, _, enter):
+            session, calls = (5 << 17) | 1, []
+            store = scene.store = _Store(scene.store)
+
+            async def lost(_admission):
+                raise ValueError("入场资格已失效")
+
+            scene.travel = _travel(calls, lost)
+            with pytest.raises(RpcError):
+                await enter(session, 8, epoch=3)
+            assert store.calls == [("claim", 3), ("release", 3)] and 1 not in scene.locations
+            assert calls == ["admit", "retire"]
+
+            store.calls.clear()
+            calls.clear()
+            store.refuse = StoreRejected("LOAD_AND_CLAIM_STALE_OWNER", row_owner_epoch=9)
+            with pytest.raises(RpcError):
+                await enter(session, 8, epoch=4)
+            assert store.calls == [("claim", 4)]  # 没认领到就没有可交还的，只把行里的代次报出去
+            assert calls == ["admit", ("report", 1, "LOAD_AND_CLAIM_STALE_OWNER", 9), "retire"]
+
+            # 已经在场的角色换新登录时没拿到资格：旧实体不能留，位置存下、写权交还，不丢进度也不留一行假在线。
+            scene.travel = _travel(calls)
+            actor = await enter(session, 8, epoch=4)
+            x, y, z = actor.transform.position
+            actor.transform.position = (x + 5, y, z)
+            scene.travel = _travel(calls, lost)
+            with pytest.raises(RpcError):
+                await enter(session + 1, 9, epoch=4)
+            assert 1 not in scene.locations and not scene.sessions
+            left = await scene.store.load_and_claim(1, b"reader", 5)
+            assert scene.rows.assemble(left).transform.location.x == x + 5
 
     asyncio.run(exercise())

@@ -92,7 +92,6 @@ class ResolvedLimitGroup:
     """百宝阁共享限购组配置快照。"""
 
     group_id: int
-    name: str
     reset_kind: int
     max_weight: int
 
@@ -104,10 +103,7 @@ class ResolvedGoods:
     goods_id: int
     tab_id: int
     sort_order: int
-    name: str
-    description: str
     icon_key: str
-    badge_text: str
     currency_type: int
     unit_price: int
     max_buy_per_request: int
@@ -365,7 +361,6 @@ class SceneSpiritShop:
             return None, "limit group max_weight is 0"
         return ResolvedLimitGroup(
             group_id=gid,
-            name=str(row.name),
             reset_kind=reset_kind,
             max_weight=max_weight,
         ), ""
@@ -456,15 +451,14 @@ class SceneSpiritShop:
             group_weight = int(row.limit_group_weight)
             if not 1 <= group_weight <= MAX_LIMIT_GROUP_WEIGHT:
                 return None, "limit_group_weight not in 1..1000000"
+        elif int(row.limit_group_weight) != 0:
+            return None, "non-zero limit_group_weight without limit_group_id"
 
         return ResolvedGoods(
             goods_id=gid,
             tab_id=tab_id,
             sort_order=int(row.sort_order),
-            name=str(row.name) or str(first_item.name),
-            description=str(row.description) or str(first_item.description),
             icon_key=str(row.icon_key) or str(first_item.icon_key),
-            badge_text=str(row.badge_text),
             currency_type=currency_type,
             unit_price=price,
             max_buy_per_request=max_buy,
@@ -484,13 +478,14 @@ class SceneSpiritShop:
     def validate_tables(self) -> bool:
         """校验 ``SpiritShopLimitGroup`` 与在售 ``SpiritShopGoods`` 配表行（fail-closed，不崩服）。"""
         all_valid = True
-        valid_groups = 0
+        valid_groups = group_rows = 0
         group_table = self._table("SpiritShopLimitGroup")
         if group_table is None:
             logger.error("[SpiritShop] SpiritShopLimitGroup table is missing")
             all_valid = False
         else:
             for row in group_table.rows():
+                group_rows += 1
                 group, reason = self._resolve_limit_group(int(row.id))
                 if group is None:
                     logger.error("[SpiritShop] Invalid SpiritShopLimitGroup row: id=%d reason=%s", row.id, reason)
@@ -498,13 +493,15 @@ class SceneSpiritShop:
                 else:
                     valid_groups += 1
 
-        sellable_goods = 0
+        sellable_goods = limited_goods_rows = 0
         goods_table = self._table("SpiritShopGoods")
         if goods_table is None:
             logger.error("[SpiritShop] SpiritShopGoods table is missing")
             all_valid = False
         else:
             for row in goods_table.rows():
+                # 停售的行也算：它卖出过的限购记录还留在玩家身上。
+                limited_goods_rows += int(row.limit_count) > 0
                 if int(row.enabled) == 0:
                     continue
                 goods, reason = self._resolve_goods_row(row)
@@ -514,6 +511,16 @@ class SceneSpiritShop:
                 else:
                     sellable_goods += 1
 
+        # 限购记录每个商品、每个共享组一人一条，不回收，到顶是拒绝成交。表里的行数一旦超过上限，买全的玩家就再也买不了
+        # 新的限购商品，而且没有任何报错指向表；所以在启动时拦住。
+        if limited_goods_rows > MAX_GOODS_RECORDS or group_rows > MAX_GROUP_RECORDS:
+            logger.error(
+                "[SpiritShop] Limit record capacity exceeded: limited_goods_rows=%d max=%d group_rows=%d max=%d; "
+                "raise MAX_GOODS_RECORDS / MAX_GROUP_RECORDS before adding rows",
+                limited_goods_rows, MAX_GOODS_RECORDS, group_rows, MAX_GROUP_RECORDS,
+            )
+            all_valid = False
+
         logger.info(
             "[SpiritShop] Table check finished: valid_groups=%d sellable_goods=%d ok=%s",
             valid_groups,
@@ -521,6 +528,15 @@ class SceneSpiritShop:
             "true" if all_valid else "false",
         )
         return all_valid
+
+    def fill_info(self, data, now_val: int, out) -> int:
+        """填货架、双余额与限购状态；限购组件坏了返回提示码、不填。"""
+        reason = validate_comp(data.spirit_shop)
+        if reason is not None:
+            logger.error("[SpiritShop] PlayerSpiritShopComp invalid: %s", reason)
+            return SPIRIT_SHOP_UNAVAILABLE
+        self._fill_info(data, now_val, out)
+        return 0
 
     def _fill_info(self, data, now_val: int, out) -> None:
         out.Clear()
@@ -550,7 +566,6 @@ class SceneSpiritShop:
             )
             out.limit_groups.add(
                 group_id=group.group_id,
-                name=group.name,
                 reset_kind=group.reset_kind,
                 max_weight=group.max_weight,
                 used_weight=used,
@@ -583,10 +598,7 @@ class SceneSpiritShop:
                 goods_id=goods.goods_id,
                 tab_id=goods.tab_id,
                 sort_order=goods.sort_order,
-                name=goods.name,
-                description=goods.description,
                 icon_key=goods.icon_key,
-                badge_text=goods.badge_text,
                 currency_type=goods.currency_type,
                 unit_price=goods.unit_price,
                 max_buy_per_request=goods.max_buy_per_request,
@@ -732,7 +744,9 @@ class SceneSpiritShop:
         """509 查询当前灵石百宝阁货架、双余额与个人/共享组限购状态（纯只读）。"""
         data = self.scene.rows.assemble(player.snapshot)
         response = self.protocol.message(route.response_type)
-        self._fill_info(data, int(self.now_ms()), response.info)
+        error = self.fill_info(data, int(self.now_ms()), response.info)
+        if error:
+            response.error_message.id = error
         return response
 
     async def buy_goods(self, _world, player, route, request):
@@ -799,7 +813,7 @@ class SceneSpiritShop:
         if (
             int(request.expected_currency_type) != goods.currency_type
             or int(request.expected_unit_price) != goods.unit_price
-            or not expected_items_match(request, goods.items)
+            or not expected_items_match(request, selected_items)
         ):
             return self._reject(route, SPIRIT_SHOP_PRICE_CHANGED)
 

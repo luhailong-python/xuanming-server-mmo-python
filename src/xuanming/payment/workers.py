@@ -1,11 +1,12 @@
 """payment 后台异步工作器（仅在 release_track == 'stable' 副本运行）。
 
-包含 5 条后台循环（与 Go ``go/payment/internal/core/workers.go`` 对齐）：
+包含 6 条后台循环（与 Go ``go/payment/internal/core/workers.go`` 对齐）：
 1. ``sweep_intents``：到点查单与到期关单；
 2. ``push_mall``：付款事实首次记账与 ``fact_revision`` 修订同步（支持 ``kick_event`` 即时唤醒）；
 3. ``process_refunds``：分页拉取商城退款待办、按 ``ClaimRefund`` 原子预置 ``REQUESTED`` + ``out_refund_no`` 后执行渠道退款并回执/转人工；
 4. ``finalize``：渠道侧收尾动作（如 Google Play consume）；
-5. ``poll_history``：按时间窗租约补拉渠道历史事件。
+5. ``poll_history``：按时间窗租约补拉渠道历史事件；
+6. ``observe_oldest_pending``：报最老一笔没推完的付款等了多久，与上面几条分开循环、分开期限。
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import logging
 import random
 import secrets
 
+from . import metrics
 from .channels import FinalizerChannel, HistoryPollerChannel, PaymentChannel
 from .errors import (
     ChannelCallError,
@@ -70,6 +72,11 @@ HISTORY_OVERLAP_MS = 5 * 60 * 1000
 HISTORY_LEASE_MS = 90 * 1000
 ONE_MINUTE_MS = 60 * 1000
 ONE_HOUR_MS = 3600 * 1000
+DUE_SCAN_TIMEOUT_SEC = 2.0
+OLDEST_PENDING_INTERVAL_SEC = 30.0
+OLDEST_PENDING_TIMEOUT_SEC = 10.0
+MALL_BACKLOG_ALERT_MS = 10 * ONE_MINUTE_MS
+FINALIZE_BACKLOG_ALERT_MS = 24 * ONE_HOUR_MS  # Google 三天内不确认会被自动退款
 
 
 def backoff_ms(attempt: int, max_ms: int) -> int:
@@ -108,6 +115,10 @@ class PaymentWorkers:
             asyncio.create_task(
                 self._periodic(stop_event, opts.history_interval_sec, self.poll_history_once, None),
                 name="payment-poll-history",
+            ),
+            asyncio.create_task(
+                self._periodic(stop_event, OLDEST_PENDING_INTERVAL_SEC, self.observe_oldest_pending_once, None),
+                name="payment-oldest-pending",
             ),
         ]
         try:
@@ -160,13 +171,40 @@ class PaymentWorkers:
             except Exception as exc:
                 logger.error("payment background worker tick failed fn=%s: %s", tick.__name__, exc)
 
+    async def _due(self, scan) -> list:
+        """到点扫描单独限时：库卡住时放弃这一拍，下一拍再扫。"""
+        async with asyncio.timeout(DUE_SCAN_TIMEOUT_SEC):
+            return await scan(self.core.now_ms(), self.core.options.batch)
+
+    async def observe_oldest_pending_once(self) -> None:
+        """两个「最老未完成」各用各的期限去查，报成读数，等得过久再打错误日志。
+
+        不能放进推进循环：商城故障久了积压几十万笔时，光算它就会用完扫描的期限，一笔都推不动，恢复之后积压也消不下去。
+        """
+        store = self.core.store
+        for waiting_for, oldest, alert_ms, gauge in (
+            ("the mall", store.oldest_mall_pending_ms, MALL_BACKLOG_ALERT_MS, metrics.MALL_OLDEST_PENDING),
+            ("channel finalization", store.oldest_finalize_pending_ms, FINALIZE_BACKLOG_ALERT_MS, metrics.FINALIZE_OLDEST_PENDING),
+        ):
+            try:
+                async with asyncio.timeout(OLDEST_PENDING_TIMEOUT_SEC):
+                    created_ms = await oldest()
+            except Exception as exc:
+                logger.error("payment reading the oldest payment waiting for %s failed: %r", waiting_for, exc)
+                continue
+            waited_ms = self.core.now_ms() - created_ms
+            gauge.set(max(0, waited_ms) / 1000 if created_ms else 0)
+            if created_ms and waited_ms > alert_ms:
+                logger.error(
+                    "payment backlog alert: the oldest payment waiting for %s has waited %ds", waiting_for, waited_ms // 1000
+                )
+
     # ---------------------------------------------------------------------------
     # 1. 查单与到期关单（sweep_intents）
     # ---------------------------------------------------------------------------
 
     async def sweep_intents_once(self) -> int:
-        opts = self.core.options
-        due = await self.core.store.due_intents(self.core.now_ms(), opts.batch)
+        due = await self._due(self.core.store.due_intents)
         processed = 0
         for intent in due:
             try:
@@ -223,7 +261,7 @@ class PaymentWorkers:
             if not unsupported:
                 try:
                     async with asyncio.timeout(opts.background_call_timeout_sec):
-                        await ch.close_trade(out_trade_no(intent.order_id))
+                        await metrics.channel_call(ch.name, "close", ch.close_trade(out_trade_no(intent.order_id)))
                 except Exception:
                     await self.core.store.schedule_check(
                         intent,
@@ -276,7 +314,7 @@ class PaymentWorkers:
 
     async def push_mall_once(self) -> int:
         opts = self.core.options
-        due = await self.core.store.due_mall_txns(self.core.now_ms(), opts.batch)
+        due = await self._due(self.core.store.due_mall_txns)
         processed = 0
         for txn in due:
             try:
@@ -300,6 +338,7 @@ class PaymentWorkers:
         order_id = order_id_from_key(txn.order_hi, txn.order_lo)
 
         async def retry(reason: str) -> None:
+            metrics.MALL_PUSHES.inc(outcome="retry")
             wait = backoff_ms(txn.mall_attempts + 1, opts.mall_backoff_max_ms)
             await self.core.store.defer_mall(txn, lease_ms, now_ms + wait, reason, now_ms)
 
@@ -316,6 +355,7 @@ class PaymentWorkers:
                         )
                     )
             except (MallConflictError, MallInvalidError) as exc:
+                metrics.MALL_PUSHES.inc(outcome="rejected")
                 logger.error(
                     "payment mall rejected payment order=%s channel=%s tx_tail=%s: %s",
                     order_id,
@@ -339,6 +379,7 @@ class PaymentWorkers:
                 await retry(error_class(exc))
                 return
 
+            metrics.MALL_PUSHES.inc(outcome="refund_queued" if outcome.refund_reason else "bound")
             if not outcome.refund_reason:
                 await self.core.store.settle_mall(
                     txn,
@@ -391,6 +432,7 @@ class PaymentWorkers:
                     )
                 )
         except MallInvalidError:
+            metrics.MALL_PUSHES.inc(outcome="rejected")
             logger.error(
                 "payment mall rejected revision rev=%d tx_tail=%s",
                 txn.fact_revision,
@@ -414,6 +456,7 @@ class PaymentWorkers:
             return
 
         if acked >= txn.fact_revision:
+            metrics.MALL_PUSHES.inc(outcome="revision")
             await self.core.store.settle_mall(
                 txn,
                 lease_ms,
@@ -593,7 +636,7 @@ class PaymentWorkers:
         if cur_state != REFUND_SUCCEEDED:
             try:
                 async with asyncio.timeout(opts.background_call_timeout_sec):
-                    res = await ch.refund(
+                    res = await metrics.channel_call(ch.name, "refund", ch.refund(
                         ChannelRefundRequest(
                             out_trade_no=txn.out_trade_no,
                             transaction_id=txn.transaction_id,
@@ -604,7 +647,7 @@ class PaymentWorkers:
                             channel_token=txn.channel_token,
                             channel_order_id=txn.channel_order_id,
                         )
-                    )
+                    ))
             except Exception as exc:
                 await self.core.store.save_refund(
                     txn,
@@ -621,6 +664,8 @@ class PaymentWorkers:
                 )
                 return
 
+            metrics.REFUNDS.inc(channel=ch.name, outcome={
+                ChannelRefundState.PROCESSING: "processing", ChannelRefundState.FAILED: "failed"}.get(res.state, "succeeded"))
             if res.state == ChannelRefundState.PROCESSING:
                 await self.core.store.save_refund(
                     txn,
@@ -769,7 +814,7 @@ class PaymentWorkers:
 
     async def finalize_once(self) -> int:
         opts = self.core.options
-        due = await self.core.store.due_finalize(self.core.now_ms(), opts.batch)
+        due = await self._due(self.core.store.due_finalize)
         processed = 0
         for txn in due:
             try:
@@ -800,7 +845,7 @@ class PaymentWorkers:
 
         try:
             async with asyncio.timeout(opts.background_call_timeout_sec):
-                await ch.finalize(txn.product_id, txn.channel_token)
+                await metrics.channel_call(ch.name, "finalize", ch.finalize(txn.product_id, txn.channel_token))
         except ChannelCallError as exc:
             if exc.status in (400, 404, 410):
                 logger.error(
@@ -858,7 +903,7 @@ class PaymentWorkers:
         since_ms = max(0, cursor_ms - HISTORY_OVERLAP_MS)
         try:
             async with asyncio.timeout(25.0):
-                notes, through_ms = await ch.poll_history(since_ms)
+                notes, through_ms = await metrics.channel_call(ch.name, "history", ch.poll_history(since_ms))
                 for note in notes:
                     await self.core.handle_notification(ch, note)
         except Exception:

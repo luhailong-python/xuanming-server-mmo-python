@@ -15,7 +15,7 @@ from typing import Protocol as TypingProtocol, TypeVar
 
 import grpc
 
-from ..grpc_runtime import GrpcClient
+from ..grpc_runtime import ETCD_REQUIRE_LEADER, EtcdClient
 
 logger = logging.getLogger(__name__)
 
@@ -301,11 +301,11 @@ class EtcdKVWatcher(TypingProtocol):
 
 
 class GrpcEtcdKVWatcher:
-    """基于仓库原生 GrpcClient + Protocol 的 etcd v3 KV/Watch 适配器（零新增依赖）。"""
+    """基于仓库原生 EtcdClient + Protocol 的 etcd v3 KV/Watch 适配器（零新增依赖）。"""
 
     def __init__(self, protocol, endpoint: str, *, timeout: float = 5.0) -> None:
         self._protocol = protocol
-        self._client = GrpcClient(endpoint, timeout=timeout)
+        self._client = EtcdClient(endpoint, timeout=timeout)
 
     async def get(self, key: str) -> tuple[bytes | None, int]:
         req = self._protocol.message("etcdserverpb.RangeRequest", key=key.encode("utf-8"))
@@ -317,7 +317,7 @@ class GrpcEtcdKVWatcher:
         return bytes(resp.kvs[0].value), rev
 
     async def watch(self, key: str, start_revision: int) -> AsyncIterator[EtcdWatchEvent]:
-        call = self._client.channel.stream_stream("/etcdserverpb.Watch/Watch")()
+        call = self._client.channel.stream_stream("/etcdserverpb.Watch/Watch")(metadata=ETCD_REQUIRE_LEADER)
         try:
             create_req: dict[str, object] = {"key": key.encode("utf-8")}
             if start_revision > 0:

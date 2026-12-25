@@ -41,6 +41,14 @@ async def prune_stale_devices(redis, account: str) -> int:
         return 0
 
 
+async def device_allowed(redis, account: str, conn: str, limit: int) -> bool:
+    """这条连接能不能再占一个设备名额；已经在名单里的照旧放行。limit 为 0 = 不限。"""
+    if limit <= 0:
+        return True
+    members = await redis.smembers(keys.account_device_set_key(account))
+    return len(members) < limit or conn.encode() in members or conn in members
+
+
 async def get_account(redis, conn: str) -> str | None:
     account = await redis.get(keys.login_session_key(conn))
     return account.decode() if isinstance(account, bytes) else account

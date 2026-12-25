@@ -16,6 +16,7 @@ from typing import Any, Protocol
 
 import aiohttp
 
+from ..http_body import read_limited
 from .config import MIN_SECRET_BYTES, validate_base_url
 from .errors import (
     MallConflictError,
@@ -156,7 +157,7 @@ class HttpMallClient:
             allow_redirects=False,
             timeout=timeout,
         ) as resp:
-            raw = await resp.content.read(MAX_RESPONSE_BYTES + 1)
+            raw = await read_limited(resp.content, MAX_RESPONSE_BYTES)
             if len(raw) > MAX_RESPONSE_BYTES:
                 raise MallError("mall: answer is too large")
             if resp.status == 400:

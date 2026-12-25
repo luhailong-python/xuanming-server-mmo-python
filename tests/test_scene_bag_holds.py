@@ -12,9 +12,9 @@ def test_inventory_shows_only_held_quantities_in_current_inventory(tmp_path):
         try:
             data = scene.rows.assemble(player.snapshot)
             data.bag_component.ClearField("items")
-            data.bag_component.items.add(bag_type=0, pos=0, item_uuid=101, config_id=configs[1], stack_size=4)
-            data.bag_component.items.add(bag_type=0, pos=1, item_uuid=102, config_id=configs[0], stack_size=7)
-            data.bag_component.items.add(bag_type=1, pos=0, item_uuid=103, config_id=configs[2], stack_size=6)
+            data.bag_component.items.add(pos=0, instance={"item_id": 101, "config_id": configs[1], "size": 4})
+            data.bag_component.items.add(pos=1, instance={"item_id": 102, "config_id": configs[0], "size": 7})
+            data.bag_component.items.add(bag_type=1, instance={"item_id": 103, "config_id": configs[2], "size": 6})
             hold = data.item_holds.holds.add(hold_id=10, kind=1)
             hold.lines.add(config_id=configs[0], count=2)
             hold.lines.add(config_id=configs[1], count=9)

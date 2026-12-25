@@ -10,6 +10,7 @@ import grpc
 import pytest
 
 from xuanming.data_service.service import DataService
+from xuanming.grpc_retry import retry_delay_sec
 from xuanming.grpc_runtime import GrpcClient, serve_grpc, verify_service_call
 from xuanming.nodes.scene_channels import SceneChannels
 from xuanming.protocol import Protocol
@@ -30,7 +31,6 @@ from xuanming.scene_manager import (
     ERR_NO_AVAILABLE_NODE,
     ERR_OK,
     ERR_PLACEMENT_SESSION_SUPERSEDED,
-    ERR_SCENE_REENTRY_BARRIER,
     ERR_SOURCE_SCENE_GONE,
     EVENT_ID_PLAYER_HOSTED_PLACEMENT,
     EVENT_ID_REDIRECT_TO_GATE,
@@ -63,10 +63,17 @@ from xuanming.scene_manager import (
     load_world_conf_ids,
 )
 from xuanming.scene_manager.config import DEFAULT_WORLD_JSON_PATH
+from xuanming.scene_manager.dead_holder import JudgedDeadLocation
+from xuanming.scene_manager.registry_recheck import RegistryEntry, RegistryObservations
 from tests.data_service_fakes import MemoryStore as DataMemoryStore
 
 
 # ── 测试夹具与替身 ─────────────────────────────────────────────────────────────
+
+def handoff_fence(epoch: int, instance: str, state: str = "H") -> str:
+    """交接资格原件 ``E|S|N|A|K|T``。"""
+    return f"{epoch}|{instance}|1|{'a' * 32}|{state}|{'b' * 32}"
+
 
 class FakeClock:
     def __init__(self, start_ms: int = 1_750_000_000_000) -> None:
@@ -85,6 +92,7 @@ class FakeDataService:
         self.home_zones: dict[int, int] = {}
         self.lookup_calls: list[int] = []
         self.home_zone_calls: list[int] = []
+        self.store_releases: list[tuple[int, int, object]] = []
 
     def register_player(self, player_id: int, *, revision: int = 1, home_zone: int | None = 1, account: str = "acc-1") -> None:
         self.roles[player_id] = AccountRoleInfo(player_id=player_id, account=account, owner_revision=revision)
@@ -102,6 +110,9 @@ class FakeDataService:
         if player_id not in self.home_zones:
             raise HomeZoneNotFoundError(f"no home zone mapping for {player_id}")
         return self.home_zones[player_id]
+
+    async def release_dead_player_store_holder(self, player_id: int, owner_epoch: int, *, seen=None) -> None:
+        self.store_releases.append((player_id, owner_epoch, seen))
 
 
 @dataclass(frozen=True)
@@ -160,12 +171,53 @@ class FakeSceneNodes:
 
 
 class FakeNodeRegistry:
-    def __init__(self, protocol: Protocol) -> None:
+    """本副本的注册表镜像与 etcd 缺省一致；``etcd_only`` / ``etcd_error`` 造出镜像滞后与读不到。"""
+
+    def __init__(self, protocol: Protocol, clock_ms=lambda: 0) -> None:
         self.protocol = protocol
+        self.clock_ms = clock_ms
         self.scene_nodes: dict[int, list] = {}
         self.gate_nodes: dict[int, list] = {}
         self.gate_ws_urls: dict[tuple[int, int], str] = {}
         self.synced = True
+        self.observations = RegistryObservations()
+        self._revisions: dict[str, int] = {}
+        self._next_revision = 100
+        self.etcd_only: list[RegistryEntry] = []  # 在册、但本副本镜像还没看到
+        self.etcd_error: Exception | None = None
+        self.etcd_reads = 0
+        self.resync_requests = 0
+
+    def _entries(self, zone_id: int) -> list[RegistryEntry]:
+        return [
+            RegistryEntry(str(n.node_id), n.node_uuid, self._revisions[n.node_uuid], self._revisions[n.node_uuid])
+            for n in self.scene_nodes.get(zone_id, ())
+        ]
+
+    def _authoritative(self, entries: list[RegistryEntry]) -> list[RegistryEntry]:
+        self.etcd_reads += 1
+        if self.etcd_error is not None:
+            raise self.etcd_error
+        return entries
+
+    async def read_own_zone(self) -> list[RegistryEntry]:
+        return self._authoritative(self._entries(1) + self.etcd_only)
+
+    async def read_zone(self, zone_id: int) -> list[RegistryEntry]:
+        return self._authoritative(self._entries(zone_id))
+
+    async def read_instances(self) -> dict[str, str]:
+        entries = [entry for zone_id in self.scene_nodes for entry in self._entries(zone_id)] + self.etcd_only
+        return {entry.instance: entry.node_id for entry in self._authoritative(entries)}
+
+    async def sync_zone(self, baseline=()) -> list:
+        return await self.list_scene_nodes(1)
+
+    async def probe(self) -> int:
+        return self._next_revision
+
+    def request_resync(self) -> None:
+        self.resync_requests += 1
 
     def add_scene_node(
         self, *, zone_id: int, node_id: int, scene_node_type: int = SCENE_NODE_TYPE_MAIN_WORLD,
@@ -186,10 +238,14 @@ class FakeNodeRegistry:
             info.grpc_endpoint.ip = "127.0.0.1"
             info.grpc_endpoint.port = grpc_port
         self.scene_nodes.setdefault(zone_id, []).append(info)
+        self._next_revision += 1
+        self._revisions[info.node_uuid] = self._next_revision
+        self.observations.replace(self._entries(1), self.clock_ms())
         return info
 
     def remove_scene_node(self, zone_id: int, node_id: int) -> None:
         self.scene_nodes[zone_id] = [n for n in self.scene_nodes.get(zone_id, []) if n.node_id != node_id]
+        self.observations.replace(self._entries(1), self.clock_ms())
 
     def add_gate_node(
         self, *, zone_id: int, node_id: int, ip: str = "10.0.0.1", port: int = 7001,
@@ -290,7 +346,7 @@ class Harness:
         self.players = MemoryPlayerPlacementStore(clock_ms=self.clock)
         self.data = data_service if data_service is not None else FakeDataService()
         self.scene_nodes = FakeSceneNodes()
-        self.registry = FakeNodeRegistry(self.protocol)
+        self.registry = FakeNodeRegistry(self.protocol, self.clock)
         self.publisher = FakePublisher()
         self.config = cfg or SceneManagerConfig(
             zone_id=1,
@@ -588,6 +644,56 @@ def test_enter_scene_first_login_reconnect_dedupe_and_identity():
 # ==============================================================================
 # 4. 跨节点两阶段交接（18 -> handoff -> route + 异步 ReleasePlayer）与 Kafka 失败单调回滚
 # ==============================================================================
+
+def test_a_caller_that_gives_up_does_not_leave_an_enter_half_done():
+    async def scenario():
+        async with Harness() as h:
+            h.registry.add_scene_node(zone_id=1, node_id=10, scene_node_type=SCENE_NODE_TYPE_MAIN_WORLD)
+            await h.service.sync_nodes_to_control_store(1)
+            await h.service.init_world_scenes(1)
+            h.data.register_player(1001, revision=5, home_zone=1)
+            fields = {
+                "player_id": 1001, "scene_conf_id": 1, "session_id": 101, "request_id": "req-gone", "gate_id": "4",
+                "gate_instance_id": "gate-uuid-4", "gate_zone_id": 1, "login_generation": 10, "owner_revision": 5,
+            }
+            publish, sending, release = h.publisher.publish_gate_command, asyncio.Event(), asyncio.Event()
+
+            async def slow_publish(*args) -> None:
+                sending.set()
+                await release.wait()
+                await publish(*args)
+
+            h.publisher.publish_gate_command = slow_publish
+            [methods] = h.service.services().values()
+            call = asyncio.create_task(methods["EnterScene"](h.protocol.message("scene_manager.EnterSceneRequest", **fields)))
+            await sending.wait()
+            call.cancel()  # 调用方期限到了：此刻位置已经写了，路由还没发出去
+            await asyncio.wait([call])
+            assert call.cancelled() and await h.read_location(1001) is not None and not h.publisher.gate_commands
+            release.set()
+            await h.service.drain_background_tasks()
+            assert len(h.publisher.gate_commands) == 1
+
+            # 去重键也收了尾：同一个请求重试拿到的是结果，不会再发一次路由
+            h.publisher.publish_gate_command = publish
+            assert (await h.enter_scene(**fields)).error_code == ERR_OK and len(h.publisher.gate_commands) == 1
+
+            # 停机时，请求收尾又派出来的活也要等
+            done = []
+
+            async def late() -> None:
+                await asyncio.sleep(0)
+                done.append("late")
+
+            async def early() -> None:
+                h.service._spawn_bg(late(), name="late")
+
+            h.service._spawn_bg(early(), name="early")
+            await h.service.close()
+            assert done == ["late"]
+
+    asyncio.run(scenario())
+
 
 def test_cross_node_two_step_handoff_and_monotonic_rollback():
     async def scenario():
@@ -1275,7 +1381,7 @@ def test_world_channel_directory_publisher_and_scene_channels_consumer():
             other_node = "11" if owner_c1 == "10" else "10"
             h.control.strings[keys.scene_node_key(1, c5)] = other_node.encode("utf-8")
             h.control.sets[keys.world_channels_key(1, 1)].add(str(c5))
-            await h.control.remove_scene_node(1, owner_c1, death_at_unix_sec=h.clock.now_ms // 1000)
+            h.control._zrem(keys.node_load_key(1), owner_c1)
             await publisher.publish_zone(1)
             parsed2 = h.protocol.parse("SceneChannelDirectory", await h.control.get_world_channel_directory(1, 1))
             by_sid = {c.scene_id: (c.channel_no, c.state) for c in parsed2.channels}
@@ -1450,9 +1556,7 @@ def test_dead_node_sweeper_barrier_orphans_world_preservation_and_returning_inst
             assert [t.node_id for t in tasks] == ["20"]
 
             # 模拟 inst_moved 在收尾前已被改派到存活节点 21
-            assert await h.control.reassign_scene_node(
-                zone_id=1, scene_id=inst_moved.scene_id, old_node_id="20", new_node_id="21", placement_generation=2,
-            )
+            h.control.strings[keys.scene_node_key(1, inst_moved.scene_id)] = b"21"
 
             sweeper = DeadNodeSweeper(h.service, clock_ms=h.clock)
 
@@ -1540,7 +1644,9 @@ def test_dead_holder_releaser_round_trip_against_real_data_service():
                 reentry_barrier_sec=20,
             )
             async with Harness(cfg=cfg, data_service=ds_client, clock=clock, protocol=protocol) as h:
-                h.service.dead_holder_releaser = DeadHolderReleaser(ds_client, h.registry, zone_id=1)
+                h.service.dead_holder_releaser = DeadHolderReleaser(
+                    ds_client, h.registry, h.players, elsewhere_grace_sec=120, metrics=h.service.metrics,
+                )
                 h.registry.add_scene_node(zone_id=1, node_id=10, scene_node_type=SCENE_NODE_TYPE_MAIN_WORLD, node_uuid="uuid-10")
                 h.registry.add_scene_node(zone_id=1, node_id=11, scene_node_type=SCENE_NODE_TYPE_MAIN_WORLD, node_uuid="uuid-11")
                 await h.service.sync_nodes_to_control_store(1)
@@ -1568,7 +1674,9 @@ def test_dead_holder_releaser_round_trip_against_real_data_service():
                 loc_8002 = await h.read_location(8002)
                 assert loc_8001.node_id == "10" and loc_8002.node_id == "10"
 
-                # 节点 10 掉线且过 20s 屏障；但先把 8001/8002 写权行指向仍在册的 uuid-11（模拟交接源仍在册/镜像滞后）
+                # 节点 10 在这一代登记过交接资格：等得再久也不会被当成「从没人持有过」撤销
+                h.players.set_handoff_fence(8001, handoff_fence(loc_8001.owner_epoch, "uuid-10"))
+                # 节点 10 掉线且过 20s 屏障；但写权行停在节点 11 上仍活着的上一任（交接源，节点 10 没认领就死了）
                 ds_store.store_holders[8001] = [loc_8001.owner_epoch, b"uuid-11", 7, 1]
                 ds_store.store_released[8001] = False
                 ds_store.store_holders[8002] = [loc_8002.owner_epoch, b"uuid-11", 8, 1]
@@ -1578,42 +1686,48 @@ def test_dead_holder_releaser_round_trip_against_real_data_service():
                 await h.service.sync_nodes_to_control_store(1)
                 clock.advance_sec(25)
 
-                # 持有实例 uuid-11 仍在 etcd 注册表 -> LeaveScene 拒绝删位置、不释放写权行
-                with pytest.raises(grpc.aio.AioRpcError) as kept_leave:
+                async def leave_8001():
                     await h.leave_scene(
                         player_id=8001, scene_id=loc_8001.scene_id, session_id=1001, login_generation=1, zone_id=1,
                     )
-                assert kept_leave.value.code() == grpc.StatusCode.FAILED_PRECONDITION
-                assert "holder_release_pending" in (kept_leave.value.details() or "")
-                assert await h.read_location(8001) is not None
-                assert ds_store.store_released[8001] is False
 
-                # 持有实例 uuid-11 仍在册 -> EnterScene 死节点接管也被拦回 ERR_HANDOFF_PENDING，不释放写权行
-                blocked_enter = await h.enter_scene(
-                    player_id=8002, scene_conf_id=1, session_id=1002,
-                    gate_id="4", gate_instance_id="g-4", gate_zone_id=1,
-                    login_generation=2, owner_revision=1,
-                )
-                assert blocked_enter.error_code == ERR_HANDOFF_PENDING
-                assert ds_store.store_released[8002] is False
-                assert (await h.read_location(8002)).node_id == "10"
+                async def assert_kept(outcome: str, retry_after_sec: float) -> None:
+                    with pytest.raises(grpc.aio.AioRpcError) as kept:
+                        await leave_8001()
+                    assert kept.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+                    assert "holder_release_pending" in (kept.value.details() or "")
+                    assert retry_delay_sec(kept.value) == retry_after_sec
+                    assert await h.read_location(8001) is not None
+                    assert ds_store.store_released[8001] is False
+                    assert h.service.metrics.value("dead_holder_release_total", result=outcome) == 1
 
-                # 将写权行改回已不在册的死实例 uuid-10 -> LeaveScene 经真实 DataService 释放写权行并删 location
-                ds_store.store_holders[8001] = [loc_8001.owner_epoch, b"uuid-10", 7, 1]
-                ds_store.store_released[8001] = False
-                await h.leave_scene(
-                    player_id=8001, scene_id=loc_8001.scene_id, session_id=1001, login_generation=1, zone_id=1,
-                )
+                # 上一任在别的节点上仍在册：先等满宽限，间隔按宽限还剩多久给（钳在 30 秒内）
+                await assert_kept("holder_elsewhere_waiting", 30.0)
+                clock.advance_sec(121)
+                # 宽限过了，但比 location 旧的交接标记还在：交接仍可能回滚、被上一任采纳，不能围
+                h.players.set_handoff_marker(8001, f"{loc_8001.owner_epoch - 1}:123")
+                await assert_kept("handoff_marker_present", 0.0)
+                h.players._del(keys.handoff_key(8001))
+                # 上一任占着判死的节点号：判死已经过时
+                h.registry.etcd_only = [RegistryEntry("10", "uuid-back-10", 7)]
+                ds_store.store_holders[8001][1] = b"uuid-back-10"
+                # 本 zone 的复核先看到节点 10 又在册，根本不再判死
+                with pytest.raises(grpc.aio.AioRpcError):
+                    await leave_8001()
+                assert h.registry.resync_requests == 1
+                h.registry.etcd_only = []
+                # 标记没了、location 没变 -> 抬代次、清持有者、删 location
+                ds_store.store_holders[8001][1] = b"uuid-11"
+                await leave_8001()
                 assert await h.read_location(8001) is None
                 after_8001 = await ds_client.read_player_store_holder(8001)
                 assert after_8001 is not None
                 assert after_8001.owner_epoch == loc_8001.owner_epoch + 1
                 assert after_8001.holder_instance == b""
                 assert ds_store.store_released[8001] is True
+                assert h.service.metrics.value("dead_holder_release_total", result="released_holder_elsewhere") == 1
 
-                # 8002 写权行同样指向死实例 uuid-10 -> EnterScene 先释放死持有者，再接管到活节点 11
-                ds_store.store_holders[8002] = [loc_8002.owner_epoch, b"uuid-10", 8, 1]
-                ds_store.store_released[8002] = False
+                # EnterScene 接管不碰写权行（新持有者按新代次认领时自然把旧的围掉），也不被还活着的上一任挡住
                 # 在节点 11 上准备可用大世界频道（触发自愈改派）
                 clock.advance_sec(1)
                 await h.service.init_world_scenes(1)
@@ -1626,14 +1740,31 @@ def test_dead_holder_releaser_round_trip_against_real_data_service():
                 loc_8002_new = await h.read_location(8002)
                 assert loc_8002_new.node_id == "11" and loc_8002_new.owner_epoch > loc_8002.owner_epoch
                 after_8002 = await ds_client.read_player_store_holder(8002)
-                assert after_8002.owner_epoch == loc_8002.owner_epoch + 1
-                assert after_8002.holder_instance == b""
-                assert ds_store.store_released[8002] is True
+                assert after_8002.owner_epoch == loc_8002.owner_epoch
+                assert after_8002.holder_instance == b"uuid-11"
+                assert ds_store.store_released[8002] is False
 
-                # 额外验证 NO_ROW 与 NEWER_OWNER 均放行
+                # NO_ROW / NEWER_OWNER 放行；持有实例占着判死的节点号、或写权行在复核之后变了都不放行
                 releaser = h.service.dead_holder_releaser
-                assert await releaser.release_dead_holder(999999, 50) == DeadHolderReleaseOutcome.NO_ROW
-                assert await releaser.release_dead_holder(8001, loc_8001.owner_epoch) == DeadHolderReleaseOutcome.NEWER_OWNER
+
+                async def unused_wait() -> float:
+                    raise AssertionError("the wait must only be noted for a holder registered elsewhere")
+
+                def judged(epoch: int, node_id: str) -> JudgedDeadLocation:
+                    return JudgedDeadLocation(epoch=epoch, node_id=node_id, raw=b"", waited_sec=unused_wait)
+
+                assert await releaser.release_dead_holder(999999, judged(50, "10")) == DeadHolderReleaseOutcome.NO_ROW
+                assert (await releaser.release_dead_holder(8001, judged(loc_8001.owner_epoch, "10"))
+                        == DeadHolderReleaseOutcome.NEWER_OWNER)
+                with pytest.raises(DeadHolderReleaseBlockedError) as on_node:
+                    await releaser.release_dead_holder(8002, judged(loc_8002.owner_epoch, "11"))
+                assert on_node.value.outcome == DeadHolderReleaseOutcome.HOLDER_ON_JUDGED_NODE
+                assert on_node.value.keeps_location
+                h.registry.etcd_error = RuntimeError("etcd down")
+                with pytest.raises(DeadHolderReleaseBlockedError) as unreadable:
+                    await releaser.release_dead_holder(8002, judged(loc_8002.owner_epoch, "10"))
+                assert unreadable.value.outcome == DeadHolderReleaseOutcome.REGISTRY_UNAVAILABLE
+                assert not unreadable.value.keeps_location
         finally:
             await ds_grpc.close()
             await ds_server.stop(1)

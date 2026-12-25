@@ -214,7 +214,7 @@ def valid_name(name: str) -> bool:
 
 
 class SandboxNppaVerifier:
-    """离线/沙箱实名核验器：根据合法身份证号中的出生日期生成符合规范的 38 位 pi。"""
+    """离线/沙箱实名核验器：根据合法身份证号中的出生日期生成符合规范的 38 位 pi。只许开发联调用。"""
 
     async def check(self, ai: str, name: str, id_number: str) -> NppaAuthResult:
         year = int(id_number[6:10])
@@ -226,6 +226,12 @@ class SandboxNppaVerifier:
 
     async def query(self, ai: str) -> NppaAuthResult:
         raise NoRecordError("no pending record")
+
+    async def loginout(self, batch) -> list[int]:
+        return []
+
+    async def close(self) -> None:
+        pass
 
 
 class RealNameService:
@@ -352,6 +358,7 @@ class AntiAddictionService:
         self,
         protocol,
         real_name: RealNameService,
+        ledger,
         *,
         calendar: PlayCalendar | None = None,
         platform_managed: set[str] | frozenset[str] = frozenset(),
@@ -359,6 +366,7 @@ class AntiAddictionService:
     ) -> None:
         self.protocol = protocol
         self.real_name = real_name
+        self.ledger = ledger  # nppa.SessionLedger：上报的会话与未成年人的截止时刻
         self.calendar = calendar if calendar is not None else PlayCalendar()
         self.platform_managed = frozenset(platform_managed)
         self.clock = clock or (lambda: dt.datetime.now(BEIJING))
@@ -368,6 +376,22 @@ class AntiAddictionService:
 
     def self_managed(self, channel: str) -> bool:
         return channel not in self.platform_managed
+
+    async def begin_session(self, conn: str, verdict: AntiAddictionVerdict) -> None:
+        """写登录态之前把这条连接登记进会话账本；报错时调用方拒绝绑定：报不了上线、到点兜不住的会话不放行。
+
+        走平台渠道的成年人什么都不登记。
+        """
+        if verdict.report_pi or verdict.deadline_ms:
+            si = secrets.token_hex(16) if verdict.report_pi else ""
+            await self.ledger.begin(conn, si, verdict.report_pi, verdict.deadline_ms)
+
+    async def end_session(self, conn: str) -> None:
+        """会话收尾（断线、离开游戏、绑定半途发现连接已断）。出错只记日志：租约到期后由清扫补下线。"""
+        try:
+            await self.ledger.end(conn)
+        except Exception:
+            logger.exception("[anti-addiction] end session failed, the sweep closes it later session=%s", conn)
 
     def evaluate(self, channel: str, pi: str, now: dt.datetime | None = None) -> AntiAddictionVerdict:
         """按登录渠道与账号 pi 判定防沉迷状态及是否拒绝绑定。"""

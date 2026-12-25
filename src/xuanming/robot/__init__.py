@@ -14,6 +14,7 @@ from .scenarios import (
     SMOKE_SCENARIOS,
     ScenarioResult,
     StressReport,
+    run_craft_proxy_smoke,
     run_local_smoke,
     run_local_stress,
     run_smoke_suite,
@@ -27,6 +28,7 @@ from .scenarios import (
     smoke_pets,
     smoke_season_and_trial_journal,
 )
+from .tournament_scenarios import TOURNAMENT_SMOKES
 
 __all__ = [
     "BattleRobotClient",
@@ -38,8 +40,10 @@ __all__ = [
     "SMOKE_SCENARIOS",
     "ScenarioResult",
     "StressReport",
+    "TOURNAMENT_SMOKES",
     "decode_gate_ticket",
     "main",
+    "run_craft_proxy_smoke",
     "run_local_smoke",
     "run_local_stress",
     "run_smoke_suite",

@@ -327,7 +327,6 @@ class RmbConsignments:
             raise TradeRejection(ERR_TRADE_ASSET_NOT_TRADABLE, "bound currency is not tradable")
         rmb_policy = TradePolicy(
             items=self.engine.policy.items,
-            item_titles=self.engine.policy.item_titles,
             pets=self.engine.policy.pets,
             currencies=self.currency_types,
             allow_instances=self.engine.policy.allow_instances,
@@ -403,7 +402,7 @@ class RmbConsignments:
             unit_price=price_fen,
             expires_ms=self.engine.now_ms() + 15 * 60 * 1000,
         )
-        return await self.engine.create_contract(original, player_id, str(req.client_request_id), input_clone, rec, w)
+        return await self.engine.create_listing(original, str(req.client_request_id), input_clone, rec, w)
 
     async def _save(self, old: Message, body, *, original: RoleOriginal | None = None) -> None:
         async def _tx(tx) -> None:
@@ -539,35 +538,25 @@ class RmbConsignments:
 
         await self._save(rec, _finish)
 
-    async def _settle_role_delivery(self, rec: Message) -> None:
+    async def _settle_role_delivery(self, rec: Message, terms: Message) -> None:
+        """过户已经提交：先抹掉前任写过的评价里的个人信息，再把结案与新主人的初始信用在同一笔事务里提交。"""
         self._seal_after.pop(int(rec.commerce_id), None)
-        transferred_player = 0
-        new_buyer_account = ""
-        next_revision = 0
+        player = int(terms.character_player_id)
+        new_account = str(terms.buyer_account)
+        if self.credits is not None:
+            await self.credits.forget_former_buyer(player, new_account)
 
-        def _finish(_tx, cur: Message, cw: Message) -> None:
-            nonlocal transferred_player, new_buyer_account, next_revision
+        async def _finish(tx, cur: Message, cw: Message) -> None:
             if str(cw.stage) != "rmb_delivery":
                 raise TradeRejection(ERR_TRADE_ORDER_STATE_CONFLICT, "rmb role delivery stage mismatch")
-            transferred_player = int(cw.rmb.character_player_id)
-            new_buyer_account = str(cw.rmb.buyer_account)
-            next_revision = int(cw.rmb.seller_owner_revision) + 1
             cw.stage = "rmb_delivered"
             cur.status = COMMERCE_SETTLED
+            if self.credits is not None:
+                await self.credits.on_character_transferred_tx(
+                    tx, player, new_account, int(terms.seller_owner_revision) + 1, self.engine.now_ms()
+                )
 
         await self._save(rec, _finish)
-        if self.credits is not None and transferred_player and new_buyer_account and next_revision:
-            try:
-                await self.credits.on_character_transferred(
-                    transferred_player, new_buyer_account, next_revision, self.engine.now_ms()
-                )
-            except Exception as reset_exc:
-                logger.error(
-                    "trade seller credit reset after character transfer failed player_id=%d next_rev=%d err=%s",
-                    transferred_player,
-                    next_revision,
-                    reset_exc,
-                )
 
     async def _refund_role(self, rec: Message, w: Message, transfer_req: Message, cause: Exception) -> None:
         t = w.rmb
@@ -584,7 +573,7 @@ class RmbConsignments:
             # Cancel 被拒可能意味着过户已提交：用原 tx_id 重放 Transfer 消歧
             try:
                 await self.directory.transfer(transfer_req)
-                await self._settle_role_delivery(rec)
+                await self._settle_role_delivery(rec, t)
                 return
             except Exception as replay_exc:
                 if not _transfer_rejected(replay_exc):
@@ -627,7 +616,7 @@ class RmbConsignments:
                 await self._refund_role(rec, w, req, exc)
                 return
             raise
-        await self._settle_role_delivery(rec)
+        await self._settle_role_delivery(rec, t)
 
     async def step(self, rec: Message) -> None:
         w = self.protocol.message("trade.TradeCommerceWorkflow")

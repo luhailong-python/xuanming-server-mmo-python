@@ -19,15 +19,16 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import Any, TypeVar
 
 import aiomysql
 import pymysql
 
+from ..portal_sql import track_pool
 from .config import MallGameConfig
 from .models import (
     ACTOR_RE,
+    AdminCaller,
     ALLOWED_CURRENCY_TYPES,
     BOUND_OFFICIAL_REVERSAL_STATUSES,
     CHANNEL_RE,
@@ -59,6 +60,7 @@ from .models import (
     REFUND_CURRENCY_MISMATCH,
     REFUND_DELIVERY_REJECTED,
     REFUND_DUPLICATE_PAYMENT,
+    REVERSAL_RECEIPT_STATES,
     RMB_ASSET_KINDS,
     STORAGE_CONTRACT,
     TXN_ID_RE,
@@ -67,11 +69,17 @@ from .models import (
     PendingScanCursor,
     SkuTerms,
     calc_consignment_fee,
+    dispute_state,
+    income_dispute_payload,
+    next_dispute_frozen,
     order_state_name,
     refunds_orders_own_payment,
+    reversal_state_matches,
     validate_account,
     validate_channel,
     validate_currency,
+    validate_designated_buyer,
+    validate_escrow_reference,
     validate_order_id,
     validate_proof,
     validate_request_id,
@@ -84,10 +92,11 @@ from .store import _canonical_json, _command_digest, _consignment_digest, _parse
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_FILE = Path(__file__).resolve().parents[3] / "config" / "mall_game_schema.sql"
 DUP_ENTRY = 1062
 LOCK_ERRORS = (1205, 1213, 9007)
 TX_MAX_ATTEMPTS = 3
+# 卖家收入里没被提现预留、没出款、没没收、也没因争议冻结的部分
+_FREE_FEN = "net_fen-reserved_fen-paid_fen-forfeited_fen-dispute_frozen_fen"
 
 T = TypeVar("T")
 
@@ -96,7 +105,7 @@ REQUIRED_TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
     "commerce_schema_version": ("version", "storage_contract"),
     "commerce_buyer_guard": ("buyer_id",),
     "pms_sku_stock": ("id", "product_id", "sku_code", "price_minor", "currency", "stock", "lock_stock", "published", "catalog_revision"),
-    "commerce_admin_command": ("actor", "request_id", "command_type", "request_digest", "result_json", "created_ms"),
+    "commerce_admin_command": ("actor", "request_id", "command_type", "request_digest", "result_json", "created_ms", "proposer", "approver"),
     "oms_order": ("id", "order_sn", "buyer_id", "request_id", "sku_id", "quantity", "pay_amount", "currency", "status", "create_time_ms", "payment_deadline_ms", "payment_time_ms"),
     "oms_order_item": ("order_sn", "product_id", "product_sku_id", "product_sku_code", "product_quantity", "product_price_minor"),
     "commerce_official_owner": ("order_sn", "buyer_account", "buyer_owner_revision"),
@@ -111,11 +120,11 @@ REQUIRED_TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
     "commerce_refund_receipt": ("channel", "payment_transaction_id", "transaction_id", "order_sn", "amount_minor", "currency"),
     "commerce_abnormal_payment": ("channel", "transaction_id", "order_sn", "reason", "created_ms"),
     "commerce_mock_transaction": ("kind", "order_sn", "request_id", "transaction_id", "payment_transaction_id", "amount_minor", "currency", "created_ms", "applied"),
-    "commerce_consignment": ("listing_id", "seller_player_id", "seller_account", "market_zone", "asset_kind", "asset_currency_type", "escrow_reference", "escrow_proof", "request_digest", "title", "price_fen", "fee_bps", "cooling_ms", "notice_end_ms", "sale_end_ms", "state", "current_order_sn", "created_ms"),
+    "commerce_consignment": ("listing_id", "seller_player_id", "seller_account", "market_zone", "asset_kind", "asset_currency_type", "escrow_reference", "escrow_proof", "request_digest", "title", "price_fen", "fee_bps", "cooling_ms", "notice_end_ms", "sale_end_ms", "state", "current_order_sn", "designated_buyer_account", "created_ms"),
     "commerce_consignment_order": ("order_sn", "listing_id", "buyer_account", "buyer_owner_revision", "request_id", "seller_account", "escrow_reference", "escrow_proof", "fee_bps", "cooling_ms"),
     "commerce_consignment_return": ("listing_id", "return_proof"),
     "commerce_seller_guard": ("account",),
-    "commerce_seller_income": ("order_sn", "account", "gross_fen", "fee_fen", "net_fen", "reserved_fen", "paid_fen", "forfeited_fen", "available_ms"),
+    "commerce_seller_income": ("order_sn", "account", "gross_fen", "fee_fen", "net_fen", "reserved_fen", "paid_fen", "forfeited_fen", "dispute_frozen_fen", "dispute_case_id", "available_ms"),
     "commerce_withdrawal": ("withdrawal_id", "account", "request_id", "amount_fen", "state", "channel", "transaction_id", "created_ms"),
     "commerce_withdrawal_allocation": ("withdrawal_id", "order_sn", "amount_fen"),
     "commerce_withdrawal_receipt": ("withdrawal_id", "channel", "transaction_id", "amount_fen", "successful"),
@@ -124,13 +133,13 @@ REQUIRED_TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
 }
 
 _VARBINARY_COLUMNS = frozenset((
-    "actor", "account", "buyer_account", "buyer_owner_revision", "seller_account",
-    "request_id", "channel", "transaction_id", "payment_transaction_id", "nonce",
+    "actor", "proposer", "approver", "account", "buyer_account", "buyer_owner_revision", "seller_account",
+    "designated_buyer_account", "request_id", "channel", "transaction_id", "payment_transaction_id", "nonce",
 ))
 
 _BIGINT_MONEY_COLUMNS = frozenset((
     "price_minor", "pay_amount", "amount_minor", "product_price_minor", "price_fen",
-    "gross_fen", "fee_fen", "net_fen", "reserved_fen", "paid_fen", "forfeited_fen", "amount_fen",
+    "gross_fen", "fee_fen", "net_fen", "reserved_fen", "paid_fen", "forfeited_fen", "dispute_frozen_fen", "amount_fen",
 ))
 
 _REQUIRED_UNIQUE_INDEXES: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -218,6 +227,10 @@ def _decode_utf8(value: Any) -> str:
     return str(value)
 
 
+def _decode_opt_utf8(value: Any) -> str | None:
+    return None if value is None else _decode_utf8(value)
+
+
 def _decode_ascii(value: Any) -> str:
     if value is None:
         return ""
@@ -260,7 +273,7 @@ async def open_pool(
     connect_timeout: float = 3.0,
 ) -> aiomysql.Pool:
     """打开商城独立库 aiomysql 连接池，自动为每条连接注入会话强一致参数。"""
-    return await aiomysql.create_pool(
+    return track_pool("mall_game", await aiomysql.create_pool(
         host=host,
         port=port,
         user=user,
@@ -272,7 +285,7 @@ async def open_pool(
         charset="utf8mb4",
         connect_timeout=connect_timeout,
         init_command=session_init_sql(require_tidb=require_tidb),
-    )
+    ))
 
 
 class SchemaVerifier:
@@ -429,21 +442,6 @@ class SqlMallStore:
                     continue
                 raise
         raise CommerceError(503, "TX_RETRY_EXHAUSTED", "数据库事务冲突重试耗尽")
-
-    async def bootstrap(self, schema_path: Path | None = None) -> None:
-        """按 mall_game_schema.sql 幂等建表并写入 STORAGE_CONTRACT 版本戳。"""
-        path = schema_path or SCHEMA_FILE
-        sql_text = path.read_text(encoding="utf-8")
-        statements = [s.strip() for s in sql_text.split(";") if s.strip() and not all(
-            line.strip().startswith("--") or not line.strip() for line in s.splitlines()
-        )]
-        async with self._tx() as (_conn, cur):
-            for stmt in statements:
-                await cur.execute(stmt)
-            await cur.execute(
-                "INSERT IGNORE INTO commerce_schema_version(version, storage_contract) VALUES (1, %s)",
-                (STORAGE_CONTRACT,),
-            )
 
     async def verify_schema(self) -> None:
         await SchemaVerifier.verify(self._pool, require_tidb=self.config.require_tidb)
@@ -1022,7 +1020,8 @@ class SqlMallStore:
 
         async def _op(_conn, cur) -> dict[str, Any]:
             await cur.execute(
-                "SELECT s.id, g.title, s.price_minor, s.currency, s.stock - s.lock_stock AS available "
+                "SELECT s.id, g.title, s.price_minor, s.currency, s.stock - s.lock_stock AS available, "
+                "g.item_config_id, g.count_per_unit, g.currency_type, g.currency_amount "
                 "FROM pms_sku_stock s JOIN commerce_sku_grant g ON g.sku_id=s.id "
                 "WHERE s.published=1 AND s.stock>s.lock_stock AND s.id>%s ORDER BY s.id LIMIT %s",
                 (after_sku_id, limit),
@@ -1034,6 +1033,10 @@ class SqlMallStore:
                     "priceMinor": int(r["price_minor"]),
                     "currency": str(r["currency"]),
                     "available": int(r["available"]),
+                    "itemConfigId": int(r["item_config_id"]),
+                    "countPerUnit": int(r["count_per_unit"]),
+                    "currencyType": int(r["currency_type"]),
+                    "currencyAmount": int(r["currency_amount"]),
                 }
                 for r in await cur.fetchall()
             ]
@@ -1621,13 +1624,12 @@ class SqlMallStore:
         if (
             not isinstance(order_id, str) or not UUID_RE.fullmatch(order_id)
             or not isinstance(revision, int) or isinstance(revision, bool) or revision < 1
-            or state not in ("REVERSED", "DELIVERED", "MANUAL")
+            or state not in REVERSAL_RECEIPT_STATES
         ):
             raise CommerceError(400, "INVALID_REVERSAL_RECEIPT", "扣回回执非法")
         validate_uint64_str(trade_order_id, status=400, code="INVALID_TRADE_ORDER_ID", message="扣回回执非法")
         validate_proof(proof)
-        entitled = revision % 2 == 0
-        if state == ("REVERSED" if entitled else "DELIVERED"):
+        if not reversal_state_matches(revision, state):
             raise CommerceError(400, "REVERSAL_STATE_MISMATCH", "扣回回执的结论与修订号不符")
 
         async def _op(_conn, cur) -> None:
@@ -1664,7 +1666,16 @@ class SqlMallStore:
                 "WHERE order_sn=%s AND revision=%s AND status='PENDING'",
                 (state, self._now_ms(), order_id, revision),
             )
-            nxt = ORDER_STATUS_REVERSED if state == "REVERSED" else ORDER_STATUS_DELIVERED if state == "DELIVERED" else ORDER_STATUS_MANUAL
+            if state == "REFUND_PENDING":
+                # 付款又有效而交易补不了发放：和交付被拒同一种退款，同一笔事务里按订单绑定的那笔付款建退款待办。
+                changed = await cur.execute(
+                    "INSERT INTO commerce_refund_intent(channel,transaction_id,order_sn,source,status) "
+                    "SELECT channel,transaction_id,order_sn,%s,'PENDING' FROM commerce_payment_receipt WHERE order_sn=%s",
+                    (REFUND_DELIVERY_REJECTED, order_id),
+                )
+                if changed != 1:
+                    raise CommerceError(503, "PAYMENT_RECEIPT_MISSING", "扣回退款缺订单付款回执")
+            nxt = REVERSAL_RECEIPT_STATES[state]
             if await cur.execute("UPDATE oms_order SET status=%s WHERE order_sn=%s AND status=8", (nxt, order_id)) != 1:
                 raise CommerceError(503, "ORDER_REVERSING_INCONSISTENT", "扣回中的订单状态不一致")
 
@@ -1674,25 +1685,28 @@ class SqlMallStore:
 
     async def _run_admin_cmd_sql(
         self,
-        actor: str,
+        actor: AdminCaller,
         request_id: str,
         kind: str,
         payload: dict[str, Any],
         mutate: Callable[[Any], Awaitable[dict[str, Any]]],
     ) -> dict[str, Any]:
-        if not isinstance(actor, str) or not ACTOR_RE.fullmatch(actor) or not isinstance(request_id, str):
+        if not ACTOR_RE.fullmatch(actor.subject) or not isinstance(request_id, str):
             raise CommerceError(400, "INVALID_ADMIN_REQ", "管理主体或请求号非法")
         validate_request_id(request_id)
-        digest = _command_digest(kind, payload)
-        actor_hex = _hex_ascii(actor)
+        digest = _command_digest(kind, actor.bind(payload))
+        actor_hex = _hex_ascii(actor.subject)
+        approval = actor.approval or {}
+        people = [_hex_ascii(approval[key]) if key in approval else None for key in ("proposer", "approver")]
         req_hex = _hex_ascii(request_id)
         pending = f"pending:{uuid.uuid4()}"
 
         async def _op(_conn, cur) -> dict[str, Any]:
             await cur.execute(
-                "INSERT INTO commerce_admin_command(actor,request_id,command_type,request_digest,result_json,created_ms) "
-                "VALUES (UNHEX(%s),UNHEX(%s),%s,%s,%s,%s) ON DUPLICATE KEY UPDATE request_id=request_id",
-                (actor_hex, req_hex, kind, digest, pending, self._now_ms()),
+                "INSERT INTO commerce_admin_command"
+                "(actor,request_id,command_type,request_digest,result_json,created_ms,proposer,approver) "
+                "VALUES (UNHEX(%s),UNHEX(%s),%s,%s,%s,%s,UNHEX(%s),UNHEX(%s)) ON DUPLICATE KEY UPDATE request_id=request_id",
+                (actor_hex, req_hex, kind, digest, pending, self._now_ms(), *people),
             )
             await cur.execute(
                 "SELECT command_type, request_digest, result_json FROM commerce_admin_command "
@@ -1772,7 +1786,7 @@ class SqlMallStore:
         return await self._run_tx(_op)
 
     async def admin_create_sku(
-        self, actor: str, request_id: str, sku_id: int, terms: SkuTerms, stock: int
+        self, actor: AdminCaller, request_id: str, sku_id: int, terms: SkuTerms, stock: int
     ) -> dict[str, Any]:
         if (
             not isinstance(sku_id, int) or isinstance(sku_id, bool) or sku_id <= 0
@@ -1800,7 +1814,7 @@ class SqlMallStore:
         return await self._run_admin_cmd_sql(actor, request_id, "create", payload, _mutate)
 
     async def admin_update_sku(
-        self, actor: str, request_id: str, sku_id: int, expected_revision: int, terms: SkuTerms
+        self, actor: AdminCaller, request_id: str, sku_id: int, expected_revision: int, terms: SkuTerms
     ) -> dict[str, Any]:
         if not isinstance(sku_id, int) or isinstance(sku_id, bool) or sku_id <= 0:
             raise CommerceError(400, "INVALID_UPDATE_SKU", "修改SKU参数非法")
@@ -1835,7 +1849,7 @@ class SqlMallStore:
         return await self._run_admin_cmd_sql(actor, request_id, "update", payload, _mutate)
 
     async def admin_adjust_stock(
-        self, actor: str, request_id: str, sku_id: int, expected_revision: int, delta: int
+        self, actor: AdminCaller, request_id: str, sku_id: int, expected_revision: int, delta: int
     ) -> dict[str, Any]:
         if (
             not isinstance(sku_id, int) or isinstance(sku_id, bool) or sku_id <= 0
@@ -1999,7 +2013,7 @@ class SqlMallStore:
         return await self._run_tx(_op)
 
     async def admin_resolve_order(
-        self, actor: str, request_id: str, order_id: str, action: str, reason: str
+        self, actor: AdminCaller, request_id: str, order_id: str, action: str, reason: str
     ) -> dict[str, Any]:
         if not isinstance(order_id, str) or not UUID_RE.fullmatch(order_id) or action not in MANUAL_ORDER_ACTIONS:
             raise CommerceError(400, "INVALID_MANUAL_ORDER", "invalid manual order resolution request")
@@ -2035,47 +2049,25 @@ class SqlMallStore:
                 await cur.execute("UPDATE commerce_reversal_intent SET status='REVERSED', updated_ms=%s WHERE order_sn=%s AND revision=%s AND status='MANUAL'", (now, order_id, r_num))
                 await cur.execute("UPDATE oms_order SET status=9 WHERE order_sn=%s AND status=7", (order_id,))
                 res_state = order_state_name(ORDER_STATUS_REVERSED)
-            elif action == "MARK_DELIVERED":
+            elif action == "RETRY_DELIVERY":
+                # 发放有没有到账只有交易的合同知道，商城不自己下「已交付」或「退款」的结论，只把交付待办放回去，由交易重新回执。
                 if rev is not None:
-                    if str(rev["status"]) != "MANUAL":
-                        raise CommerceError(409, "REVERSAL_NOT_MANUAL", "order reversal intent is not in MANUAL state")
-                    r_num = int(rev["revision"])
-                    if r_num % 2 != 0:
-                        raise CommerceError(409, "ODD_REVISION", "odd payment revision is revoked and cannot be marked DELIVERED")
-                    await cur.execute("UPDATE commerce_reversal_intent SET status='DELIVERED', updated_ms=%s WHERE order_sn=%s AND revision=%s AND status='MANUAL'", (now, order_id, r_num))
-                else:
-                    await cur.execute("SELECT status FROM commerce_delivery_intent WHERE order_sn=%s FOR UPDATE", (order_id,))
-                    d = await cur.fetchone()
-                    if d is None or str(d["status"]) != "MANUAL":
-                        raise CommerceError(409, "NO_MANUAL_DELIVERY", "order has no MANUAL delivery intent")
-                    await cur.execute("UPDATE commerce_delivery_intent SET status='DELIVERED' WHERE order_sn=%s AND status='MANUAL'", (order_id,))
-                await cur.execute("UPDATE oms_order SET status=2 WHERE order_sn=%s AND status=7", (order_id,))
-                res_state = order_state_name(ORDER_STATUS_DELIVERED)
-            elif action == "CREATE_REFUND":
-                if rev is not None:
-                    raise CommerceError(409, "REVERSAL_GOVERNED", "orders governed by payment reversal cannot create a new refund intent")
+                    raise CommerceError(409, "REVERSAL_GOVERNED", "order is governed by payment reversal; use RETRY_REVERSAL")
                 await cur.execute("SELECT status FROM commerce_delivery_intent WHERE order_sn=%s FOR UPDATE", (order_id,))
                 d = await cur.fetchone()
                 if d is None or str(d["status"]) != "MANUAL":
-                    raise CommerceError(409, "NO_MANUAL_DELIVERY", "CREATE_REFUND requires a MANUAL delivery intent")
-                await cur.execute("SELECT channel, transaction_id, fact FROM commerce_payment_receipt WHERE order_sn=%s FOR UPDATE", (order_id,))
+                    raise CommerceError(409, "NO_MANUAL_DELIVERY", "order has no MANUAL delivery intent")
+                await cur.execute("SELECT fact FROM commerce_payment_receipt WHERE order_sn=%s FOR UPDATE", (order_id,))
                 pr = await cur.fetchone()
-                if pr is None:
-                    raise CommerceError(503, "RECEIPT_MISSING", "bound payment receipt missing for official order")
-                if str(pr["fact"]) != FACT_PAID:
-                    raise CommerceError(409, "PAYMENT_NOT_PAID", "bound payment is not PAID")
-                ch_hex = bytes(pr["channel"]).hex()
-                tx_hex = bytes(pr["transaction_id"]).hex()
-                await cur.execute("SELECT status FROM commerce_refund_intent WHERE channel=UNHEX(%s) AND transaction_id=UNHEX(%s) FOR UPDATE", (ch_hex, tx_hex))
-                if await cur.fetchone() is not None:
-                    raise CommerceError(409, "REFUND_EXISTS", "refund intent already exists; resolve it through manual/refunds/resolve")
-                await cur.execute(
-                    "INSERT INTO commerce_refund_intent(channel,transaction_id,order_sn,source,status) VALUES (UNHEX(%s),UNHEX(%s),%s,%s,'PENDING')",
-                    (ch_hex, tx_hex, order_id, REFUND_DELIVERY_REJECTED),
-                )
-                await cur.execute("UPDATE commerce_delivery_intent SET status='REFUND_PENDING' WHERE order_sn=%s AND status='MANUAL'", (order_id,))
-                await cur.execute("UPDATE oms_order SET status=5 WHERE order_sn=%s AND status=7", (order_id,))
-                res_state = order_state_name(ORDER_STATUS_REFUND_PENDING)
+                if pr is None or str(pr["fact"]) != FACT_PAID:
+                    # 付款被撤销时会先建扣回待办；没有扣回待办而付款不是已付，说明存储不一致，拒绝而不是照做。
+                    raise CommerceError(503, "PAYMENT_NOT_PAID", "bound payment is revoked but the order has no reversal intent")
+                # 交付回执按订单只认一张：不清掉人工那张，交易之后的回执会冲突。
+                if await cur.execute("DELETE FROM commerce_delivery_receipt WHERE order_sn=%s AND state='MANUAL'", (order_id,)) != 1:
+                    raise CommerceError(503, "DELIVERY_RECEIPT_MISMATCH", "delivery receipt does not match its MANUAL delivery intent")
+                await cur.execute("UPDATE commerce_delivery_intent SET status='PENDING' WHERE order_sn=%s AND status='MANUAL'", (order_id,))
+                await cur.execute("UPDATE oms_order SET status=1 WHERE order_sn=%s AND status=7", (order_id,))
+                res_state = order_state_name(ORDER_STATUS_DELIVERY_PENDING)
             else:
                 raise CommerceError(400, "UNSUPPORTED_ACTION", "unsupported manual order action")
             return {
@@ -2091,7 +2083,7 @@ class SqlMallStore:
 
     async def admin_resolve_refund(
         self,
-        actor: str,
+        actor: AdminCaller,
         request_id: str,
         order_id: str,
         channel: str,
@@ -2215,7 +2207,7 @@ class SqlMallStore:
         return await self._run_admin_cmd_sql(actor, request_id, "manual_refund", payload, _mutate)
 
     async def admin_resolve_consignment(
-        self, actor: str, request_id: str, listing_id: str, action: str, reason: str
+        self, actor: AdminCaller, request_id: str, listing_id: str, action: str, reason: str
     ) -> dict[str, Any]:
         if action not in MANUAL_CONSIGNMENT_ACTIONS:
             raise CommerceError(400, "INVALID_MANUAL_CONSIGNMENT", "invalid manual consignment resolution request")
@@ -2247,11 +2239,40 @@ class SqlMallStore:
             current_order_id = cons["current_order_sn"]
             now = self._now_ms()
 
-            if action == "RETURN_TO_SELLER":
+            if action == "RETRY_DELIVERY":
+                # 付款仍有效、交付没有结局：商城不猜结局，把交付待办放回去，由交易按合同现状重新回执。
+                # MANUAL 是交易报来的转人工（带一张回执）；REVOKED 是撤款时商城自己拦下的（没有回执），之后撤款又被撤回。
+                if current_order_id is None or locked_status != ORDER_STATUS_MANUAL:
+                    raise CommerceError(409, "ORDER_NOT_MANUAL", "consignment order is not in MANUAL state")
+                if await self._bound_payment_fact_sql(cur, current_order_id) != FACT_PAID:
+                    raise CommerceError(409, "PAYMENT_REVOKED", "bound payment is revoked; use RETURN_TO_SELLER")
+                await cur.execute("SELECT status FROM commerce_delivery_intent WHERE order_sn=%s FOR UPDATE", (current_order_id,))
+                d = await cur.fetchone()
+                intent_status = None if d is None else str(d["status"])
+                if intent_status not in ("MANUAL", "REVOKED"):
+                    raise CommerceError(409, "NO_MANUAL_DELIVERY", "consignment delivery intent is neither MANUAL nor REVOKED")
+                # 交付回执按订单只认一张：不清掉人工那张，交易之后的回执会冲突。
+                cleared = await cur.execute(
+                    "DELETE FROM commerce_delivery_receipt WHERE order_sn=%s AND state='MANUAL'", (current_order_id,)
+                )
+                await cur.execute("SELECT state FROM commerce_delivery_receipt WHERE order_sn=%s", (current_order_id,))
+                if cleared != (1 if intent_status == "MANUAL" else 0) or await cur.fetchone() is not None:
+                    raise CommerceError(503, "DELIVERY_RECEIPT_MISMATCH", "consignment delivery receipt does not match its delivery intent")
+                await cur.execute("UPDATE commerce_delivery_intent SET status='PENDING' WHERE order_sn=%s", (current_order_id,))
+                await cur.execute("UPDATE oms_order SET status=1 WHERE order_sn=%s AND status=7", (current_order_id,))
+                await cur.execute("UPDATE commerce_consignment SET state='SOLD' WHERE listing_id=%s AND state='MANUAL'", (listing_id,))
+                res_state = "SOLD"
+            elif action == "RETURN_TO_SELLER":
                 if current_order_id is not None:
                     await cur.execute("SELECT order_sn FROM commerce_seller_income WHERE order_sn=%s", (current_order_id,))
                     if await cur.fetchone() is not None:
                         raise CommerceError(409, "INCOME_EXISTS", "asset already delivered and seller income recorded")
+                    # 付款还有效就退回托管，等于收了买家的钱既不交付也不退款
+                    if await self._bound_payment_fact_sql(cur, current_order_id) != FACT_REVOKED:
+                        raise CommerceError(
+                            409, "PAYMENT_STILL_PAID",
+                            "bound payment is still PAID; returning the asset would keep the buyer's money, use RETRY_DELIVERY",
+                        )
                     await cur.execute("SELECT status FROM commerce_delivery_intent WHERE order_sn=%s FOR UPDATE", (current_order_id,))
                     d = await cur.fetchone()
                     if d is not None:
@@ -2311,7 +2332,8 @@ class SqlMallStore:
                 if remaining < 0:
                     raise CommerceError(503, "ACCOUNTING_BROKEN", "seller income accounting invariant broken")
                 await cur.execute(
-                    "UPDATE commerce_seller_income SET forfeited_fen=forfeited_fen+%s, available_ms=%s "
+                    "UPDATE commerce_seller_income SET forfeited_fen=forfeited_fen+%s, dispute_frozen_fen=0, "
+                    "dispute_case_id=NULL, available_ms=%s "
                     "WHERE order_sn=%s AND reserved_fen=0 AND paid_fen+forfeited_fen+%s=net_fen",
                     (remaining, INT64_MAX, current_order_id, remaining),
                 )
@@ -2332,6 +2354,56 @@ class SqlMallStore:
             }
 
         return await self._run_admin_cmd_sql(actor, request_id, "manual_consign", payload, _mutate)
+
+    @staticmethod
+    async def _bound_payment_fact_sql(cur, order_id: str) -> str:
+        await cur.execute("SELECT fact FROM commerce_payment_receipt WHERE order_sn=%s FOR UPDATE", (order_id,))
+        row = await cur.fetchone()
+        if row is None:
+            raise CommerceError(503, "RECEIPT_MISSING", "bound payment receipt missing for order")
+        return str(row["fact"])
+
+    async def admin_resolve_income_dispute(
+        self, actor: AdminCaller, request_id: str, order_id: str, action: str, amount_fen: int, case_id: str, reason: str
+    ) -> dict[str, Any]:
+        """逐单冻结 / 释放卖家收入里有争议的一部分；和提现共用卖家账号锁，冻结的部分提不走。"""
+        payload = income_dispute_payload(request_id, order_id, action, amount_fen, case_id, reason)
+        cleaned_reason = _require_reason(reason)
+
+        async def _mutate(cur) -> dict[str, Any]:
+            await cur.execute("SELECT sku_id FROM oms_order WHERE order_sn=%s FOR UPDATE", (order_id,))
+            order = await cur.fetchone()
+            if order is None:
+                raise CommerceError(404, "ORDER_NOT_FOUND", "order not found")
+            if int(order["sku_id"]) != 0:
+                raise CommerceError(409, "NOT_CONSIGNMENT", "dispute freeze only applies to consignment orders")
+            await cur.execute("SELECT account FROM commerce_seller_income WHERE order_sn=%s", (order_id,))
+            owner = await cur.fetchone()
+            if owner is None:
+                raise CommerceError(404, "NO_INCOME", "seller income record not found")
+            await self._lock_seller_sql(cur, bytes(owner["account"]).hex())
+            await cur.execute(
+                f"SELECT {_FREE_FEN} AS free_fen, dispute_frozen_fen FROM commerce_seller_income WHERE order_sn=%s FOR UPDATE",
+                (order_id,),
+            )
+            inc = await cur.fetchone()
+            if inc is None:
+                raise CommerceError(503, "INCOME_MISSING", "seller income record missing under seller lock")
+            frozen = next_dispute_frozen(action, amount_fen, int(inc["free_fen"]), int(inc["dispute_frozen_fen"]))
+            await cur.execute(
+                "UPDATE commerce_seller_income SET dispute_frozen_fen=%s, dispute_case_id=%s WHERE order_sn=%s",
+                (frozen, case_id if frozen else None, order_id),
+            )
+            return {
+                "targetType": "INCOME_DISPUTE",
+                "targetId": order_id,
+                "action": action,
+                "resultingState": dispute_state(frozen),
+                "reason": cleaned_reason,
+                "resolvedAtMs": self._now_ms(),
+            }
+
+        return await self._run_admin_cmd_sql(actor, request_id, "income_dispute", payload, _mutate)
 
     # -- RMB 寄售全部 14 个操作 --------------------------------------------------------------------------------
 
@@ -2358,6 +2430,7 @@ class SqlMallStore:
             "state": state,
             "phase": phase,
             "orderId": row["current_order_sn"],
+            "designatedBuyerAccount": _decode_opt_utf8(row["designated_buyer_account"]),
         }
 
     async def _lock_seller_sql(self, cur, account_hex: str) -> None:
@@ -2442,12 +2515,14 @@ class SqlMallStore:
         escrow_proof: str,
         price_fen: int,
         title: str,
+        designated_buyer_account: str | None = None,
     ) -> dict[str, Any]:
         validate_uint64_str(listing_id, status=400, code="INVALID_RMB", message="人民币寄售或结算参数非法")
         validate_uint64_str(seller_player_id, status=400, code="INVALID_RMB", message="人民币寄售或结算参数非法")
-        validate_uint64_str(escrow_reference, status=400, code="INVALID_RMB", message="人民币寄售或结算参数非法")
+        validate_escrow_reference(escrow_reference)
         validate_account(seller_account)
         validate_proof(escrow_proof)
+        validate_designated_buyer(designated_buyer_account, seller_account)
         if (
             not isinstance(market_zone, int) or isinstance(market_zone, bool) or not 1 <= market_zone <= 0xFFFF_FFFF
             or asset_kind not in RMB_ASSET_KINDS
@@ -2472,6 +2547,7 @@ class SqlMallStore:
             "escrowProof": escrow_proof,
             "priceFen": price_fen,
             "title": title,
+            "designatedBuyerAccount": designated_buyer_account,
         })
         now = self._now_ms()
         notice_end = now + self.config.consignment_notice_ms
@@ -2481,13 +2557,14 @@ class SqlMallStore:
             await cur.execute(
                 "INSERT INTO commerce_consignment(listing_id,seller_player_id,seller_account,market_zone,asset_kind,"
                 "asset_currency_type,escrow_reference,escrow_proof,request_digest,title,price_fen,fee_bps,cooling_ms,"
-                "notice_end_ms,sale_end_ms,state,created_ms) "
-                "VALUES (%s,%s,UNHEX(%s),%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'LISTED',%s) "
+                "notice_end_ms,sale_end_ms,state,created_ms,designated_buyer_account) "
+                "VALUES (%s,%s,UNHEX(%s),%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'LISTED',%s,UNHEX(%s)) "
                 "ON DUPLICATE KEY UPDATE listing_id=listing_id",
                 (
                     listing_id, seller_player_id, _hex_utf8(seller_account), market_zone, asset_kind,
                     asset_currency_type, escrow_reference, escrow_proof, digest, title, price_fen,
                     self.config.consignment_fee_bps, self.config.consignment_cooling_ms, notice_end, sale_end, now,
+                    None if designated_buyer_account is None else _hex_utf8(designated_buyer_account),
                 ),
             )
             await cur.execute("SELECT * FROM commerce_consignment WHERE listing_id=%s FOR UPDATE", (listing_id,))
@@ -2615,6 +2692,8 @@ class SqlMallStore:
                 raise CommerceError(404, "CONSIGNMENT_NOT_FOUND", "寄售不存在")
             if _decode_utf8(cons["seller_account"]) == buyer_account:
                 raise CommerceError(409, "SELF_BUY", "同账号不能购买自己的角色或资产")
+            if _decode_opt_utf8(cons["designated_buyer_account"]) not in (None, buyer_account):
+                raise CommerceError(409, "DESIGNATED_BUYER_ONLY", "该定向寄售仅限指定买家购买")
             now = self._now_ms()
             if str(cons["state"]) != "LISTED" or now < int(cons["notice_end_ms"]) or now >= int(cons["sale_end_ms"]):
                 raise CommerceError(409, "CONSIGNMENT_UNAVAILABLE", "寄售仍在公示、已结束或已被占用")
@@ -2830,7 +2909,7 @@ class SqlMallStore:
         self, listing_id: str, escrow_reference: str, escrow_proof: str, return_proof: str
     ) -> None:
         validate_uint64_str(listing_id, status=400, code="INVALID_RMB", message="人民币寄售或结算参数非法")
-        validate_uint64_str(escrow_reference, status=400, code="INVALID_RMB", message="人民币寄售或结算参数非法")
+        validate_escrow_reference(escrow_reference)
         validate_proof(escrow_proof)
         validate_proof(return_proof)
 
@@ -2881,6 +2960,8 @@ class SqlMallStore:
                     "paidFen": int(r["paid_fen"]),
                     "availableMs": int(r["available_ms"]),
                     "forfeitedFen": int(r["forfeited_fen"]),
+                    "disputeFrozenFen": int(r["dispute_frozen_fen"]),
+                    "disputeCaseId": r["dispute_case_id"],
                 }
                 for r in await cur.fetchall()
             ]
@@ -2922,15 +3003,14 @@ class SqlMallStore:
 
             now = self._now_ms()
             await cur.execute(
-                "SELECT * FROM commerce_seller_income WHERE account=UNHEX(%s) AND available_ms<=%s "
-                "AND net_fen-reserved_fen-paid_fen-forfeited_fen>0 ORDER BY order_sn LIMIT 100 FOR UPDATE",
+                f"SELECT order_sn,{_FREE_FEN} AS free_fen FROM commerce_seller_income WHERE account=UNHEX(%s) "
+                f"AND available_ms<=%s AND {_FREE_FEN}>0 ORDER BY order_sn LIMIT 100 FOR UPDATE",
                 (acc_hex, now),
             )
             funds = await cur.fetchall()
             remaining = amount_fen
             for r in funds:
-                avail = int(r["net_fen"]) - int(r["reserved_fen"]) - int(r["paid_fen"]) - int(r["forfeited_fen"])
-                remaining -= min(remaining, avail)
+                remaining -= min(remaining, int(r["free_fen"]))
             if remaining != 0:
                 raise CommerceError(409, "INSUFFICIENT_INCOME", "可提现收入不足或本次分配超过100单上限")
 
@@ -2942,13 +3022,12 @@ class SqlMallStore:
             )
             remaining = amount_fen
             for r in funds:
-                avail = int(r["net_fen"]) - int(r["reserved_fen"]) - int(r["paid_fen"]) - int(r["forfeited_fen"])
-                take = min(remaining, avail)
+                take = min(remaining, int(r["free_fen"]))
                 if take == 0:
                     break
                 changed = await cur.execute(
                     "UPDATE commerce_seller_income SET reserved_fen=reserved_fen+%s "
-                    "WHERE order_sn=%s AND net_fen-reserved_fen-paid_fen-forfeited_fen>=%s",
+                    f"WHERE order_sn=%s AND {_FREE_FEN}>=%s",
                     (take, r["order_sn"], take),
                 )
                 if changed != 1:

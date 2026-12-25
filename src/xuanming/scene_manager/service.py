@@ -7,39 +7,68 @@ import base64
 import hashlib
 import hmac
 import logging
+import math
 import random
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import Protocol as TypingProtocol
 
 import grpc
+from google.protobuf import json_format
 from google.protobuf.message import DecodeError
 
-from ..cluster import command_route
+from ..cluster import command_route, kafka_producer
+from ..grpc_retry import retry_info_trailer
 from ..grpc_runtime import GrpcClient, sign_service_call
+from ..ops.resilience import LiveViewGate, LiveViewVerdict
 from ..protocol import Protocol
 from . import config, errors, keys
 from .dead_holder import (
+    HOLDER_RELEASE_PENDING_PREFIX,
     DeadHolderReleaseBlockedError,
-    DeadHolderReleaseOutcome,
     DeadHolderReleaser,
+    JudgedDeadLocation,
     PlayerStoreHolderInfo,
+    clamp_holder_release_retry_sec,
 )
+from .holder_liveness import (
+    SITE_DEAD_OWNER_TAKEOVER,
+    SITE_LEAVE_RELEASE,
+    SITE_REPLACED_OWNER_LEAVE_RELEASE,
+    SITE_REPLACED_OWNER_TAKEOVER,
+    SITE_STALE_LOCATION,
+    HolderLiveness,
+    OwnerReplaced,
+)
+from .leader import LeaderElector
+from .metrics import SceneManagerMetrics
 from .owner_authority import OwnerAuthorityBridge, OwnerAuthorityStore
+from .registry_recheck import (
+    NODE_VIEW_HOLD_SEC,
+    REGISTRY_READ_TIMEOUT_SEC,
+    CoalescedRead,
+    RegistryEntry,
+    RegistryObservations,
+)
 from .store import (
     DeadNodeTaskFence,
     PlayerPlacementStore,
     RegistrationOutcome,
+    SceneClaimResult,
     SceneControlStore,
     SceneIdGenerator,
     SceneTeardownJob,
     WorldChannelCandidate,
 )
+from .unqualified_holder import REVOKED, RevokeResult, RevokeTarget, RevokeVerdict, UnqualifiedHolderRevoker
 
 logger = logging.getLogger(__name__)
+# LUA_ROLLBACK_PLAYER_PLACEMENT 的正数与 0 回码；负数是铸出的新纪元，算回滚成功
+_ROLLBACK_REPLIES = {0: "superseded", 1: "rolled_back", 2: "already_rolled_back", 3: "marker_gone", 4: "target_registered",
+                     5: "fence_not_proof"}
 
 SERVICE_NAME = "scene_manager.SceneManager"
 _LOOKUP_ROLE_PATH = "/data_service.DataService/LookupAccountRole"
@@ -54,7 +83,10 @@ _DEDUPE_DONE_PREFIX = "done:"
 _DEDUPE_PENDING_PREFIX = "pending:"
 _UNBOUND_SESSION_ID = 0xFFFFFFFF
 _HOME_ZONE_UNMAPPED_ERR_TEXT = "no home zone mapping"
-_HOLDER_RELEASE_PENDING_PREFIX = "holder_release_pending"
+# EnterScene 撞上未释放的持有者时，同步等它按会话结束释放的上限；登录调 EnterScene 的预算只分给它这一小段。
+_ENTER_HOLDER_RELEASE_TIMEOUT_SEC = 1.0
+# 换节点之后通知旧节点放人：首发加两次重试的等待。旧节点一直没收到的话，它上面的旧实体要等闲置清理。
+_RELEASE_PLAYER_BACKOFFS_SEC = (0.0, 1.0, 3.0)
 
 
 # ==============================================================================
@@ -76,8 +108,13 @@ class HomeZoneNotFoundError(LookupError):
 
 
 class DataServiceClient(TypingProtocol):
-    async def lookup_account_role(self, player_id: int) -> AccountRoleInfo: ...
+    async def lookup_account_role(self, player_id: int) -> AccountRoleInfo:
+        """目录里没有这名角色抛 LookupError，与「这会儿读不到」分开：前者重试多少次都一样。"""
+        ...
     async def get_player_home_zone(self, player_id: int) -> int: ...
+    async def release_dead_player_store_holder(
+        self, player_id: int, owner_epoch: int, *, seen: PlayerStoreHolderInfo | None = None,
+    ) -> None: ...
 
 
 class GrpcDataServiceClient:
@@ -105,7 +142,12 @@ class GrpcDataServiceClient:
     async def lookup_account_role(self, player_id: int) -> AccountRoleInfo:
         req = self.protocol.message("data_service.LookupAccountRoleRequest", player_id=player_id)
         sign_service_call(_LOOKUP_ROLE_PATH, req, "scene_manager", self._clock_ms(), self.secret)
-        raw = await self.client.call(_LOOKUP_ROLE_PATH, req.SerializeToString(), timeout=self.role_timeout_sec)
+        try:
+            raw = await self.client.call(_LOOKUP_ROLE_PATH, req.SerializeToString(), timeout=self.role_timeout_sec)
+        except grpc.aio.AioRpcError as exc:
+            if exc.code() == grpc.StatusCode.NOT_FOUND:
+                raise LookupError(f"the role directory has no player {player_id}") from exc
+            raise
         resp = self.protocol.parse("data_service.AccountRoleOwnership", raw)
         role_pid = resp.role.player_id if resp.HasField("role") else 0
         return AccountRoleInfo(
@@ -174,6 +216,16 @@ class NodeRegistry(TypingProtocol):
     def is_synced(self) -> bool: ...
     def get_gate_ws_url(self, zone_id: int, gate_node_id: int) -> str: ...
 
+    observations: RegistryObservations  # 本 zone 镜像与它的变化时刻
+
+    # 以下三个是对 etcd 的线性一致读，读不到或有一条拿不准就抛错：判死的正面证据只能来自这里，不能来自镜像。
+    async def read_own_zone(self) -> list[RegistryEntry]: ...
+    async def read_zone(self, zone_id: int) -> list[RegistryEntry]: ...
+    async def read_instances(self) -> dict[str, str]:
+        """在册的 Scene 进程实例 → 它占的节点号；认不出占哪个号时为空串。"""
+        ...
+    def request_resync(self) -> None: ...
+
 
 def _is_admission_closed(info) -> bool:
     admission = getattr(info, "admission", 0)
@@ -183,30 +235,107 @@ def _is_admission_closed(info) -> bool:
 class EtcdNodeRegistry:
     """基于 EtcdDirectory 的 Scene/Gate 节点发现缓存；仅拨号 grpc_endpoint，永不回退 TCP endpoint。"""
 
-    def __init__(self, directory, *, own_zone_id: int) -> None:
+    def __init__(
+        self, directory, *, own_zone_id: int, clock_ms: Callable[[], int] | None = None,
+        metrics: SceneManagerMetrics | None = None,
+    ) -> None:
         self.directory = directory
         self.own_zone_id = own_zone_id
+        self._clock_ms = clock_ms or (lambda: time.time_ns() // 1_000_000)
         self._scene_nodes: dict[int, list] = {}
         self._synced = False
         self._ws_urls: dict[tuple[int, int], str] = {}
+        self.observations = RegistryObservations()
+        self._view_gate = LiveViewGate(NODE_VIEW_HOLD_SEC, recover_when_clear=True)
+        self._metrics = metrics
+        self.resync_requested = asyncio.Event()
+        self.read_own_zone = CoalescedRead(lambda: self.read_zone(self.own_zone_id))
+        self.read_instances = CoalescedRead(self._read_instances)
 
-    async def sync_zone(self, zone_id: int | None = None) -> list:
-        target = self.own_zone_id if zone_id is None else zone_id
-        nodes = await self.directory.candidates(config.SCENE_NODE_TYPE, target)
-        self._scene_nodes[target] = list(nodes)
-        if target == self.own_zone_id:
-            self._synced = True
-        return self._scene_nodes[target]
+    async def _range(self, prefix: bytes, **fields):
+        async with asyncio.timeout(REGISTRY_READ_TIMEOUT_SEC):
+            return await self.directory._rpc("KV", "Range", key=prefix, range_end=prefix[:-1] + b"0", **fields)
+
+    def _check_view(self, seen: set[str], baseline: Iterable[str]) -> None:
+        """这份快照能不能信。etcd 回档、重建或连错时照样读得成功，只是残缺；照单全收会把一批活节点当成死的，拆掉它们名下的副本。
+        失租的节点几秒内就会按原号登记回来，所以缺席过半时先压住，缺席数连续一段时间不变才放行。
+
+        shortcut: 本 zone 不足 4 个节点时不压，一次读空就当它们都没了，由再入屏障与「原实例回来」撤销兜底。Go 压得更严（读空一直
+        压住），但它另有 watch 能看到真实的删除；这里只有轮询，一直压住的话整区停服之后再也判不出「已下线」。
+        """
+        known = {entry.node_id for entry in self.observations.entries} | set(baseline)
+        missing = len(known - seen)
+        verdict = self._view_gate.observe(known=len(known), missing=missing, empty=False, now=time.monotonic())
+        if self._metrics is not None:
+            self._metrics.set("node_view_holding", int(verdict.held))
+            if verdict is LiveViewVerdict.RELEASE:
+                self._metrics.inc("node_view_released_total")
+        if verdict.held:
+            raise RuntimeError(f"scene node view held: {missing} of {len(known)} known nodes are missing from etcd")
+        if verdict is LiveViewVerdict.RELEASE:
+            logger.error("[SceneRegistry] %d of %d known nodes stayed missing for %.0fs; treating them as gone",
+                         missing, len(known), NODE_VIEW_HOLD_SEC)
+
+    async def sync_zone(self, baseline: Iterable[str] = ()) -> list:
+        """重读本 zone 的 Scene 注册表并换上新镜像；读不到或快照不可信就抛错、旧镜像不动。
+
+        ``baseline`` 是镜像之外还认为活着的节点：领导者传负载集，刚启动时镜像是空的，只有它能认出快照残缺。
+        """
+        nodes, entries = [], []
+        for row in (await self._range(self.directory.prefix(config.SCENE_NODE_TYPE, self.own_zone_id))).kvs:
+            try:
+                info = self.directory._info(row.value)
+            except (UnicodeDecodeError, json_format.ParseError):
+                logger.error("[SceneRegistry] skipped an unparseable registration: key=%s", row.key)
+                continue
+            if row.key == self.directory._service_key(info):
+                nodes.append(info)
+                entries.append(RegistryEntry(
+                    str(info.node_id), info.node_uuid, int(row.create_revision), int(row.mod_revision)))
+        self._check_view({entry.node_id for entry in entries}, baseline)
+        self._scene_nodes[self.own_zone_id] = nodes
+        self.observations.replace(entries, self._clock_ms())
+        self._synced = True
+        return nodes
+
+    async def probe(self) -> int:
+        """本 zone 的注册表此刻读不读得到（参选资格），只要条数；返回 etcd 当前修订号。"""
+        reply = await self._range(self.directory.prefix(config.SCENE_NODE_TYPE, self.own_zone_id), count_only=True)
+        return int(reply.header.revision)
+
+    def request_resync(self) -> None:
+        """请同步循环立即再跑一轮（刚当选，或复核发现镜像滞后）。"""
+        self.resync_requested.set()
+
+    async def read_zone(self, zone_id: int) -> list[RegistryEntry]:
+        """线性一致读一个 zone 的 Scene 注册表。任何一条拿不准都整体报错：漏看一条在册的，活的持有者就会被判成已消失。"""
+        prefix = self.directory.prefix(config.SCENE_NODE_TYPE, zone_id)
+        entries = []
+        for row in (await self._range(prefix)).kvs:
+            info = self.directory._info(row.value)
+            if info.zone_id != zone_id:
+                raise ValueError(f"registration {row.key!r} claims zone {info.zone_id}")
+            entries.append(RegistryEntry(str(info.node_id), info.node_uuid, int(row.create_revision)))
+        return entries
+
+    async def _read_instances(self) -> dict[str, str]:
+        type_name = self.directory.types[config.SCENE_NODE_TYPE].name
+        prefix = f"{type_name}.rpc/allocated/node_type/{config.SCENE_NODE_TYPE}/node_id/".encode()
+        instances: dict[str, str] = {}
+        for row in (await self._range(prefix)).kvs:
+            instance = row.value.decode("utf-8", errors="replace")
+            node_id = row.key[len(prefix):].decode("ascii", errors="replace")
+            if not instance:
+                continue
+            if not node_id.isdigit() or instances.get(instance, node_id) != node_id:
+                node_id = ""  # 键名不是这个形状，或同一实例占着两个号：不知道它在哪个节点
+            instances[instance] = node_id
+        return instances
 
     async def list_scene_nodes(self, zone_id: int) -> list:
         if zone_id == self.own_zone_id and self._synced:
             return list(self._scene_nodes.get(zone_id, ()))
         return list(await self.directory.candidates(config.SCENE_NODE_TYPE, zone_id))
-
-    async def fresh_scene_instance_uuids(self, zone_id: int) -> set[str]:
-        """对 etcd 执行一次新鲜读取，返回目标 zone 当前在册 Scene 节点的 node_uuid 集合。"""
-        nodes = await self.directory.candidates(config.SCENE_NODE_TYPE, zone_id)
-        return {str(n.node_uuid) for n in nodes if getattr(n, "node_uuid", "")}
 
     async def list_gate_nodes(self, zone_id: int) -> list:
         return list(await self.directory.candidates(config.GATE_NODE_TYPE, zone_id))
@@ -215,7 +344,7 @@ class EtcdNodeRegistry:
         nodes = await self.list_scene_nodes(zone_id)
         matches = [n for n in nodes if str(n.node_id) == node_id]
         if not matches and zone_id == self.own_zone_id:
-            nodes = await self.sync_zone(zone_id)
+            nodes = await self.sync_zone()
             matches = [n for n in nodes if str(n.node_id) == node_id]
         if not matches:
             raise LookupError(f"scene node {node_id} not found in zone {zone_id}")
@@ -385,14 +514,7 @@ class KafkaCommandPublisher:
     async def start(self) -> None:
         if self.producer is not None:
             return
-        from aiokafka import AIOKafkaProducer
-
-        self.producer = AIOKafkaProducer(
-            bootstrap_servers=self.brokers,
-            acks="all",
-            enable_idempotence=True,
-            request_timeout_ms=max(1000, int(self.write_timeout_sec * 1000)),
-        )
+        self.producer = kafka_producer(self.brokers, timeout_sec=self.write_timeout_sec)
         await self.producer.start()
 
     async def close(self) -> None:
@@ -551,11 +673,18 @@ def decide_holder_release(
     return HolderReleaseVerdict.PENDING_UNPROVEN
 
 
-def mint_target_epoch(observed: int, now_ms: int) -> int:
-    """G3a 墙钟地板：target = max(observed + 1, now_ms)，拒绝越过 2^53 - 2。"""
-    if observed >= keys.MAX_MINTED_OWNER_EPOCH:
-        raise ValueError(f"observed owner_epoch {observed} reached max {keys.MAX_MINTED_OWNER_EPOCH}")
-    target = max(observed + 1, now_ms)
+def mint_target_epoch(observed: int, now_ms: int, store_observed: int = 0) -> int:
+    """铸造目标 = max(observed + 1, store_observed + 1, now_ms)，拒绝越过 2^53 - 2。
+
+    ``now_ms`` 是墙钟地板（G3a）。``store_observed`` 是 scene 认领被拒时报回来的存档写权行代次：zone Redis 回退、墙钟又
+    落后于丢掉的那次铸造时，只靠墙钟会一直铸出写权行已经越过的值，下一次认领还会被拒。
+    """
+    known = max(observed, store_observed)
+    if known >= keys.MAX_MINTED_OWNER_EPOCH:
+        raise ValueError(
+            f"observed owner_epoch {observed} or store-observed {store_observed} reached max {keys.MAX_MINTED_OWNER_EPOCH}",
+        )
+    target = max(known + 1, now_ms)
     if target > keys.MAX_MINTED_OWNER_EPOCH:
         raise ValueError(f"wall clock {now_ms}ms exceeds max owner_epoch {keys.MAX_MINTED_OWNER_EPOCH}")
     return target
@@ -574,18 +703,12 @@ def enter_scene_request_fingerprint(request) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def _fnv1a_64(data: bytes) -> int:
-    h = 0xCBF29CE484222325
-    for byte in data:
-        h ^= byte
-        h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
-    return h
-
-
 def assign_node_by_hash(seed: int, sorted_nodes: Sequence[str]) -> str:
-    """与 Go world_init.go assignNodeByHash 一致的 FNV-1a 稳定哈希选点。"""
-    idx = _fnv1a_64(str(seed).encode("ascii")) % len(sorted_nodes)
-    return sorted_nodes[idx]
+    """FNV-1a 32 位稳定哈希选点，与 Go world_init.go assignNodeByHash 同值：换了实现的领导者算出来的落点不变，频道不会来回搬。"""
+    h = 0x811C9DC5
+    for byte in str(seed).encode("ascii"):
+        h = (h ^ byte) * 0x01000193 & 0xFFFFFFFF
+    return sorted_nodes[h % len(sorted_nodes)]
 
 
 @dataclass(frozen=True, slots=True)
@@ -734,6 +857,8 @@ def select_gate_and_sign_redirect(
     ]
     tier2 = [item for item in targets if item[0].node_id not in stale_ids]
     pool = tier1 or tier2 or targets
+    if not tier1:
+        SceneManagerMetrics.inc("gate_redirect_fallback_total", zone_id=target_zone_id, reason="degraded" if tier2 else "stale")
 
     # 3. 随机二选一（Power of Two Choices）按 player_count 选负载更低者
     if len(pool) == 1:
@@ -775,6 +900,17 @@ def select_gate_and_sign_redirect(
 # 三、SceneManagerService（四条 Unary RPC 与大世界自动初始化）
 # ==============================================================================
 
+@dataclass(slots=True)
+class _PlacementAttempt:
+    """本次 EnterScene 是否已经发出过（或可能已生效）一次落点写或路由 / 重定向推送。
+
+    只用来填 rejected_before_placement_or_route：scene 只有它为真才敢在读不到 Redis 时盲踢。置位点就是写与推本身，
+    都在发出之前置位；以后新增落点写或推送也要这样，漏了会踢掉已合法改绑到别处的会话。
+    """
+
+    made: bool = False
+
+
 class SceneManagerService:
     """scene_manager.SceneManager gRPC 服务实现，严格对齐 Go 版状态机与两域隔离。"""
 
@@ -795,6 +931,7 @@ class SceneManagerService:
         dead_holder_releaser: DeadHolderReleaser | None = None,
         owner_authority: OwnerAuthorityStore | None = None,
         owner_authority_bridge: OwnerAuthorityBridge | None = None,
+        metrics: SceneManagerMetrics | None = None,
     ) -> None:
         self.protocol = protocol
         self.config = cfg
@@ -812,6 +949,9 @@ class SceneManagerService:
             self.owner_authority = owner_authority
             self.owner_authority_bridge = OwnerAuthorityBridge(
                 owner_authority, mode=cfg.owner_authority.mode or "shadow",
+                metrics_hook=lambda mode, op, result: self.metrics.inc(
+                    "owner_authority_ops_total", mode=mode, op=op, result=result
+                ),
             )
         else:
             self.owner_authority = None
@@ -822,17 +962,46 @@ class SceneManagerService:
         self._world_conf_ids: tuple[int, ...] = cfg.effective_world_conf_ids()
         self._world_conf_set: frozenset[int] = frozenset(self._world_conf_ids)
         self._bg_tasks: set[asyncio.Task] = set()
-        self._known_node_uuids: dict[tuple[int, str], str] = {}
+        self._channel_moves: dict[int, asyncio.Task] = {}  # 正在从死节点上搬走的频道
+        # None = 没接选主（单测、单副本直连）：一律视为领导者。node.run 在启动后台循环之前装上。
+        self.leader: LeaderElector | None = None
+        self.metrics = metrics or SceneManagerMetrics()
+        self.liveness = HolderLiveness(
+            cfg, registry=node_registry, control_store=control_store, player_store=player_store,
+            metrics=self.metrics, clock_ms=self._clock_ms,
+        )
+        self.unqualified_holders = UnqualifiedHolderRevoker(
+            player_store,
+            data_service,
+            self._remove_scene_player,
+            grace_sec=cfg.effective_unqualified_holder_revoke_grace_sec(),
+        )
+
+    def is_leader(self) -> bool:
+        """本副本此刻能不能执行领导者独占的后台动作。它会过时，凭它做的写还要幂等、带条件或带围栏（见 leader.py）。"""
+        return self.leader is None or self.leader.is_leader()
 
     def services(self) -> dict:
         return {
             SERVICE_NAME: {
-                "CreateScene": self.create_scene,
-                "DestroyScene": self.destroy_scene,
-                "EnterScene": self.enter_scene,
-                "LeaveScene": self.leave_scene,
+                "CreateScene": self._to_the_end(self.create_scene),
+                "DestroyScene": self._to_the_end(self.destroy_scene),
+                "EnterScene": self._to_the_end(self.enter_scene),
+                "LeaveScene": self._to_the_end(self.leave_scene),
             }
         }
+
+    def _to_the_end(self, handler):
+        """调用方的期限到了、断了，也把这次请求做完。
+
+        进场先写位置、再发路由，建副本先登记映射、再叫节点建场景，拆场景先认领、再清理。中途停下，玩家的位置就指向一个没人通知过的
+        场景，补偿也不会跑。每一步各有时限，不会一直占着；停机时由 ``close`` 等它们做完。
+        """
+        async def run(request, context=None, path: str = ""):
+            work = self._spawn_bg(handler(request, context, path), name=f"sm-{handler.__name__}")
+            return await asyncio.shield(work)
+
+        return run
 
     def _owner_authority_mode(self) -> str:
         if self.owner_authority_bridge is None:
@@ -852,19 +1021,23 @@ class SceneManagerService:
         return task
 
     async def drain_background_tasks(self) -> None:
-        """等待所有在途后台任务（如异步 ReleasePlayer）结束，供优雅关闭与测试使用。"""
-        if self._bg_tasks:
+        """等在途的请求与后台任务（如异步 ReleasePlayer）全部结束；它们收尾时又派出来的也等。"""
+        while self._bg_tasks:
             await asyncio.gather(*tuple(self._bg_tasks), return_exceptions=True)
 
     async def close(self) -> None:
         await self.drain_background_tasks()
 
-    async def _abort(self, context, code: grpc.StatusCode, detail: str):
+    async def _abort(self, context, code: grpc.StatusCode, detail: str, *, retry_after_sec: float = 0.0):
         if context is not None:
-            await context.abort(code, detail)
+            hint = {"trailing_metadata": retry_info_trailer(code, detail, retry_after_sec)} if retry_after_sec > 0 else {}
+            await context.abort(code, detail, **hint)
         raise RuntimeError(f"{code.name}: {detail}")
 
-    def _err_resp(self, code: int, message: str):
+    def _err_resp(self, code: int, message: str, *, rejected: str = ""):
+        """``rejected`` 是记进 ``enter_scene_rejected_total`` 的原因，给了才计。"""
+        if rejected:
+            self.metrics.inc("enter_scene_rejected_total", zone_id=self.config.zone_id, reason=rejected)
         return self.protocol.message(
             "scene_manager.EnterSceneResponse",
             error_code=code,
@@ -877,9 +1050,23 @@ class SceneManagerService:
     # ── 节点同步与选点 ────────────────────────────────────────────────────────
 
     async def sync_nodes_to_control_store(self, zone_id: int | None = None) -> list:
-        """将当前注册的 Scene 节点镜像写入控制域负载集与 scene_node_type 键，并登记死节点收尾任务。"""
+        """将当前注册的 Scene 节点镜像写入控制域负载集与 scene_node_type 键，并登记死节点收尾任务。只由领导者调用。"""
         target_zone = self.config.zone_id if zone_id is None else zone_id
-        nodes = await self.node_registry.list_scene_nodes(target_zone)
+        started, outcome, shown = time.monotonic(), "read_failed", []
+        try:
+            nodes = await self.node_registry.list_scene_nodes(target_zone)
+            outcome = "write_failed"
+            wrote = await self._write_load_scores(target_zone, nodes, shown)
+            outcome = "ok" if wrote else "lost_leadership"
+            return nodes
+        finally:
+            self.metrics.inc("load_refresh_total", outcome=outcome)
+            self.metrics.observe("load_refresh_duration_seconds", time.monotonic() - started)
+            if outcome == "ok":
+                self.metrics.report_nodes(target_zone, shown)
+
+    async def _write_load_scores(self, target_zone: int, nodes: list, shown: list[tuple[str, int, int, float]]) -> bool:
+        """写一轮负载集并登记死节点；不再是领导者时停手返回假。``shown`` 收下每个节点给指标看的读数。"""
         live_ids: set[str] = set()
         for info in nodes:
             node_id = str(info.node_id)
@@ -889,24 +1076,30 @@ class SceneManagerService:
             verdict = await self.control_store.withdraw_dead_node_for_returning_instance(
                 target_zone, node_id, node_uuid,
             )
-            scene_count = await self.control_store.get_node_scene_count(target_zone, node_id) or 0
-            score = float(scene_count) + 0.01 * float(info.player_count)
-            await self.control_store.upsert_scene_node(
+            scene_count = await self.control_store.get_node_scene_count(target_zone, node_id)
+            if scene_count is None:
+                self.metrics.inc("load_refresh_node_errors_total")
+            score = float(scene_count or 0) + 0.01 * float(info.player_count)
+            shown.append((node_id, int(info.scene_node_type), int(info.player_count), score))
+            if not await self.control_store.upsert_scene_node(
                 target_zone,
                 node_id,
                 score=score,
                 scene_node_type=int(info.scene_node_type),
                 preserve_death_at=(verdict == 0),
-            )
-            if node_uuid:
-                self._known_node_uuids[(target_zone, node_id)] = node_uuid
+                leader_token=None if self.leader is None else self.leader.token(),
+            ):
+                logger.error("load set write refused: the leader lock is no longer held by this replica zone=%d", target_zone)
+                return False
         existing = await self.control_store.get_node_load_pairs(target_zone)
         now_ms = self._now_ms()
         now_sec = now_ms // 1000
         for node_id, _ in existing:
-            if node_id not in live_ids:
-                last_uuid = self._known_node_uuids.get((target_zone, node_id), "")
-                await self.control_store.remove_scene_node(target_zone, node_id, death_at_unix_sec=now_sec)
+            if node_id not in live_ids and self.is_leader():
+                last_uuid = self.node_registry.observations.last_instance.get(node_id, "")
+                # 先写判死时刻，再在同一段脚本里摘负载集并登记收尾任务：中途断掉时节点还在负载集里，下一轮会重做，
+                # 不会留下一个没有屏障、或没人收尾的死节点。
+                await self.control_store.mark_node_death(target_zone, node_id, now_sec)
                 await self.control_store.enqueue_dead_node_reconcile(
                     target_zone,
                     node_id,
@@ -914,7 +1107,7 @@ class SceneManagerService:
                     detach=True,
                     node_uuid=last_uuid,
                 )
-        return nodes
+        return True
 
     async def _get_nodes_for_purpose(self, zone_id: int, purpose: errors.NodePurpose) -> list[str]:
         pairs = await self.control_store.get_node_load_pairs(zone_id)
@@ -971,6 +1164,10 @@ class SceneManagerService:
             return 0
 
         created = 0
+        # 本轮向 etcd 复核没放行的老属主：一个死节点名下可能有几十个频道，再问一次多半还是同一个答案，而这里握着 zone 锁。
+        # 「确实不在册」不记：它是破坏性一侧的证据，每次搬之前各读各的。
+        owner_not_gone: set[str] = set()
+        unreachable: set[str] = set()  # 本轮建场景失败过的节点：剩下的频道不再各等一次超时，免得把 zone 锁拖过期
         try:
             nodes = sorted(await self._get_nodes_for_purpose(target_zone, errors.NodePurpose.WORLD))
             if not nodes:
@@ -981,9 +1178,10 @@ class SceneManagerService:
                     target_zone, conf_id, self.config.channel_count_for(conf_id),
                 )
                 existing = await self.control_store.get_world_channels(target_zone, conf_id)
-                for idx in range(len(existing), desired):
+                for _ in range(len(existing), desired):
                     scene_id = self.id_gen.next_id()
-                    target_node = assign_node_by_hash(conf_id * 1000 + idx, nodes)
+                    # 与迁移用同一个哈希输入（Go 这里用的是「地图号 * 1000 + 序号」）：不同的话频道刚建完就会被迁走一遍。
+                    target_node = assign_node_by_hash(scene_id, nodes)
                     outcome = await self.control_store.register_world_channel(
                         zone_id=target_zone,
                         scene_id=scene_id,
@@ -991,6 +1189,7 @@ class SceneManagerService:
                         conf_id=conf_id,
                         desired_channels=desired,
                     )
+                    self.metrics.inc("scene_registration_total", zone_id=target_zone, kind="world_channel", outcome=outcome.value)
                     if outcome == RegistrationOutcome.REGISTERED:
                         created += 1
                     elif outcome == RegistrationOutcome.OVER_DESIRED:
@@ -1002,7 +1201,7 @@ class SceneManagerService:
                         )
 
                 all_members = await self.control_store.get_world_channels(target_zone, conf_id)
-                for idx, sid_text in enumerate(all_members):
+                for sid_text in all_members:
                     sid = int(sid_text)
                     owner = await self.control_store.get_scene_node(target_zone, sid)
                     if not owner:
@@ -1013,26 +1212,23 @@ class SceneManagerService:
                         and self.node_registry.is_synced()
                         and not self.node_registry.is_node_registered(target_zone, owner)
                     ):
-                        death_at = await self.control_store.get_node_death_at(target_zone, owner)
-                        if death_at is None or (self._now_sec() - death_at) >= self.config.reentry_barrier_sec:
-                            new_node = assign_node_by_hash(conf_id * 1000 + idx, nodes)
-                            new_gen = await self.control_store.allocate_placement_generation(target_zone)
+                        if await self.liveness.death_mark_left_ms(target_zone, owner) == 0:
+                            # 在册或读不到都不搬、一个字节不改：频道暂时进不去，好过在两个节点上各有一份。
+                            if owner in owner_not_gone:
+                                continue
+                            if not await self.liveness.channel_owner_gone(owner):
+                                owner_not_gone.add(owner)
+                                continue
+                            new_node = assign_node_by_hash(sid, nodes)
                             try:
-                                await self.scene_nodes.create_scene(
-                                    target_zone, new_node, config_id=conf_id, scene_id=sid, placement_generation=new_gen,
-                                )
-                                await self.control_store.reassign_scene_node(
-                                    zone_id=target_zone,
-                                    scene_id=sid,
-                                    old_node_id=owner,
-                                    new_node_id=new_node,
-                                    placement_generation=new_gen,
-                                )
+                                await self.move_world_channel(target_zone, conf_id, sid, owner, new_node)
                             except Exception as exc:
                                 logger.error(
                                     "world channel reassign failed zone=%d conf=%d scene=%d old=%s new=%s error=%s",
                                     target_zone, conf_id, sid, owner, new_node, exc,
                                 )
+                        continue
+                    if owner in unreachable:
                         continue
                     gen = await self.control_store.get_scene_placement_gen(target_zone, sid)
                     try:
@@ -1040,17 +1236,80 @@ class SceneManagerService:
                             target_zone, owner, config_id=conf_id, scene_id=sid, placement_generation=gen,
                         )
                     except Exception as exc:
+                        unreachable.add(owner)
                         logger.error(
                             "world init CreateScene RPC failed zone=%d conf=%d scene=%d node=%s error=%s",
                             target_zone, conf_id, sid, owner, exc,
                         )
             return created
         finally:
-            await self.control_store.release_world_init_lock(target_zone, token)
+            if not await self.control_store.release_world_init_lock(target_zone, token):
+                logger.error(
+                    "[World] Zone %d: init lock expired mid-run (TTL %ds), mutual exclusion lapsed; "
+                    "investigate slow CreateScene RPCs", target_zone, config.WORLD_INIT_LOCK_TTL_SEC,
+                )
+
+    async def dead_owner_settled(self, node_id: str) -> bool:
+        """本 zone 一个不在负载集里的属主，镜像里也没有它、再入屏障也走完了。只是预筛，搬它的频道之前还要向 etcd 复核。"""
+        zone_id = self.config.zone_id
+        return (self.node_registry.is_synced() and not self.node_registry.is_node_registered(zone_id, node_id)
+                and await self.liveness.death_mark_left_ms(zone_id, node_id) == 0)
+
+    async def _destroy_leftover_entity(self, zone_id: int, node_id: str, scene_id: int, generation: int) -> None:
+        """按代次拆一份没有归属的实体。失败只记日志：没有映射指向它，不影响路由。"""
+        try:
+            await self.scene_nodes.destroy_scene(zone_id, node_id, scene_id=scene_id, placement_generation=generation)
+        except Exception as exc:
+            logger.error("DestroyScene of unowned scene %d on node %s failed: %r", scene_id, node_id, exc)
+
+    async def move_world_channel(self, zone_id: int, conf_id: int, scene_id: int, old_node: str, new_node: str) -> str:
+        """把世界频道从 ``old_node`` 搬到 ``new_node``，返回频道此刻的属主（等于 ``new_node`` 就是搬成了）。该不该搬由调用方判完。
+
+        先在落点建实体、后比较并改归属：反过来的话，两步之间进来的玩家会被派到还没有这个场景的节点。建场景失败原样抛出，归属没动。
+        没改成时按这次的放置代次拆掉预建的那份；别的写者可能恰好也派到了同一个落点，所以比对过属主才拆。
+        """
+        generation = await self.control_store.allocate_placement_generation(zone_id)
+        await self.scene_nodes.create_scene(
+            zone_id, new_node, config_id=conf_id, scene_id=scene_id, placement_generation=generation,
+        )
+        # 建实体的这段时间里老节点可能刚被判死：它最后一笔存盘还没落，屏障走完之前不换主。
+        blocked = old_node and await self.liveness.death_mark_left_ms(zone_id, old_node) > 0
+        if blocked or not await self.control_store.reassign_scene_node(
+            zone_id=zone_id, conf_id=conf_id, scene_id=scene_id, old_node_id=old_node, new_node_id=new_node,
+            placement_generation=generation,
+        ):
+            owner = await self.control_store.fence_world_channel_reclaim(
+                zone_id=zone_id, conf_id=conf_id, scene_id=scene_id, placement_generation=generation,
+            )
+            if owner != new_node:
+                logger.info("world channel move not applied conf=%d scene=%d %s -> %s owner=%s",
+                            conf_id, scene_id, old_node, new_node, owner)
+                await self._destroy_leftover_entity(zone_id, new_node, scene_id, generation)
+                return owner
+        if old_node and await self._is_node_alive(zone_id, old_node):
+            await self._destroy_leftover_entity(zone_id, old_node, scene_id, generation)
+        return new_node
+
+    async def tear_down_world_channel(self, conf_id: int, scene_id: int, owner: str, *, kind: str, reason: str) -> bool:
+        """认领并拆掉本 zone 一条世界频道，同一步摘出在役与排空集合。``owner`` 是调用方刚读到的属主（空串 = 没有映射），
+        已经变了就一个键不动、返回 False。"""
+        zone_id = self.config.zone_id
+        mirrors = await self.control_store.get_scene_mirrors(zone_id, scene_id)
+        claim = await self.control_store.atomic_destroy_instance_force(
+            zone_id=zone_id, scene_id=scene_id, expected_owner=owner, kind=kind, reason=reason,
+            # 死属主的计数键由死节点收尾整个删掉；删了之后再扣会把键重建出来，被复用同号的新进程继承。
+            count_owner=await self._is_node_alive(zone_id, owner), now_unix_sec=self._now_sec(), world_conf_id=conf_id,
+        )
+        if not claim.claimed:
+            return False
+        job = SceneTeardownJob(zone_id=zone_id, scene_id=scene_id, kind=kind, reason=reason, claim=claim)
+        await self.complete_scene_teardown(job, pre_mirror_children=mirrors)
+        return True
 
     async def _collect_live_world_candidates(
         self, zone_id: int, conf_id: int, *, exclude_draining: bool = False,
     ) -> list[WorldChannelCandidate]:
+        """还有活属主的频道，按线号排好。计划下线的节点上的频道只在别无选择时才给；``exclude_draining`` 时一条也不给。"""
         members = await self.control_store.get_world_channels(zone_id, conf_id)
         candidates: list[WorldChannelCandidate] = []
         for sid_text in members:
@@ -1063,9 +1322,17 @@ class SceneManagerService:
                 continue
             if not await self._is_node_alive(zone_id, owner):
                 continue
-            if exclude_draining and self.node_registry.is_node_draining(zone_id, owner):
-                continue
             candidates.append(WorldChannelCandidate(scene_id=sid, node_id=owner, zone_id=zone_id))
+        staying = [c for c in candidates if not self.node_registry.is_node_draining(zone_id, c.node_id)]
+        if staying or exclude_draining:
+            candidates = staying
+        if len(candidates) > 1:
+            try:
+                line_nos = await self.control_store.get_world_channel_line_numbers(zone_id, conf_id)
+            except Exception as exc:
+                logger.warning("read channel line numbers failed zone=%d conf=%d error=%r", zone_id, conf_id, exc)
+                line_nos = {}
+            candidates.sort(key=lambda c: (line_nos.get(c.scene_id, math.inf), c.scene_id))
         return candidates
 
     async def _select_best_world_channel(self, zone_id: int, conf_id: int) -> tuple[int, str]:
@@ -1075,6 +1342,8 @@ class SceneManagerService:
         best_scene, best_node, best_count = 0, "", None
         for cand in candidates:
             cnt = await self.control_store.get_scene_member_count(zone_id, cand.scene_id)
+            if cnt < self.config.world_channel_soft_fill:
+                return cand.scene_id, cand.node_id
             if best_count is None or cnt < best_count:
                 best_scene, best_node, best_count = cand.scene_id, cand.node_id, cnt
         return best_scene, best_node
@@ -1084,7 +1353,8 @@ class SceneManagerService:
     ) -> tuple[int, str] | None:
         candidates = await self._collect_live_world_candidates(zone_id, conf_id, exclude_draining=exclude_draining)
         if candidates:
-            picked = await self.control_store.reserve_best_world_channel(candidates, player_id)
+            picked = await self.control_store.reserve_best_world_channel(
+                candidates, player_id, self.config.world_channel_soft_fill)
             if picked is not None:
                 return picked[0], picked[1]
         if not create_on_demand:
@@ -1093,7 +1363,7 @@ class SceneManagerService:
         candidates = await self._collect_live_world_candidates(zone_id, conf_id, exclude_draining=exclude_draining)
         if not candidates:
             return None
-        picked = await self.control_store.reserve_best_world_channel(candidates, player_id)
+        picked = await self.control_store.reserve_best_world_channel(candidates, player_id, self.config.world_channel_soft_fill)
         return None if picked is None else (picked[0], picked[1])
 
     async def _locate_world_channel(self, zone_id: int, scene_id: int, hint_conf_id: int = 0) -> tuple[int, str]:
@@ -1177,6 +1447,7 @@ class SceneManagerService:
         if source_scene_id > 0:
             if mirror_config_id == 0:
                 if not await self.control_store.scene_node_exists(zone_id, source_scene_id):
+                    self.metrics.inc("mirror_source_missing_total", zone_id=zone_id)
                     return self.protocol.message(
                         "scene_manager.CreateSceneResponse",
                         error_code=errors.ERR_SOURCE_SCENE_GONE,
@@ -1200,6 +1471,8 @@ class SceneManagerService:
         target_node = request.target_node_id
         if not target_node and source_scene_id > 0:
             target_node = await self._resolve_mirror_source_node(source_scene_id, zone_id)
+            self.metrics.inc("mirror_colocate_total", zone_id=zone_id, outcome="hit" if target_node else "fallback",
+                             reason="ok" if target_node else "source_unusable")
         if not target_node:
             candidates = await self._get_nodes_for_purpose(zone_id, errors.NodePurpose.INSTANCE)
             if not candidates:
@@ -1221,6 +1494,7 @@ class SceneManagerService:
             mirror=is_mirror,
             source_scene_id=source_scene_id,
         )
+        self.metrics.inc("scene_registration_total", zone_id=zone_id, kind="instance", outcome=outcome.value)
         if outcome != RegistrationOutcome.REGISTERED:
             code = errors.ERR_DUPLICATE_SCENE if outcome == RegistrationOutcome.CONFLICT else errors.ERR_REDIS
             return self.protocol.message(
@@ -1332,6 +1606,16 @@ class SceneManagerService:
                 if member_str.isascii() and member_str.isdigit():
                     await self._remove_residual_node_member(int(member_str), scene_id, zone_id, claim.node_id)
 
+        # 5. 世界频道的排空标记与代次高水位。认领已把它摘出集合，之后没有写者会再写它们；下架地图的镜像各自走空闲回收
+        if job.kind in ("world_drain", "world_orphan"):
+            try:
+                await self.control_store.delete_channel_placement(zone_id, scene_id)
+                if job.kind == "world_orphan":
+                    await self.control_store.delete_scene_mirrors_index(zone_id, scene_id)
+            except Exception as exc:
+                logger.error("delete world channel leftovers failed scene=%d error=%r", scene_id, exc)
+                all_done = False
+
         if not all_done:
             return False
         return await self.control_store.finish_scene_teardown(zone_id, scene_id, claim.token)
@@ -1348,6 +1632,7 @@ class SceneManagerService:
         )
         if not claim.claimed:
             return False
+        self._count_destroyed(zone_id, claim, "idle")
         job = SceneTeardownJob(zone_id=zone_id, scene_id=scene_id, kind="instance", reason="idle", claim=claim)
         await self.complete_scene_teardown(job, pre_mirror_children=pre_mirrors)
         return True
@@ -1368,6 +1653,8 @@ class SceneManagerService:
             return False, True
         if not claim.claimed:
             return False, False
+        self._count_destroyed(zone_id, claim, "node_death")
+        self.metrics.inc("scene_orphans_reconciled_total", zone_id=zone_id)
         job = SceneTeardownJob(zone_id=zone_id, scene_id=scene_id, kind="instance", reason="node_death", claim=claim)
         await self.complete_scene_teardown(job, pre_mirror_children=pre_mirrors)
         return True, False
@@ -1393,6 +1680,9 @@ class SceneManagerService:
         await self._destroy_instance_force(zone_id, scene_id, reason="explicit")
         return self._empty()
 
+    def _count_destroyed(self, zone_id: int, claim: SceneClaimResult, reason: str) -> None:
+        self.metrics.inc("instance_destroyed_total", zone_id=zone_id, kind="mirror" if claim.mirror_flag else "instance", reason=reason)
+
     async def _destroy_instance_force(self, zone_id: int, scene_id: int, *, reason: str) -> bool:
         pre_mirrors = await self.control_store.get_scene_mirrors(zone_id, scene_id)
         claim = None
@@ -1414,6 +1704,7 @@ class SceneManagerService:
         if claim is None or not claim.claimed:
             return False
 
+        self._count_destroyed(zone_id, claim, reason)
         job = SceneTeardownJob(zone_id=zone_id, scene_id=scene_id, kind="instance", reason=reason, claim=claim)
         await self.complete_scene_teardown(job, pre_mirror_children=pre_mirrors)
         return True
@@ -1528,21 +1819,29 @@ class SceneManagerService:
 
     # ── 角色目录与归属区校验 ──────────────────────────────────────────────────
 
-    async def _lookup_current_role(self, player_id: int, context) -> AccountRoleInfo:
+    async def _lookup_role(self, player_id: int, context) -> AccountRoleInfo | None:
+        """强读角色目录，拿到的一定是在册角色的当前归属；目录里没有这名角色返回 None。读不到就中止本次请求。"""
         if self.data_service is None:
             await self._abort(context, grpc.StatusCode.UNAVAILABLE, "role directory dependency not configured")
         try:
             role = await self.data_service.lookup_account_role(player_id)
+        except LookupError:
+            return None
         except Exception as exc:
             logger.error("LookupAccountRole failed player=%d error=%s", player_id, exc)
             await self._abort(context, grpc.StatusCode.UNAVAILABLE, "account role lookup failed")
-        if (
-            role is None
-            or role.player_id != player_id
-            or not role.account
-            or role.owner_revision == 0
-            or role.trade_listing_id != 0
-        ):
+        if role is None or role.player_id != player_id or not role.account or role.owner_revision == 0:
+            await self._abort(
+                context, grpc.StatusCode.FAILED_PRECONDITION, "the role directory answered with an unusable ownership record",
+            )
+        return role
+
+    async def _lookup_placeable_role(self, player_id: int, context) -> AccountRoleInfo:
+        """进场用：还要求角色此刻能进场，挂牌出售的不能。离场不要用它，挂牌的角色照样要清位置。"""
+        role = await self._lookup_role(player_id, context)
+        if role is None:
+            await self._abort(context, grpc.StatusCode.NOT_FOUND, "the role directory has no such role")
+        if role.trade_listing_id != 0:
             await self._abort(context, grpc.StatusCode.FAILED_PRECONDITION, "role ownership unavailable for scene routing")
         return role
 
@@ -1552,49 +1851,126 @@ class SceneManagerService:
         gate_zone = int(request.gate_zone_id) or self.config.zone_id
         if self.data_service is None:
             if not self.config.allow_gate_zone_as_home_zone:
-                return 0, self._err_resp(errors.ERR_HOME_ZONE_UNAVAILABLE, "DataService is not configured")
+                return 0, self._err_resp(errors.ERR_HOME_ZONE_UNAVAILABLE, "DataService is not configured",
+                                         rejected="home_zone_unavailable")
+            self.metrics.inc("home_zone_lookup_total", zone_id=gate_zone, outcome="unconfigured")
             return gate_zone, None
         try:
             home = await self.data_service.get_player_home_zone(int(request.player_id))
         except HomeZoneNotFoundError:
+            self.metrics.inc("home_zone_lookup_total", zone_id=gate_zone, outcome="unmapped")
             if reject_unmapped_travel:
                 return 0, self._err_resp(
                     errors.ERR_HOME_ZONE_UNAVAILABLE,
                     f"player {request.player_id} has no home zone mapping; cross-zone travel rejected",
+                    rejected="home_zone_unmapped_travel",
                 )
             return gate_zone, None
         except Exception as exc:
             logger.error("GetPlayerHomeZone failed player=%d error=%s", request.player_id, exc)
-            return 0, self._err_resp(errors.ERR_HOME_ZONE_UNAVAILABLE, f"home zone lookup failed: {exc}")
+            self.metrics.inc("home_zone_lookup_total", zone_id=gate_zone, outcome="error")
+            return 0, self._err_resp(errors.ERR_HOME_ZONE_UNAVAILABLE, f"home zone lookup failed: {exc}",
+                                     rejected="home_zone_unavailable")
+        self.metrics.inc("home_zone_lookup_total", zone_id=gate_zone, outcome="mapped" if home else "unmapped")
         if home == 0:
             if reject_unmapped_travel:
                 return 0, self._err_resp(
                     errors.ERR_HOME_ZONE_UNAVAILABLE,
                     f"player {request.player_id} home zone mapping is 0; cross-zone travel rejected",
+                    rejected="home_zone_unmapped_travel",
                 )
             return gate_zone, None
         return home, None
 
     # ── 死节点与交接门禁 ──────────────────────────────────────────────────────
 
-    async def _is_owner_dead(self, loc, zone_id: int) -> bool:
-        if loc is None or zone_id == 0 or not loc.node_id:
+    async def _note_leave_release_wait_sec(self, player_id: int, epoch: int, loc) -> float:
+        """登记或读取这份 location 的等待计时（Redis 服务端时钟，LeaveScene 与 EnterScene 共用一把键），返回已等多少秒。"""
+        scope = f"{epoch}:{loc.node_id}:{loc.session_id}:{loc.login_generation}"
+        # 计时键至少活过等待诊断预算与撤销宽限，再加 10 分钟余量。
+        ttl_sec = max(
+            self.config.effective_leave_release_wait_sec(), self.config.effective_unqualified_holder_revoke_grace_sec(),
+        ) + 600
+        try:
+            return await self.player_store.note_leave_release_wait(player_id, scope, ttl_sec) / 1000
+        except Exception as exc:
+            logger.error("[LeaveRelease] cannot note the wait of player=%d; counting it as just started: %s", player_id, exc)
+            return 0.0
+
+    async def _revoke_unqualified_holder(
+        self, *, site: str, player_id: int, loc, raw: bytes, tag: str, owner_revision: int, zone_id: int, epoch: int,
+        waited_sec: float,
+    ) -> RevokeResult:
+        """已请过持有节点释放之后，检查它是不是在当前代从未登记成功；是就带围栏撤销这份 location。"""
+        result = await self.unqualified_holders.revoke(
+            RevokeTarget(
+                player_id=player_id, loc=loc, location_raw=raw, revision_tag=tag, owner_revision=owner_revision,
+                zone_id=zone_id, epoch=epoch, waited_sec=waited_sec,
+            ),
+            site=site,
+        )
+        if result.outcome == REVOKED:
+            self.metrics.inc(f"{site}_holder_release_total", verdict="revoked_unqualified")
+        return result
+
+    async def _request_holder_release_for_login(
+        self, request, loc, loc_zone: int, observed_epoch: int, identity_verdict: PlacementVerdict,
+    ) -> bool:
+        """换手门以 18 拒绝之后，替最新的登录请 location 的持有节点按会话结束释放；返回是否请过（不论成败）。
+
+        gate 崩溃后玩家立刻从别的 gate 重登时，旧节点上的实体没人通知，不请的话每次重登都回 18，直到旧会话的断线租约到期。
+        只替两种请求去请：更新的登录（location 的会话已被它取代），与 player_locator 的托管归位（代表的就是 location 记的那次登录，
+        带 keep_held：节点上还有他的实体就什么都不做）。scene 自发的请求带非 0 关联号，持有者就是发起方，请它释放等于把
+        正在换图的玩家踢下线。同步等应答：应答回来 = 释放已在持有节点上执行完，之后的重登都排在它后面。
+        """
+        hosted_resume = bool(request.hosted_placement) and int(request.correlation_id) == 0
+        loc_identity = PlacementIdentity(int(loc.session_id), int(loc.login_generation))
+        req_identity = PlacementIdentity(int(request.session_id), int(request.login_generation))
+        if hosted_resume:
+            covers = identity_is_hosted_login(loc_identity, req_identity)
+        else:
+            covers = identity_verdict == PlacementVerdict.NEWER and loc_identity.login_generation != 0
+        if int(request.correlation_id) != 0:
+            verdict = "not_login"
+        elif not covers:
+            verdict = "identity_not_newer"
+        elif observed_epoch == 0:
+            verdict = "legacy_epoch0"
+        elif not loc.node_id or loc_zone == 0:
+            verdict = "holder_unaddressable"
+        else:
+            verdict = "eligible"
+        player_id = int(request.player_id)
+        if verdict != "eligible":
+            self.metrics.inc("enter_holder_release_total", verdict=verdict)
+            if verdict != "not_login":
+                logger.info(
+                    "[EnterHolderRelease] request rejected by handoff gate; not requesting holder release: verdict=%s "
+                    "hosted_resume=%s player=%d owner_epoch=%d holder_zone=%d holder_node=%s identity=%s",
+                    verdict, hosted_resume, player_id, observed_epoch, loc_zone, loc.node_id, identity_verdict.value,
+                )
             return False
-        node_id = loc.node_id
-        if zone_id != self.config.zone_id:
-            return False
-        if not self.node_registry.is_synced():
-            return False
-        if self.node_registry.is_node_identity_ambiguous(zone_id, node_id):
-            return False
-        if self.node_registry.is_node_registered(zone_id, node_id):
-            return False
-        if await self.control_store.is_node_in_load_set(zone_id, node_id):
-            return False
-        if self.config.reentry_barrier_sec > 0:
-            death_at = await self.control_store.get_node_death_at(zone_id, node_id)
-            if death_at is not None and (self._now_sec() - death_at) < self.config.reentry_barrier_sec:
-                return False
+        try:
+            async with asyncio.timeout(_ENTER_HOLDER_RELEASE_TIMEOUT_SEC):
+                await self.scene_nodes.release_player(
+                    loc_zone, loc.node_id, player_id=player_id, expected_owner_epoch=observed_epoch, session_ended=True,
+                    covered_session_id=req_identity.session_id, covered_login_generation=req_identity.login_generation,
+                    keep_held=hosted_resume,
+                )
+        except Exception as exc:
+            self.metrics.inc("enter_holder_release_total", verdict="failed")
+            logger.error(
+                "[EnterHolderRelease] session-ended release to location holder failed (next retry will resend): "
+                "hosted_resume=%s player=%d owner_epoch=%d holder_zone=%d holder_node=%s err=%r",
+                hosted_resume, player_id, observed_epoch, loc_zone, loc.node_id, exc,
+            )
+        else:
+            self.metrics.inc("enter_holder_release_total", verdict="delivered")
+            logger.info(
+                "[EnterHolderRelease] session-ended release delivered to location holder: hosted_resume=%s player=%d "
+                "owner_epoch=%d holder_zone=%d holder_node=%s",
+                hosted_resume, player_id, observed_epoch, loc_zone, loc.node_id,
+            )
         return True
 
     async def _check_handoff_gate(
@@ -1619,6 +1995,7 @@ class SceneManagerService:
             self._err_resp(
                 errors.ERR_HANDOFF_PENDING,
                 f"handoff marker not ready for owner_epoch={observed_epoch}; retry after source persists",
+                rejected="handoff_pending_stale_marker" if marker_raw else "handoff_pending_no_marker",
             ),
             False,
             "",
@@ -1629,6 +2006,7 @@ class SceneManagerService:
     async def _place_player_location(
         self,
         *,
+        attempt: _PlacementAttempt,
         player_id: int,
         scene_id: int,
         node_id: str,
@@ -1642,7 +2020,21 @@ class SceneManagerService:
         owner_revision: int,
         observed_tag: str,
     ) -> PlacedLocation:
-        placed_epoch = mint_target_epoch(observed_epoch, self._now_ms()) if mint else observed_epoch
+        # 只有脚本自己回「什么都没改」（下面两种异常）才确定一个字节都没写，恢复成写之前的值；其余错误一律算写过。
+        attempted_before, attempt.made = attempt.made, True
+        placed_epoch = observed_epoch
+        if mint:
+            store_observed = await self.player_store.get_store_observed_owner_epoch(player_id)
+            now_ms = self._now_ms()
+            placed_epoch = mint_target_epoch(observed_epoch, now_ms, store_observed)
+            if now_ms <= observed_epoch:
+                self.metrics.inc("owner_epoch_mint_clock_behind_total")
+            if store_observed > observed_epoch:
+                self.metrics.inc("owner_epoch_mint_store_ahead_total")
+                logger.error(
+                    "[OwnerEpochMint] player=%d the player_store write row is ahead of the Redis owner_epoch counter "
+                    "(observed=%d store_observed=%d); minting %d above it", player_id, observed_epoch, store_observed, placed_epoch,
+                )
         loc = self.protocol.message(
             "storage.PlayerLocation",
             scene_id=scene_id,
@@ -1676,8 +2068,10 @@ class SceneManagerService:
             if signed < -1:
                 signed = -signed
             if signed == -1:
+                attempt.made = attempted_before
                 raise errors.HandoffWithdrawnError("handoff marker withdrawn")
             if signed <= 0:
+                attempt.made = attempted_before
                 raise errors.OwnerEpochConflictError("owner epoch or location advanced concurrently")
             if signed != placed_epoch:
                 raise RuntimeError(f"minted epoch {signed} != expected {placed_epoch}")
@@ -1693,6 +2087,7 @@ class SceneManagerService:
                 observed_tag=observed_tag,
             )
             if ok <= 0:
+                attempt.made = attempted_before
                 raise errors.OwnerEpochConflictError("owner epoch or location advanced concurrently")
 
         return PlacedLocation(
@@ -1729,6 +2124,7 @@ class SceneManagerService:
                 keep_minted_epoch=keep_minted_epoch,
             )
         except Exception as exc:
+            self.metrics.inc("enter_scene_rollback_total", outcome="plan_error")
             logger.error("route rollback plan failed player=%d error=%s", player_id, exc)
             return False, 0
 
@@ -1748,9 +2144,11 @@ class SceneManagerService:
                 restored_tag=restored_tag,
             )
         except Exception as exc:
+            self.metrics.inc("enter_scene_rollback_total", outcome="redis_error")
             logger.error("route rollback redis error player=%d error=%s", player_id, exc)
             return False, 0
 
+        self.metrics.inc("enter_scene_rollback_total", outcome="rolled_back" if reply <= -2 else _ROLLBACK_REPLIES.get(reply, "redis_error"))
         if reply <= -2:
             echo = plan.epoch_after if (plan.mode == "bump" and -reply == plan.epoch_after) else 0
             logger.info(
@@ -1870,21 +2268,27 @@ class SceneManagerService:
         target_scene_id: int, target_node_id: str, expected_owner_epoch: int,
     ) -> None:
         async def _run() -> None:
-            try:
-                await self.scene_nodes.release_player(
-                    old_zone_id,
-                    old_node_id,
-                    player_id=player_id,
-                    target_scene_id=target_scene_id,
-                    target_node_id=target_node_id,
-                    expected_owner_epoch=expected_owner_epoch,
-                    session_ended=False,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "async ReleasePlayer failed player=%d old_node=%s epoch=%d error=%s",
-                    player_id, old_node_id, expected_owner_epoch, exc,
-                )
+            # 每次都带同一个期望代次：迟到的重试退不掉已采纳回滚、或回流后重新载入的实体。
+            for backoff_sec in _RELEASE_PLAYER_BACKOFFS_SEC:
+                await asyncio.sleep(backoff_sec)
+                try:
+                    await self.scene_nodes.release_player(
+                        old_zone_id,
+                        old_node_id,
+                        player_id=player_id,
+                        target_scene_id=target_scene_id,
+                        target_node_id=target_node_id,
+                        expected_owner_epoch=expected_owner_epoch,
+                        session_ended=False,
+                    )
+                    return
+                except Exception as exc:
+                    logger.error(
+                        "[ReleasePlayer] attempt after %.0fs failed player=%d old_node=%s expected_owner_epoch=%d err=%s",
+                        backoff_sec, player_id, old_node_id, expected_owner_epoch, exc,
+                    )
+            logger.error("[ReleasePlayer] All retries exhausted for player %d on old node %s; relying on AFK cleanup",
+                         player_id, old_node_id)
 
         self._spawn_bg(_run(), name=f"sm-release-{player_id}")
 
@@ -1920,7 +2324,7 @@ class SceneManagerService:
         if owner_revision == 0:
             await self._abort(context, grpc.StatusCode.INVALID_ARGUMENT, "missing owner_revision")
 
-        current_role = await self._lookup_current_role(player_id, context)
+        current_role = await self._lookup_placeable_role(player_id, context)
         if current_role.owner_revision != owner_revision:
             await self._abort(context, grpc.StatusCode.FAILED_PRECONDITION, "owner_revision mismatch")
         try:
@@ -1932,6 +2336,7 @@ class SceneManagerService:
             await self._abort(context, grpc.StatusCode.UNAVAILABLE, "location revision floor rejected")
 
         response = None
+        attempt = _PlacementAttempt()
         dedupe_owned = False
         dedupe_owner = ""
         dedupe_fingerprint = ""
@@ -1973,13 +2378,20 @@ class SceneManagerService:
                 dedupe_fingerprint = enter_scene_request_fingerprint(request)
                 dedupe_owner = f"{_DEDUPE_PENDING_PREFIX}{dedupe_fingerprint}:{uuid.uuid4()}"
                 for _ in range(2):
-                    ok = await self.player_store.setnx_enter_dedupe(
-                        player_id, request.request_id, dedupe_owner, config.ENTER_SCENE_DEDUPE_TTL_SEC,
-                    )
-                    if ok:
-                        dedupe_owned = True
-                        break
-                    existing = await self.player_store.get_enter_dedupe(player_id, request.request_id)
+                    # 先当作占上了：结局不明（报错或在途被取消）时，收尾按属主值清掉自己可能写下的占位，不让它空占到 TTL。
+                    dedupe_owned = True
+                    try:
+                        if await self.player_store.setnx_enter_dedupe(
+                            player_id, request.request_id, dedupe_owner, config.ENTER_SCENE_DEDUPE_TTL_SEC,
+                        ):
+                            break
+                        existing = await self.player_store.get_enter_dedupe(player_id, request.request_id)
+                    except Exception as exc:
+                        response = self._err_resp(errors.ERR_REDIS, f"EnterScene dedupe unavailable: {exc}")
+                        return response
+                    if existing == dedupe_owner:
+                        break  # 客户端重发了首发已写入、回包丢了的 SET NX
+                    dedupe_owned = False
                     if not existing:
                         continue
                     if existing.startswith(_DEDUPE_PENDING_PREFIX):
@@ -2050,6 +2462,7 @@ class SceneManagerService:
                 str(getattr(request, "gate_instance_id", "")),
             )
             identity_verdict, identity_record = decide_placement_identity(cur_identity, current_loc is not None, req_identity)
+            self.metrics.inc("placement_identity_total", site="enter", verdict=identity_verdict.value)
             if not identity_verdict.admits:
                 response = self._err_resp(
                     errors.ERR_PLACEMENT_SESSION_SUPERSEDED,
@@ -2064,27 +2477,67 @@ class SceneManagerService:
                     if await self.control_store.scene_node_exists(self.config.zone_id, int(current_loc.scene_id)):
                         current_zone_id = self.config.zone_id
 
-            # 死节点接管检测（持有进程无存活租约且节点已确认死亡并过再入屏障；配置死持有者释放时先核查并围栏写权行）
+            # 判死接管：持有这名玩家的节点 / 进程已不可能再写他时，按没有持有者落点、铸新代次；旧持有者迟到的写由新代次挡住。
+            # 三个判定都成立之后各再问一句持有者存活租约，一次请求至多读一次。
             taken_over_loc = None
             taken_over_zone = 0
-            if current_loc is not None and await self._is_owner_dead(current_loc, current_zone_id):
-                holder_lease = await self.player_store.get_holder_lease(player_id)
-                if not holder_lease:
-                    if self.dead_holder_releaser is not None and int(current_loc.owner_epoch) != 0:
-                        try:
-                            await self.dead_holder_releaser.release_dead_holder(
-                                player_id, int(current_loc.owner_epoch), zone_id=current_zone_id,
-                            )
-                        except DeadHolderReleaseBlockedError as exc:
-                            code = (
-                                errors.ERR_HANDOFF_PENDING
-                                if exc.outcome == DeadHolderReleaseOutcome.HOLDER_REGISTERED
-                                else errors.ERR_SCENE_REENTRY_BARRIER
-                            )
-                            response = self._err_resp(code, exc.detail)
-                            return response
-                    taken_over_loc, taken_over_zone = current_loc, current_zone_id
-                    current_loc, current_loc_raw, current_zone_id = None, b"", 0
+            holder_blocks: bool | None = None
+
+            async def live_holder_blocks(site: str) -> bool:
+                nonlocal holder_blocks
+                if holder_blocks is None:
+                    holder_blocks = await self.liveness.lease_keeps_owner(
+                        player_id, current_zone_id, observed_epoch or int(current_loc.owner_epoch), site,
+                    )
+                return holder_blocks
+
+            if (
+                current_loc is not None
+                and await self.liveness.owner_zone_gone(current_loc, current_zone_id)
+                and not await live_holder_blocks(SITE_STALE_LOCATION)
+            ):
+                logger.info(
+                    "Ignoring stale player location in offline zone: player=%d stale_zone=%d stale_node=%s stale_scene=%d",
+                    player_id, current_zone_id, current_loc.node_id, current_loc.scene_id,
+                )
+                current_loc, current_loc_raw, current_zone_id = None, b"", 0
+            if (
+                current_loc is not None
+                and await self.liveness.owner_dead(current_loc, current_zone_id)
+                and not await live_holder_blocks(SITE_DEAD_OWNER_TAKEOVER)
+            ):
+                logger.info(
+                    "Location owner node confirmed dead and reentry barrier elapsed; treating as unowned: player=%d "
+                    "dead_zone=%d dead_node=%s dead_scene=%d owner_epoch=%d",
+                    player_id, current_zone_id, current_loc.node_id, current_loc.scene_id, observed_epoch,
+                )
+                taken_over_loc, taken_over_zone = current_loc, current_zone_id
+                current_loc, current_loc_raw, current_zone_id = None, b"", 0
+            if current_loc is not None:
+                # 照旧路由只会让同号新进程按原代次登记、必被拒，所以没到能接管时一个字节不改地回可重试的 17。
+                replaced, _ = await self.liveness.owner_replaced(
+                    player_id, current_loc, current_zone_id, observed_epoch, SITE_REPLACED_OWNER_TAKEOVER,
+                )
+                refusal = ""
+                if replaced == OwnerReplaced.BARRIER_PENDING:
+                    refusal = "was replaced by a new process reusing its node id; reentry barrier not elapsed, retry"
+                elif replaced == OwnerReplaced.UNVERIFIED:
+                    refusal = "looks replaced but the etcd re-check did not complete; retry"
+                elif replaced == OwnerReplaced.TAKEOVER:
+                    if await live_holder_blocks(SITE_REPLACED_OWNER_TAKEOVER):
+                        refusal = ("was replaced by a new process reusing its node id but still renews its holder lease; "
+                                   "retry")
+                    else:
+                        logger.info(
+                            "[OwnerReplaced] Location owner process was replaced by a new process reusing its node id and the "
+                            "reentry barrier elapsed; treating as unowned: player=%d zone=%d node=%s scene=%d owner_epoch=%d",
+                            player_id, current_zone_id, current_loc.node_id, current_loc.scene_id, observed_epoch,
+                        )
+                        taken_over_loc, taken_over_zone = current_loc, current_zone_id
+                        current_loc, current_loc_raw, current_zone_id = None, b"", 0
+                if refusal:
+                    response = self._err_resp(errors.ERR_SCENE_REENTRY_BARRIER, f"location owner process {refusal}")
+                    return response
 
             awaiting_placement = current_loc is not None and not current_loc.node_id and int(current_loc.owner_epoch) != 0
             awaiting_expired = (
@@ -2108,6 +2561,7 @@ class SceneManagerService:
                 return response
             if cross_zone:
                 response = await self._handle_cross_zone_redirect(
+                    attempt=attempt,
                     request=request,
                     target_zone_id=target_zone_id,
                     current_loc=current_loc,
@@ -2233,6 +2687,20 @@ class SceneManagerService:
                 if gate_err is not None:
                     if reserved:
                         await self._release_scene_member_best_effort(player_id, scene_id, target_zone_id, node_id)
+                    if gate_err.error_code == errors.ERR_HANDOFF_PENDING and await self._request_holder_release_for_login(
+                        request, current_loc, current_zone_id, observed_epoch, identity_verdict,
+                    ):
+                        # 持有节点在当前代从未登记成功、拿不出释放凭证时，过了宽限由本服务带围栏撤销。撤销与否都照回 18：
+                        # 撤销之后的重登看到没有 location，按无持有者落点铸造。
+                        revoke = await self._revoke_unqualified_holder(
+                            site="enter", player_id=player_id, loc=current_loc, raw=current_loc_raw, tag=current_loc_tag,
+                            owner_revision=owner_revision, zone_id=current_zone_id, epoch=observed_epoch,
+                            waited_sec=await self._note_leave_release_wait_sec(
+                                player_id, observed_epoch or int(current_loc.owner_epoch), current_loc,
+                            ),
+                        )
+                        if revoke.verdict == RevokeVerdict.ELIGIBLE:
+                            attempt.made = True  # 撤销脚本会删 location、推进代次，应答丢了也可能已生效
                     response = gate_err
                     return response
 
@@ -2255,7 +2723,8 @@ class SceneManagerService:
                 if not reseeded:
                     if reserved:
                         await self._release_scene_member_best_effort(player_id, scene_id, target_zone_id, node_id)
-                    response = self._err_resp(errors.ERR_OWNER_EPOCH_CONFLICT, "owner epoch changed while reseeding")
+                    response = self._err_resp(errors.ERR_OWNER_EPOCH_CONFLICT, "owner epoch changed while reseeding",
+                                              rejected="epoch_conflict")
                     return response
                 observed_epoch = recorded_epoch
 
@@ -2273,6 +2742,7 @@ class SceneManagerService:
                     cloned.gate_instance_id = identity_record.gate_instance_id
                     updated_raw = cloned.SerializeToString()
                     updated_tag = keys.location_revision_tag(owner_revision, updated_raw)
+                    attempt.made = True
                     ok = await self.player_store.set_location_if_epoch(
                         player_id=player_id,
                         observed_epoch=observed_epoch,
@@ -2291,6 +2761,7 @@ class SceneManagerService:
                         return response
 
                 routed_epoch = 0 if int(current_loc.owner_epoch) == 0 else observed_epoch
+                attempt.made = attempt.made or bool(request.gate_id) or bool(request.hosted_placement)
                 if request.gate_id:
                     try:
                         await self._push_route_player(
@@ -2322,12 +2793,14 @@ class SceneManagerService:
             if not reserved:
                 count = await self.control_store.atomic_add_scene_member(target_zone_id, scene_id, node_id, player_id)
                 if count < 0:
-                    response = self._err_resp(errors.ERR_NO_AVAILABLE_NODE, f"scene {scene_id} disappeared during enter")
+                    response = self._err_resp(errors.ERR_NO_AVAILABLE_NODE, f"scene {scene_id} disappeared during enter",
+                                              rejected="scene_gone")
                     return response
 
             # 6. 原子写入 PlayerLocation（铸造或维持 epoch）
             try:
                 placed = await self._place_player_location(
+                    attempt=attempt,
                     player_id=player_id,
                     scene_id=scene_id,
                     node_id=node_id,
@@ -2343,11 +2816,13 @@ class SceneManagerService:
                 )
             except errors.HandoffWithdrawnError:
                 await self._release_scene_member_best_effort(player_id, scene_id, target_zone_id, node_id)
-                response = self._err_resp(errors.ERR_HANDOFF_PENDING, "handoff marker withdrawn by source scene; retry")
+                response = self._err_resp(errors.ERR_HANDOFF_PENDING, "handoff marker withdrawn by source scene; retry",
+                                          rejected="handoff_pending_withdrawn")
                 return response
             except errors.OwnerEpochConflictError:
                 await self._release_scene_member_best_effort(player_id, scene_id, target_zone_id, node_id)
-                response = self._err_resp(errors.ERR_OWNER_EPOCH_CONFLICT, "owner epoch or location advanced concurrently")
+                response = self._err_resp(errors.ERR_OWNER_EPOCH_CONFLICT, "owner epoch or location advanced concurrently",
+                                          rejected="epoch_conflict")
                 return response
             except Exception as exc:
                 await self._release_scene_member_best_effort(player_id, scene_id, target_zone_id, node_id)
@@ -2390,7 +2865,8 @@ class SceneManagerService:
                             await self._commit_scene_member(
                                 player_id, int(current_loc.scene_id), current_zone_id, current_loc.node_id,
                             )
-                    response = self._err_resp(errors.ERR_OWNER_EPOCH_CONFLICT, f"owner authority rejected enter: {exc}")
+                    response = self._err_resp(errors.ERR_OWNER_EPOCH_CONFLICT, f"owner authority rejected enter: {exc}",
+                                              rejected="epoch_conflict")
                     response.owner_epoch_after_rollback = echo
                     return response
 
@@ -2502,10 +2978,12 @@ class SceneManagerService:
             if response is not None:
                 response.player_id = player_id
                 response.correlation_id = int(request.correlation_id)
+                response.rejected_before_placement_or_route = response.error_code != errors.ERR_OK and not attempt.made
 
     async def _handle_cross_zone_redirect(
         self,
         *,
+        attempt: _PlacementAttempt,
         request,
         target_zone_id: int,
         current_loc,
@@ -2589,6 +3067,7 @@ class SceneManagerService:
         if leaving_zone:
             try:
                 placed = await self._place_player_location(
+                    attempt=attempt,
                     player_id=player_id,
                     scene_id=0,
                     node_id="",
@@ -2603,9 +3082,11 @@ class SceneManagerService:
                     observed_tag=observed_tag,
                 )
             except errors.HandoffWithdrawnError:
-                return self._err_resp(errors.ERR_HANDOFF_PENDING, "handoff marker withdrawn during cross-zone redirect")
+                return self._err_resp(errors.ERR_HANDOFF_PENDING, "handoff marker withdrawn during cross-zone redirect",
+                                      rejected="handoff_pending_withdrawn")
             except errors.OwnerEpochConflictError:
-                return self._err_resp(errors.ERR_OWNER_EPOCH_CONFLICT, "owner epoch or location advanced concurrently")
+                return self._err_resp(errors.ERR_OWNER_EPOCH_CONFLICT, "owner epoch or location advanced concurrently",
+                                      rejected="epoch_conflict")
             except Exception as exc:
                 return self._err_resp(errors.ERR_UPDATE_LOCATION, f"failed to write awaiting placement: {exc}")
 
@@ -2615,6 +3096,7 @@ class SceneManagerService:
                 )
 
         if request.gate_id:
+            attempt.made = True
             try:
                 await self._push_redirect_to_gate(request, redirect)
             except Exception as exc:
@@ -2742,12 +3224,8 @@ class SceneManagerService:
             if self.node_registry.is_node_identity_ambiguous(zone_id, owner):
                 return 0, "", False, RuntimeError(f"scene {scene_id} maps to ambiguous node {owner}")
             if not await self._is_node_alive(zone_id, owner):
-                death_at = await self.control_store.get_node_death_at(zone_id, owner)
-                if death_at is not None and (self._now_sec() - death_at) < self.config.reentry_barrier_sec:
-                    return 0, "", False, errors.ReentryBarrierPendingError(
-                        f"scene {scene_id} owner node {owner} reentry barrier pending",
-                    )
-                return 0, "", False, RuntimeError(f"scene {scene_id} owner node {owner} is not alive")
+                healed = await self._heal_channel_off_dead_node(scene_id, scene_conf_id, zone_id, owner)
+                return (0, "", False, healed) if isinstance(healed, Exception) else (scene_id, healed, False, None)
             return scene_id, owner, False, None
 
         conf_id = scene_conf_id or (self._world_conf_ids[0] if self._world_conf_ids else 0)
@@ -2757,6 +3235,44 @@ class SceneManagerService:
         if picked is None:
             return 0, "", False, RuntimeError(f"no available channel for conf {conf_id} in zone {zone_id}")
         return picked[0], picked[1], True, None
+
+    async def _heal_channel_off_dead_node(
+        self, scene_id: int, conf_id: int, zone_id: int, dead_node: str,
+    ) -> str | Exception:
+        """请求指定的场景落在死节点上：是所带地图的在役频道就当场搬到活节点上，返回新属主；否则返回拒绝的原因。
+
+        只搬世界频道。副本的状态随死节点没了，过了屏障由死节点收尾销毁；在别处重建只能得到一个空壳，重建参数还只能信客户端。
+        """
+        where = f"scene {scene_id} is on dead node {dead_node}"
+        if not conf_id or not await self.control_store.is_world_channel_active(zone_id, conf_id, scene_id):
+            return RuntimeError(f"{where} and is not a channel of world map {conf_id} in zone {zone_id}")
+        barrier = errors.ReentryBarrierPendingError(f"{where} whose reentry barrier has not elapsed")
+        if await self.liveness.death_mark_left_ms(zone_id, dead_node) > 0:
+            return barrier
+        # 「不在负载集」不是死亡的正面证据：领导者的镜像停住时，在册的活节点也会一直留在外面。
+        if not await self.liveness.channel_owner_gone(dead_node):
+            return RuntimeError(f"{where} but etcd does not confirm it is gone; ownership unchanged")
+        nodes = await self._get_nodes_for_purpose(zone_id, errors.NodePurpose.WORLD)
+        if not nodes:
+            return RuntimeError(f"{where} and there is no live world-hosting node")
+        # 节点一死，它上面的玩家会一起重连进同一个频道：同时到的请求合成一次搬迁。请求被取消也不打断它。
+        move = self._channel_moves.get(scene_id)
+        if move is None:
+            move = self._channel_moves[scene_id] = self._spawn_bg(
+                self.move_world_channel(zone_id, conf_id, scene_id, dead_node, nodes[0]), name="world-channel-heal")
+            move.add_done_callback(lambda _: self._channel_moves.pop(scene_id, None))
+        try:
+            owner = await asyncio.shield(move)
+        except Exception as exc:
+            return RuntimeError(f"{where}, moving it failed and ownership is unchanged: {exc!r}")
+        if owner == dead_node:
+            left_ms = await self.liveness.death_mark_left_ms(zone_id, dead_node)
+            return barrier if left_ms > 0 else RuntimeError(f"{where}, moving it did not apply; ownership unchanged")
+        if not owner:
+            return LookupError(f"scene {scene_id} was destroyed while being moved off dead node {dead_node}")
+        if not await self._is_node_alive(zone_id, owner):
+            return RuntimeError(f"scene {scene_id} was moved to {owner} by another writer, which is not alive either")
+        return owner
 
     # ── RPC 4: LeaveScene ────────────────────────────────────────────────────
 
@@ -2799,14 +3315,21 @@ class SceneManagerService:
             await self._remove_scene_player(player_id, scene_id, 0)
             return self._empty()
 
-        current_role = await self._lookup_current_role(player_id, context)
-        obs = await self.player_store.observe_location_revision(player_id, current_role.owner_revision)
-        if obs != 1:
-            await self._abort(context, grpc.StatusCode.FAILED_PRECONDITION, "location revision floor rejected")
+        # 离场只要角色当前的归属修订，不看它能不能进场：挂牌出售的角色照样要清位置。目录里没有这名角色时没有修订可核，留 0，
+        # 删不删只看下面的持有者证据。两种情形都回错误的话，player_locator 会一直重试，永远收不了尾。
+        owner_revision = 0
+        role = await self._lookup_role(player_id, context)
+        if role is None:
+            logger.info("player leave scene: the role is not in the directory, only the holder-release evidence decides "
+                        "player=%d scene=%d", player_id, scene_id)
+        else:
+            owner_revision = role.owner_revision
+            if await self.player_store.observe_location_revision(player_id, owner_revision) != 1:
+                await self._abort(context, grpc.StatusCode.FAILED_PRECONDITION, "location revision floor rejected")
 
         tag_revision = keys.parse_tagged_location_revision(tag, raw)
-        if tag_revision != 0 and tag_revision != current_role.owner_revision:
-            await self._location_for_revision(player_id, current_role.owner_revision)
+        if owner_revision != 0 and tag_revision != 0 and tag_revision != owner_revision:
+            await self._location_for_revision(player_id, owner_revision)
             return self._empty()
         if tag_revision != 0 and (int(request.session_id) == 0 or int(request.login_generation) == 0):
             return self._empty()
@@ -2818,6 +3341,7 @@ class SceneManagerService:
         loc_identity = PlacementIdentity(int(current_loc.session_id), int(current_loc.login_generation))
         req_identity = PlacementIdentity(int(request.session_id), int(request.login_generation))
         identity_verdict = decide_leave_identity(loc_identity, req_identity)
+        self.metrics.inc("placement_identity_total", site="leave", verdict=identity_verdict.value)
         if not identity_verdict.deletes:
             return self._empty()
 
@@ -2832,13 +3356,21 @@ class SceneManagerService:
 
         owner_dead = False
         marker_released = False
+        barrier_left_ms = 0  # 持有进程已不在册、只差再入屏障时还剩多久；只用来给重试间隔
         if epoch != 0 and not no_holder:
-            owner_dead = await self._is_owner_dead(current_loc, loc_zone)
+            owner_dead = await self.liveness.owner_dead(current_loc, loc_zone)
             marker_raw = await self.player_store.get_handoff_marker(player_id)
             marker_released = keys.marker_releases_epoch(marker_raw, epoch)
+            if not owner_dead and not marker_released:
+                # 持有进程被同号新进程顶替与节点判死是同一种证据；不认它的话，清理任务永远拿不到释放证据。
+                replaced, barrier_left_ms = await self.liveness.owner_replaced(
+                    player_id, current_loc, loc_zone, observed_epoch, SITE_REPLACED_OWNER_LEAVE_RELEASE,
+                )
+                owner_dead = replaced == OwnerReplaced.TAKEOVER
+                if replaced == OwnerReplaced.NOT_REPLACED:
+                    barrier_left_ms = await self.liveness.dead_owner_barrier_left_ms(loc_zone, current_loc.node_id)
             if owner_dead and not marker_released:
-                if await self.player_store.get_holder_lease(player_id):
-                    owner_dead = False
+                owner_dead = not await self.liveness.lease_keeps_owner(player_id, loc_zone, epoch, SITE_LEAVE_RELEASE)
 
         release_verdict = decide_holder_release(
             no_holder=no_holder,
@@ -2849,6 +3381,20 @@ class SceneManagerService:
         )
 
         if not release_verdict.deletes:
+            waited_sec = await self._note_leave_release_wait_sec(player_id, epoch, current_loc)
+            if release_verdict == HolderReleaseVerdict.PENDING:
+                # 持有节点在当前代从未登记成功、拿不出释放凭证的，过了宽限由本服务带围栏撤销；没撤销就照常保留、请释放、回拒。
+                revoke = await self._revoke_unqualified_holder(
+                    site="leave", player_id=player_id, loc=current_loc, raw=raw, tag=tag, owner_revision=owner_revision,
+                    zone_id=loc_zone, epoch=observed_epoch, waited_sec=waited_sec,
+                )
+                if revoke.location_gone:
+                    if revoke.error is not None:
+                        await self._abort(
+                            context, grpc.StatusCode.UNAVAILABLE,
+                            f"remove scene member of player {player_id} after revoking: {revoke.error}",
+                        )
+                    return self._empty()
             await self._keep_location_until_released(
                 context=context,
                 player_id=player_id,
@@ -2858,19 +3404,23 @@ class SceneManagerService:
                 epoch=epoch,
                 verdict=release_verdict,
                 req_identity=req_identity,
+                waited_sec=waited_sec,
+                barrier_left_ms=barrier_left_ms,
             )
 
+        # 释放按 location 记的这一代，不按之后才读的 owner_epoch 键：那期间另一路 EnterScene 可能已接手、铸了新代次，
+        # 拿它释放会把刚接手的新持有者围掉。
         if (
             release_verdict == HolderReleaseVerdict.OWNER_DEAD
             and self.dead_holder_releaser is not None
             and int(current_loc.owner_epoch) != 0
         ):
+            judged = JudgedDeadLocation(
+                epoch=int(current_loc.owner_epoch), node_id=current_loc.node_id, raw=raw,
+                waited_sec=lambda: self._note_leave_release_wait_sec(player_id, epoch, current_loc),
+            )
             try:
-                await self.dead_holder_releaser.release_dead_holder(
-                    player_id,
-                    int(current_loc.owner_epoch),
-                    zone_id=loc_zone or self.config.zone_id,
-                )
+                await self.dead_holder_releaser.release_dead_holder(player_id, judged)
             except DeadHolderReleaseBlockedError as exc:
                 if exc.keeps_location:
                     logger.info(
@@ -2882,7 +3432,7 @@ class SceneManagerService:
                         "leave scene dead holder release failed player=%d scene=%d detail=%s",
                         player_id, scene_id, exc.detail,
                     )
-                await self._abort(context, exc.grpc_code, exc.detail)
+                await self._abort(context, exc.grpc_code, exc.detail, retry_after_sec=exc.retry_after_sec)
 
         mode = "released" if release_verdict == HolderReleaseVerdict.RELEASED else "any"
         outcome = await self._delete_location_guarded(
@@ -2893,7 +3443,7 @@ class SceneManagerService:
             mode=mode,
             epoch=epoch,
             expected_tag=tag,
-            owner_revision=current_role.owner_revision,
+            owner_revision=owner_revision,
         )
         if outcome == "not_released":
             pending_verdict = (
@@ -2910,8 +3460,11 @@ class SceneManagerService:
                 epoch=epoch,
                 verdict=pending_verdict,
                 req_identity=req_identity,
+                waited_sec=await self._note_leave_release_wait_sec(player_id, epoch, current_loc),
+                barrier_left_ms=0,
             )
 
+        self.metrics.inc("leave_holder_release_total", verdict=release_verdict.value)
         if outcome != "deleted":
             logger.info(
                 "player leave scene location not deleted player=%d scene=%d outcome=%s holder_release=%s",
@@ -2942,11 +3495,14 @@ class SceneManagerService:
 
     async def _keep_location_until_released(
         self, *, context, player_id: int, scene_id: int, loc, loc_zone: int,
-        epoch: int, verdict: HolderReleaseVerdict, req_identity: PlacementIdentity,
+        epoch: int, verdict: HolderReleaseVerdict, req_identity: PlacementIdentity, waited_sec: float, barrier_left_ms: int,
     ) -> None:
-        scope = f"{epoch}:{loc.node_id}:{loc.session_id}:{loc.login_generation}"
-        wait_ttl = self.config.effective_leave_release_wait_sec() + 600
-        waited_ms = await self.player_store.note_leave_release_wait(player_id, scope, wait_ttl)
+        """没拿到释放证据：location 一个字节不动，请持有节点释放，回 FAILED_PRECONDITION 并附上重试间隔。
+
+        间隔 = 屏障还剩多久（在等屏障时），否则已等多久就再等多久（指数退避），钳在 2～30 秒。屏障何时结束是确定的，
+        按翻倍退避会错过它，多出来的时间里玩家重登一直撞在「上一条会话还没清理完」上。
+        """
+        self.metrics.inc("leave_holder_release_total", verdict=verdict.value)
         if verdict == HolderReleaseVerdict.PENDING and loc_zone > 0 and loc.node_id:
             self._dispatch_session_ended_release(
                 zone_id=loc_zone,
@@ -2956,8 +3512,11 @@ class SceneManagerService:
                 covered=req_identity,
             )
         detail = (
-            f"{_HOLDER_RELEASE_PENDING_PREFIX}: player={player_id} scene={scene_id} "
-            f"node={loc.node_id} owner_epoch={epoch} verdict={verdict.value} waited={waited_ms // 1000}s"
+            f"{HOLDER_RELEASE_PENDING_PREFIX}: player={player_id} scene={scene_id} "
+            f"node={loc.node_id} owner_epoch={epoch} verdict={verdict.value} waited={int(waited_sec)}s"
         )
-        logger.info("leave scene keeping location: %s", detail)
-        await self._abort(context, grpc.StatusCode.FAILED_PRECONDITION, detail)
+        logger.info("[LeaveRelease] keeping location until the holder releases: %s", detail)
+        await self._abort(
+            context, grpc.StatusCode.FAILED_PRECONDITION, detail,
+            retry_after_sec=clamp_holder_release_retry_sec(barrier_left_ms / 1000 if barrier_left_ms > 0 else waited_sec),
+        )

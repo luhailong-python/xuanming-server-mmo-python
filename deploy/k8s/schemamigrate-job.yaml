@@ -1,4 +1,5 @@
-# 玄冥全库 Schema 幂等迁移一次性 Job（覆盖 config/*_schema.sql 全部 15 份库定义）
+# 一次性建表 Job：库名从服务用的同一份配置里取，每个服务一个库。用单独的建表账号（要建库、建表、改表的权限），常驻服务的账号只读写数据。
+# 退出码 4 = 有迁移补不了、要人处理的差异，日志里写着每一条怎么改。
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -36,8 +37,10 @@ spec:
             - $(MYSQL_USER)
             - --password
             - $(MYSQL_PASSWORD)
-            - --database
-            - $(MYSQL_DATABASE)
+            - --config
+            - /app/config/cluster.example.toml
+            - --config
+            - /app/config/portal.example.toml
             - --schema-dir
             - /app/config
           env:
@@ -45,17 +48,12 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: xuanming-secrets
-                  key: mysql-user
+                  key: schema-mysql-user
             - name: MYSQL_PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: xuanming-secrets
-                  key: mysql-password
-            - name: MYSQL_DATABASE
-              valueFrom:
-                secretKeyRef:
-                  name: xuanming-secrets
-                  key: mysql-database
+                  key: schema-mysql-password
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001

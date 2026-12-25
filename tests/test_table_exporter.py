@@ -380,7 +380,7 @@ def test_permanent_bit_index_never_reuses_deleted_ids(tmp_path: Path) -> None:
             ["id", "title"],
             ["uint32", "string"],
             ["任务ID", "标题"],
-            ["pk bit_index", ""],
+            ["pk bit_index ids_permanent", ""],
             [101, "初入江湖"],
             [102, "击败野狼"],
             [103, "收集草药"],
@@ -390,14 +390,16 @@ def test_permanent_bit_index_never_reuses_deleted_ids(tmp_path: Path) -> None:
     map_file = mapping_dir / "mission_mapping.json"
     assert json.loads(map_file.read_text(encoding="utf-8")) == {"101": 0, "102": 1, "103": 2}
 
-    # 删除 102 并新增 104：102 必须永久保留在 bit 1，104 必须追加到 bit 3！
+    # 删除 102（没发布过，台账里改成退役）并新增 104：102 必须永久保留在 bit 1，104 必须追加到 bit 3！
+    ledger = mapping_dir / "permanent_ids" / "mission_ids.txt"
+    ledger.write_text(ledger.read_text(encoding="utf-8").replace("\n102\n", "\nretired=102\n"), encoding="utf-8", newline="\n")
     write_xlsx_sheet(
         input_dir / "Mission.xlsx",
         [
             ["id", "title"],
             ["uint32", "string"],
             ["任务ID", "标题"],
-            ["pk bit_index", ""],
+            ["pk bit_index ids_permanent", ""],
             [101, "初入江湖"],
             [103, "收集草药"],
             [104, "拜见掌门"],
@@ -411,6 +413,11 @@ def test_permanent_bit_index_never_reuses_deleted_ids(tmp_path: Path) -> None:
         "104": 3,
     }
 
+    # 位图按行 id 记位，所以位序表必须同时声明行 id 只增不删
+    write_xlsx_sheet(input_dir / "Mission.xlsx", [["id"], ["uint32"], ["任务ID"], ["pk bit_index"], [101]])
+    with pytest.raises(SchemaError, match="bit_index requires ids_permanent"):
+        export_tables(input_dir, output_dir, mapping_dir=mapping_dir)
+
     # 损坏的映射文件必须 fail-closed 拒绝导表。
     map_file.write_text('{"101": 0, "102": 0}', encoding="utf-8")
     with pytest.raises(BitIndexStateError, match="duplicate bit index"):
@@ -422,36 +429,29 @@ def test_permanent_bit_index_never_reuses_deleted_ids(tmp_path: Path) -> None:
 
 
 def test_permanent_ids_ledger_blocks_row_deletion(tmp_path: Path) -> None:
-    """验证声明 ids_permanent 的表在删除已发布行 ID 时报错中止。"""
+    """验证声明 ids_permanent 的表：删掉在册行报错；改成退役后能删，退役的 ID 再出现也报错。"""
     input_dir = tmp_path / "in"
     output_dir = tmp_path / "out"
     mapping_dir = tmp_path / "mapping"
+    ledger = mapping_dir / "permanent_ids" / "item_ids.txt"
 
-    write_xlsx_sheet(
-        input_dir / "Item.xlsx",
-        [
-            ["id", "name"],
-            ["uint32", "string"],
-            ["ID", "名称"],
-            ["pk ids_permanent", ""],
-            [1, "剑"],
-            [2, "盾"],
-        ],
-    )
-    export_tables(input_dir, output_dir, mapping_dir=mapping_dir)
-
-    write_xlsx_sheet(
-        input_dir / "Item.xlsx",
-        [
-            ["id", "name"],
-            ["uint32", "string"],
-            ["ID", "名称"],
-            ["pk ids_permanent", ""],
-            [1, "剑"],
-        ],
-    )
-    with pytest.raises(PermanentIdsError, match="2"):
+    def export(*ids: int) -> list[str]:
+        head = [["id", "name"], ["uint32", "string"], ["ID", "名称"], ["pk ids_permanent", ""]]
+        write_xlsx_sheet(input_dir / "Item.xlsx", [*head, *([i, f"物品{i}"] for i in ids)])
         export_tables(input_dir, output_dir, mapping_dir=mapping_dir)
+        return [line for line in ledger.read_text(encoding="utf-8").splitlines() if not line.startswith("#")]
+
+    assert export(1, 2) == ["1", "2"]
+    with pytest.raises(PermanentIdsError, match="removed.*: 2$"):
+        export(1)
+    ledger.write_text("1\nretired=2\n", encoding="utf-8")
+    assert export(1, 3) == ["1", "3", "retired=2"]  # 追加新 ID 时退役行还在
+    with pytest.raises(PermanentIdsError, match="retired and back.*: 2$"):
+        export(1, 2, 3)
+    for broken, message in (("1\nretired=1\n", "duplicate row id 1"), ("1\nretired=x\n", "non-integer")):
+        ledger.write_text(broken, encoding="utf-8")
+        with pytest.raises(PermanentIdsError, match=message):
+            export(1)
 
 
 def test_tip_axis_validation_and_monotonic_allocation(tmp_path: Path) -> None:
@@ -527,6 +527,14 @@ def test_tip_axis_validation_and_monotonic_allocation(tmp_path: Path) -> None:
     seg_res = validate_and_allocate_tips(seg_tip, tmp_path / "m_seg")
     assert seg_res.id_by_name == {"ERR_PARAM": 1000, "ERR_INTERNAL": 1001, "ERR_BAG_FULL": 2000}
     assert seg_res.fault_ids == (1001,)
+
+    # fault 列被删、或标在组头上（多半是行错位）都不能悄悄变成「不是故障」
+    group = ["//common_error base=1000 width=100", None, None]
+    for rows, message in (([["name", "comment"], group[:2], ["ERR_A", "甲"]], "exactly one 'fault' column"),
+                          ([["name", "comment", "fault"], group, ["//bag_error base=2000 width=9", None, 1]], "not a tip code")):
+        write_xlsx_sheet(tmp_path / "TipFault.xlsx", rows)
+        with pytest.raises(TipAxisError, match=message):
+            validate_and_allocate_tips(tmp_path / "TipFault.xlsx", tmp_path / "m_fault")
 
     # 5) 分段格式导表时写出码轴：各段已分配的区间与故障码
     _write_sample_tables(tmp_path / "input")

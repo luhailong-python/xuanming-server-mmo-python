@@ -51,9 +51,6 @@ def _portal_settings(**overrides):
         "home_zone_ids": [],
         "zone_policy_interval_seconds": 5,
         "role_capacity_interval_seconds": 10,
-        "mall_admin_base_url": "",
-        "mall_admin_secret": "",
-        "mall_admin_subject": "mall-admin",
     }
     return SimpleNamespace(**(defaults | overrides))
 

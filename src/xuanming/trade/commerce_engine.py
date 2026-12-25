@@ -16,11 +16,17 @@ from dataclasses import dataclass, field
 from google.protobuf.message import DecodeError, Message
 
 from ..protocol import Protocol
+from . import metrics
 from .asset_loop import AssetOpCaller, SqlCommittedLedgerReader, acknowledge_receipt
 from .economy_credit import (
-    CompletedTradeFact,
+    SELLER_RISK_TIER_TRUSTED,
+    ContractSeller,
     PlayerTradeGuard,
+    SellerCreditProfile,
+    SellerCreditRuling,
     SellerCreditService,
+    load_epoch_profile,
+    seller_identity_of,
     settled_trade_fact,
 )
 from .errors import (
@@ -41,6 +47,7 @@ from .errors import (
     ManualVersionChangedError,
     RoleFenceStaleError,
     RoleNotFoundError,
+    StoreUnavailableError,
     TradeCorruptContractError,
     TradeRejection,
     TradeRoleConflictError,
@@ -100,6 +107,8 @@ from .model import (
     is_official_reverse_leg,
     leg_tx_type,
     market_remainder,
+    ops_consumed_stage,
+    owner_changed,
     request_digest,
     request_key,
     transfer_bundle,
@@ -107,11 +116,26 @@ from .model import (
     valid_account,
     wanted_seller_net_gold,
 )
-from .mall_adapter import MANUAL_REASON_PAYMENT_REVERSAL, plan_official
+from .mall_adapter import (
+    MANUAL_REASON_PAYMENT_REVERSAL,
+    plan_official,
+    plan_official_close_as_is,
+    plan_official_refund,
+)
 from .rmb import plan_rmb
 from .store import TradeStoreBase, TradeTx, _DuplicateKeyError
 
 logger = logging.getLogger(__name__)
+
+
+def _failure_class(error: Exception) -> str:
+    """推进失败算哪一类，指标标签用。"""
+    for kind, name in ((TradeStaleObservationError, "conflict"), (TradeCorruptContractError, "corrupt"),
+                       (TradeRoleConflictError, "role_conflict"), (TradeTooManyPendingError, "too_many_pending")):
+        if isinstance(error, kind):
+            return name
+    return "retry"
+
 
 # 转人工原因类别（与 Go commerce/manual.go 对齐）
 MANUAL_REASON_CORRUPT = "corrupt"
@@ -121,7 +145,18 @@ MANUAL_REASON_FINAL_CREDIT = "final_credit_failed"
 MANUAL_REASON_RMB_RETURN = "rmb_return_failed"
 MANUAL_REASON_OWNER_CHANGED = "owner_changed"
 
-MANUAL_ACTIONS = ("resume", "reissue", "refund", "partial", "redirect", "void-auction")
+# 登记违约、撤销违约、补回误清的信用：只改合同卖家的店铺信用，不改合同
+SELLER_CREDIT_ACTIONS = ("seller-violation", "seller-violation-revoke", "seller-credit-restore")
+MANUAL_ACTIONS = (
+    "resume",
+    "reissue",
+    "refund",
+    "partial",
+    "redirect",
+    "void-auction",
+    "close-as-is",
+    *SELLER_CREDIT_ACTIONS,
+)
 _UNWOUND_BY = "unwound"
 
 # 调度间隔常量（毫秒，与 Go commerce/schedule.go & tick_isolation.go 对齐）
@@ -142,6 +177,8 @@ MAX_ATTEMPTS_PER_LISTING = 256
 # 集市同时在售挂单上限：普通玩家 10 单，仙途轻享卡生效期扩容至 20 单（纯便利零战力，对齐 Go commerce/engine.go）。
 BASE_MARKET_LISTING_LIMIT = 10
 LIGHT_CARD_MARKET_LISTING_LIMIT = 20
+TRUSTED_SELLER_EXTRA_LISTINGS = 5  # 高信誉老店在集市栏位上多给的单数
+GUARDED_SELLER_LISTING_LIMIT = 5  # 要保守对待的卖家（SellerCreditProfile.guarded）四种卖货合起来最多几单
 
 # Redis 仙途轻享卡投影键读取超时（秒，对齐 Go servicecontext.go 200ms 探测预算）。
 _AFK_PASS_PROBE_TIMEOUT_SEC = 0.2
@@ -393,7 +430,7 @@ def _next_due_ms(rec: Message, w: Message, now_ms: int) -> int:
     if in_flight:
         return now_ms + _IN_FLIGHT_RECHECK_MS
     waits_time = (
-        w.stage in ("open", "lot_open", "official_refund", STAGE_WANTED_OPEN)
+        w.stage in ("open", "lot_open", STAGE_WANTED_OPEN)
         or (w.stage == "confirm" and int(rec.kind) == COMMERCE_KIND_PLAYER_TRADE)
         or (w.stage == "market_open" and int(rec.side) != 0 and int(rec.filled_quantity) < int(rec.quantity))
     )
@@ -421,13 +458,6 @@ def _finished_lot_bid(before: Message, after: Message, w: Message) -> int:
     if int(before.status) in settled_set or int(after.status) not in settled_set:
         return 0
     return int(w.winning_bid_id)
-
-
-def _owner_changed(fence: RoleFenceRow, ident: Message) -> bool:
-    return (
-        fence.owner_revision > int(ident.owner_revision)
-        or (fence.owner_revision == int(ident.owner_revision) and fence.account != ident.account)
-    )
 
 
 def _contract_parties(rec: Message, w: Message) -> list[tuple[str, int, Message | None]]:
@@ -580,8 +610,15 @@ def _validate_manual_request(req: ManualRequest) -> None:
     if req.action == "void-auction":
         if req.linked_commerce_id == 0 or req.linked_version == 0 or req.linked_commerce_id == req.commerce_id:
             raise ManualNotAllowedError("void-auction requires linked_commerce_id and linked_version")
+    elif req.action == "seller-credit-restore":
+        if req.linked_commerce_id != 0 or req.linked_version == 0:
+            raise ManualNotAllowedError(
+                "seller-credit-restore requires the env_reset_count printed by show as linked_version, and no linked bid"
+            )
     elif req.linked_commerce_id != 0 or req.linked_version != 0:
-        raise ManualNotAllowedError("linked_commerce_id/linked_version only allowed for void-auction")
+        raise ManualNotAllowedError(
+            "linked_commerce_id/linked_version only allowed for void-auction and seller-credit-restore"
+        )
 
 
 def _reissue_role(w: Message, role: str) -> str:
@@ -690,6 +727,40 @@ def _credit_shortfall(protocol: Protocol, bundle: Message, missing: PartialMissi
     return out
 
 
+def _debit_taken(protocol: Protocol, bundle: Message, missing: PartialMissing) -> tuple[Message, Message]:
+    """校验部分扣出的托管腿没扣到的那部分，回 (实际扣到的, 没扣到的)。
+
+    scene 的扣款顺序：按数量的物品（整批，失败就零改动）→ 实例 → 宝宝 → 货币逐条，前一步失败后面都不做。
+    部分扣出不留托管原件，所以扣到的部分里有实例或宝宝就退不了，要按 player_snapshot 人工补发。
+    """
+    if missing.is_empty:
+        raise ManualNotAllowedError("missing shortfall is empty")
+    uuids = [int(u) for u in bundle.item_uuids]
+    order = [int(cur.currency_type) for cur in bundle.currencies]
+    has_pet = int(bundle.pet_id) != 0
+    if len(set(order)) != len(order):
+        raise ManualNotAllowedError("bundle repeats a currency, the shortfall is ambiguous; fix it by hand")
+    if not set(missing.instances) <= set(uuids) or (missing.pet and not has_pet) or not set(missing.currencies) <= set(order):
+        raise ManualNotAllowedError("shortfall names something the bundle does not contain")
+    lost = len(missing.currencies)
+    if lost and set(order[-lost:]) != set(missing.currencies):
+        raise ManualNotAllowedError("missing currencies must be the last entries of the bundle (scene debit order)")
+    if (missing.instances and has_pet and not missing.pet) or ((missing.instances or missing.pet) and lost != len(order)):
+        raise ManualNotAllowedError("when an instance or the pet was not debited, nothing after it was debited either")
+    if len(missing.instances) < len(uuids) or (has_pet and not missing.pet):
+        raise ManualNotAllowedError(
+            "the debited part includes an instance or a pet, which cannot be returned without its original; "
+            "reissue it by hand from player_snapshot"
+        )
+    if not bundle.items and lost == len(order):
+        raise ManualNotAllowedError("entire leg missing: nothing was debited, so this is not a partial debit")
+    taken = protocol.message("AssetBundle", items=bundle.items, currencies=bundle.currencies[: len(order) - lost])
+    not_taken = protocol.message(
+        "AssetBundle", item_uuids=missing.instances, pet_id=bundle.pet_id, currencies=bundle.currencies[len(order) - lost :]
+    )
+    return taken, not_taken
+
+
 def _wanted_reward_bundle(protocol: Protocol, amount: int) -> Message:
     """构造流通银两(CURRENCY_GOLD=0)资产包，严禁绑定银两(CURRENCY_BIND_GOLD=3)进入求购单。"""
     bundle = protocol.message("AssetBundle")
@@ -764,7 +835,7 @@ def wanted_book_matches(protocol: Protocol, book: Message, terms: Message) -> bo
     if int(sealed.rarity_tier) != 0 or int(sealed.skill_table_id) != int(terms.skill_table_id):
         return False
     if bool(terms.require_master_signature):
-        return bool(str(sealed.crafter_name)) and int(sealed.crafter_player_id) != 0
+        return int(sealed.crafter_player_id) != 0
     return True
 
 
@@ -839,6 +910,59 @@ def _plan_wanted_skill_book(protocol: Protocol, rec: Message, w: Message, now_ms
         )
 
 
+def _is_market_buy_order(rec: Message) -> bool:
+    return int(rec.kind) == COMMERCE_KIND_MARKET_MATCH and int(rec.side) == 1
+
+
+def _market_slots(profile: SellerCreditProfile, base: int) -> int:
+    """在普通或轻享卡的集市栏位上，给高信誉老店再加几个。"""
+    return base + TRUSTED_SELLER_EXTRA_LISTINGS if profile.risk_tier == SELLER_RISK_TIER_TRUSTED else base
+
+
+def _contract_seller(rec: Message, w: Message) -> ContractSeller:
+    """取合同的卖家，认不出就拒绝：官方订单没有卖家；当面交易的发起人不一定是有责的那一方；
+
+    出价合同与集市买单的 seller 列放的是出价人和下单人；求书单还没人揭榜时没有卖家。
+    """
+    kind = int(rec.kind)
+    has_seller = int(rec.seller_player_id) != 0 and (
+        kind
+        in (
+            COMMERCE_KIND_CONSIGNMENT,
+            COMMERCE_KIND_AUCTION_LOT,
+            COMMERCE_KIND_RMB_CONSIGNMENT,
+            COMMERCE_KIND_SKILL_BOOK_WANTED,
+        )
+        or (kind == COMMERCE_KIND_MARKET_MATCH and not _is_market_buy_order(rec))
+    )
+    account, revision = seller_identity_of(rec, w)
+    if not has_seller or not account or revision == 0:
+        raise ManualNotAllowedError(
+            f"this contract has no seller whose credit can be changed (kind={kind} side={int(rec.side)})"
+        )
+    return ContractSeller(player_id=int(rec.seller_player_id), account=account, owner_revision=revision)
+
+
+def describe_credit_change(before: SellerCreditProfile, after: SellerCreditProfile) -> str:
+    """店铺信用改之前与改之后的一行，给发起人与批准人核对。什么都没变只有一种情况：违约不在现任头上。"""
+    if before.violation_count == after.violation_count and before.env_credit_cleared == after.env_credit_cleared:
+        return "none, this violation does not count against the current owner of the role"
+    return (
+        f"score={before.credit_score}->{after.credit_score} tier={before.risk_tier}->{after.risk_tier} "
+        f"violations={before.violation_count}->{after.violation_count} "
+        f"completed={before.completed_orders}->{after.completed_orders} "
+        f"positive={before.positive_reviews}->{after.positive_reviews} "
+        f"neutral={before.neutral_reviews}->{after.neutral_reviews} "
+        f"negative={after.negative_reviews} env_reset_count={after.env_reset_count}"
+    )
+
+
+def _describe_plan(plan: ManualResult) -> str:
+    if plan.audit is not None and plan.audit.credit_change:
+        return f"seller={plan.from_player} credit change: {plan.audit.credit_change}"
+    return f"stage={plan.stage} status={plan.status}"
+
+
 def _already_executed_manual(protocol: Protocol, rec: Message, approval_id: str) -> ManualResult | None:
     """在合同 manual_actions 留痕中查找相同 approval_id：命中则幂等返回原结果，不重复改动。"""
     if not approval_id:
@@ -886,8 +1010,12 @@ class CommerceEngine:
         player_trade_guard: PlayerTradeGuard | None = None,
         wanted_skills: WantedSkillCatalog | None = None,
         afk_pass_active: Callable[[int], bool | Awaitable[bool]] | None = None,
+        owned_contracts: Callable[[], Awaitable[frozenset[int] | None]] | None = None,
+        owned_receipts: Callable[[], Awaitable[frozenset[int] | None]] | None = None,
         clock_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000,
     ) -> None:
+        """``owned_contracts``、``owned_receipts`` 是本副本负责推进的合同片（commerce_id % 64）与确认收据的片
+        （player_id % 64），不给就是全部。分工只省重复劳动，推进靠合同行锁与版本条件互斥。"""
         self.protocol = protocol
         self.store = store
         self._commerce_ids = commerce_ids
@@ -900,6 +1028,8 @@ class CommerceEngine:
         self.player_trade_guard = player_trade_guard
         self.wanted_skills = wanted_skills
         self.afk_pass_active = afk_pass_active
+        self._owned_contracts = owned_contracts
+        self._owned_receipts = owned_receipts
         self._clock_ms = clock_ms
         self._ack_after_op_id = 0
 
@@ -920,6 +1050,12 @@ class CommerceEngine:
             return BASE_MARKET_LISTING_LIMIT
         return LIGHT_CARD_MARKET_LISTING_LIMIT if active else BASE_MARKET_LISTING_LIMIT
 
+    async def listing_limit(self, profile: SellerCreditProfile) -> int:
+        """卖家在自己的信用页上看到的「同时在售上限」：要保守的卖家是四种卖货合起来的数，其余是集市栏位。"""
+        if profile.guarded:
+            return GUARDED_SELLER_LISTING_LIMIT
+        return _market_slots(profile, await self.market_listing_limit(profile.seller_player_id))
+
     async def next_commerce_id(self) -> int:
         return int(await self._commerce_ids())
 
@@ -932,16 +1068,38 @@ class CommerceEngine:
     ) -> dict[int, RoleFenceRow]:
         return await self._lock_roles(tx, original, allow_listing, *players)
 
-    async def create_contract(
+    async def create_listing(
         self,
         original: RoleOriginal | None,
-        player_id: int,
         client_req_id: str,
         input_msg: Message,
         rec: Message,
         w: Message,
     ) -> Message:
-        return await self._create(original, player_id, client_req_id, input_msg, rec, w)
+        """建一张卖货合同或集市买单：在建单事务里、锁住这名角色的护栏行之后核对还有没有空位。
+
+        他别的建单、改他信用的事务都先锁同一行，所以数到的在售单数与读到的信用档都是最新的，两笔同时建单不会一起越过上限。
+        """
+        seller = int(rec.seller_player_id)
+        uses_slot = int(rec.kind) in (COMMERCE_KIND_CONSIGNMENT, COMMERCE_KIND_MARKET_MATCH)
+        base_slots = await self.market_listing_limit(seller) if uses_slot else 0  # 要读 Redis，放在事务外面
+
+        async def _check_limit(tx: TradeTx) -> None:
+            slots = base_slots
+            if self.credits is not None:
+                fence = await self.store.read_ownership(tx, seller)
+                profile, _ = await load_epoch_profile(tx, seller, fence.account, fence.owner_revision, self.now_ms())
+                if (
+                    profile.guarded
+                    and not _is_market_buy_order(rec)
+                    and await tx.count_open_sales(seller, GUARDED_SELLER_LISTING_LIMIT) >= GUARDED_SELLER_LISTING_LIMIT
+                ):
+                    raise TradeRejection(ERR_TRADE_ORDER_LIMIT, "guarded seller listing limit reached")
+                slots = _market_slots(profile, slots)
+            if uses_slot and await tx.count_active_seller_listings(seller, slots) >= slots:
+                raise TradeRejection(ERR_TRADE_ORDER_LIMIT, "active market listing limit reached")
+
+        return await self._create(original, seller, client_req_id, input_msg, rec, w, in_role_lock=_check_limit)
 
     async def advance_contract(self, rec: Message) -> None:
         await self._advance(rec)
@@ -1149,22 +1307,7 @@ class CommerceEngine:
             designated_buyer_player_id=designated,
         )
         w.seller_assets.CopyFrom(req.assets)
-        max_listings = await self.market_listing_limit(me)
-
-        async def _check_limit(tx: TradeTx) -> None:
-            active = await tx.count_active_seller_listings(me, max_listings)
-            if active >= max_listings:
-                raise TradeRejection(ERR_TRADE_ORDER_LIMIT, "active market listing limit reached")
-
-        return await self._create(
-            original,
-            me,
-            str(req.client_request_id),
-            req,
-            rec,
-            w,
-            in_role_lock=_check_limit,
-        )
+        return await self.create_listing(original, str(req.client_request_id), req, rec, w)
 
     async def create_auction_lot(self, original: RoleOriginal, req: Message) -> Message:
         me = original.player_id
@@ -1192,7 +1335,7 @@ class CommerceEngine:
         )
         w = self.protocol.message("trade.TradeCommerceWorkflow", stage="escrow", minimum_increment=min_inc)
         w.seller_assets.CopyFrom(req.assets)
-        return await self._create(original, me, str(req.client_request_id), req, rec, w)
+        return await self.create_listing(original, str(req.client_request_id), req, rec, w)
 
     async def place_market_order(self, original: RoleOriginal, req: Message) -> Message:
         me = original.player_id
@@ -1234,22 +1377,7 @@ class CommerceEngine:
         )
         w = self.protocol.message("trade.TradeCommerceWorkflow", stage="escrow")
         w.seller_assets.CopyFrom(sel)
-        max_listings = await self.market_listing_limit(me)
-
-        async def _check_limit(tx: TradeTx) -> None:
-            active = await tx.count_active_seller_listings(me, max_listings)
-            if active >= max_listings:
-                raise TradeRejection(ERR_TRADE_ORDER_LIMIT, "active market listing limit reached")
-
-        return await self._create(
-            original,
-            me,
-            str(req.client_request_id),
-            req,
-            rec,
-            w,
-            in_role_lock=_check_limit,
-        )
+        return await self.create_listing(original, str(req.client_request_id), req, rec, w)
 
     async def place_auction_bid(self, original: RoleOriginal, lot_id: int, req: Message) -> Message:
         me = original.player_id
@@ -1301,7 +1429,7 @@ class CommerceEngine:
         if reward_gold < WANTED_REWARD_MIN_GOLD or reward_gold > WANTED_REWARD_MAX_GOLD:
             raise TradeRejection(ERR_INVALID_PARAMETER, "wanted reward_gold out of bounds")
         skill_id = int(req.skill_table_id)
-        skill_info, eligible = self.wanted_skills.wanted_skill(skill_id)
+        scroll_id, eligible = self.wanted_skills.wanted_skill_scroll(skill_id)
         if not eligible:
             raise TradeRejection(ERR_INVALID_PARAMETER, "skill not eligible for wanted order")
         me = original.player_id
@@ -1316,7 +1444,7 @@ class CommerceEngine:
         )
         w = self.protocol.message("trade.TradeCommerceWorkflow", stage=STAGE_WANTED_ESCROW)
         w.wanted_skill_book.skill_table_id = skill_id
-        w.wanted_skill_book.scroll_id = int(skill_info.scroll_id)
+        w.wanted_skill_book.scroll_id = scroll_id
         w.wanted_skill_book.require_master_signature = bool(req.require_master_signature)
         w.wanted_skill_book.reward_gold = reward_gold
         w.wanted_skill_book.seller_net_gold = wanted_seller_net_gold(reward_gold)
@@ -1700,14 +1828,14 @@ class CommerceEngine:
     async def _market_barrier(self, tx: TradeTx, rec: Message, w: Message) -> None:
         if int(rec.kind) != COMMERCE_KIND_MARKET_MATCH or int(rec.side) == 0:
             return
-        pending = await tx.count_pending_market_fills(int(rec.commerce_id))
-        if w.stage == "done" and pending > 0:
+        pending = await tx.has_open_market_fill(rec)
+        if w.stage == "done" and pending:
             w.stage = "market_wait"
             rec.status = COMMERCE_CANCEL_PENDING
-        if w.stage == "market_wait" and pending == 0:
+        if w.stage == "market_wait" and not pending:
             w.stage = "done"
             rec.status = COMMERCE_CANCELLED
-        if w.stage == "market_open" and int(rec.quantity) == int(rec.filled_quantity) and pending == 0:
+        if w.stage == "market_open" and int(rec.quantity) == int(rec.filled_quantity) and not pending:
             w.stage = "done"
             rec.status = COMMERCE_SETTLED
 
@@ -1723,13 +1851,11 @@ class CommerceEngine:
 
         parents_to_wake: list[int] = []
         bid_to_wake = 0
-        settled_credit_fact: CompletedTradeFact | None = None
 
         async def _tx(tx: TradeTx) -> None:
-            nonlocal parents_to_wake, bid_to_wake, settled_credit_fact
+            nonlocal parents_to_wake, bid_to_wake
             parents_to_wake = []
             bid_to_wake = 0
-            settled_credit_fact = None
             await self._lock_roles(tx, None, 0, int(old.seller_player_id), int(old.buyer_player_id), int(w0.highest_bidder))
             rec = await tx.lock_commerce(int(old.commerce_id))
             if rec is None:
@@ -1749,7 +1875,7 @@ class CommerceEngine:
             for leg in w.legs:
                 if int(leg.op_id) == 0 or int(leg.outcome) != 0:
                     continue
-                out = await tx.read_leg_outcome(int(leg.op_id))
+                out = await tx.read_leg_outcome(int(leg.op_id), int(leg.player_id))
                 if out is None:
                     raise TradeCorruptContractError(f"leg {leg.role} op_id={leg.op_id} missing")
                 if out.is_pending:
@@ -1815,7 +1941,7 @@ class CommerceEngine:
                 )
                 await tx.insert_asset_op(op_rec)
 
-            if w.stage in ("done", "official_reversed", "rmb_delivered", "rmb_returned"):
+            if ops_consumed_stage(w.stage):
                 await tx.mark_commerce_ops_consumed(int(rec.commerce_id))
 
             if (
@@ -1826,8 +1952,15 @@ class CommerceEngine:
                 return
             parents_to_wake = list(_filled_parents_to_wake(locked_rec, rec))
             bid_to_wake = _finished_lot_bid(locked_rec, rec, w)
-            if int(locked_rec.status) != COMMERCE_SETTLED and int(rec.status) == COMMERCE_SETTLED:
-                settled_credit_fact = settled_trade_fact(rec, w, now_proc)
+            if (
+                self.credits is not None
+                and int(locked_rec.status) != COMMERCE_SETTLED
+                and int(rec.status) == COMMERCE_SETTLED
+            ):
+                fact = settled_trade_fact(rec, w, now_proc)
+                if fact is not None:
+                    # 卖家的成交数与结案同一笔提交；他的护栏行在本事务开头已锁，改同一份信用的人都在那里排队。
+                    await self.credits.record_completed_trade_tx(tx, fact)
             await tx.save_commerce(rec, w, now_proc)
 
         await self.store.run_role_tx(_tx)
@@ -1836,16 +1969,6 @@ class CommerceEngine:
             await self.store.wake_commerce(parent_id, now)
         if bid_to_wake:
             await self.store.wake_commerce(bid_to_wake, now)
-        if self.credits is not None and settled_credit_fact is not None:
-            try:
-                await self.credits.record_completed_trade(settled_credit_fact)
-            except Exception as credit_exc:
-                logger.error(
-                    "trade record completed trade into seller credit failed order_id=%s seller_id=%d err=%s",
-                    settled_credit_fact.order_id,
-                    settled_credit_fact.seller_player_id,
-                    credit_exc,
-                )
 
     async def _match_market(self, taker_id: int) -> None:
         taker = await self.store.get_commerce(taker_id)
@@ -2123,7 +2246,7 @@ class CommerceEngine:
                     continue
                 if fence.account == "":
                     changes.append(f"{party_name} player={pid} role deleted")
-                elif _owner_changed(fence, ident):
+                elif owner_changed(fence, ident):
                     changes.append(
                         f"{party_name} player={pid} owner_revision={fence.owner_revision} (contract {ident.owner_revision})"
                     )
@@ -2155,6 +2278,7 @@ class CommerceEngine:
             try:
                 await self._match_market(int(rec.commerce_id))
             except Exception as exc:
+                metrics.MATCH_FAILURES.inc(**{"class": _failure_class(exc)})
                 logger.info("trade market match deferred taker_id=%d err=%s", rec.commerce_id, exc)
                 await self.store.wake_commerce(int(rec.commerce_id), self.now_ms())
 
@@ -2163,10 +2287,12 @@ class CommerceEngine:
             return
         if isinstance(exc, TradeCorruptContractError):
             if await self._quarantine(rec, MANUAL_REASON_CORRUPT, str(exc)):
+                metrics.QUARANTINED.inc()
                 logger.error("trade contract quarantined as manual commerce_id=%d err=%s", rec.commerce_id, exc)
                 return
         if isinstance(exc, TradeRoleConflictError):
             if await self._try_quarantine_owner_changed(rec):
+                metrics.QUARANTINED.inc()
                 logger.error("trade contract quarantined owner_changed commerce_id=%d", rec.commerce_id)
                 return
             base = _TICK_ROLE_CONFLICT_BACKOFF_MS
@@ -2181,7 +2307,8 @@ class CommerceEngine:
         """分页轮转确认已提交托管快照的 Scene 收据释放（AckReceipts）。"""
         if self._asset_caller is None or self._ledger_reader is None:
             return 0
-        ops = await self.store.list_ack_due_ops(self._ack_after_op_id, _TICK_ACK_LIMIT)
+        owned = await self._owned_receipts() if self._owned_receipts else None
+        ops = await self.store.list_ack_due_ops(self._ack_after_op_id, _TICK_ACK_LIMIT, owned)
         acked = 0
         for item in ops:
             if isinstance(item, tuple):
@@ -2191,7 +2318,7 @@ class CommerceEngine:
             try:
                 done = await acknowledge_receipt(self.protocol, self._asset_caller, self._ledger_reader, item)
                 if done:
-                    await self.store.mark_op_acked(item.op_id)
+                    await self.store.mark_op_acked(item.op_id, item.player_id)
                     acked += 1
             except Exception as exc:
                 logger.error("trade ack_receipt failed op_id=%d err=%s", item.op_id, exc)
@@ -2202,13 +2329,15 @@ class CommerceEngine:
 
     async def tick(self) -> int:
         """推进一轮到期合同并轮转收据 ACK（单行隔离，不因单行故障阻断全服）。"""
-        rows = await self.store.list_due_commerce(self.now_ms(), _TICK_DUE_LIMIT)
+        owned = await self._owned_contracts() if self._owned_contracts else None
+        rows = await self.store.list_due_commerce(self.now_ms(), _TICK_DUE_LIMIT, owned)
         processed = 0
         for rec in rows:
             try:
                 await self._step(rec)
                 processed += 1
             except Exception as exc:
+                metrics.ROW_FAILURES.inc(**{"class": _failure_class(exc)})
                 logger.warning("trade commerce step failed commerce_id=%d err=%s", rec.commerce_id, exc)
                 try:
                     await self._defer_failure(rec, exc)
@@ -2230,7 +2359,7 @@ class CommerceEngine:
             report["decode_err"] = str(exc)
             return report
         for l in w.legs:
-            out = await self.store.read_leg_outcome(int(l.op_id)) if int(l.op_id) != 0 else None
+            out = await self.store.read_leg_outcome(int(l.op_id), int(l.player_id)) if int(l.op_id) != 0 else None
             report["legs"].append({
                 "leg": l,
                 "op_status": out.status if out is not None else 0,
@@ -2241,7 +2370,7 @@ class CommerceEngine:
             fence = await self.store.get_role_fence_local(pid)
             deleted = fence is not None and fence.account == ""
             unknown = fence is None
-            changed = deleted or (fence is not None and ident is not None and _owner_changed(fence, ident))
+            changed = deleted or (fence is not None and ident is not None and owner_changed(fence, ident))
             report["parties"].append({
                 "party": party_name,
                 "player_id": pid,
@@ -2276,6 +2405,13 @@ class CommerceEngine:
                 if action == "void-auction" and (int(rec.kind) != COMMERCE_KIND_AUCTION_LOT or int(w.winning_bid_id) == 0 or linked is None):
                     report["actions"].append((action, False, "not an auction lot with bid"))
                     continue
+                linked_version = int(linked.version) if action == "void-auction" and linked is not None else 0
+                if action == "seller-credit-restore" and self.credits is not None:
+                    # 清 0 次数要操作人看过再带回来：先读出来试算，试算的说明里有它。
+                    linked_version = await self.credits.env_reset_count(int(rec.seller_player_id))
+                    if linked_version == 0:
+                        report["actions"].append((action, False, "no seller credit has been cleared"))
+                        continue
                 req = ManualRequest(
                     commerce_id=int(rec.commerce_id),
                     expect_version=int(rec.version),
@@ -2283,17 +2419,19 @@ class CommerceEngine:
                     operator="show",
                     reason="show",
                     linked_commerce_id=int(linked.commerce_id) if action == "void-auction" and linked is not None else 0,
-                    linked_version=int(linked.version) if action == "void-auction" and linked is not None else 0,
+                    linked_version=linked_version,
                 )
                 try:
                     res = await self.resolve_manual(req, execute=False)
-                    report["actions"].append((action, True, f"stage={res.stage} status={res.status}"))
+                    report["actions"].append((action, True, _describe_plan(res)))
                 except Exception as exc:
                     report["actions"].append((action, False, str(exc)))
         return report
 
     async def resolve_manual(self, req: ManualRequest, *, execute: bool) -> ManualResult:
         _validate_manual_request(req)
+        if req.action in SELLER_CREDIT_ACTIONS:
+            return await self._resolve_seller_credit(req, execute=execute)
         pre = await self.store.get_commerce(req.commerce_id)
         if pre is None:
             raise ManualNotFoundError(f"commerce {req.commerce_id} not found")
@@ -2374,7 +2512,9 @@ class CommerceEngine:
                 await self._settle_manual_legs(tx, bw, partial_legs=set(), unissued_ok=False)
 
             partial_names = {p.leg for p in req.parts} if req.action == "partial" else set()
-            await self._settle_manual_legs(tx, w, partial_legs=partial_names, unissued_ok=(req.action == "redirect"))
+            await self._settle_manual_legs(
+                tx, w, partial_legs=partial_names, unissued_ok=req.action in ("redirect", "close-as-is")
+            )
 
             lot_w = None
             if int(rec.kind) == COMMERCE_KIND_BID and lot is not None:
@@ -2405,6 +2545,9 @@ class CommerceEngine:
 
             if execute:
                 w.manual_actions.add().CopyFrom(res.audit)
+                if ops_consumed_stage(w.stage):
+                    # 官方合同的 refund、close-as-is 直接带到终局，此后没有 advance 替它标，不标就永远不进清理。
+                    await tx.mark_commerce_ops_consumed(int(rec.commerce_id))
                 await tx.save_commerce(rec, w, now_ms)
                 if bid is not None and bw is not None and res.linked is not None and res.linked.audit is not None:
                     bw.manual_actions.add().CopyFrom(res.linked.audit)
@@ -2416,6 +2559,74 @@ class CommerceEngine:
         except RoleNotFoundError as exc:
             raise ManualNotAllowedError(f"role not found: {exc}") from exc
 
+    async def _resolve_seller_credit(self, req: ManualRequest, *, execute: bool) -> ManualResult:
+        """登记违约、撤销违约、补回误清的信用。任何阶段的合同都收，只要它有卖家：这类事多半在结案之后才核实出来。
+
+        合同行一个字段都不改：结案合同的 updated_ms 就是成交时刻，7 天评价窗口从它起算，存一次就把窗口重新打开了。
+        操作人、批准人、批准号写在被改的那一行上（违约凭证、信用档案），它就是这次处置的留痕。
+        """
+        if self.credits is None:
+            raise StoreUnavailableError("seller credit service not configured")
+        rec = await self.store.get_commerce(req.commerce_id)
+        if rec is None:
+            raise ManualNotFoundError(f"commerce {req.commerce_id} not found")
+        try:
+            w = decode_workflow(self.protocol, rec)
+        except TradeCorruptContractError as exc:
+            raise ManualNotAllowedError(f"workflow cannot be decoded, so the seller is unknown: {exc}") from exc
+        seller = _contract_seller(rec, w)
+        version = int(rec.version)
+        # 版本变了照样先问一遍：同一个批准号的重放要认得出是自己做的，不能只回「版本已变」。
+        write = execute and version == req.expect_version
+        ruling = SellerCreditRuling(
+            at_ms=self.now_ms(),
+            operator=req.operator,
+            reason=req.reason,
+            approver=req.approver,
+            approval_id=req.approval_id,
+        )
+        try:
+            if req.action == "seller-violation":
+                outcome = await self.credits.record_violation(req.commerce_id, seller, ruling, execute=write)
+            elif req.action == "seller-violation-revoke":
+                outcome = await self.credits.revoke_violation(req.commerce_id, seller, ruling, execute=write)
+            else:
+                outcome = await self.credits.restore_cleared_credit(
+                    seller, req.linked_version, ruling, execute=write
+                )
+        except (TradeRoleConflictError, RoleNotFoundError) as exc:
+            raise ManualNotAllowedError(
+                f"seller role {seller.player_id} is deleted or its ownership cannot be determined: {exc}"
+            ) from exc
+        if outcome.replayed is None and version != req.expect_version:
+            raise ManualVersionChangedError(
+                f"commerce {req.commerce_id} version={version} expected={req.expect_version}"
+            )
+        evidence = outcome.replayed or ruling
+        audit = self.protocol.message(
+            "trade.TradeCommerceManualAction",
+            action=req.action,
+            operator=evidence.operator,
+            reason=evidence.reason,
+            at_ms=evidence.at_ms,
+            party="seller",
+            from_player_id=seller.player_id,
+            approval_id=evidence.approval_id,
+            approver=evidence.approver,
+        )
+        if outcome.replayed is None:
+            audit.version_before = version
+            audit.credit_change = describe_credit_change(outcome.before, outcome.after)
+        return ManualResult(
+            already_executed=outcome.replayed is not None,
+            version_before=version,
+            stage=str(w.stage),
+            status=int(rec.status),
+            party="seller",
+            from_player=seller.player_id,
+            audit=audit,
+        )
+
     async def _settle_manual_legs(self, tx: TradeTx, w: Message, *, partial_legs: set[str], unissued_ok: bool) -> None:
         for l in w.legs:
             if l.superseded_by or int(l.outcome) != 0:
@@ -2424,7 +2635,7 @@ class CommerceEngine:
                 if unissued_ok or is_seller_proceeds(l):
                     continue
                 raise ManualNotAllowedError(f"leg {l.role} not issued yet")
-            out = await tx.read_leg_outcome(int(l.op_id))
+            out = await tx.read_leg_outcome(int(l.op_id), int(l.player_id))
             if out is None:
                 raise ManualNotAllowedError(f"leg {l.role} op_id={l.op_id} missing")
             if out.is_pending:
@@ -2458,10 +2669,18 @@ class CommerceEngine:
             for name, pid, ident in _contract_parties(rec, w)
             if ident is not None
             and pid in facts
-            and (facts[pid].deleted or (facts[pid].fence is not None and _owner_changed(facts[pid].fence, ident)))
+            and (facts[pid].deleted or (facts[pid].fence is not None and owner_changed(facts[pid].fence, ident)))
         ]
+        # 合同有一方已换主、已删时，引擎一条腿都不发，所以别的处置要先改绑。官方合同不改绑，
+        # 它的 refund、close-as-is 不加腿、不向任何角色发东西或扣东西，不受这条限制。
         if req.action != "redirect" and changed_parties:
-            raise ManualNotAllowedError("contract party changed owner; redirect first")
+            if int(rec.kind) != COMMERCE_KIND_OFFICIAL:
+                raise ManualNotAllowedError("contract party changed owner; redirect first")
+            if req.action not in ("refund", "close-as-is"):
+                raise ManualNotAllowedError(
+                    "buyer role of the official order changed owner; official contracts are not redirected, "
+                    "use refund or close-as-is"
+                )
 
         q_copy = self.protocol.message("trade.TradeCommerceQuarantine")
         q_copy.CopyFrom(q)
@@ -2497,34 +2716,47 @@ class CommerceEngine:
             rec.status = int(q.status)
 
         elif req.action == "refund":
-            self._check_refund_allowed(rec, w, lot, lot_w)
-            returns = self._compute_refund_returns(rec, w)
-            self._apply_refund(rec, w, returns, res)
+            if int(rec.kind) == COMMERCE_KIND_OFFICIAL:
+                plan_official_refund(rec, w)
+            else:
+                self._check_refund_allowed(rec, w, lot, lot_w)
+                returns = self._compute_refund_returns(rec, w)
+                self._apply_refund(rec, w, returns, res)
+
+        elif req.action == "close-as-is":
+            res.superseded_legs.extend(plan_official_close_as_is(rec, w))
 
         elif req.action == "partial":
             if int(rec.kind) == COMMERCE_KIND_OFFICIAL:
                 raise ManualNotAllowedError("partial not supported for official contracts")
             named = set()
             credit_fixes = []
+            taken: dict[str, Message] = {}
             for part in req.parts:
                 l = find_leg(w, part.leg)
                 if l is None or l.superseded_by or int(l.outcome) != OP_STATUS_APPLIED_PARTIAL:
                     raise ManualNotAllowedError(f"leg {part.leg} is not an active partial leg")
                 named.add(l.role)
-                if int(l.stream) != ASSET_STREAM_TRADE_CREDIT:
-                    if int(rec.kind) == COMMERCE_KIND_RMB_CONSIGNMENT:
-                        raise ManualNotAllowedError(
-                            f"rmb consignment escrow partial debit {l.role} must be handled with mall order"
-                        )
-                    raise ManualNotAllowedError(f"partial debit recovery not automated for {l.role}")
-                shortfall = _credit_shortfall(self.protocol, l.bundle, part.missing)
-                credit_fixes.append((l, shortfall))
+                if int(l.stream) == ASSET_STREAM_TRADE_CREDIT:
+                    shortfall = _credit_shortfall(self.protocol, l.bundle, part.missing)
+                    credit_fixes.append((l, shortfall))
+                else:
+                    taken[l.role], shortfall = _debit_taken(self.protocol, l.bundle, part.missing)
                 pp = self.protocol.message("trade.TradeCommercePartialPart", leg=l.role)
                 pp.missing.CopyFrom(shortfall)
                 res.partial_parts.append(pp)
             for l in w.legs:
                 if not l.superseded_by and int(l.outcome) == OP_STATUS_APPLIED_PARTIAL and l.role not in named:
                     raise ManualNotAllowedError(f"all partial legs must be included; missing {l.role}")
+            if taken:
+                if credit_fixes:
+                    raise ManualNotAllowedError("credit legs and escrow debit legs cannot be mixed in one partial")
+                if int(rec.kind) == COMMERCE_KIND_RMB_CONSIGNMENT:
+                    raise ManualNotAllowedError("partial escrow debit of an RMB consignment must be handled with its mall order")
+                # 托管没扣齐，交易做不下去：整单退回，这条腿只退实际扣到的部分。
+                self._check_refund_allowed(rec, w, lot, lot_w)
+                self._apply_refund(rec, w, self._compute_refund_returns(rec, w, taken), res)
+                return self._checked_plan(rec, w, res)
             for l, shortfall in credit_fixes:
                 new_role = _reissue_role(w, l.role)
                 l.superseded_by = new_role
@@ -2614,6 +2846,10 @@ class CommerceEngine:
             res.linked_id = int(bid.commerce_id)
             res.linked = ManualResult(quarantine=bid_q, stage=bw.stage, status=int(bid.status))
 
+        return self._checked_plan(rec, w, res)
+
+    @staticmethod
+    def _checked_plan(rec: Message, w: Message, res: ManualResult) -> ManualResult:
         if len(res.new_legs) > MAX_NEW_LEGS_PER_STEP:
             raise ManualNotAllowedError("too many new legs")
         res.stage = w.stage
@@ -2647,12 +2883,21 @@ class CommerceEngine:
             raise ManualNotAllowedError("auction has bids; use void-auction")
         self._check_refund_common(w)
 
-    def _compute_refund_returns(self, rec: Message, w: Message) -> list[tuple[str, int, int, Message]]:
+    def _compute_refund_returns(
+        self, rec: Message, w: Message, taken: dict[str, Message] | None = None
+    ) -> list[tuple[str, int, int, Message]]:
+        """每条扣进托管的腿各退一条给扣出它的人。taken 是 partial 认定的部分扣出腿实际扣到的部分。"""
         out: list[tuple[str, int, int, Message]] = []
         for l in w.legs:
-            if int(l.stream) != ASSET_STREAM_TRADE_DEBIT or l.superseded_by or not leg_applied(l):
+            if int(l.stream) != ASSET_STREAM_TRADE_DEBIT or l.superseded_by:
                 continue
-            if int(rec.kind) == COMMERCE_KIND_MARKET_MATCH and int(rec.side) != 0 and l.role == "seller_debit":
+            if int(l.outcome) == OP_STATUS_APPLIED_PARTIAL:
+                b = (taken or {}).get(l.role)
+                if b is None:
+                    raise ManualNotAllowedError(f"leg {l.role} was partially debited, give its shortfall with partial")
+            elif not leg_applied(l):
+                continue  # 没扣到，资产还在玩家身上
+            elif int(rec.kind) == COMMERCE_KIND_MARKET_MATCH and int(rec.side) != 0 and l.role == "seller_debit":
                 b = market_remainder(self.protocol, rec)
             else:
                 snap = l.snapshot if l.HasField("snapshot") else None

@@ -1,23 +1,55 @@
 import argparse
 import asyncio
 import base64
+import importlib
 import json
 import logging
 import signal
 import sys
 from pathlib import Path
 
+from . import metrics
 from .nodes.gate import issue_gate_ticket
+from .ops.startup_checks import check_clock, raise_open_file_limit
 from .protocol import Protocol
 from .runtime import Runtime
 from .settings import Settings, secret
 
 logger = logging.getLogger(__name__)
 
+# 服务子命令 -> 提供 ``run(settings)`` 的模块
+SERVICES = {
+    "data-service": "data_service.node", "router": "client_rpc_router.node", "db": "db.node",
+    "player-locator": "player_locator.node", "player-inbox": "player_inbox.node",
+    "scene-manager": "scene_manager.node", "match": "match.node", "content-guard": "content_guard.node",
+    "chat": "chat.node", "mail": "mail.node", "rank": "rank.node", "friend": "friend.node", "payment": "payment.node",
+    "trade": "trade.node", "guild": "guild.node", "mall-game": "mall_game.node", "gm-admin": "gm_admin.node",
+    "config-node": "config_node.node", "satoken-auth": "satoken_auth.node",
+}
+
+ROLES = ("local", "gate", "scene", "battle", "login")  # ``run`` 起的节点
+REPAIR_COMMANDS = ("assetopfix", "commercefix", "formationfix", "mailadmin", "create-residual")
+
+
+async def with_metrics(service: str, settings: Settings, work) -> None:
+    """过启动门槛，在管理端口上开 ``/metrics``（配了才开），再跑这个进程的服务。"""
+    if unknown := settings.metrics_listen_addr.keys() - {*SERVICES, *ROLES}:  # 名字写错的那个服务会悄悄没有指标
+        raise ValueError(f"metrics_listen_addr has unknown services: {sorted(unknown)}")
+    raise_open_file_limit(service, {
+        "gate": settings.max_gate_connections, "battle": settings.max_battle_connections, "scene": 0,
+    }.get(service))
+    await check_clock(service)
+    async with metrics.serving(metrics.listen_address(service, settings.metrics_listen_addr)):
+        await work()
+
 
 async def run(args) -> None:
     settings = Settings.load(args.config)
-    runtime = Runtime(settings, args.role)
+    await with_metrics(args.role, settings, lambda: run_nodes(args.role, settings))
+
+
+async def run_nodes(role: str, settings: Settings) -> None:
+    runtime = Runtime(settings, role)
     loop = asyncio.get_running_loop()
     previous = signal.getsignal(signal.SIGTERM)
     signal.signal(signal.SIGTERM, lambda *_: loop.call_soon_threadsafe(runtime.request_shutdown))
@@ -91,6 +123,7 @@ def main() -> None:
     satoken_cmd.add_argument("--config", type=Path, required=True)
     migrate_cmd = commands.add_parser("schemamigrate", help="校验并执行全库 SQL Schema 幂等迁移", add_help=False)
     sync_cmd = commands.add_parser("table-sync", help="打包、校验或解包配置表与指针文件", add_help=False)
+    commands.add_parser("kafka-topics", help="按契约预建并核对 Kafka topic（部署时在服务启动前跑一次）", add_help=False)
     dbcheck_cmd = commands.add_parser("dbcheck", help="只读巡检全库表登记、清理索引、容量、大字段与出箱积压", add_help=False)
     commands.add_parser("identitykeygen", help="生成 Ed25519 内部调用身份密钥对", add_help=False)
     commands.add_parser("password-admin", help="管理 login 口令账号凭据（哈希/校验/设置/禁用）", add_help=False)
@@ -100,6 +133,11 @@ def main() -> None:
     commands.add_parser("kafka-dlq", help="巡检与规划 Kafka 死信队列（DLQ）重放", add_help=False)
     commands.add_parser("devpay-notify", help="签名并发送本地开发支付回调（devpay）", add_help=False)
     commands.add_parser("battle-script-review", help="审核待审批战斗脚本（list/approve/reject）", add_help=False)
+    commands.add_parser("assetopfix", help="按已提交账本人工终结卡死的帮会、交易资产指令", add_help=False)
+    commands.add_parser("commercefix", help="查看与处置转人工的交易合同", add_help=False)
+    commands.add_parser("formationfix", help="查看与终止永久 UNKNOWN 的全球成局", add_help=False)
+    commands.add_parser("mailadmin", help="以 admin 身份发个人、系统邮件，导入与封存活动名单", add_help=False)
+    commands.add_parser("create-residual", help="核对并修复时间点恢复之后的建角残留", add_help=False)
     commands.add_parser("robot", help="纯 Python 压测与端到端冒烟机器人客户端", add_help=False)
     commands.add_parser("table-export", help="纯 Python Excel/CSV/JSON 导表与校验工具", add_help=False)
     commands.add_parser("dbmove", help="物理分库在线搬迁、分片回填、校验和核对与切流工具", add_help=False)
@@ -108,6 +146,7 @@ def main() -> None:
     args, extra = parser.parse_known_args()
     passthrough_commands = (
         "schemamigrate",
+        "kafka-topics",
         "table-sync",
         "dbcheck",
         "identitykeygen",
@@ -118,6 +157,7 @@ def main() -> None:
         "kafka-dlq",
         "devpay-notify",
         "battle-script-review",
+        *REPAIR_COMMANDS,
         "robot",
         "table-export",
         "dbmove",
@@ -149,86 +189,18 @@ def main() -> None:
             from .portal import load_settings, run_portal
 
             asyncio.run(run_portal(load_settings(args.config)))
-        elif args.command == "data-service":
-            from .data_service.node import run as run_data_service
-
-            asyncio.run(run_data_service(Settings.load(args.config)))
-        elif args.command == "router":
-            from .client_rpc_router.node import run as run_router
-
-            asyncio.run(run_router(Settings.load(args.config)))
-        elif args.command == "db":
-            from .db.node import run as run_db
-
-            asyncio.run(run_db(Settings.load(args.config)))
-        elif args.command == "player-locator":
-            from .player_locator.node import run as run_locator
-
-            asyncio.run(run_locator(Settings.load(args.config)))
-        elif args.command == "player-inbox":
-            from .player_inbox.node import run as run_inbox
-
-            asyncio.run(run_inbox(Settings.load(args.config)))
-        elif args.command == "scene-manager":
-            from .scene_manager.node import run as run_scene_manager
-
-            asyncio.run(run_scene_manager(Settings.load(args.config)))
-        elif args.command == "match":
-            from .match.node import run as run_match
-
-            asyncio.run(run_match(Settings.load(args.config)))
-        elif args.command == "content-guard":
-            from .content_guard.node import run as run_content_guard
-
-            asyncio.run(run_content_guard(Settings.load(args.config)))
-        elif args.command == "chat":
-            from .chat.node import run as run_chat
-
-            asyncio.run(run_chat(Settings.load(args.config)))
-        elif args.command == "mail":
-            from .mail.node import run as run_mail
-
-            asyncio.run(run_mail(Settings.load(args.config)))
-        elif args.command == "rank":
-            from .rank.node import run as run_rank
-
-            asyncio.run(run_rank(Settings.load(args.config)))
-        elif args.command == "friend":
-            from .friend.node import run as run_friend
-
-            asyncio.run(run_friend(Settings.load(args.config)))
-        elif args.command == "payment":
-            from .payment.node import run as run_payment
-
-            asyncio.run(run_payment(Settings.load(args.config)))
-        elif args.command == "trade":
-            from .trade.node import run as run_trade
-
-            asyncio.run(run_trade(Settings.load(args.config)))
-        elif args.command == "guild":
-            from .guild.node import run as run_guild
-
-            asyncio.run(run_guild(Settings.load(args.config)))
-        elif args.command == "mall-game":
-            from .mall_game.node import run as run_mall_game
-
-            asyncio.run(run_mall_game(Settings.load(args.config)))
-        elif args.command == "gm-admin":
-            from .gm_admin.node import run as run_gm_admin
-
-            asyncio.run(run_gm_admin(Settings.load(args.config)))
-        elif args.command == "config-node":
-            from .config_node.node import run as run_config_node
-
-            asyncio.run(run_config_node(Settings.load(args.config)))
-        elif args.command == "satoken-auth":
-            from .satoken_auth.node import run as run_satoken_auth
-
-            asyncio.run(run_satoken_auth(Settings.load(args.config)))
+        elif args.command in SERVICES:
+            node = importlib.import_module(f".{SERVICES[args.command]}", __package__)
+            settings = Settings.load(args.config)
+            asyncio.run(with_metrics(args.command, settings, lambda: node.run(settings)))
         elif args.command == "schemamigrate":
             from .ops.schemamigrate import main as run_schemamigrate
 
             raise SystemExit(run_schemamigrate(extra))
+        elif args.command == "kafka-topics":
+            from .ops.kafka_topics import main as run_kafka_topics
+
+            raise SystemExit(run_kafka_topics(extra))
         elif args.command == "table-sync":
             from .ops.table_sync import main as run_table_sync
 
@@ -246,6 +218,7 @@ def main() -> None:
             "kafka-dlq",
             "devpay-notify",
             "battle-script-review",
+            *REPAIR_COMMANDS,
         ):
             from .ops.admin_cli import main as run_admin_cli
 

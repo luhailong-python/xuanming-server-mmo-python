@@ -12,11 +12,21 @@ import grpc
 from aiohttp import web
 from google.protobuf.json_format import ParseError
 
+from .grpc_runtime import ETCD_REQUIRE_LEADER
+from .metrics import Gauge
 from .portal_db import as_bool
 from .portal_sql import connection
 
 _LOG = logging.getLogger(__name__)
 _HEALTH_PREFIX = b"/mmorpg/zone_health/zone/"
+_GAUGE_INTERVAL = 15
+_ZONES_OPEN = Gauge("gateway_zones_open", "Zones shown as open in the server list.")
+_ZONES_ACCEPTING = Gauge(
+    "gateway_zones_accepting_new_players", "Open zones in the server list where new characters can still be created.")
+_HEALTH_UNPUBLISHED = Gauge(
+    "gateway_zone_health_unpublished_zones", "Zones with a registered login but no health record from their own gateway.")
+_HEALTH_AGE = Gauge(
+    "gateway_zone_health_snapshot_age_seconds", "Seconds since this gateway last read the zone health records successfully.")
 _HEALTH_KEY = re.compile(rb"/mmorpg/zone_health/zone/([1-9][0-9]{0,18})/publisher/[A-Za-z0-9._-]+\Z")
 _LOGIN_PREFIX = b"LoginNodeService.rpc/zone/"
 _STATUS_TTL = 15.0
@@ -99,7 +109,7 @@ class _PrefixMirror:
                 self.bad_keys = set()
                 for kv in response.kvs:
                     self._apply(kv)
-                call = self.directory.client.channel.stream_stream("/etcdserverpb.Watch/Watch")()
+                call = self.directory.client.channel.stream_stream("/etcdserverpb.Watch/Watch")(metadata=ETCD_REQUIRE_LEADER)
                 request = self.directory.protocol.message("etcdserverpb.WatchRequest", create_request={
                     "key": self.prefix, "range_end": self.end, "start_revision": response.header.revision + 1,
                 })
@@ -250,14 +260,31 @@ def register_routes(app, deps):
     cached_at, cached_rows = 0.0, None
     reader = HealthReader(deps.directory) if deps.directory is not None else None
 
+    async def report_zones():
+        """Export what the server list shows right now; a missing snapshot keeps ageing instead of looking healthy."""
+        started = time.monotonic()
+        while True:
+            try:
+                zones = make_list(await get_rows(), reader.current(), datetime.now(timezone.utc).replace(tzinfo=None))["zones"]
+                opened = [zone for zone in zones if zone["status"] == "OPEN"]
+                _ZONES_OPEN.set(len(opened))
+                _ZONES_ACCEPTING.set(sum(not zone["create_role_closed"] for zone in opened))
+            except Exception:
+                _LOG.warning("portal zone gauges cannot be refreshed", exc_info=True)
+            snapshot = reader.snapshot
+            _HEALTH_AGE.set(reader.clock() - snapshot.captured_at if snapshot else time.monotonic() - started)
+            _HEALTH_UNPUBLISHED.set(len(snapshot.login_zones - snapshot.by_zone.keys()) if snapshot else 0)
+            await asyncio.sleep(_GAUGE_INTERVAL)
+
     async def health_lifecycle(_app):
-        task = asyncio.create_task(reader.run(), name="portal-zone-health") if reader else None
+        tasks = [asyncio.create_task(reader.run(), name="portal-zone-health"),
+                 asyncio.create_task(report_zones(), name="portal-zone-gauges")] if reader else []
         try:
             yield
         finally:
-            if task:
+            for task in tasks:
                 task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     app.cleanup_ctx.append(health_lifecycle)
 

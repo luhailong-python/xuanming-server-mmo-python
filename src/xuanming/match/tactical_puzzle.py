@@ -1,6 +1,6 @@
 """万象残局坊 V1（UGC 回合解谜工坊，RPC 575..581）。
 
-严格对齐 C++ / Go 权威契约：
+残局与闯关记录存在匹配库里（``rows.py``），提示只发码。严格对齐 C++ / Go 权威契约：
 - 规则校验与确定性种子：`go/match/internal/puzzle/spec.go` 与 `cpp/libs/services/battle/system/tactical_puzzle_rules.h`；
 - 权威存储与结算语义：`go/match/internal/authority/tactical_puzzle.go`；
 - 7 条客户端 RPC：`go/match/internal/logic/tactical_puzzle_logic.go`。
@@ -8,15 +8,15 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import time
 import unicodedata
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from fractions import Fraction
+from typing import TYPE_CHECKING
 
-from google.protobuf.message import DecodeError, Message
+from google.protobuf.message import Message
 
 from ..protocol import Protocol
 from .errors import (
@@ -33,8 +33,12 @@ from .errors import (
     MatchBusinessError,
     set_tip,
 )
-from .model import CallerIdentity, is_valid_uuid
-from .store import MatchStore
+from .model import PURGE_BATCH_ROWS, CallerIdentity, is_valid_uuid
+from .ranked import RankedManager
+from .rows import MatchTx, TacticalPuzzleClearRow, TacticalPuzzleRow
+
+if TYPE_CHECKING:
+    from .store import MatchStore
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +46,6 @@ logger = logging.getLogger(__name__)
 
 WORKSHOP_DUNGEON_ID = 314
 WORKSHOP_PLAYMODE_ID = 475
-DIRECT_INTENT_KIND_TACTICAL_PUZZLE = 7
 
 MAX_PUZZLES_PER_PLAYER = 10
 DEFAULT_LIST_LIMIT = 20
@@ -85,15 +88,6 @@ MAX_SPEED_DELTA_PCT = 30
 MAX_ENEMY_BUFF_KIND = 4
 MAX_LEYLINE_ELEMENT = 5
 
-_PRESET_SKILL_WHITELIST: dict[int, frozenset[int]] = {
-    101: frozenset((10002, 10039, 10025, 10035)),
-    102: frozenset((10006, 10020, 10034, 10041)),
-    103: frozenset((10010, 10033, 10040, 10026)),
-    201: frozenset((10002, 10018, 10016, 13005)),
-    202: frozenset((10006, 10019, 10034, 13006)),
-    203: frozenset((10014, 10010, 11006, 11005)),
-}
-
 STATE_UNSPECIFIED = 0
 STATE_DRAFT = 1
 STATE_PUBLISHED = 2
@@ -106,25 +100,20 @@ TAB_MY_CREATED = 4
 TAB_MY_CLEARED = 5
 
 _OUTCOME_SIDE_A_WIN = 1
+
+TEXT_SCENE_GUILD_NAME = 2  # 残局标题与提示和帮会名同一审核场景
+TEXT_VERDICT_PASS = 1
 _MASK64 = (1 << 64) - 1
 
 
 # -- 纯校验与确定性派生工具函数 ----------------------------------------------------------------------
 
 
-def is_allowed_preset_skill(char_preset_id: int, pet_preset_id: int, skill_id: int) -> bool:
-    """判定 skill_id 是否属于所选公平人物/灵宠预设的合法技能白名单。"""
-    sid = int(skill_id)
-    if sid <= 0:
-        return False
-    if sid in _PRESET_SKILL_WHITELIST.get(int(char_preset_id), ()):
-        return True
-    pet = int(pet_preset_id)
-    return pet != 0 and sid in _PRESET_SKILL_WHITELIST.get(pet, ())
+def validate_tactical_puzzle_spec(spec: Message | None, presets: RankedManager) -> bool:
+    """强校验残局题面全部白名单参数，与 Go ValidateSpec 及 C++ IsValidTacticalPuzzleSpec 逐项同源。
 
-
-def validate_tactical_puzzle_spec(spec: Message | None) -> bool:
-    """强校验残局题面全部白名单参数，与 Go ValidateSpec 及 C++ IsValidTacticalPuzzleSpec 逐项同源。"""
+    禁招（0 = 不禁）只能选所选人宠预设带着的技能，按现行论剑目录（RankedPreset 表）查，不另抄名单。
+    """
     if spec is None:
         return False
     if not (MIN_ROUND_LIMIT <= int(spec.round_limit) <= MAX_ROUND_LIMIT):
@@ -148,7 +137,9 @@ def validate_tactical_puzzle_spec(spec: Message | None) -> bool:
     if not (0 <= leyline <= MAX_LEYLINE_ELEMENT):
         return False
     banned_skill_id = int(getattr(spec, "banned_skill_id", 0))
-    if banned_skill_id != 0 and not is_allowed_preset_skill(int(spec.character_preset_id), pet, banned_skill_id):
+    if banned_skill_id != 0 and not any(
+        presets.preset_carries_skill(preset_id, banned_skill_id) for preset_id in (spec.character_preset_id, pet)
+    ):
         return False
     enemies = list(spec.enemies)
     if not (MIN_ENEMIES <= len(enemies) <= MAX_ENEMIES):
@@ -208,567 +199,401 @@ def deterministic_puzzle_seed(puzzle_id: int, spec_revision: int) -> int:
     return x if x != 0 else 1
 
 
-def derive_honor(published: int, cleared: int, likes: int) -> tuple[int, str]:
-    """派生纯展示零属性荣誉档位与称谓。"""
+def derive_honor(published: int, cleared: int, likes: int) -> int:
+    """派生纯展示的荣誉档位；称谓由客户端按档位本地化。"""
     if cleared >= 30 or (published >= 3 and likes >= 20):
-        return 4, "奇局宗师"
+        return 4
     if cleared >= 15 or (published >= 1 and likes >= 5):
-        return 3, "破局国手"
+        return 3
     if cleared >= 5 or published >= 1:
-        return 2, "妙手破局"
-    if cleared >= 1:
-        return 1, "初试棋局"
-    return 0, ""
+        return 2
+    return 1 if cleared >= 1 else 0
 
 
-# -- 存储记录结构与管理器 ---------------------------------------------------------------------------
+def _hardest_first(row: TacticalPuzzleRow) -> tuple:
+    """有人试过的在前；通过率低的在前，同率试的人多的在前。"""
+    return row.attempt_count == 0, Fraction(row.clear_count, max(row.attempt_count, 1)), -row.attempt_count, -row.puzzle_id
 
 
-@dataclass(slots=True)
-class _PuzzleRow:
-    puzzle_id: int
-    author_player_id: int
-    author_name: str
-    state: int
-    spec_revision: int
-    title: str
-    hint_text: str
-    tag_mask: int
-    spec_payload: bytes
-    verified_battle_id: int = 0
-    author_best_rounds: int = 0
-    attempt_count: int = 0
-    clear_count: int = 0
-    global_best_rounds: int = 0
-    like_count: int = 0
-    created_ms: int = 0
-    published_ms: int = 0
-    updated_ms: int = 0
+# -- 终局落账 ---------------------------------------------------------------------------------------
 
 
-@dataclass(slots=True)
-class _ClearRow:
-    puzzle_id: int
-    player_id: int
-    attempts: int = 0
-    cleared: bool = False
-    best_rounds: int = 0
-    liked: bool = False
-    first_cleared_ms: int = 0
-    updated_ms: int = 0
+async def record_puzzle_outcome(tx: MatchTx, protocol: Protocol, formation: Message, event: Message) -> None:
+    """在终局提交的同一事务里结算作者自证发布或挑战者破局；终局行挡着重放，同一局只会结算一次。"""
+    context = protocol.parse("TacticalPuzzleBattleContext", bytes(formation.tactical_puzzle_context))
+    settlement = next((s for s in event.settlements if s.player_id), None)
+    if not context.puzzle_id or settlement is None:
+        return
+    player_id, rounds, battle_id = int(settlement.player_id), int(event.total_rounds), int(formation.battle_id)
+    won = (
+        int(event.outcome) == _OUTCOME_SIDE_A_WIN
+        and settlement.player_team_index == 0
+        and not settlement.fled
+        and rounds > 0
+    )
+    puzzle = await tx.get(TacticalPuzzleRow, int(context.puzzle_id), lock=True)
+    if puzzle is None:
+        return
+    stamp = await tx.now_ms()
+
+    def best(current: int) -> int:
+        return rounds if won and (current == 0 or rounds < current) else current
+
+    if context.is_author_verify:
+        if not won or player_id != puzzle.author_player_id or context.spec_revision != puzzle.spec_revision:
+            return
+        changes = {
+            "state": STATE_PUBLISHED,
+            "author_best_rounds": best(puzzle.author_best_rounds),
+            "global_best_rounds": best(puzzle.global_best_rounds),
+            "published_ms": puzzle.published_ms or stamp,
+            "updated_ms": stamp,
+        }
+        # 有录像才换标准解：新的加一份引用护住正文，旧的减一份
+        if battle_id in await tx.reports_present([battle_id]) and puzzle.verified_battle_id != battle_id:
+            replaced = puzzle.verified_battle_id
+            await tx.adjust_report_refs({battle_id: 1} | ({replaced: -1} if replaced else {}))
+            changes["verified_battle_id"] = battle_id
+        await tx.update(puzzle, **changes)
+        return
+
+    if puzzle.state != STATE_PUBLISHED:
+        return
+    clear = await tx.lock_row(TacticalPuzzleClearRow(puzzle_id=puzzle.puzzle_id, player_id=player_id))
+    newly_cleared = won and not clear.cleared
+    clear.attempts += 1
+    clear.best_rounds, clear.updated_ms = best(clear.best_rounds), stamp
+    if newly_cleared:
+        clear.cleared, clear.first_cleared_ms = True, stamp
+    await tx.put(clear)
+    await tx.update(
+        puzzle,
+        attempt_count=puzzle.attempt_count + 1,
+        clear_count=puzzle.clear_count + newly_cleared,
+        global_best_rounds=best(puzzle.global_best_rounds),
+        updated_ms=stamp,
+    )
+
+
+# -- 客户端 RPC -------------------------------------------------------------------------------------
 
 
 class TacticalPuzzleManager:
-    """万象残局坊 V1 管理器（覆盖 575..581 七条 RPC 与终局自证/破局结算回调）。"""
+    """万象残局坊 V1 管理器（575..581 七条 RPC）。"""
 
     def __init__(
         self,
         protocol: Protocol,
         store: MatchStore,
         *,
+        ranked: RankedManager | None = None,
         battle_launcher: Callable[[CallerIdentity, Message, str], Awaitable[int]] | None = None,
         author_name_lookup: Callable[[int], Awaitable[str]] | None = None,
-        content_guard: Callable[[int, str], tuple[bool, bool]] | None = None,
+        content_guard=None,
         clock_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000,
     ) -> None:
         self.protocol = protocol
         self.store = store
+        self.ranked = ranked if ranked is not None else RankedManager(protocol, store, clock_ms=clock_ms)
         self.battle_launcher = battle_launcher
         self.author_name_lookup = author_name_lookup
-        self.content_guard = content_guard
-        self._clock_ms = clock_ms
-        self._lock = asyncio.Lock()
-        self._puzzles: dict[int, _PuzzleRow] = {}
-        self._clears: dict[tuple[int, int], _ClearRow] = {}
-        self._settled_battles: set[int] = set()
+        self.content_guard = content_guard  # check_text(场景, 玩家, 文本) -> 审核结论
 
-    def _now(self) -> int:
-        return max(1, int(self._clock_ms()))
+    async def _answer(self, response_type: str, player_id: int, work: Callable[[Message], Awaitable[None]]) -> Message:
+        """跑一个客户端请求：业务拒绝回对应提示码，其余出错记日志、回内部错误。"""
+        resp = self.protocol.message(response_type)
+        try:
+            await work(resp)
+            return resp
+        except MatchBusinessError as exc:
+            return set_tip(self.protocol.message(response_type), exc.code, *exc.params)
+        except Exception:
+            logger.error("tactical puzzle request failed response=%s player_id=%d", response_type, player_id, exc_info=True)
+            return set_tip(self.protocol.message(response_type), ERR_MATCH_INTERNAL)
 
-    def _adjust_report_ref_count(self, battle_id: int, delta: int) -> bool:
-        """若底层存储为 MemoryMatchStore，同步增减标准解回放的 ref_count 以钉住或释放正文。"""
-        if battle_id <= 0:
-            return False
-        state = getattr(self.store, "_state", None)
-        if state is None:
-            return False
-        rep = state.reports.get(battle_id)
-        if rep is None or not rep.envelope:
-            return False
-        if delta > 0:
-            rep.ref_count += delta
-        elif delta < 0:
-            rep.ref_count = max(0, rep.ref_count + delta)
-            if rep.ref_count == 0:
-                state.reports.pop(battle_id, None)
-        return True
+    async def _require_clean_text(self, player_id: int, *texts: str) -> None:
+        """玩家写的标题与提示先过内容审核。审核没接上或不可达时抛出去，按内部错误让他稍后再试，不当成通过。"""
+        for text in filter(None, texts):
+            if self.content_guard is None:
+                raise RuntimeError("tactical puzzle content guard is not configured")
+            if await self.content_guard.check_text(TEXT_SCENE_GUILD_NAME, player_id, text) != TEXT_VERDICT_PASS:
+                raise MatchBusinessError(ERR_MATCH_PUZZLE_TEXT_REJECTED)
 
-    def _has_stored_report(self, battle_id: int) -> bool:
-        state = getattr(self.store, "_state", None)
-        if state is not None:
-            rep = state.reports.get(battle_id)
-            return rep is not None and bool(rep.envelope)
-        return False
-
-    def _check_text_guard(self, player_id: int, text: str) -> int:
-        if not text or self.content_guard is None:
-            return 0
-        passed, unavailable = self.content_guard(player_id, text)
-        if unavailable:
-            return ERR_MATCH_INTERNAL
-        if not passed:
-            return ERR_MATCH_PUZZLE_TEXT_REJECTED
-        return 0
-
-    def _build_summary_view(self, rec: _PuzzleRow, clear_row: _ClearRow | None) -> Message:
-        spec = self.protocol.message("TacticalPuzzleSpec")
-        if rec.spec_payload:
-            spec.ParseFromString(rec.spec_payload)
+    def _summary(self, puzzle: TacticalPuzzleRow, clear: TacticalPuzzleClearRow | None = None) -> Message:
         view = self.protocol.message(
             "match.TacticalPuzzleSummaryView",
-            puzzle_id=rec.puzzle_id,
-            author_player_id=rec.author_player_id,
-            author_name=rec.author_name,
-            state=rec.state,
-            spec_revision=rec.spec_revision,
-            title=rec.title,
-            hint_text=rec.hint_text,
-            tag_mask=rec.tag_mask,
-            author_best_rounds=rec.author_best_rounds,
-            attempt_count=rec.attempt_count,
-            clear_count=rec.clear_count,
-            global_best_rounds=rec.global_best_rounds,
-            like_count=rec.like_count,
-            has_solution_replay=rec.verified_battle_id != 0,
-            published_ms=rec.published_ms,
-            updated_ms=rec.updated_ms,
+            puzzle_id=puzzle.puzzle_id,
+            author_player_id=puzzle.author_player_id,
+            author_name=puzzle.author_name,
+            state=puzzle.state,
+            spec_revision=puzzle.spec_revision,
+            title=puzzle.title,
+            hint_text=puzzle.hint_text,
+            tag_mask=puzzle.tag_mask,
+            spec=self.protocol.parse("TacticalPuzzleSpec", puzzle.spec_payload),
+            author_best_rounds=puzzle.author_best_rounds,
+            attempt_count=puzzle.attempt_count,
+            clear_count=puzzle.clear_count,
+            global_best_rounds=puzzle.global_best_rounds,
+            like_count=puzzle.like_count,
+            has_solution_replay=puzzle.verified_battle_id != 0,
+            published_ms=puzzle.published_ms,
+            updated_ms=puzzle.updated_ms,
         )
-        view.spec.CopyFrom(spec)
-        if clear_row is not None:
-            view.self_cleared = clear_row.cleared
-            view.self_best_rounds = clear_row.best_rounds
-            view.self_liked = clear_row.liked
+        if clear is not None:
+            view.self_cleared, view.self_best_rounds, view.self_liked = clear.cleared, clear.best_rounds, clear.liked
         return view
-
-    def _build_profile_locked(self, player_id: int) -> Message:
-        published = 0
-        draft = 0
-        likes_received = 0
-        for rec in self._puzzles.values():
-            if rec.author_player_id != player_id:
-                continue
-            if rec.state == STATE_PUBLISHED:
-                published += 1
-                likes_received += rec.like_count
-            else:
-                draft += 1
-        cleared = sum(
-            1 for (_, pid), row in self._clears.items() if pid == player_id and row.cleared
-        )
-        tier, title = derive_honor(published, cleared, likes_received)
-        return self.protocol.message(
-            "match.TacticalPuzzleProfileView",
-            published_count=published,
-            draft_count=draft,
-            total_cleared_count=cleared,
-            total_likes_received=likes_received,
-            honor_tier=tier,
-            honor_title=title,
-        )
 
     # -- 575 ListTacticalPuzzles ---------------------------------------------------------------------
 
     async def list_puzzles(self, caller: CallerIdentity, request: Message) -> Message:
         """575 ListTacticalPuzzles：按 5 大页签与可选标签掩码分页列出残局及个人荣誉档案。"""
-        tab = int(request.tab) or TAB_HOT
-        limit = int(request.limit) or DEFAULT_LIST_LIMIT
-        if limit > MAX_LIST_LIMIT:
-            limit = MAX_LIST_LIMIT
-        offset = max(0, int(request.offset))
+        player_id, tab = caller.player_id, int(request.tab)
+        limit = min(int(request.limit) or DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT)
         tag_filter = int(request.tag_filter_mask) & MAX_TAG_MASK
 
-        resp = self.protocol.message("match.ListTacticalPuzzlesResponse")
-        async with self._lock:
+        async def read(tx: MatchTx) -> tuple[list, dict, list, int]:
             if tab == TAB_MY_CREATED:
-                rows = [r for r in self._puzzles.values() if r.author_player_id == caller.player_id]
-                rows.sort(key=lambda r: (r.updated_ms, r.puzzle_id), reverse=True)
+                rows = await tx.select(
+                    TacticalPuzzleRow, order=("-updated_ms", "-puzzle_id"), limit=LIST_FETCH_CAP,
+                    author_player_id=player_id,
+                )
             elif tab == TAB_MY_CLEARED:
-                cleared_pairs = [
-                    (self._puzzles[pid], c.updated_ms)
-                    for (pid, uid), c in self._clears.items()
-                    if uid == caller.player_id and c.cleared and pid in self._puzzles
-                ]
-                cleared_pairs.sort(key=lambda item: (item[1], item[0].puzzle_id), reverse=True)
-                rows = [item[0] for item in cleared_pairs]
-            elif tab == TAB_NEWEST:
-                rows = [r for r in self._puzzles.values() if r.state == STATE_PUBLISHED]
-                rows.sort(key=lambda r: (r.published_ms, r.puzzle_id), reverse=True)
+                cleared = await tx.select(
+                    TacticalPuzzleClearRow, order=("-updated_ms", "-puzzle_id"), limit=LIST_FETCH_CAP,
+                    player_id=player_id, cleared=True,
+                )
+                found = await tx.select(TacticalPuzzleRow, puzzle_id__in=[row.puzzle_id for row in cleared])
+                by_id = {row.puzzle_id: row for row in found}
+                rows = [by_id[row.puzzle_id] for row in cleared if row.puzzle_id in by_id]
             else:
-                # HOT & HARDEST 基线先取已发布题
-                rows = [r for r in self._puzzles.values() if r.state == STATE_PUBLISHED]
-                rows.sort(key=lambda r: (r.like_count, r.clear_count, r.puzzle_id), reverse=True)
-
-            rows = rows[:LIST_FETCH_CAP]
-            if tag_filter:
-                rows = [r for r in rows if (r.tag_mask & tag_filter) != 0]
-
+                order = (
+                    ("-published_ms", "-puzzle_id")
+                    if tab == TAB_NEWEST
+                    else ("-like_count", "-clear_count", "-puzzle_id")
+                )
+                rows = await tx.select(TacticalPuzzleRow, order=order, limit=LIST_FETCH_CAP, state=STATE_PUBLISHED)
+            rows = [row for row in rows if not tag_filter or row.tag_mask & tag_filter]
             if tab == TAB_HARDEST:
-                # 已尝试的排前面，按通关率 clear/attempt 升序，同率按 attempt 降序、puzzle_id 降序
-                from functools import cmp_to_key
+                rows.sort(key=_hardest_first)
+            page = [row.puzzle_id for row in rows[int(request.offset):int(request.offset) + limit]]
+            clears = await tx.select(TacticalPuzzleClearRow, puzzle_id__in=page, player_id=player_id)
+            return (
+                rows,
+                {row.puzzle_id: row for row in clears},
+                await tx.select(TacticalPuzzleRow, author_player_id=player_id),
+                await tx.count(TacticalPuzzleClearRow, player_id=player_id, cleared=True),
+            )
 
-                def _cmp_hardest(a: _PuzzleRow, b: _PuzzleRow) -> int:
-                    a_tried, b_tried = a.attempt_count > 0, b.attempt_count > 0
-                    if a_tried != b_tried:
-                        return -1 if a_tried else 1
-                    lhs = a.clear_count * max(b.attempt_count, 1)
-                    rhs = b.clear_count * max(a.attempt_count, 1)
-                    if lhs != rhs:
-                        return -1 if lhs < rhs else 1
-                    if a.attempt_count != b.attempt_count:
-                        return -1 if a.attempt_count > b.attempt_count else 1
-                    if a.puzzle_id != b.puzzle_id:
-                        return -1 if a.puzzle_id > b.puzzle_id else 1
-                    return 0
+        async def work(resp: Message) -> None:
+            rows, clears, authored, cleared_count = await self.store.run_row_tx(read)
+            for row in rows[int(request.offset):int(request.offset) + limit]:
+                resp.puzzles.append(self._summary(row, clears.get(row.puzzle_id)))
+            resp.total_count = len(rows)
+            published = [row for row in authored if row.state == STATE_PUBLISHED]
+            likes = sum(row.like_count for row in published)
+            resp.profile.published_count = len(published)
+            resp.profile.draft_count = len(authored) - len(published)
+            resp.profile.total_cleared_count = cleared_count
+            resp.profile.total_likes_received = likes
+            resp.profile.honor_tier = derive_honor(len(published), cleared_count, likes)
 
-                rows.sort(key=cmp_to_key(_cmp_hardest))
-
-            total_count = len(rows)
-            page = rows[offset : offset + limit]
-            for rec in page:
-                clear_row = self._clears.get((rec.puzzle_id, caller.player_id))
-                resp.puzzles.add().CopyFrom(self._build_summary_view(rec, clear_row))
-            resp.total_count = total_count
-            resp.profile.CopyFrom(self._build_profile_locked(caller.player_id))
-        return resp
+        return await self._answer("match.ListTacticalPuzzlesResponse", player_id, work)
 
     # -- 576 GetTacticalPuzzle -----------------------------------------------------------------------
 
     async def get_puzzle(self, caller: CallerIdentity, request: Message) -> Message:
         """576 GetTacticalPuzzle：只读查询单题详情（草稿仅作者本人可见）。"""
-        resp = self.protocol.message("match.GetTacticalPuzzleResponse")
-        puzzle_id = int(request.puzzle_id)
-        if puzzle_id <= 0:
-            return set_tip(resp, ERR_MATCH_PUZZLE_NOT_FOUND)
-        async with self._lock:
-            rec = self._puzzles.get(puzzle_id)
-            if rec is None or (rec.state != STATE_PUBLISHED and rec.author_player_id != caller.player_id):
-                return set_tip(resp, ERR_MATCH_PUZZLE_NOT_FOUND)
-            clear_row = self._clears.get((puzzle_id, caller.player_id))
-            resp.puzzle.CopyFrom(self._build_summary_view(rec, clear_row))
-        return resp
+
+        async def read(tx: MatchTx) -> tuple[TacticalPuzzleRow, TacticalPuzzleClearRow | None]:
+            puzzle = await tx.get(TacticalPuzzleRow, int(request.puzzle_id))
+            if puzzle is None or (puzzle.state != STATE_PUBLISHED and puzzle.author_player_id != caller.player_id):
+                raise MatchBusinessError(ERR_MATCH_PUZZLE_NOT_FOUND)
+            return puzzle, await tx.get(TacticalPuzzleClearRow, puzzle.puzzle_id, caller.player_id)
+
+        async def work(resp: Message) -> None:
+            resp.puzzle.CopyFrom(self._summary(*await self.store.run_row_tx(read)))
+
+        return await self._answer("match.GetTacticalPuzzleResponse", caller.player_id, work)
 
     # -- 577 SaveTacticalPuzzleDraft -----------------------------------------------------------------
 
     async def save_draft(self, caller: CallerIdentity, request: Message) -> Message:
         """577 SaveTacticalPuzzleDraft：新建或编辑本人残局草稿（编辑已发布题重置为草稿并递增版本）。"""
-        resp = self.protocol.message("match.SaveTacticalPuzzleDraftResponse")
-        text_pair = normalize_and_validate_text(request.title, request.hint_text)
-        if text_pair is None:
-            return set_tip(resp, ERR_MATCH_PUZZLE_TEXT_REJECTED)
-        title, hint = text_pair
-        tag_mask = int(request.tag_mask)
-        if not validate_tag_mask(tag_mask):
-            return set_tip(resp, ERR_MATCH_PUZZLE_SPEC_INVALID)
-        if not request.HasField("spec") or not validate_tactical_puzzle_spec(request.spec):
-            return set_tip(resp, ERR_MATCH_PUZZLE_SPEC_INVALID)
 
-        guard_err = self._check_text_guard(caller.player_id, title)
-        if guard_err:
-            return set_tip(resp, guard_err)
-        guard_err = self._check_text_guard(caller.player_id, hint)
-        if guard_err:
-            return set_tip(resp, guard_err)
+        async def work(resp: Message) -> None:
+            texts = normalize_and_validate_text(request.title, request.hint_text)
+            if texts is None:
+                raise MatchBusinessError(ERR_MATCH_PUZZLE_TEXT_REJECTED)
+            if not validate_tag_mask(request.tag_mask) or not (
+                request.HasField("spec") and validate_tactical_puzzle_spec(request.spec, self.ranked)
+            ):
+                raise MatchBusinessError(ERR_MATCH_PUZZLE_SPEC_INVALID)
+            await self._require_clean_text(caller.player_id, *texts)
+            content = {
+                "author_name": await self._author_name(caller.player_id),
+                "state": STATE_DRAFT,
+                "title": texts[0],
+                "hint_text": texts[1],
+                "tag_mask": int(request.tag_mask),
+                "spec_payload": request.spec.SerializeToString(deterministic=True),
+            }
+            puzzle_id = int(request.puzzle_id)
+            new_id = 0 if puzzle_id else await self.store.next_id()  # 事务外发号
+            puzzle = await self.store.run_row_tx(lambda tx: self._save(tx, caller, puzzle_id, new_id, content))
+            resp.puzzle.CopyFrom(self._summary(puzzle))
 
-        author_name = ""
-        if self.author_name_lookup is not None:
-            try:
-                author_name = (await self.author_name_lookup(caller.player_id)) or ""
-            except Exception:
-                logger.warning("tactical puzzle author name lookup failed player_id=%d", caller.player_id, exc_info=True)
-                author_name = ""
+        return await self._answer("match.SaveTacticalPuzzleDraftResponse", caller.player_id, work)
 
-        spec_bytes = request.spec.SerializeToString(deterministic=True)
-        puzzle_id = int(request.puzzle_id)
-        now_ms = self._now()
+    async def _author_name(self, player_id: int) -> str:
+        """查不到就留空，客户端按 player_id 显示占位。"""
+        if self.author_name_lookup is None:
+            return ""
+        try:
+            return (await self.author_name_lookup(player_id)) or ""
+        except Exception:
+            logger.warning("tactical puzzle author name lookup failed player_id=%d", player_id, exc_info=True)
+            return ""
 
-        async with self._lock:
-            if puzzle_id == 0:
-                owned_count = sum(1 for r in self._puzzles.values() if r.author_player_id == caller.player_id)
-                if owned_count >= MAX_PUZZLES_PER_PLAYER:
-                    return set_tip(resp, ERR_MATCH_PUZZLE_LIMIT_REACHED)
-                new_id = await self.store.next_id()
-                rec = _PuzzleRow(
-                    puzzle_id=new_id,
-                    author_player_id=caller.player_id,
-                    author_name=author_name,
-                    state=STATE_DRAFT,
-                    spec_revision=1,
-                    title=title,
-                    hint_text=hint,
-                    tag_mask=tag_mask,
-                    spec_payload=spec_bytes,
-                    created_ms=now_ms,
-                    updated_ms=now_ms,
-                )
-                self._puzzles[new_id] = rec
-            else:
-                rec = self._puzzles.get(puzzle_id)
-                if rec is None:
-                    return set_tip(resp, ERR_MATCH_PUZZLE_NOT_FOUND)
-                if rec.author_player_id != caller.player_id:
-                    return set_tip(resp, ERR_MATCH_PUZZLE_NOT_OWNER)
-                old_verified = rec.verified_battle_id
-                rec.author_name = author_name
-                rec.state = STATE_DRAFT
-                rec.spec_revision += 1
-                rec.title = title
-                rec.hint_text = hint
-                rec.tag_mask = tag_mask
-                rec.spec_payload = spec_bytes
-                rec.verified_battle_id = 0
-                rec.author_best_rounds = 0
-                rec.updated_ms = now_ms
-                if old_verified:
-                    self._adjust_report_ref_count(old_verified, -1)
-            resp.puzzle.CopyFrom(self._build_summary_view(rec, None))
-        return resp
+    async def _save(
+        self, tx: MatchTx, caller: CallerIdentity, puzzle_id: int, new_id: int, content: dict
+    ) -> TacticalPuzzleRow:
+        await tx.check_owner(caller.player_id, caller.account, caller.owner_revision)
+        stamp = await tx.now_ms()
+        if puzzle_id == 0:
+            owned = await tx.select(TacticalPuzzleRow, lock=True, author_player_id=caller.player_id)
+            if len(owned) >= MAX_PUZZLES_PER_PLAYER:
+                raise MatchBusinessError(ERR_MATCH_PUZZLE_LIMIT_REACHED)
+            puzzle = TacticalPuzzleRow(
+                puzzle_id=new_id, author_player_id=caller.player_id, spec_revision=1,
+                created_ms=stamp, updated_ms=stamp, **content,
+            )
+            await tx.insert(puzzle)
+            return puzzle
+        puzzle = await self._lock_own(tx, caller, puzzle_id)
+        replaced = puzzle.verified_battle_id
+        await tx.update(
+            puzzle, spec_revision=puzzle.spec_revision + 1, verified_battle_id=0, author_best_rounds=0,
+            updated_ms=stamp, **content,
+        )
+        if replaced:
+            await tx.adjust_report_refs({replaced: -1})
+        return puzzle
+
+    @staticmethod
+    async def _lock_own(tx: MatchTx, caller: CallerIdentity, puzzle_id: int) -> TacticalPuzzleRow:
+        puzzle = await tx.get(TacticalPuzzleRow, puzzle_id, lock=True)
+        if puzzle is None:
+            raise MatchBusinessError(ERR_MATCH_PUZZLE_NOT_FOUND)
+        if puzzle.author_player_id != caller.player_id:
+            raise MatchBusinessError(ERR_MATCH_PUZZLE_NOT_OWNER)
+        return puzzle
 
     # -- 578 DeleteTacticalPuzzle --------------------------------------------------------------------
 
     async def delete_puzzle(self, caller: CallerIdentity, request: Message) -> Message:
-        """578 DeleteTacticalPuzzle：删除本人残局，清理通关记录并释放标准解录像引用。"""
-        resp = self.protocol.message("match.DeleteTacticalPuzzleResponse")
-        puzzle_id = int(request.puzzle_id)
-        if puzzle_id <= 0:
-            return set_tip(resp, ERR_MATCH_PUZZLE_NOT_FOUND)
-        async with self._lock:
-            rec = self._puzzles.get(puzzle_id)
-            if rec is None:
-                return set_tip(resp, ERR_MATCH_PUZZLE_NOT_FOUND)
-            if rec.author_player_id != caller.player_id:
-                return set_tip(resp, ERR_MATCH_PUZZLE_NOT_OWNER)
-            old_verified = rec.verified_battle_id
-            self._puzzles.pop(puzzle_id, None)
-            for key in [k for k in self._clears if k[0] == puzzle_id]:
-                self._clears.pop(key, None)
-            if old_verified:
-                self._adjust_report_ref_count(old_verified, -1)
-        return resp
+        """578 DeleteTacticalPuzzle：删除本人残局，连同全部通关记录，并释放标准解录像引用。
+
+        热门残局有上万行通关记录，一个事务删不完：每个事务删一批，最后一个才删残局行。请求中断只回滚正在删的
+        那一批，作者再点一次接着删。
+        """
+
+        async def work(_: Message) -> None:
+            while await self.store.run_row_tx(lambda tx: self._delete_batch(tx, caller, int(request.puzzle_id))):
+                pass
+
+        return await self._answer("match.DeleteTacticalPuzzleResponse", caller.player_id, work)
+
+    async def _delete_batch(self, tx: MatchTx, caller: CallerIdentity, puzzle_id: int) -> bool:
+        await tx.check_owner(caller.player_id, caller.account, caller.owner_revision)
+        puzzle = await self._lock_own(tx, caller, puzzle_id)
+        if await tx.delete_page(TacticalPuzzleClearRow, PURGE_BATCH_ROWS, puzzle_id=puzzle_id) == PURGE_BATCH_ROWS:
+            # 没删完先退回草稿：别人看不到、也不能再闯和点赞，不会有人对着只剩一半的记录
+            await tx.update(puzzle, state=STATE_DRAFT)
+            return True
+        await tx.delete_where(TacticalPuzzleRow, puzzle_id=puzzle_id)
+        if puzzle.verified_battle_id:
+            await tx.adjust_report_refs({puzzle.verified_battle_id: -1})
+        return False
 
     # -- 579 StartTacticalPuzzleBattle ---------------------------------------------------------------
 
     async def start_battle(self, caller: CallerIdentity, request: Message) -> Message:
         """579 StartTacticalPuzzleBattle：校验开战资格、冻结残局上下文并触发统一开局管线。"""
-        resp = self.protocol.message("match.StartTacticalPuzzleBattleResponse")
-        puzzle_id = int(request.puzzle_id)
-        is_author_verify = bool(request.is_author_verify)
-        if puzzle_id <= 0:
-            return set_tip(resp, ERR_MATCH_PUZZLE_NOT_FOUND)
-        if self.battle_launcher is None:
-            return set_tip(resp, ERR_MATCH_INTERNAL)
 
-        async with self._lock:
-            rec = self._puzzles.get(puzzle_id)
-            if rec is None:
-                return set_tip(resp, ERR_MATCH_PUZZLE_NOT_FOUND)
-            if is_author_verify:
-                if rec.author_player_id != caller.player_id:
-                    return set_tip(resp, ERR_MATCH_PUZZLE_NOT_OWNER)
-            else:
-                if rec.state != STATE_PUBLISHED:
-                    return set_tip(resp, ERR_MATCH_PUZZLE_NOT_PUBLISHED)
-            spec = self.protocol.message("TacticalPuzzleSpec")
-            try:
-                spec.ParseFromString(rec.spec_payload)
-            except DecodeError:
-                return set_tip(resp, ERR_MATCH_INTERNAL)
-            if not validate_tactical_puzzle_spec(spec):
-                return set_tip(resp, ERR_MATCH_PUZZLE_SPEC_INVALID)
-
-            pctx = self.protocol.message(
+        async def work(resp: Message) -> None:
+            puzzle = await self.store.run_row_tx(lambda tx: tx.get(TacticalPuzzleRow, int(request.puzzle_id)))
+            if puzzle is None:
+                raise MatchBusinessError(ERR_MATCH_PUZZLE_NOT_FOUND)
+            if request.is_author_verify:
+                if puzzle.author_player_id != caller.player_id:
+                    raise MatchBusinessError(ERR_MATCH_PUZZLE_NOT_OWNER)
+            elif puzzle.state != STATE_PUBLISHED:
+                raise MatchBusinessError(ERR_MATCH_PUZZLE_NOT_PUBLISHED)
+            spec = self.protocol.parse("TacticalPuzzleSpec", puzzle.spec_payload)
+            if not validate_tactical_puzzle_spec(spec, self.ranked):
+                raise MatchBusinessError(ERR_MATCH_PUZZLE_SPEC_INVALID)
+            context = self.protocol.message(
                 "TacticalPuzzleBattleContext",
-                puzzle_id=rec.puzzle_id,
-                spec_revision=rec.spec_revision,
-                is_author_verify=is_author_verify,
-                puzzle_title=rec.title,
-                author_player_id=rec.author_player_id,
-                author_name=rec.author_name,
+                puzzle_id=puzzle.puzzle_id,
+                spec_revision=puzzle.spec_revision,
+                is_author_verify=request.is_author_verify,
+                puzzle_title=puzzle.title,
+                author_player_id=puzzle.author_player_id,
+                author_name=puzzle.author_name,
+                spec=spec,
             )
-            pctx.spec.CopyFrom(spec)
+            request_id = request.request_id if is_valid_uuid(request.request_id) else str(uuid.uuid4())
+            resp.battle_id = await self.battle_launcher(caller, context, request_id)
+            resp.spec_revision = puzzle.spec_revision
 
-        req_id = request.request_id if is_valid_uuid(request.request_id) else str(uuid.uuid4())
-        try:
-            battle_id = await self.battle_launcher(caller, pctx, req_id)
-        except MatchBusinessError as exc:
-            return set_tip(resp, exc.code, *exc.params)
-        except Exception:
-            logger.error(
-                "tactical puzzle launch failed player_id=%d puzzle_id=%d",
-                caller.player_id, puzzle_id, exc_info=True,
-            )
-            return set_tip(resp, ERR_MATCH_INTERNAL)
-
-        resp.battle_id = int(battle_id)
-        resp.spec_revision = int(pctx.spec_revision)
-        return resp
+        return await self._answer("match.StartTacticalPuzzleBattleResponse", caller.player_id, work)
 
     # -- 580 LikeTacticalPuzzle ----------------------------------------------------------------------
 
     async def like_puzzle(self, caller: CallerIdentity, request: Message) -> Message:
         """580 LikeTacticalPuzzle：仅允许已通关该题的非作者玩家幂等点赞。"""
-        resp = self.protocol.message("match.LikeTacticalPuzzleResponse")
-        puzzle_id = int(request.puzzle_id)
-        if puzzle_id <= 0:
-            return set_tip(resp, ERR_MATCH_PUZZLE_NOT_FOUND)
-        now_ms = self._now()
-        async with self._lock:
-            rec = self._puzzles.get(puzzle_id)
-            if rec is None:
-                return set_tip(resp, ERR_MATCH_PUZZLE_NOT_FOUND)
-            if rec.state != STATE_PUBLISHED:
-                return set_tip(resp, ERR_MATCH_PUZZLE_NOT_PUBLISHED)
-            if rec.author_player_id == caller.player_id:
-                return set_tip(resp, ERR_MATCH_PUZZLE_CANNOT_LIKE_OWN)
-            clear_row = self._clears.get((puzzle_id, caller.player_id))
-            if clear_row is None or not clear_row.cleared:
-                return set_tip(resp, ERR_MATCH_PUZZLE_CLEAR_REQUIRED_TO_LIKE)
-            if not clear_row.liked:
-                clear_row.liked = True
-                clear_row.updated_ms = now_ms
-                rec.like_count += 1
-                rec.updated_ms = now_ms
-            resp.like_count = rec.like_count
-            resp.self_liked = True
-        return resp
+
+        async def like(tx: MatchTx) -> int:
+            await tx.check_owner(caller.player_id, caller.account, caller.owner_revision)
+            puzzle = await tx.get(TacticalPuzzleRow, int(request.puzzle_id), lock=True)
+            if puzzle is None:
+                raise MatchBusinessError(ERR_MATCH_PUZZLE_NOT_FOUND)
+            if puzzle.state != STATE_PUBLISHED:
+                raise MatchBusinessError(ERR_MATCH_PUZZLE_NOT_PUBLISHED)
+            if puzzle.author_player_id == caller.player_id:
+                raise MatchBusinessError(ERR_MATCH_PUZZLE_CANNOT_LIKE_OWN)
+            clear = await tx.get(TacticalPuzzleClearRow, puzzle.puzzle_id, caller.player_id, lock=True)
+            if clear is None or not clear.cleared:
+                raise MatchBusinessError(ERR_MATCH_PUZZLE_CLEAR_REQUIRED_TO_LIKE)
+            if not clear.liked:
+                stamp = await tx.now_ms()
+                await tx.update(clear, liked=True, updated_ms=stamp)
+                await tx.update(puzzle, like_count=puzzle.like_count + 1, updated_ms=stamp)
+            return puzzle.like_count
+
+        async def work(resp: Message) -> None:
+            resp.like_count, resp.self_liked = await self.store.run_row_tx(like), True
+
+        return await self._answer("match.LikeTacticalPuzzleResponse", caller.player_id, work)
 
     # -- 581 GetTacticalPuzzleSolutionReplay ---------------------------------------------------------
 
     async def get_solution_replay(self, caller: CallerIdentity, request: Message) -> Message:
         """581 GetTacticalPuzzleSolutionReplay：仅凭 puzzle_id 读取作者钉住的标准解回放。"""
-        resp = self.protocol.message("match.GetTacticalPuzzleSolutionReplayResponse")
-        puzzle_id = int(request.puzzle_id)
-        if puzzle_id <= 0:
-            return set_tip(resp, ERR_MATCH_PUZZLE_NOT_FOUND)
-        async with self._lock:
-            rec = self._puzzles.get(puzzle_id)
-            if rec is None:
-                return set_tip(resp, ERR_MATCH_PUZZLE_NOT_FOUND)
-            if rec.state != STATE_PUBLISHED and rec.author_player_id != caller.player_id:
-                return set_tip(resp, ERR_MATCH_PUZZLE_NOT_PUBLISHED)
-            verified_battle_id = rec.verified_battle_id
-        if verified_battle_id <= 0:
-            return set_tip(resp, ERR_MATCH_PUZZLE_SOLUTION_REPLAY_NOT_FOUND)
-        try:
-            env = await self.store.get_battle_report(caller.player_id, verified_battle_id, allow_public=True)
-        except MatchBusinessError:
-            return set_tip(resp, ERR_MATCH_PUZZLE_SOLUTION_REPLAY_NOT_FOUND)
-        resp.replay.CopyFrom(env)
-        return resp
 
-    # -- 终局结算回调与删角清理 ----------------------------------------------------------------------
+        async def work(resp: Message) -> None:
+            puzzle = await self.store.run_row_tx(lambda tx: tx.get(TacticalPuzzleRow, int(request.puzzle_id)))
+            if puzzle is None:
+                raise MatchBusinessError(ERR_MATCH_PUZZLE_NOT_FOUND)
+            if puzzle.state != STATE_PUBLISHED and puzzle.author_player_id != caller.player_id:
+                raise MatchBusinessError(ERR_MATCH_PUZZLE_NOT_PUBLISHED)
+            try:
+                replay = await self.store.get_battle_report(
+                    caller.player_id, puzzle.verified_battle_id, allow_public=True
+                )
+            except MatchBusinessError:
+                raise MatchBusinessError(ERR_MATCH_PUZZLE_SOLUTION_REPLAY_NOT_FOUND) from None
+            resp.replay.CopyFrom(replay)
 
-    async def on_battle_completed(
-        self,
-        battle_id: int,
-        formation: Message,
-        event: Message,
-        *,
-        has_replay: bool = False,
-        now_ms: int | None = None,
-    ) -> None:
-        """终局提交后原子结算作者自证发布（钉住标准解回放 ref_count+1）与挑战者破局统计。"""
-        if formation is None or event is None:
-            return
-        raw_ctx = bytes(getattr(formation, "tactical_puzzle_context", b""))
-        if not raw_ctx:
-            return
-        try:
-            pctx = self.protocol.parse("TacticalPuzzleBattleContext", raw_ctx)
-        except DecodeError:
-            return
-        puzzle_id = int(pctx.puzzle_id)
-        if puzzle_id <= 0:
-            return
-
-        settlement = next((s for s in event.settlements if int(s.player_id) != 0), None)
-        if settlement is None:
-            return
-        player_id = int(settlement.player_id)
-        rounds = int(event.total_rounds)
-        won = (
-            int(event.outcome) == _OUTCOME_SIDE_A_WIN
-            and int(settlement.player_team_index) == 0
-            and not bool(settlement.fled)
-            and rounds > 0
-        )
-        stamp = self._now() if now_ms is None else int(now_ms)
-
-        async with self._lock:
-            if battle_id in self._settled_battles:
-                return
-            rec = self._puzzles.get(puzzle_id)
-            if rec is None:
-                return
-            self._settled_battles.add(battle_id)
-
-            if bool(pctx.is_author_verify):
-                if not won or player_id != rec.author_player_id or int(pctx.spec_revision) != rec.spec_revision:
-                    return
-                report_ready = has_replay or self._has_stored_report(battle_id)
-                old_verified = rec.verified_battle_id
-                new_verified = old_verified
-                if report_ready:
-                    new_verified = int(battle_id)
-                    if new_verified != old_verified:
-                        self._adjust_report_ref_count(new_verified, +1)
-                if rec.author_best_rounds == 0 or rounds < rec.author_best_rounds:
-                    rec.author_best_rounds = rounds
-                if rec.global_best_rounds == 0 or rounds < rec.global_best_rounds:
-                    rec.global_best_rounds = rounds
-                if rec.published_ms == 0:
-                    rec.published_ms = stamp
-                rec.state = STATE_PUBLISHED
-                rec.verified_battle_id = new_verified
-                rec.updated_ms = stamp
-                if report_ready and old_verified and old_verified != new_verified:
-                    self._adjust_report_ref_count(old_verified, -1)
-                return
-
-            # 普通挑战者攻关：仅统计已发布残局
-            if rec.state != STATE_PUBLISHED:
-                return
-            key = (puzzle_id, player_id)
-            row = self._clears.get(key)
-            if row is None:
-                row = _ClearRow(puzzle_id=puzzle_id, player_id=player_id)
-                self._clears[key] = row
-            row.attempts += 1
-            newly_cleared = False
-            if won:
-                if not row.cleared:
-                    newly_cleared = True
-                    row.cleared = True
-                    row.first_cleared_ms = stamp
-                if row.best_rounds == 0 or rounds < row.best_rounds:
-                    row.best_rounds = rounds
-            row.updated_ms = stamp
-
-            rec.attempt_count += 1
-            if newly_cleared:
-                rec.clear_count += 1
-            if won and (rec.global_best_rounds == 0 or rounds < rec.global_best_rounds):
-                rec.global_best_rounds = rounds
-            rec.updated_ms = stamp
-
-    async def purge_player(self, player_id: int) -> None:
-        """删角清理：移除该角色创作的全部残局与个人破局记录，并释放钉住的标准解回放。"""
-        async with self._lock:
-            owned_ids = [pid for pid, rec in self._puzzles.items() if rec.author_player_id == player_id]
-            for pid in owned_ids:
-                rec = self._puzzles.pop(pid, None)
-                for key in [k for k in self._clears if k[0] == pid]:
-                    self._clears.pop(key, None)
-                if rec is not None and rec.verified_battle_id:
-                    self._adjust_report_ref_count(rec.verified_battle_id, -1)
-            for key in [k for k in self._clears if k[1] == player_id]:
-                self._clears.pop(key, None)
+        return await self._answer("match.GetTacticalPuzzleSolutionReplayResponse", caller.player_id, work)

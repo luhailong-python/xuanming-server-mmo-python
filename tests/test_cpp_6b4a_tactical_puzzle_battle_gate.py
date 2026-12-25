@@ -19,6 +19,7 @@ import uuid
 from types import SimpleNamespace
 
 import pytest
+from connection_kit import refused
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from xuanming.data import ConfigTables
@@ -35,6 +36,7 @@ from xuanming.match import (
     PlayerPresence,
     SpectateManager,
     StaticBattleNodeResolver,
+    RankedManager,
     TacticalPuzzleManager,
     derive_honor,
     deterministic_puzzle_seed,
@@ -62,6 +64,8 @@ from xuanming.match.model import (
     record_replay_for,
     spectate_visibility_for,
 )
+from xuanming.match.ranked import featured_build_key_hash
+from xuanming.match.rows import RankedFeaturedBuildRow
 from xuanming.match.tactical_puzzle import (
     STATE_DRAFT,
     STATE_PUBLISHED,
@@ -86,6 +90,8 @@ from xuanming.nodes.battle_dropin_effects import (
 from xuanming.nodes.gate import GateNode, LOGIN_MINOR_PLAY_TIME_OVER, Session, issue_gate_ticket
 from xuanming.protocol import Protocol
 from xuanming.transport import Packet, read_packet, write_packet
+from xuanming.transport.accept_admission import AdmissionLimits, RateLimit
+from xuanming.transport.client_metrics import client_connections
 
 _BATTLE_SECRET = b"battle-ticket-secret-32-bytes-ok!"
 _OUTCOME_SECRET = b"outcome-hmac-secret-32-bytes-ok!"
@@ -203,6 +209,17 @@ class _InProcessRpc:
         return None
 
 
+class _TextGuard:
+    """内容审核替身；``check(text)`` 返回真为通过。"""
+
+    def __init__(self, check=lambda text: True) -> None:
+        self.check = check
+
+    async def check_text(self, scene: int, player_id: int, text: str) -> int:
+        assert scene == 2 and player_id
+        return 1 if self.check(text) else 3
+
+
 def _build_match_stack(*, clock: _Clock | None = None, content_guard=None, lobby_cache_ttl_sec: float = 0.0):
     protocol = Protocol()
     tables = ConfigTables()
@@ -267,7 +284,7 @@ def _build_match_stack(*, clock: _Clock | None = None, content_guard=None, lobby
         protocol,
         store,
         author_name_lookup=lambda pid: _lookup_name(presence, pid),
-        content_guard=content_guard,
+        content_guard=content_guard or _TextGuard(),
         clock_ms=clk,
     )
     service = MatchGrpcService(
@@ -500,7 +517,7 @@ def test_tactical_puzzle_full_lifecycle_all_seven_rpcs():
             assert lst.puzzles[0].self_cleared is True and lst.puzzles[0].self_liked is True
             assert lst.puzzles[0].attempt_count == 1 and lst.puzzles[0].clear_count == 1
             assert lst.profile.total_cleared_count == 1
-            assert lst.profile.honor_tier == 1 and lst.profile.honor_title == "初试棋局"
+            assert lst.profile.honor_tier == 1
 
         author_list = await svc.list_tactical_puzzles(
             p.message("match.ListTacticalPuzzlesRequest", tab=TAB_MY_CREATED),
@@ -509,7 +526,7 @@ def test_tactical_puzzle_full_lifecycle_all_seven_rpcs():
         )
         assert author_list.profile.published_count == 1
         assert author_list.profile.total_likes_received == 1
-        assert author_list.profile.honor_tier == 2 and author_list.profile.honor_title == "妙手破局"
+        assert author_list.profile.honor_tier == 2
 
         # 编辑已发布残局：spec_revision 递增，状态回落 DRAFT，释放标准解回放
         edit_req = p.message(
@@ -566,14 +583,12 @@ def test_tactical_puzzle_validation_content_guard_and_limit():
     async def exercise():
         guard_mode = {"state": "pass"}
 
-        def fake_guard(_pid: int, text: str) -> tuple[bool, bool]:
+        def check(text: str) -> bool:
             if guard_mode["state"] == "unavailable":
-                return False, True
-            if "违禁" in text:
-                return False, False
-            return True, False
+                raise ConnectionError("content guard unavailable")
+            return "违禁" not in text
 
-        env = _build_match_stack(content_guard=fake_guard)
+        env = _build_match_stack(content_guard=_TextGuard(check))
         p, svc, key = env.protocol, env.service, env.key
         path = "/match.MatchService/SaveTacticalPuzzleDraft"
 
@@ -612,12 +627,12 @@ def test_tactical_puzzle_validation_content_guard_and_limit():
         assert (await svc.save_tactical_puzzle_draft(req11, c1(), path)).error_message.id == ERR_MATCH_PUZZLE_LIMIT_REACHED
 
         # 荣誉档位派生覆盖全 5 档
-        assert derive_honor(0, 0, 0) == (0, "")
-        assert derive_honor(0, 1, 0) == (1, "初试棋局")
-        assert derive_honor(1, 0, 0) == (2, "妙手破局")
-        assert derive_honor(1, 0, 5) == (3, "破局国手")
-        assert derive_honor(3, 0, 20) == (4, "奇局宗师")
-        assert derive_honor(0, 30, 0) == (4, "奇局宗师")
+        assert derive_honor(0, 0, 0) == 0
+        assert derive_honor(0, 1, 0) == 1
+        assert derive_honor(1, 0, 0) == 2
+        assert derive_honor(1, 0, 5) == 3
+        assert derive_honor(3, 0, 20) == 4
+        assert derive_honor(0, 30, 0) == 4
 
     asyncio.run(exercise())
 
@@ -860,8 +875,7 @@ def test_gate_preauth_admission_login_deadline_and_event_fences():
             info,
             _GATE_SECRET,
             noop_forward,
-            max_connections=4,
-            max_pre_auth_connections=1,
+            limits=AdmissionLimits(max_connections=4, accept=RateLimit(100, 100), preauth_budget=1, early_drop_start=1),
             handshake_timeout=0.2,
             login_deadline_after_verify=0.15,
             pre_auth_max_message_bytes=512,
@@ -883,12 +897,9 @@ def test_gate_preauth_admission_login_deadline_and_event_fences():
             # 2) 未验签连接池预算为 1：第 1 条连接占住未验签池后，第 2 条被 rejected_preauth_budget 拒绝
             r_hold, w_hold = await asyncio.open_connection("127.0.0.1", port)
             await asyncio.sleep(0.05)
-            assert gate.pre_auth_count == 1
-            r_rej, w_rej = await asyncio.open_connection("127.0.0.1", port)
-            assert await read_packet(r_rej) is None
-            w_rej.close()
-            await w_rej.wait_closed()
-            assert gate.admission_counters["rejected_preauth_budget"] >= 1
+            assert gate.admission.unauthenticated == 1
+            assert await refused(*await asyncio.open_connection("127.0.0.1", port))
+            assert client_connections("gate").rejected.value(reason="preauth_budget") >= 1
             w_hold.close()
             await w_hold.wait_closed()
             await asyncio.sleep(0.05)
@@ -1105,49 +1116,30 @@ def test_match_spectate_visibility_lobby_cache_and_ranked_featured_cache_rollove
         spectate.forget_battle(formation.battle_id)
         assert spectate.lobby_cache.get("stable", True) is None
 
-        # 3) RankedManager 热门流派缓存与换季释放代表战报 ref_count
+        # 3) RankedManager 热门流派缓存
         ranked = env.service.ranked
         season = await ranked.ensure_current_season()
-        # 在 MemoryMatchStore 放一条代表战报并模拟被 featured_build 钉住
-        env.store._state.reports[7777] = SimpleNamespace(
-            battle_id=7777,
-            created_ms=env.clock(),
-            match_mode=MODE_PVP_TEAM,
-            battle_config_id=5,
-            envelope=b"replay-bytes",
-            envelope_digest=b"0" * 32,
-            ref_count=1,
-        )
-        await env.store.upsert_ranked_featured_build(
-            season_id=season.season_id,
-            build_key="seal1:pet201:10002",
-            season_seal_id=1,
-            starter_pet_table_id=201,
-            core_skill_ids_csv="10002",
-            tier_qingfeng_centi=152_000,
-            battle_id=7777,
-            player_id=1001,
-            player_name="残局宗师甲",
-            after_rating_centi=175_000,
-            team_size=1,
-            total_rounds=5,
-            player_won=True,
-            settled_at_ms=env.clock(),
-        )
+        build_key = "seal1:pet201:10002"
+        key_high, key_low = featured_build_key_hash(build_key)
+        await env.store.run_row_tx(lambda tx: tx.put(RankedFeaturedBuildRow(
+            season_id=season.season_id, build_key=build_key, build_key_high=key_high, build_key_low=key_low,
+            season_seal_id=1, starter_pet_table_id=201, core_skill_ids="10002", appearances=1, wins=1,
+            high_tier_wins=1, featured_battle_id=7777, featured_player_id=1001,
+            featured_player_name="残局宗师甲", featured_rating_centi=175_000, featured_team_size=1,
+            featured_total_rounds=5, updated_ms=env.clock(),
+        )))
         prof = await ranked.get_ranked_profile(viewer, p.message("match.GetRankedProfileRequest"))
         assert len(prof.featured_builds) == 1
         assert ranked.featured_cache.get(season.season_id, 5) is not None
-
-        released = await ranked.release_season_featured_replays(season.season_id)
-        assert released == 1
-        assert ranked.featured_cache.get(season.season_id, 5) is None
-        assert 7777 not in env.store._state.reports
 
     asyncio.run(exercise())
 
 
 def test_tactical_puzzle_v15_leyline_and_banned_skill():
-    """验证万象残局坊 V1.5 盘面加深：五行灵脉（含土厚开局护盾）、预设单招禁用与越界/跨预设拒绝。"""
+    """验证万象残局坊 V1.5 盘面加深：五行灵脉（含土厚开局护盾）、预设单招禁用与越界/跨预设拒绝。
+
+    禁招归不归所选预设由匹配侧按 RankedPreset 表查；引擎侧校验盘面数值范围，并要求破局者真带着被禁的那一招。
+    """
     from xuanming.match.tactical_puzzle import validate_tactical_puzzle_spec
     from xuanming.nodes.battle_dropin_effects import (
         TOURNAMENT_LEYLINE_EARTH,
@@ -1172,36 +1164,38 @@ def test_tactical_puzzle_v15_leyline_and_banned_skill():
         fingerprint_mode="off",
     )
 
-    # 1. 纯规格校验：合法人物禁招(10039) & 灵宠禁招(13005)通过；跨预设(10020)、无宠禁宠招(13005)、越界灵脉(6)拒绝
+    presets = RankedManager(protocol, None)
+
+    # 1. 纯规格校验：合法人物禁招(10039) & 灵宠禁招(13005)通过；跨预设(10023)、无宠禁宠招(13005)、越界灵脉(6)拒绝
     valid_char_ban = _valid_spec(protocol, round_limit=2)
     valid_char_ban.leyline_element = TOURNAMENT_LEYLINE_METAL
     valid_char_ban.banned_skill_id = 10039
-    assert validate_tactical_puzzle_spec(valid_char_ban) is True
+    assert validate_tactical_puzzle_spec(valid_char_ban, presets) is True
     assert is_valid_tactical_puzzle_spec(valid_char_ban) is True
 
     valid_pet_ban = _valid_spec(protocol, round_limit=2)
     valid_pet_ban.leyline_element = TOURNAMENT_LEYLINE_EARTH
     valid_pet_ban.banned_skill_id = 13005
-    assert validate_tactical_puzzle_spec(valid_pet_ban) is True
+    assert validate_tactical_puzzle_spec(valid_pet_ban, presets) is True
     assert is_valid_tactical_puzzle_spec(valid_pet_ban) is True
 
     bad_cross_preset = _valid_spec(protocol, round_limit=2)
-    bad_cross_preset.banned_skill_id = 10020  # 属于 102 控场，不属于 101 破阵
-    assert validate_tactical_puzzle_spec(bad_cross_preset) is False
-    assert is_valid_tactical_puzzle_spec(bad_cross_preset) is False
+    bad_cross_preset.banned_skill_id = 10023  # 102 控场带着，101 破阵没带
+    assert validate_tactical_puzzle_spec(bad_cross_preset, presets) is False
+    bad_cross_preset.character_preset_id = 102
+    assert validate_tactical_puzzle_spec(bad_cross_preset, presets) is True
 
     bad_no_pet_ban = _valid_spec(protocol, round_limit=2)
     bad_no_pet_ban.pet_preset_id = 0
     bad_no_pet_ban.banned_skill_id = 13005  # 属于 201 灵宠，但当前无宠
-    assert validate_tactical_puzzle_spec(bad_no_pet_ban) is False
-    assert is_valid_tactical_puzzle_spec(bad_no_pet_ban) is False
+    assert validate_tactical_puzzle_spec(bad_no_pet_ban, presets) is False
 
     bad_leyline = _valid_spec(protocol, round_limit=2)
     bad_leyline.leyline_element = 6
-    assert validate_tactical_puzzle_spec(bad_leyline) is False
+    assert validate_tactical_puzzle_spec(bad_leyline, presets) is False
     assert is_valid_tactical_puzzle_spec(bad_leyline) is False
 
-    # 2. BattleNode 建房端到端：金锐灵脉 + 禁招 10039 生效且写入快照；土厚灵脉赋予开场护盾；非法禁招拒建
+    # 2. BattleNode 建房端到端：金锐灵脉 + 禁招 10039 生效且写入快照；土厚灵脉赋予开场护盾；越界灵脉拒建
     def _build_req(battle_id: int, spec):
         req = protocol.message(
             "CreateBattleRequest",
@@ -1235,9 +1229,16 @@ def test_tactical_puzzle_v15_leyline_and_banned_skill():
         p1.routing.gate_instance_id = "gate-1"
         p1.routing.scene_node_id = 10
         p1.routing.scene_instance_id = "scene-10"
+        p1.skill_ranks[10039] = 1
+        pet = p1.pets.add(pet_table_id=1, competitive_temporary=True, level=30, max_health=800,
+                          base_attributes={"health": 800, "speed": 90})
+        pet.skill_ranks[13005] = 1
         return req
 
-    assert node.create(_build_req(9101, bad_cross_preset)).error_message.id != 0
+    assert node.create(_build_req(9101, bad_leyline)).error_message.id != 0
+    not_carried = _valid_spec(protocol, round_limit=2)
+    not_carried.banned_skill_id = 10023
+    assert node.create(_build_req(9104, not_carried)).error_message.id != 0
 
     assert node.create(_build_req(9102, valid_char_ban)).error_message.id == 0
     eng_metal = node.rooms[9102].engine
@@ -1265,8 +1266,8 @@ def test_tactical_puzzle_author_name_fallback_uses_empty_string_when_lookup_miss
         async def _broken_lookup(_pid: int) -> str:
             raise RuntimeError("boom")
 
-        pm_missing = TacticalPuzzleManager(protocol, store, author_name_lookup=None)
-        pm_error = TacticalPuzzleManager(protocol, store, author_name_lookup=_broken_lookup)
+        pm_missing = TacticalPuzzleManager(protocol, store, author_name_lookup=None, content_guard=_TextGuard())
+        pm_error = TacticalPuzzleManager(protocol, store, author_name_lookup=_broken_lookup, content_guard=_TextGuard())
         req = protocol.message(
             "match.SaveTacticalPuzzleDraftRequest",
             puzzle_id=0,

@@ -5,7 +5,7 @@
 2. Scene 改名加固（未知枚举按瞬时保留、改名卡扣减失败拒绝白改、加载清理孤立改名卡预留、不可写态延迟）；
 3. Scene 神秘商人启动表校验 `validate_tables() -> bool`；
 4. Scene 战斗准入与统一复核（314 豁免场景检查、pending_silver_fee_review_after_ms 落盘、废弃 skip_jianghu_silver_refund 照退、ABORT 双清理与 COMPLETE 已应用清残标）；
-5. Guild 帮战入账分流与规则加固（r2-gw#1..#8：目标提示收窄、BannerDelta.basis_holds、追杀令可见性隔离、到期原路退本、终态清理、guild_war_credit_owed 分流/护栏阻断/游标转换/幂等原 op_id/墓碑放弃）；
+5. Guild 帮战规则加固（目标提示收窄、BannerDelta.basis_holds、入账前的护栏判定）；追杀令可见性、到期退本与待入账见 test_guild_war；
 6. DataService 甲级回收双人复核（AdminApproval 校验、生产默认 fail-closed、留痕 trail）与合服映射 etcd 副本一致性状态机（MergedZoneSource / decide_merged_zone_publish）；
 7. SceneManager 会话 gate_instance_id 身份裁决（§14.8 写 location + 托管落点透传）与 OwnerAuthority mode=enforce 拒启（r2-oa#1）。
 """
@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from itertools import count
 from types import SimpleNamespace
 
@@ -34,42 +35,15 @@ from xuanming.data_service.merged_zone_copy import (
 )
 from xuanming.data_service.recall import approval_trail, validate_admin_approval, with_approval_trail
 from xuanming.data_service.service import DataService
-from xuanming.guild import (
-    CreditFenceVerdict,
-    GuildTableCatalog,
-    MemoryGuildStore,
-    ROLE_BLOCKER_WAR_CREDIT_OWED,
-    RoleFenceRow,
-    RoleOriginal,
-    WarCreditOwed,
-    WarCreditOwedCursor,
-    WarOwedConvertStatus,
-    classify_credit_fence,
-)
-from xuanming.guild.model import (
-    ASSET_STREAM_GUILD_CREDIT,
-    OP_KIND_BOUNTY_PAYOUT,
-    OP_KIND_WAR_REWARD,
-    TX_GUILD_BOUNTY_PAYOUT,
-    TX_GUILD_WAR_REWARD,
-)
-from xuanming.guild.war import (
-    BOUNTY_STATUS_ACTIVE,
-    BOUNTY_STATUS_COMPLETED,
-    BOUNTY_STATUS_EXPIRED,
-    BOUNTY_TIER_GUILD_PUBLIC,
-    BOUNTY_TIER_NORMAL_SILVER,
+from xuanming.guild import CreditFenceVerdict, RoleFenceRow, classify_credit_fence
+from xuanming.guild.war_rows import LeylineRow
+from xuanming.guild.war_rules import (
     BannerDelta,
-    GuildWarManager,
     TARGET_KIND_BOUNTY,
     TARGET_KIND_FIELD_PLAYER,
     TARGET_KIND_LEYLINE_GARRISON,
     TARGET_KIND_LIVE_PLAYER,
-    _LeylineState,
-    bounty_expiry_refund,
-    bounty_huntable,
     client_war_target_hints,
-    field_target_bounty,
     find_leyline_basis,
 )
 from xuanming.nodes.scene import SceneNode
@@ -128,7 +102,7 @@ async def _make_scene_env(tmp_path, *, level: int = 60, gold: int = 50_000, now_
     data.attribute_component.active_scheme_id = 1
     data.attribute_component.next_scheme_id = 2
     data.skill_list.SetInParent()
-    data.pet_component.SetInParent()
+    data.pet_component.starter_pet_granted = True  # 老角色:首宠早已发过
     data.season_component.SetInParent()
     data.equip_loadout_component.SetInParent()
     data.jianghu_component.SetInParent()
@@ -235,11 +209,7 @@ def test_equip_loadout_plan_a_7_slots_linked_pet_and_formation(tmp_path):
         assert [p.pet_id for p in snap0.pets] == [701, 702]
         assert snap0.pets[0].active is True and snap0.pets[1].active is False
         assert [(f.scheme_id, f.name) for f in snap0.formations] == [
-            (1, "天覆阵"),
-            (2, "地载阵"),
-            (3, "风扬阵"),
-            (4, "云垂阵"),
-            (5, "虎翼阵"),
+            (formation_id, f"@@i18n:{202103 + formation_id}") for formation_id in range(1, 6)
         ]
 
         # 旧独立买断入口 539 退役，返回 REJECTED + FEATURE_UNAVAILABLE
@@ -354,7 +324,7 @@ def test_equip_loadout_plan_a_7_slots_linked_pet_and_formation(tmp_path):
             apply_linked_schemes=True,
         )
         assert not sw2_missing.error_message.id
-        assert any("首发灵宠已不在灵宠栏" in n for n in sw2_missing.linked_notices)
+        assert "@@i18n:202115" in sw2_missing.linked_notices
 
     asyncio.run(run())
 
@@ -505,22 +475,21 @@ def test_scene_battle_silver_fee_review_and_cancel_ignores_skip_flag(tmp_path):
 # ── 3. Guild War Credit Owed、规则收窄、到期退本与终态清理（r2-gw#1..#8） ──────────────────────
 
 
-def test_guild_war_rules_credit_owed_fence_and_bounty_lifecycle():
-    # 纯规则单元测试：r2-gw#1 / #3 / #8
+def test_guild_war_trusts_neither_client_hints_nor_stale_reads():
+    # 点的是哪种目标，才认哪一种编号
     assert client_war_target_hints(TARGET_KIND_LEYLINE_GARRISON, 2, 99) == (2, 0)
     assert client_war_target_hints(TARGET_KIND_BOUNTY, 2, 99) == (0, 99)
     assert client_war_target_hints(TARGET_KIND_LIVE_PLAYER, 2, 99) == (0, 0)
     assert client_war_target_hints(TARGET_KIND_FIELD_PLAYER, 2, 99) == (0, 0)
 
-    ll1 = _LeylineState(zone_id=1, leyline_id=1, owner_guild_id=10, banner_hp=80, shield_until_ms=5000)
-    ll2 = _LeylineState(zone_id=1, leyline_id=2, owner_guild_id=20, banner_hp=100, shield_until_ms=0)
-    cur, owns_other = find_leyline_basis([ll1, ll2], 1, 20)
-    assert cur is ll1 and owns_other is True
+    # 算旗势时读到的灵脉，提交前变了就得重算
+    leyline = LeylineRow(zone_id=1, leyline_id=1, owner_guild_id=10, banner_hp=80, shield_until_ms=5000)
+    current, owns_other = find_leyline_basis([leyline, LeylineRow(zone_id=1, leyline_id=2, owner_guild_id=20)], 1, 20)
+    assert current is leyline and owns_other is True
     delta = BannerDelta(hp_before=80, owner_before=10, shield_until_before=5000, attacker_owns_other=True)
-    assert delta.basis_holds(cur, True) is True
-    assert delta.basis_holds(cur, False) is False
-    ll1.banner_hp = 70
-    assert delta.basis_holds(cur, True) is False
+    assert delta.basis_holds(leyline, True) is True
+    assert delta.basis_holds(leyline, False) is False
+    assert delta.basis_holds(replace(leyline, banner_hp=70), True) is False
 
     # classify_credit_fence
     assert classify_credit_fence(None, healed=False, fence_enabled=True) == (CreditFenceVerdict.OPEN, True)
@@ -529,174 +498,6 @@ def test_guild_war_rules_credit_owed_fence_and_bounty_lifecycle():
     frozen_fence = RoleFenceRow(player_id=1, account="acc", owner_revision=1, freeze_token=77, freeze_final=False, version=2, home_zone=1)
     assert classify_credit_fence(frozen_fence, healed=False, fence_enabled=True) == (CreditFenceVerdict.OPEN, True)
     assert classify_credit_fence(frozen_fence, healed=True, fence_enabled=True) == (CreditFenceVerdict.FROZEN, False)
-
-    async def run():
-        protocol = Protocol()
-        now = [1_800_000_000_000]
-        store = MemoryGuildStore(protocol, clock_ms=lambda: now[0])
-        war = GuildWarManager(protocol, store, clock_ms=lambda: now[0])
-
-        # 创建两个帮会（帮主 101 -> 帮会 A，帮主 201 -> 帮会 B）
-        a_orig = RoleOriginal(account="acc-a", player_id=101, owner_revision=1)
-        b_orig = RoleOriginal(account="acc-b", player_id=201, owner_revision=1)
-        c_orig = RoleOriginal(account="acc-c", player_id=301, owner_revision=1)
-        g_a = await store.create_guild(a_orig, name="青云阁", name_norm="青云阁", zone_id=1, now_ms=now[0])
-        g_b = await store.create_guild(b_orig, name="玄冥殿", name_norm="玄冥殿", zone_id=1, now_ms=now[0])
-        g_c = await store.create_guild(c_orig, name="落星宗", name_norm="落星宗", zone_id=1, now_ms=now[0])
-        await war._credit_guild_funds(g_a.guild_id, 5000)
-
-        # 发布帮内私有追杀令（public_board=False）
-        post_priv = await war.post_bounty(
-            a_orig,
-            protocol.message(
-                "guildpb.PostGuildWarBountyRequest",
-                target_player_id=201,
-                tier=BOUNTY_TIER_NORMAL_SILVER,
-                public_board=False,
-                client_request_id=7001,
-            ),
-        )
-        assert not post_priv.error_message.id
-        bid_priv = post_priv.bounty.bounty_id
-
-        # r2-gw#8：第三帮 C 查野外目标不应看到帮 A 的私有追杀令，帮 A 自己可见
-        insp_c = await war.inspect_field_targets(
-            c_orig,
-            protocol.message("guildpb.InspectFieldWarTargetsRequest", player_ids=[201]),
-        )
-        assert insp_c.targets[0].active_bounty_id == 0
-        assert insp_c.targets[0].active_bounty_reward_silver == 0
-        insp_a = await war.inspect_field_targets(
-            a_orig,
-            protocol.message("guildpb.InspectFieldWarTargetsRequest", player_ids=[201]),
-        )
-        assert insp_a.targets[0].active_bounty_id == bid_priv
-        assert insp_a.targets[0].active_bounty_reward_silver > 0
-
-        # 冻结 101 的角色护栏，让私有银两追杀令到期 -> 退本自动转入 guild_war_credit_owed
-        await store.apply_role_fence(
-            protocol.message(
-                "rolefence.RoleFenceState",
-                player_id=101,
-                account="acc-a",
-                owner_revision=1,
-                freeze_token=888,
-                version=1,
-                home_zone=1,
-            )
-        )
-        now[0] += war.rule.bounty_ttl_sec * 1000 + 1000
-        exp_stats = await war.expire_due_bounties(now[0])
-        assert exp_stats["expired"] == 1
-        assert exp_stats["owed_count"] == 1
-        assert exp_stats["ops_created"] == 0
-
-        owed_rows = await store.list_war_credit_owed()
-        assert len(owed_rows) == 1
-        owed_op_id = owed_rows[0].op_id
-        assert owed_rows[0].player_id == 101
-        assert owed_rows[0].kind == OP_KIND_BOUNTY_PAYOUT
-        assert owed_rows[0].tx_type == TX_GUILD_BOUNTY_PAYOUT
-
-        # r2-gw#5 / #6：存在 guild_war_credit_owed 时阻断过户/删角护栏检查
-        # 先退帮确保不被 guild_member 抢先阻断，检验 guild_war_credit_owed 阻断器
-        await store.apply_role_fence(
-            protocol.message(
-                "rolefence.RoleFenceState",
-                player_id=999,
-                account="acc-999",
-                owner_revision=1,
-                freeze_token=123,
-                version=1,
-                home_zone=1,
-            )
-        )
-        _, owed_999, verdict_999 = await war.credit_war_asset(
-            player_id=999,
-            guild_id=g_a.guild_id,
-            silver=1500,
-            kind=OP_KIND_WAR_REWARD,
-            tx_type=TX_GUILD_WAR_REWARD,
-            source_id=42,
-            now_ms=now[0],
-        )
-        assert owed_999 is not None and verdict_999 == CreditFenceVerdict.FROZEN
-        freeze_out = await store.prepare_role_freeze(
-            protocol.message(
-                "rolefence.RoleFenceState",
-                player_id=999,
-                account="acc-999",
-                owner_revision=1,
-                freeze_token=124,
-                version=2,
-                home_zone=1,
-            ),
-            dry_run=True,
-        )
-        assert freeze_out.clean is False
-        assert freeze_out.blocker == ROLE_BLOCKER_WAR_CREDIT_OWED
-
-        # 冻结期内跑转换轮：保持在 owed 表中（stats.frozen == 2）
-        cursor, stats_frozen = await war.convert_war_credit_owed_round(WarCreditOwedCursor(), now[0])
-        assert stats_frozen.frozen == 2 and stats_frozen.converted == 0
-        assert cursor == WarCreditOwedCursor()
-
-        # 解冻 101，将 999 置墓碑 -> 101 转为 GUILD_CREDIT 指令（保留原 op_id！），999 放弃并删行
-        await store.apply_role_fence(
-            protocol.message(
-                "rolefence.RoleFenceState",
-                player_id=101,
-                account="acc-a",
-                owner_revision=1,
-                freeze_token=0,
-                version=2,
-                home_zone=1,
-            )
-        )
-        await store.apply_role_fence(
-            protocol.message(
-                "rolefence.RoleFenceState",
-                player_id=999,
-                account="",
-                owner_revision=1,
-                freeze_token=0,
-                version=3,
-                home_zone=1,
-            )
-        )
-        _, stats_done = await war.convert_war_credit_owed_round(WarCreditOwedCursor(), now[0] + 1000)
-        assert stats_done.converted == 1
-        assert stats_done.abandoned == 1
-        assert await store.list_war_credit_owed() == []
-        assert owed_op_id in store.state.asset_ops
-        assert store.state.asset_ops[owed_op_id].stream == ASSET_STREAM_GUILD_CREDIT
-        assert store.state.asset_ops[owed_op_id].player_id == 101
-
-        # r2-gw#2 公费追杀令到期退帮会资金 + r2-gw#7 终态保留期清理
-        funds_before = (await store.get_guild(g_a.guild_id)).funds
-        post_pub = await war.post_bounty(
-            a_orig,
-            protocol.message(
-                "guildpb.PostGuildWarBountyRequest",
-                target_player_id=301,
-                tier=BOUNTY_TIER_GUILD_PUBLIC,
-                public_board=True,
-                client_request_id=7002,
-            ),
-        )
-        assert not post_pub.error_message.id
-        assert (await store.get_guild(g_a.guild_id)).funds == funds_before - war.rule.bounty_public_funds
-        now[0] += war.rule.bounty_ttl_sec * 1000 + 1000
-        exp_pub = await war.expire_due_bounties(now[0])
-        assert exp_pub["funds_refunded"] == war.rule.bounty_public_funds
-        assert (await store.get_guild(g_a.guild_id)).funds == funds_before
-
-        # 终态未过 30 天保留期不删；超过 30 天批量清理
-        assert await war.purge_terminal_bounties(now[0]) == 0
-        purged = await war.purge_terminal_bounties(now[0] + 31 * 86_400_000)
-        assert purged == 2
-
-    asyncio.run(run())
 
 
 # ── 4. DataService 双人复核批准记录 & 合服映射 etcd 副本一致性 ─────────────────────────────────

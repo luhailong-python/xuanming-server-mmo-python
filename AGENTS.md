@@ -48,6 +48,7 @@ pytest tests/test_battle.py
 ```
 
 - 没有实际运行证据时，不得声称“测试通过”或“协议已对齐”。
+- **CI（2026-12-21 起）**：推到 main、往 main 提 PR 时，`.github/workflows/python-tests.yml` 在 Linux + Python 3.13 上装 `.[dev]`、跑全量 `pytest`。版本与 `deploy/Dockerfile` 的基础镜像一致，改镜像时一起改。要 MySQL、Redis、etcd 的用例按环境变量自动跳过。只在 Linux 上红的，按上线环境的真问题修，不要把 CI 改回 Windows；红了把失败任务的第一条错误原文交回 Claude Code。
 
 ## 3. 禁止改动目录与事项
 
@@ -60,6 +61,6 @@ pytest tests/test_battle.py
 
 当用户在本仓库触发「继续移植」等增量同步指令时，固定按以下闭环执行（只读对照 `../xuanming-server-mmo-cpp`，严禁修改 C++ 仓）：
 
-1. 读取 [docs/design/python-full-service-port-plan.md](docs/design/python-full-service-port-plan.md) 末尾记录的已校对 C++ 基线 Commit SHA（当前为 `b2aa309f9612d2fd79a35cce47a489bfd6bf6763`，含工作区 `linghe-ferry` 导航与就近寻路、消息号 `591~603`、84 张配表 v119 / 570 条路由）；
+1. 读取 [docs/design/python-full-service-port-plan.md](docs/design/python-full-service-port-plan.md) 末尾记录的已校对 C++ 基线 Commit SHA（当前为 `1b3848507225a219ff9912f470d57f6137da92d2`，574 条路由、84 张配表 v177；战斗引擎与全天帮战由同期另两个会话核销）；
 2. 在 C++ 仓执行 `git log --oneline <baseline>..HEAD`，面向客户端可无缝平替 C++ 服务端的目标，对全协议、全配置表、全微服务及核心玩法/战斗逻辑（含传输/协议、存储/锁/围栏、鉴权/安全、停机疏散/故障切换、弹性加固、玩法与战斗结算逻辑及运维/离线工具）逐项纯 Python 增量对齐，确保契约与行为与 C++ 仓一致；
 3. 跑完回归测试并验证通过后，将最新已校对的 C++ `HEAD` Commit SHA 同步更新到本节、[docs/rules/runtime-modes-and-startup.md](docs/rules/runtime-modes-and-startup.md)、[README.md](README.md) 与 [docs/design/python-full-service-port-plan.md](docs/design/python-full-service-port-plan.md)，供下一次增量移植衔接。

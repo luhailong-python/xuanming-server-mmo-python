@@ -143,6 +143,10 @@ class SceneCombatEngagement:
         self._end_one_side(lhs, rhs)
         self._end_one_side(rhs, lhs)
 
+    def engaged(self, actor) -> bool:
+        state = self._actors.get(actor.entity)
+        return state is not None and state.actor is actor
+
     def on_death(self, actor) -> None:
         """End all relationships immediately when an actor dies."""
         self._clear_actor(actor)

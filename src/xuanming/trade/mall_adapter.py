@@ -16,7 +16,7 @@ import logging
 import re
 import secrets
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
@@ -24,12 +24,14 @@ from urllib.parse import urlsplit
 import aiohttp
 from google.protobuf.message import Message
 
+from ..http_body import read_limited
 from ..protocol import Protocol
 from .errors import (
     ERR_INVALID_PARAMETER,
     ERR_TRADE_ORDER_NOT_FOUND,
     ERR_TRADE_ORDER_STATE_CONFLICT,
     ERR_TRADE_REQUEST_CONFLICT,
+    ManualNotAllowedError,
     RoleFenceStaleError,
     RolePreparingError,
     StoreUnavailableError,
@@ -56,9 +58,13 @@ from .model import (
     OFFICIAL_CREDIT_ROLE,
     OFFICIAL_REGRANT_PREFIX,
     OFFICIAL_REVERSE_PREFIX,
+    OP_STATUS_APPLIED,
+    OP_STATUS_APPLIED_PARTIAL,
     QUARANTINE_DETAIL_MAX_BYTES,
     STAGE_OFFICIAL_DELIVER,
+    STAGE_OFFICIAL_REFUND,
     STAGE_OFFICIAL_REVERSED,
+    STAGE_OFFICIAL_WRITTEN_OFF,
     RoleOriginal,
     is_known_currency,
     request_key,
@@ -77,7 +83,6 @@ DEFAULT_MALL_TIMEOUT_SEC = 2.5
 MALL_ORDER_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 MANUAL_REASON_PAYMENT_REVERSAL = "payment_reversal_failed"
-_MANUAL_REASON_OWNER_CHANGED = "owner_changed"
 
 _MALL_ORDER_STATES: dict[str, int] = {
     "AWAITING_PAYMENT": COMMERCE_AWAITING_PAYMENT,
@@ -306,22 +311,22 @@ def _add_leg(w: Message, role: str, player_id: int, stream: int, bundle: Message
     return leg
 
 
-def official_held(w: Message) -> tuple[bool, bool]:
-    """按未取代腿的结局计算买家当前是否持有官方发放，以及是否已全部收敛。"""
+def official_held(legs: Iterable[Message]) -> tuple[bool, bool]:
+    """按未取代腿的结局计算买家当前是否持有官方发放，以及是否已全部收敛。就地结案只传发出过的腿，其余都传全部的腿。"""
     held = False
-    for leg in w.legs:
+    for leg in legs:
         if leg.superseded_by:
             continue
         if int(leg.outcome) == 0:
             return False, False
-        if int(leg.outcome) == 2:  # OP_STATUS_APPLIED
+        if int(leg.outcome) == OP_STATUS_APPLIED:
             held = int(leg.stream) == ASSET_STREAM_TRADE_CREDIT
     return held, True
 
 
 def plan_official(rec: Message, w: Message, now_ms: int) -> None:
     """按最新付款修订号收敛官方订单资产发放/扣回/补发（仅在 official_deliver 阶段调用）。"""
-    held, settled = official_held(w)
+    held, settled = official_held(w.legs)
     if not settled:
         return
     entitled = not bool(w.payment_revoked)
@@ -347,45 +352,116 @@ def plan_official(rec: Message, w: Message, now_ms: int) -> None:
         _add_leg(w, role, int(rec.buyer_player_id), stream, w.official_bundle)
         return
 
-    if role == OFFICIAL_CREDIT_ROLE and rev == 0:
-        w.stage = "official_refund"
-        rec.status = COMMERCE_REFUND_PENDING
+    # 这个修订号的腿已有结局却没让发放到位：没到账。
+    if entitled:
+        # 发放或补发被拒：这张订单不交付，商城退回仍然有效的原款。
+        w.stage = STAGE_OFFICIAL_REFUND
+        rec.status = COMMERCE_CANCELLED
         return
 
+    # 扣回被拒（已经用掉）：不透支，转人工，由人决定再扣一次（reissue）还是就地结案（close-as-is）。
     if w.stage != "manual":
         w.quarantine.stage = w.stage
         w.quarantine.status = int(rec.status)
         w.quarantine.reason = MANUAL_REASON_PAYMENT_REVERSAL
         w.quarantine.detail = truncate_utf8(
-            f"leg {role} failed for payment_revision={rev}", QUARANTINE_DETAIL_MAX_BYTES
+            f"leg {role} did not arrive, payment revision {rev}", QUARANTINE_DETAIL_MAX_BYTES
         )
         w.quarantine.at_ms = int(now_ms)
     rec.status = COMMERCE_MANUAL
     w.stage = "manual"
 
 
+def plan_official_refund(rec: Message, w: Message) -> None:
+    """人工对官方合同的 refund：判定这张订单不交付，由商城把仍然有效的原款退回。只改阶段，不加腿。
+
+    放行条件就是「付款仍然有效，而买家确实没有持有这份发放，以后也不会持有」。
+    """
+    if w.payment_revoked:
+        raise ManualNotAllowedError(
+            f"payment was revoked by the channel (revision {int(w.payment_revision)}) and the money is back with "
+            "the buyer, so there is nothing to refund: use reissue or close-as-is if the reversal never arrived"
+        )
+    for leg in w.legs:
+        if int(leg.outcome) == OP_STATUS_APPLIED_PARTIAL:
+            raise ManualNotAllowedError(
+                f"leg {leg.role} was partially applied, so it cannot be refunded as undelivered; "
+                "collect evidence and handle it together with the mall order"
+            )
+    held, settled = official_held(w.legs)
+    if not settled:
+        raise ManualNotAllowedError("some legs have no outcome yet, decide after they do")
+    if held:
+        raise ManualNotAllowedError(
+            "credit already arrived and cannot be refunded; use resume to close the contract as delivered"
+        )
+    w.stage = STAGE_OFFICIAL_REFUND
+    rec.status = COMMERCE_CANCELLED
+
+
+def plan_official_close_as_is(rec: Message, w: Message) -> list[str]:
+    """人工对官方合同的 close-as-is：不再发任何腿，按腿的结局就地结案，返回被取代的腿名。
+
+    用在引擎收敛不下去、别的动作也走不通的官方合同上：买家角色已换主或已删，或者付款被撤销而发放已经用掉。
+    结成哪个终局只看事实（买家是否持有发放、付款是否有效），不由操作人选。
+    """
+    if int(rec.kind) != COMMERCE_KIND_OFFICIAL:
+        raise ManualNotAllowedError(
+            f"close-as-is only applies to official orders (this is kind={int(rec.kind)}): other contracts hold escrow, "
+            "and closing them in place would leave the escrowed assets in the contract"
+        )
+    issued, unissued = [], []
+    for leg in w.legs:
+        if int(leg.outcome) == OP_STATUS_APPLIED_PARTIAL:
+            raise ManualNotAllowedError(
+                f"leg {leg.role} was partially applied and the trade cannot be concluded; "
+                "collect evidence and handle it together with the mall order"
+            )
+        (unissued if int(leg.op_id) == 0 and not leg.superseded_by else issued).append(leg)
+    held, settled = official_held(issued)
+    if not settled:
+        raise ManualNotAllowedError("some legs have no outcome yet, decide after they do")
+    entitled = not w.payment_revoked
+    for leg in unissued:  # 从没发出，没动过任何资产，以后也不发了
+        leg.superseded_by = "close-as-is"
+    rec.status = COMMERCE_CANCELLED
+    if held and entitled:
+        w.stage, rec.status = "done", COMMERCE_SETTLED
+    elif held:
+        w.stage = STAGE_OFFICIAL_WRITTEN_OFF
+    else:
+        w.stage = STAGE_OFFICIAL_REFUND if entitled else STAGE_OFFICIAL_REVERSED
+    return [str(leg.role) for leg in unissued]
+
+
 def official_delivery_state(rec: Message, w: Message) -> str:
-    """计算回报商城交付待办的终态结论；未收敛时返回空串。"""
+    """计算回报商城交付待办的终态结论；未收敛时返回空串。
+
+    交付待办只问「原发放到没到」：发过的一律报 DELIVERED（之后的撤销、补发、退款归扣回待办的回执）。
+    """
     status = int(rec.status)
+    if w.stage == STAGE_OFFICIAL_WRITTEN_OFF or status == COMMERCE_MANUAL:
+        return "MANUAL"
     if status == COMMERCE_SETTLED:
         return "DELIVERED"
-    if status == COMMERCE_REFUND_PENDING:
-        return "REFUND_PENDING"
-    if status == COMMERCE_MANUAL:
-        return "MANUAL"
-    if status == COMMERCE_CANCELLED:
-        credit = _current_leg(w, OFFICIAL_CREDIT_ROLE)
-        if credit is not None and int(credit.outcome) == 2:
-            return "DELIVERED"
-        return "VOIDED"
-    return ""
+    if status != COMMERCE_CANCELLED:
+        return ""
+    credit = _current_leg(w, OFFICIAL_CREDIT_ROLE)
+    if credit is not None and int(credit.outcome) == OP_STATUS_APPLIED:
+        return "DELIVERED"
+    return "REFUND_PENDING" if w.stage == STAGE_OFFICIAL_REFUND else "VOIDED"
 
 
 def official_reversal_state(rec: Message, w: Message) -> str:
-    """计算回报商城扣回待办的终态结论；未收敛到当前修订号时返回空串。"""
+    """计算回报商城扣回待办的终态结论；未收敛到当前修订号时返回空串。
+
+    核销终局的状态列也是 Cancelled，但买家持有的发放与付款结论对不上，不能报 REVERSED，和人工中一样报 MANUAL。
+    """
     status = int(rec.status)
-    if status == COMMERCE_MANUAL:
+    if status == COMMERCE_MANUAL or w.stage == STAGE_OFFICIAL_WRITTEN_OFF:
         return "MANUAL"
+    if w.stage == STAGE_OFFICIAL_REFUND and not w.payment_revoked:
+        return "REFUND_PENDING"
     if status == COMMERCE_SETTLED and not bool(w.payment_revoked):
         return "DELIVERED"
     if status == COMMERCE_CANCELLED and bool(w.payment_revoked):
@@ -579,7 +655,7 @@ class MallAdapter:
                 headers=headers,
                 allow_redirects=False,
             ) as resp:
-                raw = await resp.content.read(MAX_MALL_RESPONSE_BYTES + 1)
+                raw = await read_limited(resp.content, MAX_MALL_RESPONSE_BYTES)
                 status = resp.status
         except TradeRejection:
             raise
@@ -623,10 +699,14 @@ class MallAdapter:
                 continue
             view = out.skus.add()
             view.sku_id = sku_id
-            view.title = str(item.get("title", ""))
             view.price_minor = int(item.get("priceMinor", 0) or 0)
             view.currency = str(item.get("currency", ""))
             view.available = int(item.get("available", 0) or 0)
+            # 每份的发放内容，客户端按 ID 查自己的配表显示名字；商城的 title 是后台备注名，不往玩家下发。
+            view.grant_item_config_id = int(item.get("itemConfigId", 0) or 0)
+            view.grant_item_count = int(item.get("countPerUnit", 0) or 0)
+            view.grant_currency_type = int(item.get("currencyType", 0) or 0)
+            view.grant_currency_amount = int(item.get("currencyAmount", 0) or 0)
             out.next_sku_id = sku_id
             if len(out.skus) >= clamped:
                 break
@@ -1012,7 +1092,6 @@ class MallPoller:
             attempt += 1
             healed = attempt > 1
             w.stage = STAGE_OFFICIAL_DELIVER
-            w.ClearField("quarantine")
             rec.status = COMMERCE_DELIVERING
             if w.payment_revoked:
                 w.stage = STAGE_OFFICIAL_REVERSED
@@ -1026,20 +1105,10 @@ class MallPoller:
                 if fence.account == buyer_account and fence.owner_revision == owner_rev and trade_listing_id == 0:
                     if prepare_token != 0:
                         raise RolePreparingError(f"buyer role {player_id} is preparing freeze")
-                elif rev == 0:
-                    w.stage = "official_refund"
-                    rec.status = COMMERCE_REFUND_PENDING
                 else:
-                    w.quarantine.stage = STAGE_OFFICIAL_DELIVER
-                    w.quarantine.status = COMMERCE_DELIVERING
-                    w.quarantine.reason = _MANUAL_REASON_OWNER_CHANGED
-                    w.quarantine.detail = truncate_utf8(
-                        f"official order buyer role changed owner payment_revision={rev}",
-                        QUARANTINE_DETAIL_MAX_BYTES,
-                    )
-                    w.quarantine.at_ms = now
-                    w.stage = "manual"
-                    rec.status = COMMERCE_MANUAL
+                    # 买家角色已换主，还没有任何资产指令：先存下退款结局再回报商城，另一副本不能改发给现在的新主人。
+                    w.stage = STAGE_OFFICIAL_REFUND
+                    rec.status = COMMERCE_CANCELLED
             rec.workflow_proto = w.SerializeToString(deterministic=True)
             await tx.insert_commerce(rec)
 

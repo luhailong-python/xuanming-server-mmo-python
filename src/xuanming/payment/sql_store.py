@@ -9,14 +9,14 @@
 from __future__ import annotations
 
 import logging
-import re
+import random
 from contextlib import asynccontextmanager
-from pathlib import Path
 
 import aiomysql
 import pymysql
 
 from .. import portal_sql
+from ..data.id_segments import WORK_SHARDS, work_shard, work_shard_filter
 from .errors import DailyLimitError, MonthlyLimitError, RecordNotFoundError
 from .model import (
     FINALIZE_NONE,
@@ -44,7 +44,6 @@ from .store import admit_minor_spend
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_FILE = Path(__file__).resolve().parents[3] / "config" / "payment_schema.sql"
 DUP_ENTRY = 1062
 
 INTENT_COLUMNS = (
@@ -63,15 +62,12 @@ TXN_COLUMNS = (
     "`store_amount_minor`,`store_currency`,`finalize_state`,`finalize_next_ms`,`product_id`"
 )
 
-_INSERT_INTENT_SQL = f"INSERT INTO `payment_intent` ({INTENT_COLUMNS}) VALUES ({','.join(['%s'] * 22)})"
-_INSERT_TXN_SQL = f"INSERT INTO `payment_txn` ({TXN_COLUMNS}) VALUES ({','.join(['%s'] * 36)})"
+# work_shard 是后台扫描的片号：主键低位那一列 % 64，建行时写，之后不变，只写不读，所以不在上面两份列清单里。
+_INSERT_INTENT_SQL = f"INSERT INTO `payment_intent` ({INTENT_COLUMNS},`work_shard`) VALUES ({','.join(['%s'] * 23)})"
+_INSERT_TXN_SQL = f"INSERT INTO `payment_txn` ({TXN_COLUMNS},`work_shard`) VALUES ({','.join(['%s'] * 37)})"
 
-_REQUIRED_INDEXES: tuple[tuple[str, list[str]], ...] = (
-    ("payment_intent", ["state", "next_check_ms"]),
-    ("payment_intent", ["spender_hi", "spender_lo", "state", "paid_ms"]),
-    ("payment_txn", ["mall_due", "next_attempt_ms"]),
-    ("payment_txn", ["finalize_state", "finalize_next_ms"]),
-)
+# 「最老未完成」指标至多读的行数：积压到这个量级，告警要的是等了多久，不值得为精确值把整个积压读一遍。
+OLDEST_PENDING_SAMPLE = 10_000
 
 
 def _mysql_errno(exc: BaseException) -> int | None:
@@ -118,6 +114,7 @@ def _intent_args(rec: PaymentIntentRecord) -> tuple:
         rec.spender_lo,
         rec.paid_ms,
         rec.minor_age,
+        work_shard(rec.order_lo),
     )
 
 
@@ -188,6 +185,7 @@ def _txn_args(rec: PaymentTxnRecord) -> tuple:
         rec.finalize_state,
         rec.finalize_next_ms,
         rec.product_id,
+        work_shard(rec.txn_lo),
     )
 
 
@@ -245,7 +243,7 @@ async def open_pool(
     minsize: int = 1,
 ):
     """创建 READ-COMMITTED / autocommit / utf8mb4 连接池。"""
-    return await aiomysql.create_pool(
+    return portal_sql.track_pool("payment", await aiomysql.create_pool(
         host=host,
         port=port,
         user=user,
@@ -256,8 +254,8 @@ async def open_pool(
         connect_timeout=3,
         autocommit=True,
         charset="utf8mb4",
-        init_command="SET SESSION transaction_isolation='READ-COMMITTED'",
-    )
+        init_command=f"SET SESSION transaction_isolation='READ-COMMITTED', {portal_sql.STRICT_MODE}",
+    ))
 
 
 class SqlPaymentStore:
@@ -265,44 +263,6 @@ class SqlPaymentStore:
 
     def __init__(self, pool) -> None:
         self._pool = pool
-
-    # -- 建表与启动验表（fail-closed） -------------------------------------------------------------
-
-    async def bootstrap(self, schema: Path = SCHEMA_FILE) -> None:
-        """幂等执行 ``config/payment_schema.sql`` 中的全部 4 张建表语句。"""
-        text = "\n".join(line for line in schema.read_text("utf-8").splitlines() if not line.startswith("--"))
-        async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:
-            for statement in re.split(r";\s*\n", text):
-                sql = statement.strip().rstrip(";")
-                if sql:
-                    await cursor.execute(sql)
-
-    async def verify_schema(self) -> None:
-        """启动前核对全部 4 张表、列与必要二级索引均就位（fail-closed）。"""
-        probes = (
-            f"SELECT {INTENT_COLUMNS} FROM `payment_intent` LIMIT 0",
-            "SELECT `spender_hi`,`spender_lo`,`updated_ms` FROM `payment_spend` LIMIT 0",
-            f"SELECT {TXN_COLUMNS} FROM `payment_txn` LIMIT 0",
-            "SELECT `channel`,`cursor_ms`,`lease_until_ms`,`lease_owner`,`updated_ms` "
-            "FROM `payment_channel_cursor` LIMIT 0",
-        )
-        async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:
-            for probe in probes:
-                await cursor.execute(probe)
-            for table, expected_cols in _REQUIRED_INDEXES:
-                await cursor.execute(
-                    "SELECT index_name, column_name FROM information_schema.statistics "
-                    "WHERE table_schema=DATABASE() AND table_name=%s "
-                    "ORDER BY index_name, seq_in_index",
-                    (table,),
-                )
-                indexes: dict[str, list[str]] = {}
-                for idx_name, col_name in await cursor.fetchall():
-                    indexes.setdefault(_to_str(idx_name), []).append(_to_str(col_name))
-                if not any(cols[: len(expected_cols)] == expected_cols for cols in indexes.values()):
-                    raise RuntimeError(
-                        f"payment schema missing required index on {table}({','.join(expected_cols)})"
-                    )
 
     @asynccontextmanager
     async def _spend_tx(self):
@@ -508,14 +468,30 @@ class SqlPaymentStore:
             )
             return cursor.rowcount == 1
 
-    async def due_intents(self, now_ms: int, limit: int) -> list[PaymentIntentRecord]:
+    async def _due_rows(self, columns: str, table: str, due: str, due_ms: str, scan, limit: int, *args) -> list:
+        """到点该处理的行，至多 limit 行：从随机一片起按 (work_shard, 状态, 时间) 索引的顺序取，取满就停。
+
+        不给全部片排先后：那要把到点的行全读出来，而商城或渠道一故障就积压。随机起点让各副本不抢同一批，靠后的片也轮得到。
+        """
+        first = random.randrange(WORK_SHARDS)
+        rows: list = []
         async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:
-            await cursor.execute(
-                f"SELECT {INTENT_COLUMNS} FROM `payment_intent` "
-                "WHERE `state`=%s AND `next_check_ms`<=%s ORDER BY `next_check_ms` LIMIT %s",
-                (INTENT_CREATED, now_ms, limit),
-            )
-            return [_scan_intent(row) for row in await cursor.fetchall()]
+            for span in (range(first, WORK_SHARDS), range(first)):
+                if not span or len(rows) >= limit:
+                    continue
+                shards, shard_args = work_shard_filter("`work_shard`", span)
+                await cursor.execute(
+                    f"SELECT {columns} FROM `{table}` WHERE {shards} AND `{due}`=%s AND `{due_ms}`<=%s "
+                    f"ORDER BY `work_shard`,`{due}`,`{due_ms}` LIMIT %s",
+                    (*shard_args, *args, limit - len(rows)),
+                )
+                rows.extend(await cursor.fetchall())
+        return [scan(row) for row in rows]
+
+    async def due_intents(self, now_ms: int, limit: int) -> list[PaymentIntentRecord]:
+        return await self._due_rows(
+            INTENT_COLUMNS, "payment_intent", "state", "next_check_ms", _scan_intent, limit, INTENT_CREATED, now_ms
+        )
 
     async def claim_check(self, rec: PaymentIntentRecord, lease_ms: int, now_ms: int) -> bool:
         async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:
@@ -616,29 +592,27 @@ class SqlPaymentStore:
                 (observed_ms, now_ms, rec.channel, rec.txn_hi, rec.txn_lo, rec.fact_revision, observed_ms),
             )
 
-    async def oldest_mall_pending_ms(self) -> int:
+    async def _oldest_pending_ms(self, column: str, value: int) -> int:
+        shards, shard_args = work_shard_filter("`work_shard`")
         async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:
-            await cursor.execute("SELECT COALESCE(MIN(`created_ms`), 0) FROM `payment_txn` WHERE `mall_due`=1")
+            await cursor.execute(
+                "SELECT COALESCE(MIN(`created_ms`), 0) FROM (SELECT `created_ms` FROM `payment_txn` "
+                f"WHERE {shards} AND `{column}`=%s LIMIT %s) AS pending",
+                (*shard_args, value, OLDEST_PENDING_SAMPLE),
+            )
             row = await cursor.fetchone()
             return int(row[0]) if row else 0
+
+    async def oldest_mall_pending_ms(self) -> int:
+        return await self._oldest_pending_ms("mall_due", 1)
 
     async def oldest_finalize_pending_ms(self) -> int:
-        async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:
-            await cursor.execute(
-                "SELECT COALESCE(MIN(`created_ms`), 0) FROM `payment_txn` WHERE `finalize_state`=%s",
-                (FINALIZE_PENDING,),
-            )
-            row = await cursor.fetchone()
-            return int(row[0]) if row else 0
+        return await self._oldest_pending_ms("finalize_state", FINALIZE_PENDING)
 
     async def due_mall_txns(self, now_ms: int, limit: int) -> list[PaymentTxnRecord]:
-        async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:
-            await cursor.execute(
-                f"SELECT {TXN_COLUMNS} FROM `payment_txn` "
-                "WHERE `mall_due`=1 AND `next_attempt_ms`<=%s ORDER BY `next_attempt_ms` LIMIT %s",
-                (now_ms, limit),
-            )
-            return [_scan_txn(row) for row in await cursor.fetchall()]
+        return await self._due_rows(
+            TXN_COLUMNS, "payment_txn", "mall_due", "next_attempt_ms", _scan_txn, limit, 1, now_ms
+        )
 
     async def claim_mall(self, rec: PaymentTxnRecord, lease_ms: int, now_ms: int) -> bool:
         async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:
@@ -740,13 +714,9 @@ class SqlPaymentStore:
             )
 
     async def due_finalize(self, now_ms: int, limit: int) -> list[PaymentTxnRecord]:
-        async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:
-            await cursor.execute(
-                f"SELECT {TXN_COLUMNS} FROM `payment_txn` "
-                "WHERE `finalize_state`=%s AND `finalize_next_ms`<=%s ORDER BY `finalize_next_ms` LIMIT %s",
-                (FINALIZE_PENDING, now_ms, limit),
-            )
-            return [_scan_txn(row) for row in await cursor.fetchall()]
+        return await self._due_rows(
+            TXN_COLUMNS, "payment_txn", "finalize_state", "finalize_next_ms", _scan_txn, limit, FINALIZE_PENDING, now_ms
+        )
 
     async def claim_finalize(self, rec: PaymentTxnRecord, lease_ms: int, now_ms: int) -> bool:
         async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:

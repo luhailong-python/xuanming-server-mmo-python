@@ -8,13 +8,17 @@ import signal
 import time
 import uuid
 from contextlib import AsyncExitStack
+from functools import partial
 from pathlib import Path
 
-from ..cluster import EtcdDirectory, KafkaCommands
+from ..asset_redelivery import OwnedShards
+from ..cluster import EtcdDirectory, KafkaCommands, owned_work_shards
 from ..data import ConfigTables
 from ..grpc_runtime import GrpcClient, serve_grpc
 from ..kill_switch import EtcdKillSwitch, KillSwitch
 from ..login.caller_auth import CallerVerifier
+from ..ops.schemamigrate import require_schema
+from ..player_locator.store import open_player_redis
 from ..protocol import Protocol
 from ..settings import Settings
 from .asset_loop import (
@@ -35,7 +39,7 @@ from .store import (
     MailNotifier,
     NullGuildDirectory,
 )
-from .sweep import MailExpirySweeper, SweepStore
+from .sweep import SWEEP_KIND, MailExpirySweeper, SweepStore
 
 logger = logging.getLogger(__name__)
 
@@ -45,13 +49,18 @@ async def close_pool(pool) -> None:
     await pool.wait_closed()
 
 
+async def _stop(task: asyncio.Task) -> None:
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+
 def _load_item_exists(tables_dir: str):
     tables = ConfigTables(Path(tables_dir)) if tables_dir else ConfigTables()
     item_table = tables["Item"]
     return lambda config_id: item_table.get(config_id) is not None
 
 
-def build_sweeper(store: SweepStore, config: MailConfig) -> MailExpirySweeper | None:
+def build_sweeper(store: SweepStore, config: MailConfig, owned: OwnedShards | None = None) -> MailExpirySweeper | None:
     """按发布轨道构建过期邮件清理器；canary 副本仅承接 RPC，停用清理循环。"""
     if not config.runs_background_work:
         return None
@@ -59,8 +68,10 @@ def build_sweeper(store: SweepStore, config: MailConfig) -> MailExpirySweeper | 
         store,
         mode=config.sweep_mode,
         retention_days=config.sweep_retention_days,
+        asset_op_retention_days=config.sweep_asset_op_retention_days,
         batch_limit=config.sweep_batch_limit,
         interval_sec=config.sweep_interval_sec,
+        owned=owned,
     )
 
 
@@ -69,6 +80,7 @@ async def open_service(
     protocol: Protocol,
     stack: AsyncExitStack,
     *,
+    node_uuid: str,
     etcd_directory: EtcdDirectory | None = None,
     environ=None,
 ) -> tuple[MailService, SqlMailStore, AssetDeliveryLoop | None, MailExpirySweeper | None]:
@@ -107,16 +119,12 @@ async def open_service(
         role_directory=role_directory,
         limits=config.limits,
     )
-    if config.bootstrap_schema:
-        await store.bootstrap()
-    await store.verify_schema()
+    await require_schema(pool, "mail")
 
     player_redis = None
     player_redis_url = config.effective_player_redis
     if player_redis_url:
-        from redis.asyncio import Redis
-
-        player_redis = Redis.from_url(player_redis_url, decode_responses=False)
+        player_redis = open_player_redis(player_redis_url, cluster=config.redis_cluster)
         stack.push_async_callback(player_redis.aclose)
 
     notifier: MailNotifier | None = None
@@ -150,6 +158,9 @@ async def open_service(
         allow_unapproved=config.admin_allow_unapproved,
     )
 
+    def owned_shards(kind: str) -> OwnedShards:
+        return OwnedShards(partial(owned_work_shards, etcd_directory, MAIL_NODE_TYPE, node_uuid, kind, zone=config.zone_id))
+
     asset_loop: AssetDeliveryLoop | None = None
     if config.runs_background_work and player_redis is not None and etcd_directory is not None:
         resolver = RedisEtcdSceneResolver(protocol, player_redis, etcd_directory)
@@ -164,14 +175,15 @@ async def open_service(
             interval_sec=config.asset_loop_interval_sec,
             batch=config.asset_loop_batch,
             workers=config.asset_loop_workers,
+            owned=owned_shards("mail-assetop:"),
         )
 
-    sweeper = build_sweeper(store, config)
+    sweeper = build_sweeper(store, config, owned_shards(SWEEP_KIND) if etcd_directory is not None else None)
     return service, store, asset_loop, sweeper
 
 
 async def run(settings: Settings) -> None:
-    """运行 mail 节点直至收到 SIGTERM 或 etcd 租约失效。"""
+    """运行 mail 节点直至收到 SIGTERM，或节点号被别的进程接走。"""
     protocol = Protocol()
     config = MailConfig.from_settings(settings)
     loop = asyncio.get_running_loop()
@@ -195,7 +207,7 @@ async def run(settings: Settings) -> None:
             stack.push_async_callback(scene_directory.close)
 
             service, store, asset_loop, sweeper = await open_service(
-                config, protocol, stack, etcd_directory=scene_directory
+                config, protocol, stack, node_uuid=info.node_uuid, etcd_directory=scene_directory
             )
 
             kill_switch = KillSwitch(protocol, info)
@@ -218,7 +230,11 @@ async def run(settings: Settings) -> None:
                 if asset_loop is not None:
                     t_asset = asyncio.create_task(asset_loop.run(stop_event=stop), name="mail-asset-loop")
                     bg_tasks.append(t_asset)
-                    stack.callback(t_asset.cancel)
+                    stack.push_async_callback(_stop, t_asset)
+                    t_pending = asyncio.create_task(
+                        asset_loop.metrics.watch_pending(store._pool, "mail_asset_op", asset_loop._owned), name="mail-asset-pending"
+                    )
+                    stack.push_async_callback(_stop, t_pending)
                 if sweeper is not None:
                     t_sweep = asyncio.create_task(sweeper.run(stop_event=stop), name="mail-sweep-loop")
                     bg_tasks.append(t_sweep)
@@ -239,7 +255,7 @@ async def run(settings: Settings) -> None:
 
             logger.info(
                 "mail ready node_id=%d zone=%d grpc=%s:%d ttl=%d track=%s",
-                config.node_id,
+                info.node_id,
                 config.zone_id,
                 config.advertise_host,
                 port,

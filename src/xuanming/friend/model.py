@@ -33,6 +33,9 @@ REQUEST_STATUS_PENDING = 1
 REQUEST_STATUS_ACCEPTED = 2
 REQUEST_STATUS_REJECTED = 3
 
+# 注销清理一批（一个事务）最多多少条语句。
+PURGE_BATCH_STATEMENTS = 200
+
 # 玩家会话状态（playerlocator.PlayerSessionState）
 SESSION_STATE_ONLINE = 1
 

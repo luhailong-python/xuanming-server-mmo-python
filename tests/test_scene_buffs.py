@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 
 from xuanming.data import ConfigTables
-from xuanming.nodes.scene_buffs import IMMUNE, NO_BUFF, SUCCESS, SceneBuffs
+from xuanming.nodes.scene_buffs import IMMUNE, NO_BUFF, SceneBuffs
 from xuanming.protocol import Protocol
 
 
@@ -47,10 +47,10 @@ def test_realtime_stacking_does_not_extend_expiration_and_keeps_caster_domains()
     buffs = _buffs(clock, {"id": 100, "duration": 3, "no_caster": 1, "max_layer": 2},
                   {"id": 101, "duration": -1, "max_layer": 2})
     error, buff = buffs.add(actor, 100, caster=1)
-    assert error == SUCCESS and buff != NO_BUFF
+    assert error == 0 and buff != NO_BUFF
     clock.now += 1
-    assert buffs.add(actor, 100, caster=2) == (SUCCESS, NO_BUFF)
-    assert buffs.add(actor, 100, caster=3) == (SUCCESS, NO_BUFF)
+    assert buffs.add(actor, 100, caster=2) == (0, NO_BUFF)
+    assert buffs.add(actor, 100, caster=3) == (0, NO_BUFF)
     assert [(entry.id, entry.layer, entry.caster, entry.processed_caster) for entry in buffs.entries(actor)] == [(buff, 2, 1, 0)]
     buffs.add(actor, 101, caster=0)
     buffs.add(actor, 101, caster=0)
@@ -74,7 +74,7 @@ def test_realtime_immunity_discharge_and_stealth_source_reference_count():
     buffs.add(actor, 100, caster=2)
     buffs.remove(actor, first)
     assert transitions == [True]
-    assert buffs.add(actor, 101) == (SUCCESS, NO_BUFF)
+    assert buffs.add(actor, 101) == (0, NO_BUFF)
     assert transitions == [True, False]
     buffs.add(actor, 100)
     clock.now += 6
@@ -140,6 +140,28 @@ def test_realtime_next_damage_bonus_consumes_and_creates_target_sub_buff():
     snapshot = buffs.protocol.message("BattlePlayerSnapshot", player_id=2)
     buffs.snapshot(target, snapshot)
     assert snapshot.buffs[0].caster_id == 0 and snapshot.buffs[0].remain_rounds == 1
+
+
+def test_self_state_changed_while_frozen_is_pushed_once_after_unfreezing():
+    actor, clock, frozen = _Actor(11), _Clock(), set()
+    buffs = _buffs(clock, {"id": 100, "duration": 2, "buff_type": 31},
+                   apply_allowed=lambda actor: actor.entity not in frozen)
+    pushes = []
+    buffs.self_state_changed = lambda a, act, cmb, seq: pushes.append((act, cmb, seq))
+    buffs.set_action_state(actor, 1)
+    buffs.add(actor, 100)
+    assert pushes == [(0b10, 0, 1), (0b10, 0b10, 2)]
+
+    # 冻结(换图交接、回合战斗)期间跟随被摘掉、沉默到期:都不推;放开后的下一步补推一次最终状态。
+    frozen.add(actor.entity)
+    buffs.set_action_state(actor, 1, False)
+    clock.now += 2
+    buffs.tick(2)
+    assert len(pushes) == 2
+    frozen.clear()
+    buffs.tick(0.05)
+    buffs.tick(0.05)
+    assert pushes[2:] == [(0, 0, 3)]
 
 
 def test_normalized_action_mutex_exit_hooks_and_self_state_sync():

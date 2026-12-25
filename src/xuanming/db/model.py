@@ -13,6 +13,8 @@ from enum import IntEnum
 
 from google.protobuf.message import DecodeError
 
+from .metrics import AUDIT_SKIPPED
+
 logger = logging.getLogger(__name__)
 
 # common.base.eNodeType.PlayerStoreNodeService
@@ -39,33 +41,10 @@ MAX_AUDIT_SNAPSHOT_BYTES = 4 << 20
 MAX_AUDIT_TRANSACTION_LOG_BYTES = 64 << 10
 
 # 审计发件箱分片与批写参数
-AUDIT_OUTBOX_TABLE = "player_audit_outbox"
 AUDIT_OUTBOX_SHARDS = 16
 AUDIT_OUTBOX_INSERT_BATCH = 1000
 AUDIT_KIND_TRANSACTION_LOG = 1
 AUDIT_KIND_PLAYER_SNAPSHOT = 2
-
-# 建表/验表必备列清单（与 config/db_schema.sql 一致）
-REQUIRED_PLAYER_STORE_COLUMNS = (
-    "player_id",
-    "kind",
-    "owner_epoch",
-    "save_seq",
-    "schema_gen",
-    "holder_instance",
-    "released",
-    "payload",
-    "claim_seq",
-)
-REQUIRED_AUDIT_OUTBOX_COLUMNS = (
-    "shard",
-    "kind",
-    "created_ms",
-    "player_id",
-    "record_id",
-    "save_seq",
-    "payload",
-)
 
 
 class SaveResult(IntEnum):
@@ -175,8 +154,24 @@ def storage_db_name(storage_id: int) -> str:
 
 
 def audit_shard_of(player_id: int) -> int:
-    """计算玩家在审计发件箱中的分片号。"""
-    return player_id % AUDIT_OUTBOX_SHARDS
+    """玩家在审计发件箱中的片号：先打散（Go ``inboxshard.Mix64``）再取模。
+
+    存档库按 player_id % 64 落库，直接取模的话同一个库里全部玩家只用到一片。
+    """
+    mask = (1 << 64) - 1
+    x = player_id & mask
+    x = (x ^ x >> 30) * 0xBF58476D1CE4E5B9 & mask
+    x = (x ^ x >> 27) * 0x94D049BB133111EB & mask
+    return (x ^ x >> 31) % AUDIT_OUTBOX_SHARDS
+
+
+def is_fencing_release(decision: SaveResult, rows, detached: bool) -> bool:
+    """实体已经没了的空行释放判成 UNCLAIMED 时，改为围住写权行并释放（Go ``fenceDetachedRelease``）。
+
+    请求方是路由给这一代的持有者，只是没认领过。不围住的话写权行停在旧持有者、released=0，自动放弃要等玩家下次登录。
+    带落点的释放和带数据行的存盘照旧回 UNCLAIMED：库里另有合法持有者，围住会丢掉它的进度。
+    """
+    return decision == SaveResult.UNCLAIMED and detached and not rows
 
 
 def validate_claim_request(player_id: int, owner_epoch: int, instance_id: bytes) -> ClaimResult:
@@ -273,6 +268,7 @@ def prepare_transaction_log_records(player_id: int, save_seq: int, entries: Sequ
     for entry in entries:
         tx_id = int(entry.tx_id)
         if tx_id == 0:
+            AUDIT_SKIPPED.inc(reason="invalid")
             logger.error(
                 "audit_outbox skipped transaction log reason=invalid tx_id=0 player_id=%d save_seq=%d",
                 player_id,
@@ -281,6 +277,7 @@ def prepare_transaction_log_records(player_id: int, save_seq: int, entries: Sequ
             continue
         payload = entry.SerializeToString(deterministic=True)
         if len(payload) > MAX_AUDIT_TRANSACTION_LOG_BYTES:
+            AUDIT_SKIPPED.inc(reason="too_large")
             logger.error(
                 "audit_outbox skipped transaction log reason=too_large tx_id=%d player_id=%d bytes=%d limit=%d",
                 tx_id,
@@ -353,6 +350,7 @@ def prepare_snapshot_records(
             protocol, player_id, schema_gen, req_entry, all_rows, now_sec
         )
         if reason:
+            AUDIT_SKIPPED.inc(reason=reason)
             logger.error(
                 "audit_outbox skipped snapshot reason=%s snapshot_id=%d trigger=%d player_id=%d save_seq=%d",
                 reason,

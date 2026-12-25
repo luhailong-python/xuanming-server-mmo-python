@@ -12,14 +12,14 @@ import logging
 import random
 import re
 import time
-from collections.abc import Awaitable, Callable, Sequence
-from pathlib import Path
-from typing import TypeVar
+from collections.abc import Awaitable, Callable, Collection, Sequence
+from typing import Any, TypeVar
 
 import aiomysql
 import pymysql
 
 from .. import portal_sql
+from ..data.id_segments import mod_shard_filter, work_shard, work_shard_filter
 from ..protocol import Protocol
 from .errors import (
     GuildAssetPendingError,
@@ -38,20 +38,25 @@ from .model import (
     ApplicationRow,
     AssetOpRow,
     COUNTER_KIND_ACTIVITY,
+    EMBLEM_REFUND_OWED,
+    EmblemRefundOwed,
     GuildData,
     GuildTableCatalog,
     MemberData,
     MergedZones,
     OP_KIND_ACTIVITY_REWARD,
     OP_KIND_DONATE,
+    OP_KIND_EMBLEM_UNLOCK,
     OP_STATUS_ABANDONED,
     OP_STATUS_APPLIED,
     OP_STATUS_APPLIED_PARTIAL,
     OP_STATUS_PENDING,
     OP_STATUS_REJECTED,
+    PlayerGuild,
     RANK_LEADER,
     REJECTED_REWARD_WINDOW_MS,
     ROLE_BLOCKER_ASSET_OP,
+    ROLE_BLOCKER_EMBLEM_REFUND_OWED,
     ROLE_BLOCKER_GUILD_LEADER,
     ROLE_BLOCKER_GUILD_MEMBER,
     ROLE_BLOCKER_TRIAL_LAUNCH_ROLE,
@@ -62,7 +67,8 @@ from .model import (
     TRIAL_BATTLE_STATE_STARTED,
     TRIAL_LAUNCH_ROLE_RELEASED,
     TRIAL_LAUNCH_STATE_PREPARED,
-    TRIAL_LAUNCH_STATE_TERMINAL,
+    TRIAL_LOBBY_STATE_ENDED,
+    TRIAL_LOBBY_STATE_LAUNCHING,
     TRIAL_LOBBY_STATE_PENDING,
     TrialBattleRecord,
     TrialLaunchRecord,
@@ -77,7 +83,10 @@ from .model import (
     valid_role_fence_state,
 )
 from .store import (
+    ACTIVITY_PROGRESS_CLEANUP_ROWS,
     GuildStoreCore,
+    PERIOD_ROW_MIN_AGE_MS,
+    PURGEABLE_OP_STATUSES,
     QuietWitness,
     RoleFenceDirectory,
     _DuplicateKeyError,
@@ -85,17 +94,18 @@ from .store import (
     _TxCommitThen,
     _TxRollbackReturn,
 )
+from .war_rows import WAR_TABLES, WarTable
+from .war_rules import SETTLED_ROW_RETENTION_MS
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_FILE = Path(__file__).resolve().parents[3] / "config" / "guild_schema.sql"
 DB_NOW_MS = "CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS UNSIGNED)"
 RETRYABLE_ERRORS = (1213, 9007)
 LOCK_WAIT_TIMEOUT_ERRNO = 1205
 DUP_ENTRY_ERRNO = 1062
 TX_MAX_ATTEMPTS = 3
 
-# 全部核心表清单（启动期 verify_schema 校验）
+# 代码用到的表，用例核对它们都在 config/guild_schema.sql 里声明了（库里有没有由启动时的 require_schema 核对）。
 REQUIRED_TABLES: tuple[str, ...] = (
     "role_fence",
     "guild",
@@ -114,6 +124,20 @@ REQUIRED_TABLES: tuple[str, ...] = (
     "guild_trial_reward_owed",
     "guild_client_request",
     "guild_name_hold",
+    *(table.name for table in WAR_TABLES),
+    "guild_war_credit_owed",
+    EMBLEM_REFUND_OWED.name,
+)
+
+# 删角收尾要清的个人数据，按全库锁序排列：(表, 除 player_id 外定位一行还要的主键列)。
+PLAYER_ROW_TABLES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("guild_player_op_seq", ("stream",)),
+    ("guild_daily_counter", ("counter_kind", "ref_id", "period_key")),
+    ("guild_client_request", ("client_request_id",)),
+    ("guild_war_garrison", ("guild_id", "slot_index")),
+    ("guild_war_player_state", ()),
+    ("guild_war_credit_owed", ("op_id",)),
+    (EMBLEM_REFUND_OWED.name, ("purchase_op_id",)),
 )
 
 # SQL 常量（保留与 Go data 包一致的索引提示、列序与 UNHEX 绑定）
@@ -171,17 +195,15 @@ SQL_UPSERT_COUNTER_WITH_LIMIT = (
     "`used_count`=IF(`used_count`+%s<=%s,`used_count`+%s,`used_count`)"
 )
 
+# guild_asset_op 在 TiDB 上按 player_id 分区、主键是 (op_id, player_id)：按主键的语句都带两列，只读一个分区。
 SQL_RESOLVE_ASSET_OP = (
     "UPDATE `guild_asset_op` SET `status`=%s,`resolved_by`=%s,`resolve_reason`=%s,"
     "`lease_until_ms`=0,`lease_token`=0,`next_attempt_ms`=%s,`updated_ms`=%s "
-    "WHERE `op_id`=%s AND `status`=%s"
+    "WHERE `op_id`=%s AND `player_id`=%s AND `status`=%s"
 )
 # 静默人工终结要求 lease_until_ms / last_send_ms / attempts 均与读证据时一致（对齐 Go asset_store.go）。
 SQL_RESOLVE_ASSET_OP_QUIET = (
     SQL_RESOLVE_ASSET_OP + " AND `lease_until_ms`=%s AND `last_send_ms`=%s AND `attempts`=%s"
-)
-SQL_COUNT_WAR_CREDIT_OWED_CAPPED = (
-    "SELECT COUNT(*) FROM (SELECT 1 FROM `guild_war_credit_owed` LIMIT %s) AS capped"
 )
 
 T = TypeVar("T")
@@ -341,14 +363,6 @@ def _scan_trial_reward_owed(row) -> TrialOwedRewardRecord:
     )
 
 
-def load_schema_statements(schema_path: Path = SCHEMA_FILE) -> list[str]:
-    """解析 config/guild_schema.sql 中的全部幂等 CREATE TABLE 语句。"""
-    text = schema_path.read_text(encoding="utf-8")
-    lines = [line for line in text.splitlines() if not line.lstrip().startswith("--")]
-    cleaned = "\n".join(lines)
-    return [stmt.strip() for stmt in cleaned.split(";") if stmt.strip()]
-
-
 async def open_pool(
     *,
     host: str,
@@ -360,7 +374,7 @@ async def open_pool(
     minsize: int = 1,
 ):
     """创建 aiomysql 连接池，固定 READ-COMMITTED 与 innodb_lock_wait_timeout=1，禁用 CLIENT_FOUND_ROWS。"""
-    return await aiomysql.create_pool(
+    return portal_sql.track_pool("guild", await aiomysql.create_pool(
         host=host,
         port=port,
         user=user,
@@ -371,8 +385,8 @@ async def open_pool(
         autocommit=False,
         charset="utf8mb4",
         client_flag=0,
-        init_command="SET SESSION transaction_isolation='READ-COMMITTED', innodb_lock_wait_timeout=1",
-    )
+        init_command=f"SET SESSION transaction_isolation='READ-COMMITTED', innodb_lock_wait_timeout=1, {portal_sql.STRICT_MODE}",
+    ))
 
 
 class _SqlTx:
@@ -442,9 +456,7 @@ class _SqlTx:
             ),
             (
                 ROLE_BLOCKER_TRIAL_LAUNCH_ROLE,
-                "SELECT r.request_id FROM `guild_trial_launch_role` r LEFT JOIN `guild_trial_launch` l "
-                "ON l.request_id=r.request_id WHERE r.player_id=%s "
-                "AND (r.state IS NULL OR r.state<>2 OR l.request_id IS NULL OR l.state IS NULL OR l.state<>3) "
+                "SELECT request_id FROM `guild_trial_launch_role` WHERE player_id=%s AND (state IS NULL OR state<>2) "
                 "LIMIT 1 FOR UPDATE",
             ),
             (
@@ -457,6 +469,11 @@ class _SqlTx:
             (
                 ROLE_BLOCKER_WAR_CREDIT_OWED,
                 "SELECT op_id FROM `guild_war_credit_owed` WHERE player_id=%s LIMIT 1 FOR UPDATE",
+            ),
+            (
+                # 必须排在指令之后查：买断指令离开 PENDING 与插本行是同一次提交，先查指令再查本行，怎么交错都至少撞上一条。
+                ROLE_BLOCKER_EMBLEM_REFUND_OWED,
+                "SELECT purchase_op_id FROM `guild_emblem_refund_owed` WHERE player_id=%s LIMIT 1 FOR UPDATE",
             ),
         )
         for blocker, sql in checks:
@@ -635,8 +652,7 @@ class _SqlTx:
             return
         bit = 1 << (emblem_id - 1)
         await self._cur.execute(
-            "UPDATE `guild` SET `unlocked_emblem_bits`=`unlocked_emblem_bits`|%s,"
-            "`emblem_skin_id`=IF(`emblem_skin_id`=0,%s,`emblem_skin_id`) WHERE `guild_id`=%s",
+            "UPDATE `guild` SET `unlocked_emblem_bits`=`unlocked_emblem_bits`|%s,`emblem_skin_id`=%s WHERE `guild_id`=%s",
             (bit, emblem_id, guild_id),
         )
 
@@ -650,9 +666,28 @@ class _SqlTx:
         await self._cur.execute("DELETE FROM `guild` WHERE `guild_id`=%s", (guild_id,))
         return self._cur.rowcount == 1
 
+    async def get_guild_names(self, guild_ids: Collection[int]) -> dict[int, str]:
+        if not guild_ids:
+            return {}
+        marks = ",".join(["%s"] * len(guild_ids))
+        await self._cur.execute(
+            f"SELECT `guild_id`,`name` FROM `guild` WHERE `guild_id` IN ({marks})", tuple(guild_ids)
+        )
+        return {int(row[0]): _to_str(row[1]) for row in await self._cur.fetchall()}
+
     async def list_guild_zones(self) -> list[int]:
-        await self._cur.execute("SELECT DISTINCT `zone_id` FROM `guild`")
-        return [int(r[0]) for r in await self._cur.fetchall() if int(r[0]) > 0]
+        # 沿 zone_id 索引一个区跳一次：每次只读一行，读量只随区数涨，不随帮会数涨。
+        zones: list[int] = []
+        zone_id = 0
+        while True:
+            await self._cur.execute(
+                "SELECT `zone_id` FROM `guild` WHERE `zone_id`>%s ORDER BY `zone_id` LIMIT 1", (zone_id,)
+            )
+            row = await self._cur.fetchone()
+            if row is None:
+                return zones
+            zone_id = int(row[0])
+            zones.append(zone_id)
 
     async def list_rank_rows(self) -> list[tuple[int, int, int, int]]:
         await self._cur.execute("SELECT `guild_id`,`zone_id`,`score`,`score_version` FROM `guild`")
@@ -697,6 +732,19 @@ class _SqlTx:
         await self._cur.execute("SELECT `guild_id` FROM `guild_member` WHERE `player_id`=%s", (player_id,))
         row = await self._cur.fetchone()
         return 0 if row is None else int(row[0])
+
+    async def get_guilds_of_players(self, player_ids: Collection[int]) -> dict[int, PlayerGuild]:
+        if not player_ids:
+            return {}
+        marks = ",".join(["%s"] * len(player_ids))
+        await self._cur.execute(
+            "SELECT m.`player_id`,g.`guild_id`,g.`name`,g.`zone_id` FROM `guild_member` m "
+            f"JOIN `guild` g ON g.`guild_id`=m.`guild_id` WHERE m.`player_id` IN ({marks})",
+            tuple(player_ids),
+        )
+        return {
+            int(row[0]): PlayerGuild(int(row[1]), _to_str(row[2]), int(row[3])) for row in await self._cur.fetchall()
+        }
 
     async def get_member_role(self, guild_id: int, player_id: int) -> int | None:
         await self._cur.execute(
@@ -1009,88 +1057,108 @@ class _SqlTx:
                 raise _DuplicateKeyError(str(exc), _dup_key_name(exc)) from exc
             raise
 
-    async def get_asset_op(self, op_id: int) -> AssetOpRow | None:
-        await self._cur.execute(f"SELECT {SQL_ASSET_OP_COLUMNS} FROM `guild_asset_op` WHERE `op_id`=%s", (op_id,))
+    async def find_asset_op_owners(self, op_id: int) -> list[int]:
+        # 有意读全部分区：只知道 op_id 的人工入口先查这行属于哪个玩家。至多读两行，第二行说明 op_id 已不唯一。
+        await self._cur.execute("SELECT `player_id` FROM `guild_asset_op` WHERE `op_id`=%s LIMIT 2", (op_id,))
+        return [int(r[0]) for r in await self._cur.fetchall()]
+
+    async def get_asset_op(self, op_id: int, player_id: int) -> AssetOpRow | None:
+        await self._cur.execute(
+            f"SELECT {SQL_ASSET_OP_COLUMNS} FROM `guild_asset_op` WHERE `op_id`=%s AND `player_id`=%s",
+            (op_id, player_id),
+        )
         row = await self._cur.fetchone()
         return None if row is None else _scan_asset_op(row)
 
-    async def lock_asset_op(self, op_id: int) -> AssetOpRow | None:
+    async def lock_asset_op(self, op_id: int, player_id: int) -> AssetOpRow | None:
         await self._cur.execute(
-            f"SELECT {SQL_ASSET_OP_COLUMNS} FROM `guild_asset_op` WHERE `op_id`=%s FOR UPDATE", (op_id,)
+            f"SELECT {SQL_ASSET_OP_COLUMNS} FROM `guild_asset_op` WHERE `op_id`=%s AND `player_id`=%s FOR UPDATE",
+            (op_id, player_id),
         )
         row = await self._cur.fetchone()
         return None if row is None else _scan_asset_op(row)
 
     async def list_due_asset_ops(
         self, now_ms: int, limit: int, owned_shards: frozenset[int] | None = None
-    ) -> list[int]:
+    ) -> list[tuple[int, int]]:
         if limit <= 0:
             return []
-        shard_clause = ""
-        shard_args: tuple[int, ...] = ()
+        shard_clause, shard_args = "", ()
         if owned_shards is not None:
-            if not owned_shards:
-                return []
-            marks = ",".join(["%s"] * len(owned_shards))
-            shard_clause = f" AND (`player_id` % 64) IN ({marks})"
-            shard_args = tuple(sorted(owned_shards))
+            condition, shard_args = work_shard_filter("MOD(`player_id`,64)", owned_shards)
+            shard_clause = f" AND {condition}"
         half = max(1, limit // 2)
         await self._cur.execute(
-            "SELECT `op_id` FROM `guild_asset_op` "
+            "SELECT `op_id`,`player_id` FROM `guild_asset_op` "
             f"WHERE `status`=%s AND `next_attempt_ms`<=%s AND `lease_until_ms`<=%s AND `attempts`<%s{shard_clause} "
             "ORDER BY `next_attempt_ms` ASC, `op_id` ASC LIMIT %s",
             (OP_STATUS_PENDING, now_ms, now_ms, ASSET_OP_FRESH_ATTEMPT_LIMIT, *shard_args, half),
         )
-        out = [int(r[0]) for r in await self._cur.fetchall()]
+        out = [(int(r[0]), int(r[1])) for r in await self._cur.fetchall()]
         rem = limit - len(out)
         if rem > 0:
             await self._cur.execute(
-                "SELECT `op_id` FROM `guild_asset_op` "
+                "SELECT `op_id`,`player_id` FROM `guild_asset_op` "
                 f"WHERE `status`=%s AND `next_attempt_ms`<=%s AND `lease_until_ms`<=%s AND `attempts`>=%s{shard_clause} "
                 "ORDER BY `next_attempt_ms` ASC, `op_id` ASC LIMIT %s",
                 (OP_STATUS_PENDING, now_ms, now_ms, ASSET_OP_FRESH_ATTEMPT_LIMIT, *shard_args, rem),
             )
-            out.extend(int(r[0]) for r in await self._cur.fetchall())
+            out.extend((int(r[0]), int(r[1])) for r in await self._cur.fetchall())
         rem = limit - len(out)
         if rem > 0:
             await self._cur.execute(
-                "SELECT `op_id` FROM `guild_asset_op` "
+                "SELECT `op_id`,`player_id` FROM `guild_asset_op` "
                 f"WHERE `status`=%s AND `next_attempt_ms`<=%s AND `lease_until_ms`<=%s AND `attempts`<%s{shard_clause} "
                 "ORDER BY `next_attempt_ms` ASC, `op_id` ASC LIMIT %s",
                 (OP_STATUS_PENDING, now_ms, now_ms, ASSET_OP_FRESH_ATTEMPT_LIMIT, *shard_args, limit),
             )
             picked = set(out)
-            for (oid,) in await self._cur.fetchall():
-                oid_int = int(oid)
-                if oid_int not in picked:
-                    out.append(oid_int)
-                    picked.add(oid_int)
+            for oid, pid in await self._cur.fetchall():
+                key = (int(oid), int(pid))
+                if key not in picked:
+                    out.append(key)
+                    picked.add(key)
                     if len(out) >= limit:
                         break
         return out
 
-    async def claim_asset_op(
-        self, op_id: int, now_ms: int, lease_until_ms: int, lease_token: int
-    ) -> AssetOpRow | None:
+    async def list_pending_asset_ops(self, player_id: int, limit: int) -> list[int]:
         await self._cur.execute(
-            "UPDATE `guild_asset_op` SET `lease_until_ms`=%s,`lease_token`=%s,`updated_ms`=%s "
-            "WHERE `op_id`=%s AND `status`=%s AND `lease_until_ms`<=%s",
-            (lease_until_ms, lease_token, now_ms, op_id, OP_STATUS_PENDING, now_ms),
+            "SELECT `op_id` FROM `guild_asset_op` WHERE `player_id`=%s AND `status`=%s "
+            "ORDER BY `created_ms`,`op_id` LIMIT %s",
+            (player_id, OP_STATUS_PENDING, limit),
+        )
+        return [int(row[0]) for row in await self._cur.fetchall()]
+
+    async def claim_asset_op(
+        self, op_id: int, player_id: int, now_ms: int, lease_until_ms: int, lease_token: int
+    ) -> AssetOpRow | None:
+        # last_send_ms 是最后一次可能的发送：上一个租约没正常收尾（发完请求就崩溃）时到期时刻还留着，那次发送一定早于它。
+        # 它必须写在最前：MySQL 从左到右求值，后面的列一改就读不到旧值了。
+        await self._cur.execute(
+            "UPDATE `guild_asset_op` SET `last_send_ms`="
+            "GREATEST(IF(`last_send_ms`=0,GREATEST(`created_ms`,`updated_ms`),`last_send_ms`),`lease_until_ms`),"
+            "`lease_until_ms`=%s,`lease_token`=%s,`updated_ms`=%s "
+            "WHERE `op_id`=%s AND `player_id`=%s AND `status`=%s AND `lease_until_ms`<=%s",
+            (lease_until_ms, lease_token, now_ms, op_id, player_id, OP_STATUS_PENDING, now_ms),
         )
         if self._cur.rowcount != 1:
             return None
-        return await self.get_asset_op(op_id)
+        return await self.get_asset_op(op_id, player_id)
 
-    async def mark_asset_op_poison(self, op_id: int, lease_token: int, poison_until_ms: int, now_ms: int) -> None:
+    async def mark_asset_op_poison(
+        self, op_id: int, player_id: int, lease_token: int, poison_until_ms: int, now_ms: int
+    ) -> None:
         await self._cur.execute(
             "UPDATE `guild_asset_op` SET `next_attempt_ms`=%s,`lease_until_ms`=0,`lease_token`=0,`updated_ms`=%s "
-            "WHERE `op_id`=%s AND `status`=%s AND `lease_token`=%s",
-            (poison_until_ms, now_ms, op_id, OP_STATUS_PENDING, lease_token),
+            "WHERE `op_id`=%s AND `player_id`=%s AND `status`=%s AND `lease_token`=%s",
+            (poison_until_ms, now_ms, op_id, player_id, OP_STATUS_PENDING, lease_token),
         )
 
     async def reschedule_asset_op(
         self,
         op_id: int,
+        player_id: int,
         lease_token: int,
         next_attempt_ms: int,
         outcome: int,
@@ -1103,7 +1171,7 @@ class _SqlTx:
             await self._cur.execute(
                 "UPDATE `guild_asset_op` SET `attempts`=`attempts`+1,`next_attempt_ms`=%s,"
                 "`last_outcome`=%s,`last_reason`=%s,`durable`=%s,`lease_until_ms`=0,`lease_token`=0,`updated_ms`=%s "
-                "WHERE `op_id`=%s AND `status`=%s AND `lease_token`=%s",
+                "WHERE `op_id`=%s AND `player_id`=%s AND `status`=%s AND `lease_token`=%s",
                 (
                     next_attempt_ms,
                     outcome,
@@ -1111,6 +1179,7 @@ class _SqlTx:
                     1 if durable else 0,
                     now_ms,
                     op_id,
+                    player_id,
                     OP_STATUS_PENDING,
                     lease_token,
                 ),
@@ -1119,8 +1188,8 @@ class _SqlTx:
             await self._cur.execute(
                 "UPDATE `guild_asset_op` SET `attempts`=`attempts`+1,`next_attempt_ms`=%s,"
                 "`last_outcome`=%s,`last_reason`=%s,`durable`=%s,`lease_until_ms`=0,`lease_token`=0,"
-                "`last_send_ms`=%s,`updated_ms`=%s "
-                "WHERE `op_id`=%s AND `status`=%s AND `lease_token`=%s",
+                "`last_send_ms`=GREATEST(`last_send_ms`,%s),`updated_ms`=%s "
+                "WHERE `op_id`=%s AND `player_id`=%s AND `status`=%s AND `lease_token`=%s",
                 (
                     next_attempt_ms,
                     outcome,
@@ -1129,6 +1198,7 @@ class _SqlTx:
                     now_ms,
                     now_ms,
                     op_id,
+                    player_id,
                     OP_STATUS_PENDING,
                     lease_token,
                 ),
@@ -1138,6 +1208,7 @@ class _SqlTx:
     async def finalize_asset_op_cas(
         self,
         op_id: int,
+        player_id: int,
         final_status: int,
         last_outcome: int,
         last_reason: int,
@@ -1147,7 +1218,7 @@ class _SqlTx:
         await self._cur.execute(
             "UPDATE `guild_asset_op` SET `status`=%s,`durable`=1,`last_outcome`=%s,`last_reason`=%s,"
             "`reason_tip_id`=%s,`next_attempt_ms`=%s,`lease_until_ms`=0,`lease_token`=0,`updated_ms`=%s "
-            "WHERE `op_id`=%s AND `status`=%s",
+            "WHERE `op_id`=%s AND `player_id`=%s AND `status`=%s",
             (
                 final_status,
                 last_outcome,
@@ -1156,22 +1227,41 @@ class _SqlTx:
                 now_ms,
                 now_ms,
                 op_id,
+                player_id,
                 OP_STATUS_PENDING,
             ),
         )
         return self._cur.rowcount == 1
 
-    async def abandon_asset_op_cas(self, op_id: int, lease_token: int, now_ms: int) -> bool:
+    async def abandon_asset_op_cas(self, op_id: int, player_id: int, lease_token: int, now_ms: int) -> bool:
         await self._cur.execute(
-            "UPDATE `guild_asset_op` SET `status`=%s,`lease_until_ms`=0,`lease_token`=0,`updated_ms`=%s "
-            "WHERE `op_id`=%s AND `status`=%s AND `lease_token`=%s",
-            (OP_STATUS_ABANDONED, now_ms, op_id, OP_STATUS_PENDING, lease_token),
+            "UPDATE `guild_asset_op` SET `status`=%s,`next_attempt_ms`=%s,`lease_until_ms`=0,`lease_token`=0,"
+            "`updated_ms`=%s WHERE `op_id`=%s AND `player_id`=%s AND `status`=%s AND `lease_token`=%s",
+            (OP_STATUS_ABANDONED, now_ms, now_ms, op_id, player_id, OP_STATUS_PENDING, lease_token),
         )
         return self._cur.rowcount == 1
+
+    async def list_abandon_candidates(
+        self, created_before_ms: int, after_op_id: int, limit: int
+    ) -> list[tuple[int, int]]:
+        await self._cur.execute(
+            "SELECT `op_id`,`player_id` FROM `guild_asset_op` "
+            "WHERE `status`=%s AND `created_ms`<%s AND `op_id`>%s ORDER BY `op_id` LIMIT %s",
+            (OP_STATUS_PENDING, created_before_ms, after_op_id, limit),
+        )
+        return [(int(row[0]), int(row[1])) for row in await self._cur.fetchall()]
+
+    async def release_asset_op_lease(self, op_id: int, player_id: int, lease_token: int, now_ms: int) -> None:
+        await self._cur.execute(
+            "UPDATE `guild_asset_op` SET `lease_until_ms`=0,`lease_token`=0,`updated_ms`=%s "
+            "WHERE `op_id`=%s AND `player_id`=%s AND `status`=%s AND `lease_token`=%s",
+            (now_ms, op_id, player_id, OP_STATUS_PENDING, lease_token),
+        )
 
     async def resolve_asset_op_manual_cas(
         self,
         op_id: int,
+        player_id: int,
         final_status: int,
         operator: str,
         reason: str,
@@ -1181,7 +1271,7 @@ class _SqlTx:
         if witness is None:
             await self._cur.execute(
                 SQL_RESOLVE_ASSET_OP,
-                (final_status, operator, reason, now_ms, now_ms, op_id, OP_STATUS_PENDING),
+                (final_status, operator, reason, now_ms, now_ms, op_id, player_id, OP_STATUS_PENDING),
             )
         else:
             await self._cur.execute(
@@ -1193,6 +1283,7 @@ class _SqlTx:
                     now_ms,
                     now_ms,
                     op_id,
+                    player_id,
                     OP_STATUS_PENDING,
                     witness.lease_until_ms,
                     witness.last_send_ms,
@@ -1217,25 +1308,52 @@ class _SqlTx:
         )
         return [_scan_asset_op(r) for r in await self._cur.fetchall()]
 
-    async def accelerate_donation_deadlines(self, guild_id: int, player_ids: Sequence[int], now_ms: int) -> None:
-        if not player_ids:
-            return
-        marks = ",".join(["%s"] * len(player_ids))
-        await self._cur.execute(
-            f"SELECT `op_id` FROM `guild_asset_op` WHERE `player_id` IN ({marks}) "
-            "AND `stream`=%s AND `status`=%s AND `guild_id`=%s AND `kind`=%s AND `deadline_ms`>%s ORDER BY `op_id`",
-            (*player_ids, ASSET_STREAM_GUILD_DEBIT, OP_STATUS_PENDING, guild_id, OP_KIND_DONATE, now_ms),
-        )
-        op_ids = [int(r[0]) for r in await self._cur.fetchall()]
-        for op_id in op_ids:
-            await self._cur.execute("SELECT `op_id` FROM `guild_asset_op` WHERE `op_id`=%s FOR UPDATE", (op_id,))
+    async def accelerate_donation_deadlines(
+        self, guild_id: int, player_ids: Sequence[int], now_ms: int, *, emblem_unlocks: bool = False
+    ) -> None:
+        keys: set[tuple[int, int]] = set()
+        if player_ids:
+            marks = ",".join(["%s"] * len(player_ids))
+            await self._cur.execute(
+                f"SELECT `op_id`,`player_id` FROM `guild_asset_op` WHERE `player_id` IN ({marks}) "
+                "AND `stream`=%s AND `status`=%s AND `guild_id`=%s AND `kind`=%s AND `deadline_ms`>%s",
+                (*player_ids, ASSET_STREAM_GUILD_DEBIT, OP_STATUS_PENDING, guild_id, OP_KIND_DONATE, now_ms),
+            )
+            keys.update((int(op_id), int(player_id)) for op_id, player_id in await self._cur.fetchall())
+        if emblem_unlocks:
+            # 有意读全部分区：买断绑定的是帮会，下单的帮主可能已经交接并退帮，不能按成员找。
+            await self._cur.execute(
+                "SELECT `op_id`,`player_id` FROM `guild_asset_op` "
+                "WHERE `guild_id`=%s AND `kind`=%s AND `status`=%s AND `deadline_ms`>%s",
+                (guild_id, OP_KIND_EMBLEM_UNLOCK, OP_STATUS_PENDING, now_ms),
+            )
+            keys.update((int(op_id), int(player_id)) for op_id, player_id in await self._cur.fetchall())
+        # 一个事务里给多行指令取锁只有一个方向：按主键升序。
+        for key in sorted(keys):
+            await self._cur.execute(
+                "SELECT `op_id` FROM `guild_asset_op` WHERE `op_id`=%s AND `player_id`=%s FOR UPDATE", key
+            )
             if await self._cur.fetchone() is None:
                 continue
             await self._cur.execute(
                 "UPDATE `guild_asset_op` SET `deadline_ms`=%s,`next_attempt_ms`=LEAST(`next_attempt_ms`,%s),`updated_ms`=%s "
-                "WHERE `op_id`=%s AND `status`=%s AND `deadline_ms`>%s",
-                (now_ms, now_ms, now_ms, op_id, OP_STATUS_PENDING, now_ms),
+                "WHERE `op_id`=%s AND `player_id`=%s AND `status`=%s AND `deadline_ms`>%s",
+                (now_ms, now_ms, now_ms, *key, OP_STATUS_PENDING, now_ms),
             )
+
+    async def emblem_unlock_pending(self, guild_id: int, emblem_id: int) -> bool:
+        # 有意读全部分区，理由同上面的提前截止；不加锁，免得与终结路径在同一行上反序。
+        await self._cur.execute(
+            "SELECT 1 FROM `guild_asset_op` WHERE `guild_id`=%s AND `kind`=%s AND `ref_id`=%s AND `status`=%s LIMIT 1",
+            (guild_id, OP_KIND_EMBLEM_UNLOCK, emblem_id, OP_STATUS_PENDING),
+        )
+        return await self._cur.fetchone() is not None
+
+    async def set_asset_op_reason_tip(self, op_id: int, player_id: int, reason_tip_id: int) -> None:
+        await self._cur.execute(
+            "UPDATE `guild_asset_op` SET `reason_tip_id`=%s WHERE `op_id`=%s AND `player_id`=%s",
+            (reason_tip_id, op_id, player_id),
+        )
 
     async def get_client_request_op_id(self, player_id: int, client_request_id: int) -> int | None:
         await self._cur.execute(
@@ -1413,6 +1531,19 @@ class _SqlTx:
                 "ON DUPLICATE KEY UPDATE `updated_ms`=%s",
                 (guild_id, activity_id, period_key_val, now_ms, now_ms),
             )
+        if self._cur.rowcount == 1:  # 1 = 新插入；命中已有行是 2，值没变是 0（连接没开 CLIENT_FOUND_ROWS）
+            await self._cur.execute(
+                "SELECT `activity_id`,`period_key` FROM `guild_activity_progress` WHERE `guild_id`=%s AND `activity_id`=%s "
+                "AND `period_key`<%s AND `updated_ms`<%s ORDER BY `period_key` LIMIT %s",
+                (
+                    guild_id,
+                    activity_id,
+                    period_key_val,
+                    now_ms - PERIOD_ROW_MIN_AGE_MS,
+                    ACTIVITY_PROGRESS_CLEANUP_ROWS,
+                ),
+            )
+            await self._delete_activity_progress(guild_id, await self._cur.fetchall())
         await self._cur.execute(
             "SELECT `progress_count`,`threshold_reached_ms`,`funds_granted` "
             "FROM `guild_activity_progress` WHERE `guild_id`=%s AND `activity_id`=%s AND `period_key`=%s FOR UPDATE",
@@ -1454,11 +1585,19 @@ class _SqlTx:
             "WHERE `guild_id`=%s ORDER BY `activity_id`,`period_key`",
             (guild_id,),
         )
-        for act_id, pk in await self._cur.fetchall():
-            await self._cur.execute(
-                "DELETE FROM `guild_activity_progress` WHERE `guild_id`=%s AND `activity_id`=%s AND `period_key`=%s",
-                (guild_id, int(act_id), int(pk)),
-            )
+        await self._delete_activity_progress(guild_id, await self._cur.fetchall())
+
+    async def _delete_activity_progress(self, guild_id: int, keys: Sequence[tuple[int, int]]) -> None:
+        await self._delete_keys(
+            "guild_activity_progress", ("guild_id", "activity_id", "period_key"), [(guild_id, *key) for key in keys]
+        )
+
+    async def _delete_keys(self, table: str, columns: Sequence[str], keys: Sequence[Sequence[int]]) -> int:
+        """按完整主键逐行点删，升序：一个事务里取锁只有一个方向。返回删了几行。"""
+        where = " AND ".join(f"`{column}`=%s" for column in columns)
+        for key in sorted(tuple(row) for row in keys):
+            await self._cur.execute(f"DELETE FROM `{table}` WHERE {where}", key)
+        return len(keys)
 
     async def delete_started_trial_battles_of_guild(self, guild_id: int) -> None:
         await self._cur.execute(
@@ -1505,52 +1644,49 @@ class _SqlTx:
             for aid in all_ids
         }
 
-    async def purge_player_personal_tables(self, player_id: int) -> None:
-        # 按全库表间锁序 Q < C < R 主键升序逐行点删
-        await self._cur.execute(
-            "SELECT `stream` FROM `guild_player_op_seq` WHERE `player_id`=%s ORDER BY `stream`",
-            (player_id,),
-        )
-        for (stream,) in await self._cur.fetchall():
+    async def purge_player_rows(self, player_id: int, limit: int) -> bool:
+        for table, keys in PLAYER_ROW_TABLES:
+            columns = ("player_id", *keys)
+            names = ",".join(f"`{column}`" for column in columns)
             await self._cur.execute(
-                "DELETE FROM `guild_player_op_seq` WHERE `player_id`=%s AND `stream`=%s",
-                (player_id, int(stream)),
+                f"SELECT {names} FROM `{table}` WHERE `player_id`=%s ORDER BY {names} LIMIT %s", (player_id, limit)
             )
+            if await self._delete_keys(table, columns, await self._cur.fetchall()):
+                return True
+        return False
 
+    # 三条候选读都沿各自的索引走、读满 limit 行就停，不排序：先删哪一行都一样，积压再多也不多读。
+    async def purge_client_requests(self, before_ms: int, limit: int, owned_shards: frozenset[int] | None = None) -> int:
+        mine, shards = mod_shard_filter("`player_id`", owned_shards)
         await self._cur.execute(
-            "SELECT `counter_kind`,`ref_id`,`period_key` FROM `guild_daily_counter` "
-            "WHERE `player_id`=%s ORDER BY `counter_kind`,`ref_id`,`period_key`",
-            (player_id,),
+            f"SELECT `player_id`,`client_request_id` FROM `guild_client_request` WHERE `created_ms`<%s AND {mine} LIMIT %s",
+            (before_ms, *shards, limit),
         )
-        for kind, ref_id, pk in await self._cur.fetchall():
-            await self._cur.execute(
-                "DELETE FROM `guild_daily_counter` WHERE `player_id`=%s AND `counter_kind`=%s "
-                "AND `ref_id`=%s AND `period_key`=%s",
-                (player_id, int(kind), int(ref_id), int(pk)),
-            )
+        return await self._delete_keys(
+            "guild_client_request", ("player_id", "client_request_id"), await self._cur.fetchall()
+        )
 
+    async def purge_terminal_asset_ops(self, before_ms: int, limit: int, owned_shards: frozenset[int] | None = None) -> int:
+        mine, shards = mod_shard_filter("`player_id`", owned_shards)
         await self._cur.execute(
-            "SELECT `client_request_id` FROM `guild_client_request` WHERE `player_id`=%s ORDER BY `client_request_id`",
-            (player_id,),
+            f"SELECT `op_id`,`player_id` FROM `guild_asset_op` WHERE `status` IN ({','.join(['%s'] * len(PURGEABLE_OP_STATUSES))}) "
+            f"AND `next_attempt_ms`<%s AND {mine} LIMIT %s",
+            (*PURGEABLE_OP_STATUSES, before_ms, *shards, limit),
         )
-        for (req_id,) in await self._cur.fetchall():
-            await self._cur.execute(
-                "DELETE FROM `guild_client_request` WHERE `player_id`=%s AND `client_request_id`=%s",
-                (player_id, int(req_id)),
-            )
+        return await self._delete_keys("guild_asset_op", ("op_id", "player_id"), await self._cur.fetchall())
 
-        # 帮战个人数据：按锁序 14 -> 16 -> 24 清理守旗快照、个人帮战状态与待入账行（对齐 Go purgeWarRowsOfPlayer）。
-        for table in ("guild_war_garrison", "guild_war_player_state"):
-            await self._cur.execute(f"DELETE FROM `{table}` WHERE `player_id`=%s", (player_id,))
+    async def purge_counters(
+        self, first_period: int, last_period: int, limit: int, owned_shards: frozenset[int] | None = None
+    ) -> int:
+        mine, shards = mod_shard_filter("`player_id`", owned_shards)
         await self._cur.execute(
-            "SELECT `op_id` FROM `guild_war_credit_owed` WHERE `player_id`=%s ORDER BY `op_id`",
-            (player_id,),
+            "SELECT `player_id`,`counter_kind`,`ref_id`,`period_key` FROM `guild_daily_counter` "
+            f"WHERE `period_key` BETWEEN %s AND %s AND {mine} LIMIT %s",
+            (first_period, last_period, *shards, limit),
         )
-        for (owed_op_id,) in await self._cur.fetchall():
-            await self._cur.execute(
-                "DELETE FROM `guild_war_credit_owed` WHERE `player_id`=%s AND `op_id`=%s",
-                (player_id, int(owed_op_id)),
-            )
+        return await self._delete_keys(
+            "guild_daily_counter", ("player_id", "counter_kind", "ref_id", "period_key"), await self._cur.fetchall()
+        )
 
     # -- guild_trial_lobby / slot / launch / launch_role / battle / reward_owed ------------------
 
@@ -1586,8 +1722,8 @@ class _SqlTx:
     async def insert_trial_lobby(self, rec: TrialLobbyRecord) -> None:
         try:
             await self._cur.execute(
-                f"INSERT INTO `guild_trial_lobby` ({self._TRIAL_LOBBY_COLS}) VALUES ("
-                "%s,%s,%s,%s,%s,UNHEX(%s),UNHEX(%s),UNHEX(%s),%s,%s,%s,%s,%s)",
+                f"INSERT INTO `guild_trial_lobby` ({self._TRIAL_LOBBY_COLS},`due_ms`,`work_shard`) VALUES ("
+                "%s,%s,%s,%s,%s,UNHEX(%s),UNHEX(%s),UNHEX(%s),%s,%s,%s,%s,%s,%s,%s)",
                 (
                     rec.lobby_id,
                     rec.guild_id,
@@ -1602,6 +1738,8 @@ class _SqlTx:
                     rec.battle_id,
                     rec.created_ms,
                     rec.updated_ms,
+                    rec.expires_ms,
+                    work_shard(rec.lobby_id),
                 ),
             )
         except pymysql.MySQLError as exc:
@@ -1619,19 +1757,59 @@ class _SqlTx:
         battle_id: int,
         updated_ms: int,
     ) -> None:
+        # due_ms 是这一行下一次该由后台处理的时刻：等确认的按 expires_ms，等开局的按开局截止，已结束的按保留期满，其余为 0。
+        due_ms = {
+            TRIAL_LOBBY_STATE_LAUNCHING: launch_deadline_ms,
+            TRIAL_LOBBY_STATE_ENDED: updated_ms + SETTLED_ROW_RETENTION_MS,
+        }.get(state, 0)
         await self._cur.execute(
             "UPDATE `guild_trial_lobby` SET `state`=%s,`view_proto`=UNHEX(%s),`consent_proto`=UNHEX(%s),"
-            "`launch_deadline_ms`=%s,`battle_id`=%s,`updated_ms`=%s WHERE `lobby_id`=%s",
-            (state, view_proto.hex(), consent_proto.hex(), launch_deadline_ms, battle_id, updated_ms, lobby_id),
+            "`launch_deadline_ms`=%s,`battle_id`=%s,`updated_ms`=%s,`due_ms`=IF(%s=%s,`expires_ms`,%s) "
+            "WHERE `lobby_id`=%s",
+            (
+                state,
+                view_proto.hex(),
+                consent_proto.hex(),
+                launch_deadline_ms,
+                battle_id,
+                updated_ms,
+                state,
+                TRIAL_LOBBY_STATE_PENDING,
+                due_ms,
+                lobby_id,
+            ),
         )
 
-    async def list_expired_pending_lobbies(self, now_ms: int, limit: int) -> list[TrialLobbyRecord]:
+    async def list_due_trial_lobbies(
+        self, states: Sequence[int], now_ms: int, limit: int, *, oldest_first: bool
+    ) -> list[tuple[int, int, int]]:
+        shard_sql, shard_args = work_shard_filter("`work_shard`")
         await self._cur.execute(
-            f"SELECT {self._TRIAL_LOBBY_COLS} FROM `guild_trial_lobby` "
-            "WHERE `state`=%s AND `expires_ms`<=%s ORDER BY `expires_ms` ASC, `lobby_id` ASC LIMIT %s",
-            (TRIAL_LOBBY_STATE_PENDING, now_ms, limit),
+            f"SELECT `lobby_id`,`state`,`due_ms` FROM `guild_trial_lobby` WHERE {shard_sql} "
+            f"AND `state` IN ({','.join(['%s'] * len(states))}) AND `due_ms` BETWEEN 1 AND %s"
+            # 不要求先后时不排序：读满 limit 行就停，积压再多也不多读。
+            + (" ORDER BY `due_ms`,`lobby_id`" if oldest_first else "")
+            + " LIMIT %s",
+            (*shard_args, *states, now_ms, limit),
         )
-        return [_scan_trial_lobby(r) for r in await self._cur.fetchall()]
+        return [(int(r[0]), int(r[1]), int(r[2])) for r in await self._cur.fetchall()]
+
+    async def claim_due_trial_lobby(self, lobby_id: int, due_ms: int, next_due_ms: int) -> bool:
+        await self._cur.execute(
+            "UPDATE `guild_trial_lobby` SET `due_ms`=%s WHERE `lobby_id`=%s AND `due_ms`=%s",
+            (next_due_ms, lobby_id, due_ms),
+        )
+        return self._cur.rowcount == 1
+
+    async def delete_ended_trial(self, request_id: int, battle_id: int) -> None:
+        for sql, key in (
+            ("DELETE FROM `guild_trial_launch_role` WHERE `request_id`=%s", request_id),
+            ("DELETE FROM `guild_trial_battle` WHERE `battle_id`=%s", battle_id),
+            ("DELETE FROM `guild_trial_launch` WHERE `request_id`=%s", request_id),
+            ("UPDATE `guild_trial_lobby_slot` SET `lobby_id`=0 WHERE `lobby_id`=%s", request_id),
+            ("DELETE FROM `guild_trial_lobby` WHERE `lobby_id`=%s", request_id),
+        ):
+            await self._cur.execute(sql, (key,))
 
     async def get_trial_lobby_slot(self, player_id: int) -> TrialLobbySlotRecord | None:
         await self._cur.execute(
@@ -1687,8 +1865,8 @@ class _SqlTx:
     async def insert_trial_launch(self, rec: TrialLaunchRecord) -> None:
         try:
             await self._cur.execute(
-                f"INSERT INTO `guild_trial_launch` ({self._TRIAL_LAUNCH_COLS}) VALUES ("
-                "%s,%s,%s,UNHEX(%s),UNHEX(%s),%s,%s,UNHEX(%s),%s,%s,UNHEX(%s))",
+                f"INSERT INTO `guild_trial_launch` ({self._TRIAL_LAUNCH_COLS},`work_shard`) VALUES ("
+                "%s,%s,%s,UNHEX(%s),UNHEX(%s),%s,%s,UNHEX(%s),%s,%s,UNHEX(%s),%s)",
                 (
                     rec.request_id,
                     rec.battle_id,
@@ -1701,12 +1879,15 @@ class _SqlTx:
                     rec.next_check_ms,
                     rec.check_attempts,
                     rec.realtime_end_tip.hex(),
+                    work_shard(rec.request_id),
                 ),
             )
         except pymysql.MySQLError as exc:
             if _mysql_errno(exc) == DUP_ENTRY_ERRNO:
                 raise _DuplicateKeyError(str(exc), _dup_key_name(exc)) from exc
             raise
+        # 从这里起大厅只由开局原件的终局来关，不再归「开局超时」的后台收尾管。
+        await self._cur.execute("UPDATE `guild_trial_lobby` SET `due_ms`=0 WHERE `lobby_id`=%s", (rec.request_id,))
 
     async def update_trial_launch(
         self,
@@ -1743,10 +1924,11 @@ class _SqlTx:
         )
 
     async def list_due_trial_launches(self, now_ms: int, limit: int) -> list[TrialLaunchRecord]:
+        shard_sql, shard_args = work_shard_filter("`work_shard`")
         await self._cur.execute(
-            f"SELECT {self._TRIAL_LAUNCH_COLS} FROM `guild_trial_launch` "
-            "WHERE `state`=%s AND `next_check_ms`<=%s ORDER BY `next_check_ms` ASC, `request_id` ASC LIMIT %s",
-            (TRIAL_LAUNCH_STATE_PREPARED, now_ms, limit),
+            f"SELECT {self._TRIAL_LAUNCH_COLS} FROM `guild_trial_launch` WHERE {shard_sql} "
+            "AND `state`=%s AND `next_check_ms`<=%s ORDER BY `next_check_ms` ASC, `request_id` ASC LIMIT %s",
+            (*shard_args, TRIAL_LAUNCH_STATE_PREPARED, now_ms, limit),
         )
         return [_scan_trial_launch(r) for r in await self._cur.fetchall()]
 
@@ -1789,12 +1971,9 @@ class _SqlTx:
 
     async def has_active_trial_launch_role(self, player_id: int, exclude_request_id: int = 0) -> bool:
         await self._cur.execute(
-            "SELECT r.`request_id` FROM `guild_trial_launch_role` r "
-            "LEFT JOIN `guild_trial_launch` l ON l.`request_id`=r.`request_id` "
-            "WHERE r.`player_id`=%s AND r.`request_id`<>%s "
-            "AND (r.`state` IS NULL OR r.`state`<>%s OR l.`request_id` IS NULL OR l.`state` IS NULL OR l.`state`<>%s) "
-            "LIMIT 1 FOR UPDATE",
-            (player_id, exclude_request_id, TRIAL_LAUNCH_ROLE_RELEASED, TRIAL_LAUNCH_STATE_TERMINAL),
+            "SELECT `request_id` FROM `guild_trial_launch_role` WHERE `player_id`=%s AND `request_id`<>%s "
+            "AND (`state` IS NULL OR `state`<>%s) LIMIT 1 FOR UPDATE",
+            (player_id, exclude_request_id, TRIAL_LAUNCH_ROLE_RELEASED),
         )
         return await self._cur.fetchone() is not None
 
@@ -1822,8 +2001,8 @@ class _SqlTx:
     async def insert_trial_battle(self, rec: TrialBattleRecord) -> None:
         try:
             await self._cur.execute(
-                f"INSERT INTO `guild_trial_battle` ({self._TRIAL_BATTLE_COLS}) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                f"INSERT INTO `guild_trial_battle` ({self._TRIAL_BATTLE_COLS},`work_shard`) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                 (
                     rec.battle_id,
                     rec.guild_id,
@@ -1837,6 +2016,7 @@ class _SqlTx:
                     rec.created_ms,
                     rec.settled_ms,
                     rec.launch_request_id,
+                    work_shard(rec.battle_id),
                 ),
             )
         except pymysql.MySQLError as exc:
@@ -1854,10 +2034,11 @@ class _SqlTx:
         )
 
     async def list_overdue_trial_battles(self, created_before_ms: int, limit: int) -> list[TrialBattleRecord]:
+        shard_sql, shard_args = work_shard_filter("`work_shard`")
         await self._cur.execute(
-            f"SELECT {self._TRIAL_BATTLE_COLS} FROM `guild_trial_battle` "
-            "WHERE `state`=%s AND `created_ms`<=%s ORDER BY `created_ms` ASC, `battle_id` ASC LIMIT %s",
-            (TRIAL_BATTLE_STATE_STARTED, created_before_ms, limit),
+            f"SELECT {self._TRIAL_BATTLE_COLS} FROM `guild_trial_battle` WHERE {shard_sql} "
+            "AND `state`=%s AND `created_ms`<=%s ORDER BY `created_ms` ASC, `battle_id` ASC LIMIT %s",
+            (*shard_args, TRIAL_BATTLE_STATE_STARTED, created_before_ms, limit),
         )
         return [_scan_trial_battle(r) for r in await self._cur.fetchall()]
 
@@ -1885,11 +2066,14 @@ class _SqlTx:
         )
         return self._cur.rowcount == 1
 
-    async def list_trial_rewards_owed(self, limit: int) -> list[TrialOwedRewardRecord]:
+    async def list_trial_rewards_owed(self, after: tuple[int, int, int], limit: int) -> list[TrialOwedRewardRecord]:
+        created_ms, battle_id, player_id = after
         await self._cur.execute(
             "SELECT `player_id`,`battle_id`,`guild_id`,`activity_id`,`period_key`,`payload`,`attempts`,`created_ms` "
-            "FROM `guild_trial_reward_owed` ORDER BY `created_ms` ASC, `battle_id` ASC, `player_id` ASC LIMIT %s",
-            (limit,),
+            "FROM `guild_trial_reward_owed` "
+            "WHERE `created_ms`>%s OR (`created_ms`=%s AND (`battle_id`>%s OR (`battle_id`=%s AND `player_id`>%s))) "
+            "ORDER BY `created_ms` ASC, `battle_id` ASC, `player_id` ASC LIMIT %s",
+            (created_ms, created_ms, battle_id, battle_id, player_id, limit),
         )
         return [_scan_trial_reward_owed(r) for r in await self._cur.fetchall()]
 
@@ -1932,13 +2116,6 @@ class _SqlTx:
         )
         return self._cur.rowcount == 1
 
-    async def war_credit_owed_exists(self, player_id: int, op_id: int) -> bool:
-        await self._cur.execute(
-            "SELECT 1 FROM `guild_war_credit_owed` WHERE `player_id`=%s AND `op_id`=%s",
-            (player_id, op_id),
-        )
-        return await self._cur.fetchone() is not None
-
     async def list_war_credit_owed(self, after: WarCreditOwedCursor, limit: int) -> list[WarCreditOwed]:
         await self._cur.execute(
             "SELECT `player_id`,`op_id`,`guild_id`,`kind`,`tx_type`,`ref_id`,`period_key`,`payload`,`source_id`,`created_ms` "
@@ -1965,12 +2142,114 @@ class _SqlTx:
             )
         return out
 
-    async def count_war_credit_owed(self, limit: int) -> int:
-        if limit <= 0:
-            return 0
-        await self._cur.execute(SQL_COUNT_WAR_CREDIT_OWED_CAPPED, (int(limit),))
+    async def list_emblem_refund_owed(self, after: tuple[int, int, int], limit: int) -> list[EmblemRefundOwed]:
+        created_ms, player_id, purchase_op_id = after
+        columns = EMBLEM_REFUND_OWED.columns
+        await self._cur.execute(
+            f"SELECT {','.join(f'`{column}`' for column in columns)} FROM `{EMBLEM_REFUND_OWED.name}` "
+            "WHERE `created_ms`>%s OR (`created_ms`=%s AND (`player_id`>%s OR (`player_id`=%s AND `purchase_op_id`>%s))) "
+            "ORDER BY `created_ms`,`player_id`,`purchase_op_id` LIMIT %s",
+            (created_ms, created_ms, player_id, player_id, purchase_op_id, limit),
+        )
+        return [self._scan_war_row(EMBLEM_REFUND_OWED, columns, row) for row in await self._cur.fetchall()]
+
+    # -- 帮战各表：表名和列名都来自 war_rows 里的常量，值一律走参数绑定 --------------------------------
+
+    @staticmethod
+    def _war_params(table: WarTable, row: Any, columns: Sequence[str]) -> list[Any]:
+        return [
+            getattr(row, column).hex() if column in table.bytes_columns else getattr(row, column)
+            for column in columns
+        ]
+
+    @staticmethod
+    def _war_placeholder(table: WarTable, column: str) -> str:
+        return "UNHEX(%s)" if column in table.bytes_columns else "%s"
+
+    @staticmethod
+    def _scan_war_row(table: WarTable, columns: Sequence[str], values: Sequence[Any]) -> Any:
+        return table.row_type(
+            **{
+                column: _to_bytes(value)
+                if column in table.bytes_columns
+                else _to_str(value)
+                if column in table.text_columns
+                else int(value)
+                for column, value in zip(columns, values, strict=True)
+            }
+        )
+
+    @staticmethod
+    def _war_key_where(table: WarTable) -> str:
+        return " AND ".join(f"`{column}`=%s" for column in table.key)
+
+    async def war_get(self, table: WarTable, *key: int, lock: bool = False) -> Any | None:
+        columns = ",".join(f"`{column}`" for column in table.columns)
+        await self._cur.execute(
+            f"SELECT {columns} FROM `{table.name}` WHERE {self._war_key_where(table)}" + (" FOR UPDATE" if lock else ""),
+            key,
+        )
         row = await self._cur.fetchone()
-        return int(row[0]) if row else 0
+        return None if row is None else self._scan_war_row(table, table.columns, row)
+
+    async def war_find(
+        self,
+        table: WarTable,
+        *where: tuple[str, str, Any],
+        order: Sequence[str] = (),
+        limit: int | None = None,
+        omit: Sequence[str] = (),
+    ) -> list[Any]:
+        columns = [column for column in table.columns if column not in omit]
+        clauses: list[str] = []
+        params: list[Any] = []
+        for column, op, value in where:
+            if op == "in":
+                if not value:
+                    return []
+                clauses.append(f"`{column}` IN ({','.join(['%s'] * len(value))})")
+                params.extend(value)
+            else:
+                clauses.append(f"`{column}`{op}%s")
+                params.append(value)
+        sql = f"SELECT {','.join(f'`{column}`' for column in columns)} FROM `{table.name}`"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        if order:
+            sql += " ORDER BY " + ",".join(
+                f"`{column.removeprefix('-')}`{' DESC' if column.startswith('-') else ''}" for column in order
+            )
+        if limit is not None:
+            sql += " LIMIT %s"
+            params.append(limit)
+        await self._cur.execute(sql, params)
+        return [self._scan_war_row(table, columns, row) for row in await self._cur.fetchall()]
+
+    async def war_insert(self, table: WarTable, row: Any) -> bool:
+        columns = ",".join(f"`{column}`" for column in table.columns)
+        values = ",".join(self._war_placeholder(table, column) for column in table.columns)
+        try:
+            await self._cur.execute(
+                f"INSERT INTO `{table.name}` ({columns}) VALUES ({values})",
+                self._war_params(table, row, table.columns),
+            )
+        except pymysql.MySQLError as exc:
+            if _mysql_errno(exc) == DUP_ENTRY_ERRNO:
+                return False
+            raise
+        return True
+
+    async def war_update(self, table: WarTable, row: Any) -> None:
+        columns = [column for column in table.columns if column not in table.key]
+        assignments = ",".join(f"`{column}`={self._war_placeholder(table, column)}" for column in columns)
+        await self._cur.execute(
+            f"UPDATE `{table.name}` SET {assignments} WHERE {self._war_key_where(table)}",
+            [*self._war_params(table, row, columns), *table.key_of(row)],
+        )
+
+    async def war_delete(self, table: WarTable, *key: int) -> bool:
+        await self._cur.execute(f"DELETE FROM `{table.name}` WHERE {self._war_key_where(table)}", key)
+        return self._cur.rowcount == 1
 
 
 class SqlGuildStore(GuildStoreCore):
@@ -1999,24 +2278,15 @@ class SqlGuildStore(GuildStoreCore):
         )
         self._pool = pool
 
-    async def bootstrap(self, schema_path: Path = SCHEMA_FILE) -> None:
-        """幂等执行 config/guild_schema.sql 建表语句。"""
-        statements = load_schema_statements(schema_path)
-        async with portal_sql.connection(self._pool) as conn:
-            async with conn.cursor() as cur:
-                for stmt in statements:
-                    await cur.execute(stmt)
-            await conn.commit()
+    async def list_stuck_asset_ops(self, created_before_ms: int, limit: int) -> list[AssetOpRow]:
+        """给人工处置（ops/repair.py）看的：创建早于某一刻还没结局的指令，最老的在前。"""
+        async def read(tx: _SqlTx) -> list[AssetOpRow]:
+            await tx._cur.execute(
+                f"SELECT {SQL_ASSET_OP_COLUMNS} FROM `guild_asset_op` WHERE `status`=%s AND `created_ms`<%s "
+                "ORDER BY `created_ms`,`op_id` LIMIT %s", (OP_STATUS_PENDING, created_before_ms, limit))
+            return [_scan_asset_op(row) for row in await tx._cur.fetchall()]
 
-    async def verify_schema(self) -> None:
-        """启动期核对核心表是否存在（缺失时 fail-closed 拒启）。"""
-        async with portal_sql.connection(self._pool) as conn:
-            async with conn.cursor() as cur:
-                await cur.execute("SHOW TABLES")
-                existing = {_to_str(row[0]).lower() for row in await cur.fetchall()}
-        missing = [name for name in REQUIRED_TABLES if name not in existing]
-        if missing:
-            raise StoreUnavailableError(f"guild schema missing required tables: {missing}")
+        return await self._run_tx(read, read_only=True)
 
     async def _run_tx(self, fn: Callable[[_SqlTx], Awaitable[T]], *, read_only: bool = False) -> T:
         if read_only:

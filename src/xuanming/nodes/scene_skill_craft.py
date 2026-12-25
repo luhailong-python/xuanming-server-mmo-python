@@ -22,6 +22,7 @@ from ..data.asset_inventory import (
     clone,
     held_item_count,
 )
+from ..localization import encode
 from .scene_mission import now_ms
 from .scene_stats import try_auto_slot_newly_learned
 
@@ -70,14 +71,6 @@ CRAFT_TITLE_TIANGONG_SUPREME_REQ = 20
 CRAFT_TITLE_WANJUAN_RARE_BOOKS_REQ = 3
 CRAFT_TITLE_WANJUAN_ORDERS_REQ = 15
 HOT_RANK_TOP_LIMIT = 3
-_CRAFT_TITLE_NAMES = {
-    1: "铸器宗师",
-    2: "百炼宗师",
-    3: "天工神匠",
-    4: "制卷宗师",
-    5: "万卷书圣",
-    6: "双绝天工",
-}
 
 # V4 典籍藏经阁卷宗收集里程碑位图与批量安全拆页常量。
 SCROLL_MILESTONE_HALF_TIER = 1
@@ -105,6 +98,7 @@ SKILL_ALREADY_BOOK_UNLOCKED = 7020
 SKILL_PROXY_STALL_REQUIRES_MASTER = 7021
 SKILL_PROXY_FEE_INVALID = 7022
 EQUIP_PROXY_MASTER_UNAVAILABLE = 28030
+EQUIP_PROXY_FEE_CHANGED = 28039
 INVALID_TABLE_ID = 1002
 CURRENCY_GOLD = 0  # currency.values 下标 0 为银两（与 SceneAssets 统一）
 
@@ -149,11 +143,7 @@ def mastery_next_exp(exp: int) -> int:
 
 
 def mastery_tier_name(tier: int) -> str:
-    if tier == MASTERY_MASTER:
-        return "宗师"
-    if tier == MASTERY_ARTISAN:
-        return "巧匠"
-    return "学徒"
+    return encode({MASTERY_MASTER: 202056, MASTERY_ARTISAN: 202055}.get(tier, 202054))
 
 
 def forge_top_quality_rate_bps(tier: int) -> int:
@@ -191,10 +181,6 @@ def _sat_add_u32(a: int, b: int) -> int:
 
 def _sat_add_u64(a: int, b: int) -> int:
     return min(_MAX_UINT64, int(a) + int(b))
-
-
-def craft_title_name(title_id: int) -> str:
-    return _CRAFT_TITLE_NAMES.get(int(title_id), "")
 
 
 def is_craft_title_unlocked(
@@ -270,9 +256,9 @@ def active_craft_title_id(craft) -> int:
     ) else 0
 
 
-def format_master_signature(equipped_title_id: int, display_name: str) -> str:
-    title = craft_title_name(equipped_title_id)
-    return f"{title}·{display_name}" if title else display_name
+def player_name_of(data) -> str:
+    """玩家自己的名字；没有就发空串，显示什么由客户端按当前语种决定。"""
+    return data.profile_component.name
 
 
 def hot_rank_score(recent_24h_orders: int, recent_24h_supreme: int) -> int:
@@ -377,6 +363,10 @@ class HotProxyCounters:
 # ── 名匠代打共享摊位目录与口碑台账：按区控制 Redis 的哈希，键、字段与取走脚本和 C++ player_craft.cpp 逐字节一致，
 #    混跑时两版读写同一份（设计见 docs/design/craft-proxy-shared-ledger-redis.md）。
 PROXY_DIRECTORY_REFRESH_INTERVAL_SEC = 5.0
+# 有客户端请求在等的两次现读各等多久；两段之和要小于 gate 场景 lane 的等待上限 2 秒，否则排在后面的请求会被连带判超时。
+TEAM_ROSTER_READ_TIMEOUT_SEC = 1.5
+PROXY_STALL_READ_TIMEOUT_SEC = 0.3
+PROXY_STALL_PUBLISH_TIMEOUT_SEC = 0.3  # 宗师改条款当场生效，不等目录确认才回包：到时没写下就留给刷新重发
 # 西市热榜按 UTC 小时分桶：近 24 小时 = 当前小时与前 23 个小时的桶之和；桶每写一次续 25 小时过期，出窗后自然消失。
 PROXY_HOT_WINDOW_HOURS = 24
 _PROXY_HOT_BUCKET_TTL_SEC = 25 * 3600
@@ -513,30 +503,35 @@ def _parse_hot_bucket(raw: dict) -> dict[int, HotProxyCounters]:
     return bucket
 
 
-def _iter_online_players(scene):
-    """遍历本节点全部在线玩家，一人一次：locations 按 player_id 索引到所在世界（按世界遍历会是在线人数的平方）。"""
-    for pid, world in scene.locations.items():
-        target = world.players.get(pid)
-        if pid and target is not None:
-            yield pid, target
+async def read_team_roster(scene, player) -> frozenset[int]:
+    """为这条请求现读组队权威，回整支队伍的成员号（含本人）；宗师不必在本节点（同 C++ TeamRosterForRequest）。
+
+    读不到回空集：不免费，也不拿本节点缓存的队伍号顶替。本地单进程模式没有组队权威可读，一律按不同队算。"""
+    if scene.travel is None:
+        return frozenset()
+    try:
+        async with asyncio.timeout(TEAM_ROSTER_READ_TIMEOUT_SEC):
+            reply = await scene.travel.read_team_membership(player)
+    except Exception as exc:
+        logger.warning("Team roster unread for this request; no team-free pricing player_id=%s error=%r", player.player_id, exc)
+        return frozenset()
+    return frozenset(member.player_id for member in reply.record.members)
 
 
-def _share_active_team(scene, player_a_id: int, player_b_id: int) -> bool:
-    if not player_a_id or not player_b_id or player_a_id == player_b_id:
-        return False
-    team = getattr(scene, "team", None)
-    if team is not None and hasattr(team, "team_id"):
-        ta = int(team.team_id(player_a_id))
-        tb = int(team.team_id(player_b_id))
-        return ta != 0 and ta == tb
-    return False
+async def read_proxy_terms(scene, buyer, master_player_id: int):
+    """找宗师代工的这一单按什么条款成交，回（摊位或 None，同队免不免手工费）。
+
+    按名单免费与按条款收钱是同一个定价决定，两样都为这一单现读：先名单、后摊位，价钱以最后读到的为准。"""
+    teammates = await read_team_roster(scene, buyer)
+    stall = await get_proxy_stall_directory(scene).resolve_for_order(scene, buyer.player_id, master_player_id)
+    return stall, stall is not None and stall.team_free_proxy and master_player_id in teammates
 
 
 class CraftProxyStallDirectory:
     """同区跨节点/离线名匠代打共享摊位目录与口碑/24h 热榜台账（r2-craft#4）。
 
-    权威数据在按区控制 Redis 里（摊位目录、待回账表、热榜小时桶），本对象只持本节点镜像：摊位与热榜供西市列表读，待回账镜像只说明
-    「谁可能有待回账」，入账数额以原子取走的为准。没配控制 Redis（本地单进程模式）时镜像就是台账本身。
+    权威数据在按区控制 Redis 里（摊位目录、待回账表、热榜小时桶），本对象只持本节点镜像：摊位与热榜只供西市列表读（下单另行现读），
+    待回账镜像只说明「谁可能有待回账」，入账数额以原子取走的为准。没配控制 Redis（本地单进程模式）时镜像就是台账本身。
     """
 
     def __init__(self, protocol, *, control_redis=None, zone_id: int = 0, clock_ms: Callable[[], int] = now_ms) -> None:
@@ -547,16 +542,16 @@ class CraftProxyStallDirectory:
         self._stall_key = proxy_stall_directory_key(zone_id)
         self._ledger_key = proxy_reputation_ledger_key(zone_id)
         self._stalls: dict[int, object] = {}
+        # 还没被 Redis 确认的发布：宗师 → 目录里该是什么（None = 该删掉），只留最新的一次，每轮刷新先重发。
+        self._unconfirmed: dict[int, bytes | None] = {}
+        self._unconfirmed_rounds = 0
+        self._publishing: set[int] = set()
+        self._local_masters: set[int] = set()  # 在本节点开着摊的宗师：对账与出列表只看他们，不必逐个拆全部在线玩家的存档
         self._pending_reputation: dict[int, PendingProxyReputation] = {}
         # 热榜镜像 = 上次整表刷新读回的近 24 小时之和 + 之后本节点按 UTC 小时记下的成交（本地单进程模式只有后者，
         # 窗口靠它按小时滚动）。下次刷新用桶和整体接替；hot_window() 求和时丢掉比窗口更早的本地桶。
         self._hot_refreshed_totals: dict[int, HotProxyCounters] = {}
         self._hot_local_buckets: dict[int, dict[int, HotProxyCounters]] = {}
-
-    @staticmethod
-    def _display_name(data, player_id: int) -> str:
-        name = getattr(data.profile_component, "name", "") if data.HasField("profile_component") else ""
-        return name or f"宗师#{player_id}"
 
     def build_stall_info(self, player_id: int, data):
         if not player_id or not data.HasField("craft_component"):
@@ -574,7 +569,7 @@ class CraftProxyStallDirectory:
         return self.protocol.message(
             "CraftProxyStallInfo",
             master_player_id=player_id,
-            master_name=self._display_name(data, player_id),
+            master_name=player_name_of(data),
             forge_mastery_tier=f_tier,
             scroll_mastery_tier=s_tier,
             top_quality_rate_bps=forge_top_quality_rate_bps(f_tier),
@@ -611,30 +606,115 @@ class CraftProxyStallDirectory:
         info = self.build_stall_info(player_id, data)
         if info is not None:
             self._stalls[player_id] = info
-            if self._redis is not None:
-                await self._guarded_write(
-                    "publish stall", player_id,
-                    self._redis.hset(self._stall_key, str(player_id), info.SerializeToString()),
-                )
-            return
-        removed = self._stalls.pop(player_id, None) is not None
-        closed = data.HasField("craft_component") and not data.craft_component.proxy_stall_open
-        if (removed or closed) and self._redis is not None:
-            await self._guarded_write("remove stall", player_id, self._redis.hdel(self._stall_key, str(player_id)))
+            self._local_masters.add(player_id)
+            self._set_unconfirmed(player_id, info.SerializeToString())
+        else:
+            removed = self._stalls.pop(player_id, None) is not None
+            self._local_masters.discard(player_id)
+            if removed or (data.HasField("craft_component") and not data.craft_component.proxy_stall_open):
+                self._set_unconfirmed(player_id, None)
+        await self._send_unconfirmed(player_id)
 
-    def find(self, master_player_id: int, *, scene=None):
-        """买家下单时解析宗师摊位（同 C++ ResolveSharedProxyStall）：宗师在本节点在线以他的存档为准，否则查镜像。"""
-        target = _find_online_player_in_scene(scene, master_player_id) if scene is not None else None
-        if target is None:
-            info = self._stalls.get(master_player_id)
-            return info if self.is_valid_stall(info) else None
-        if not scene.mutable(target):
+    def _set_unconfirmed(self, master_player_id: int, stall: bytes | None) -> None:
+        if self._redis is not None:
+            self._unconfirmed[master_player_id] = stall
+
+    async def _send_unconfirmed(self, master_player_id: int) -> None:
+        """把这名宗师没确认的那次发布发出去，Redis 确认了才摘掉；没确认的留给下一轮刷新重发。
+
+        同一名宗师只许一条写在路上：连接池里两条并发的写先后不定，旧条款可能盖掉新条款。这条写期间又有新的发布，由这里接着发。"""
+        if master_player_id in self._publishing:
+            return
+        self._publishing.add(master_player_id)
+        field = str(master_player_id)
+        try:
+            while master_player_id in self._unconfirmed:
+                stall = self._unconfirmed[master_player_id]
+                command = (self._redis.hdel(self._stall_key, field) if stall is None
+                           else self._redis.hset(self._stall_key, field, stall))
+                if not await self._guarded_write(
+                    "publish stall", master_player_id, asyncio.wait_for(command, PROXY_STALL_PUBLISH_TIMEOUT_SEC),
+                ):
+                    return
+                if self._unconfirmed.get(master_player_id, stall) == stall:
+                    self._unconfirmed.pop(master_player_id, None)
+        finally:
+            self._publishing.discard(master_player_id)
+
+    async def _resend_unconfirmed(self) -> None:
+        """每轮刷新开头重发没确认的发布；排在整表读之前，读回来的目录就已经含这些写入。"""
+        if not self._unconfirmed:
+            self._unconfirmed_rounds = 0
+            return
+        # 连续第二轮还没确认才记（刚发出、确认还在路上的不算），之后每 12 轮（一分钟）一行。
+        self._unconfirmed_rounds += 1
+        if self._unconfirmed_rounds % 12 == 2:
+            logger.warning(
+                "[CraftProxyDir] metric=craft_proxy_stall_publish_unconfirmed count=%s; resending "
+                "(other nodes keep the old stall terms until it lands)", len(self._unconfirmed),
+            )
+        await asyncio.gather(*map(self._send_unconfirmed, tuple(self._unconfirmed)))
+
+    def _reconcile(self, scene, stalls: dict[int, object]) -> list[int]:
+        """整表读回之后，本节点在线、可写的宗师以存档为准：目录里他的条目对不上就照存档再发布一次。回要发布的宗师号。
+
+        确认过的写入也会对不上：换节点前后两边的写入到达次序反了、Redis 主从切换丢了写入；改名、自己打出极品这类没有单独发布的
+        变化也在这里补上。冻结、交接中的不算数：归属可能已到别的节点，这边再发就是拿旧内容去盖。"""
+        republished, removed = [], []
+        for master_id in self._local_masters | stalls.keys():
+            master = _find_online_player_in_scene(scene, master_id)
+            if master is None:
+                self._local_masters.discard(master_id)
+                continue
+            if not scene.mutable(master):
+                continue
+            live = self.build_stall_info(master_id, scene.rows.assemble(master.snapshot))
+            if live is None:
+                if stalls.pop(master_id, None) is not None:
+                    self._set_unconfirmed(master_id, None)
+                    removed.append(master_id)
+            elif stalls.get(master_id) != live:
+                stalls[master_id] = live
+                self._set_unconfirmed(master_id, live.SerializeToString())
+                republished.append(master_id)
+        if republished or removed:
+            logger.info(
+                "[CraftProxyDir] metric=craft_proxy_stall_reconciled republished=%s removed=%s", len(republished), len(removed),
+            )
+        return republished + removed
+
+    async def resolve_for_order(self, scene, buyer_player_id: int, master_player_id: int):
+        """下单时宗师的摊位（同 C++ ResolveSharedProxyStall）：在本节点的以他的存档为准，否则只认为这一单现读的目录条目。
+
+        没读到回 None（按摊位不可用拒单），不回退到 5 秒一刷的镜像：那里可能还是他几秒前已经改掉的价、已经收掉的摊。"""
+        if not master_player_id or master_player_id == buyer_player_id:
             return None
-        info = self.build_stall_info(master_player_id, scene.rows.assemble(target.snapshot))
+        master = _find_online_player_in_scene(scene, master_player_id)
+        if master is not None:
+            if not scene.mutable(master):
+                return None
+            info = self.build_stall_info(master_player_id, scene.rows.assemble(master.snapshot))
+        elif self._redis is None:
+            info = self._stalls.get(master_player_id)
+        else:
+            try:
+                async with asyncio.timeout(PROXY_STALL_READ_TIMEOUT_SEC):
+                    raw = await self._redis.hget(self._stall_key, str(master_player_id))
+            except Exception as exc:
+                if not _redis_failure(exc):
+                    raise
+                logger.warning(
+                    "[CraftProxyDir] metric=craft_proxy_stall_read_unanswered reason=%s master_id=%s; "
+                    "the order is refused as stall unavailable",
+                    "deadline" if isinstance(exc, TimeoutError) else "no_answer", master_player_id,
+                )
+                return None
+            # 条目在但不能用（解析不了、不合法、挂在别人名下）同样按没有摊位算。
+            info = self._parse_stalls({b"": raw}).get(master_player_id) if raw else None
         if info is None:
             self._stalls.pop(master_player_id, None)
         else:
-            self._stalls[master_player_id] = info
+            self._stalls[master_player_id] = info  # 买家被拒之后刷新列表，看到的就是刚读到的这一份
         return info
 
     async def record_order(
@@ -730,6 +810,7 @@ class CraftProxyStallDirectory:
         RefreshProxyHotRanking），再给本节点在线且镜像里可能有待回账的宗师投回账任务。Redis 故障只告警，保留镜像。"""
         if self._redis is None:
             return
+        await self._resend_unconfirmed()
         hot_keys = proxy_hot_window_bucket_keys(self._zone_id, self._clock_ms() // _MS_PER_HOUR)
         pipe = self._redis.pipeline(transaction=False)
         pipe.hgetall(self._stall_key)
@@ -746,7 +827,10 @@ class CraftProxyStallDirectory:
         if isinstance(stalls_raw, Exception):
             logger.warning("Craft proxy stall refresh failed; keeping cached stalls error=%s", stalls_raw)
         else:
-            self._stalls = self._parse_stalls(stalls_raw)
+            stalls = self._parse_stalls(stalls_raw)
+            changed = self._reconcile(scene, stalls)
+            self._stalls = stalls
+            await asyncio.gather(*map(self._send_unconfirmed, changed))
         if isinstance(ledger_raw, Exception):
             logger.warning("Craft proxy reputation refresh failed; keeping cached pending error=%s", ledger_raw)
         else:
@@ -808,8 +892,8 @@ class CraftProxyStallDirectory:
             pipe.hset(self._ledger_key, f"{master_player_id}:b", buyer_name.encode())
 
     @staticmethod
-    async def _guarded_write(action: str, master_player_id: int, command) -> None:
-        # 写失败只告警（同 C++）：这些是展示用计数，不能让已提交的订单或已落盘的开摊失败。
+    async def _guarded_write(action: str, master_player_id: int, command) -> bool:
+        # 写失败只告警（同 C++）：不能让已提交的订单或已落盘的开摊失败。回 True = Redis 确认写下。
         try:
             await command
         except Exception as exc:
@@ -818,19 +902,20 @@ class CraftProxyStallDirectory:
             logger.warning(
                 "Craft proxy %s failed on scene control Redis master_id=%s error=%s", action, master_player_id, exc,
             )
+            return False
+        return True
 
-    def list_stalls(self, *, scene=None, viewer_player_id: int = 0) -> list:
+    def list_stalls(self, *, scene=None, teammates: frozenset[int] = frozenset()) -> list:
         merged: dict[int, object] = {}
         for pid, info in self._stalls.items():
             if self.is_valid_stall(info):
                 merged[pid] = clone(info)
         if scene is not None:
-            for pid, target in _iter_online_players(scene):
-                if not scene.mutable(target):
-                    merged.pop(pid, None)
+            for pid in self._local_masters | merged.keys():
+                target = _find_online_player_in_scene(scene, pid)
+                if target is None:
                     continue
-                data = scene.rows.assemble(target.snapshot)
-                live = self.build_stall_info(pid, data)
+                live = self.build_stall_info(pid, scene.rows.assemble(target.snapshot)) if scene.mutable(target) else None
                 if live is not None:
                     merged[pid] = live
                 else:
@@ -850,11 +935,7 @@ class CraftProxyStallDirectory:
             stall.recent_24h_orders = hot.orders if hot is not None else 0
             stall.recent_24h_supreme = hot.supreme if hot is not None else 0
             stall.hot_rank = 0
-            stall.viewer_gets_free_proxy = bool(
-                scene is not None
-                and stall.team_free_proxy
-                and _share_active_team(scene, viewer_player_id, pid)
-            )
+            stall.viewer_gets_free_proxy = stall.team_free_proxy and pid in teammates
             rows.append(stall)
 
         # 全区西市「极品热榜」Top 3 评选（与 C++ ListProxyStalls 完全一致）。
@@ -983,7 +1064,7 @@ class SceneSkillCraft:
         *,
         clock=now_ms,
         roll_fn: Callable[[int], int] | None = None,
-        craft_unlock_gate: bool = False,
+        craft_unlock_gate: bool = True,
     ) -> None:
         self.scene = scene
         self.protocol = scene.protocol
@@ -1103,16 +1184,6 @@ class SceneSkillCraft:
             return SKILL_UPGRADE_BUSY
         return 0
 
-    @staticmethod
-    def _display_name(data, player_id: int) -> str:
-        name = getattr(data.profile_component, "name", "") if data.HasField("profile_component") else ""
-        return name or f"宗师#{player_id}"
-
-    @staticmethod
-    def _buyer_display_name(data, player_id: int) -> str:
-        name = getattr(data.profile_component, "name", "") if data.HasField("profile_component") else ""
-        return name or f"侠士#{player_id}"
-
     async def _record_proxy_order_reputation(
         self,
         master_player_id: int,
@@ -1160,48 +1231,11 @@ class SceneSkillCraft:
 
     def _consume_materials(self, data, counts: dict[int, int], *, tradable_only: bool = False) -> tuple[int, bool]:
         """原子扣减所需材料，返回 (err, consumed_any_bound)。"""
-        if not counts:
-            return 0, False
-        bag = clone(data.bag_component)
-        entries = self.assets.entries(bag, 0)
-        if not self.assets._usable(entries, bag_capacity(bag, 0)):
-            return FEATURE_UNAVAILABLE, False
-        consumed_bound = False
-        for cid, need in sorted(counts.items()):
-            if need <= 0:
-                continue
-            held = held_item_count(data, cid)
-            known = sum(
-                item.size for _, item in entries
-                if item.config_id == cid and self.assets.countable(item)
-                and (not tradable_only or not item.bound)
-            )
-            if known < need or (held and need > max(0, known - held)):
-                return SKILL_CRAFT_MATERIAL_NOT_ENOUGH, False
-            # 优先扣非绑定，再扣绑定；任一扣到绑定即标 consumed_bound=True（防洗白）。
-            ordered = sorted(
-                (
-                    (e, it) for e, it in entries
-                    if it.config_id == cid and self.assets.countable(it)
-                    and (not tradable_only or not it.bound)
-                ),
-                key=lambda pair: (1 if pair[1].bound else 0, pair[1].acquire_seq, pair[1].item_id),
-            )
-            remaining = need
-            for entry, item in ordered:
-                if remaining <= 0:
-                    break
-                take = min(remaining, item.size)
-                if take > 0:
-                    if item.bound:
-                        consumed_bound = True
-                    item.size -= take
-                    remaining -= take
-                    self.assets.write_entry(entry, item)
-            if remaining > 0:
-                return SKILL_CRAFT_MATERIAL_NOT_ENOUGH, False
-        self.assets._drop_empty(bag.items, 0)
-        data.bag_component.CopyFrom(bag)
+        err, consumed_bound = self.assets.consume_items_tb(
+            data, {cid: need for cid, need in counts.items() if need > 0}, tradable_only=tradable_only,
+        )
+        if err:
+            return SKILL_CRAFT_MATERIAL_NOT_ENOUGH if err == BAG_INSUFFICIENT else FEATURE_UNAVAILABLE, False
         return 0, consumed_bound
 
     async def _grant_stack(self, data, config_id: int, count: int, *, bound: bool) -> int:
@@ -1283,8 +1317,6 @@ class SceneSkillCraft:
         for row in self._scrolls():
             entry = out.scrolls.add(
                 scroll_id=row.id,
-                name=row.name,
-                description=row.description,
                 rarity_tier=row.rarity_tier,
                 fragment_item_id=row.fragment_item_id,
                 random_fragment_count=row.random_fragment_count,
@@ -1427,30 +1459,23 @@ class SceneSkillCraft:
         proxy_master_id = int(request.proxy_master_player_id)
         proxy_fee_gold = 0
         proxy_net_fee = 0
-        proxy_master_name = ""
         effective_tier = mastery_tier_for_exp(int(craft.scroll_mastery_exp))
         outbox = getattr(self.scene, "mail_outbox", None)
         if proxy_master_id != 0:
-            if proxy_master_id == player.player_id:
-                return self._finish(response, data, EQUIP_PROXY_MASTER_UNAVAILABLE)
-            stall = get_proxy_stall_directory(self.scene).find(proxy_master_id, scene=self.scene)
+            stall, team_free = await read_proxy_terms(self.scene, player, proxy_master_id)
             if (
                 stall is None
                 or stall.scroll_mastery_tier < MASTERY_MASTER
                 or not valid_proxy_fee(int(stall.proxy_scroll_fee_gold))
             ):
                 return self._finish(response, data, EQUIP_PROXY_MASTER_UNAVAILABLE)
-            team_free = bool(stall.team_free_proxy) and _share_active_team(self.scene, player.player_id, proxy_master_id)
             proxy_fee_gold = 0 if team_free else int(stall.proxy_scroll_fee_gold)
+            # 买家只同意付到下单时看到的报价：此刻更贵（宗师调了价、已经不同队）就不成交，更便宜照实际收。
+            if proxy_fee_gold > request.max_proxy_fee_gold:
+                return self._finish(response, data, EQUIP_PROXY_FEE_CHANGED)
             proxy_net_fee = proxy_net_gold(proxy_fee_gold)
-            if proxy_net_fee > 0 and (
-                outbox is None
-                or not outbox.can_accept(data)
-                or (hasattr(self.assets, "currency_globally_blocked") and self.assets.currency_globally_blocked(CURRENCY_GOLD))
-            ):
+            if proxy_net_fee > 0 and CURRENCY_GOLD in self.assets.global_blocks["currency"]:
                 return self._finish(response, data, EQUIP_PROXY_MASTER_UNAVAILABLE)
-            base_master_name = stall.master_name or f"宗师#{proxy_master_id}"
-            proxy_master_name = format_master_signature(int(stall.equipped_craft_title_id), base_master_name)
             effective_tier = MASTERY_MASTER
 
         # 防洗白硬隔离：代工费(proxy_fee_gold)永远只扣流通银两；仅稀世绝学定向制书的系统手续费允许优先抵扣绑定银两。
@@ -1503,13 +1528,10 @@ class SceneSkillCraft:
             bound=True if mode == CRAFT_MODE_TARGETED_RARE else consumed_bound,
         )
         if effective_tier == MASTERY_MASTER:
-            signer_id = proxy_master_id if proxy_master_id else player.player_id
-            new_book.crafter_player_id = signer_id
-            new_book.crafter_name = (
-                proxy_master_name
-                if proxy_master_id
-                else format_master_signature(active_craft_title_id(sc), self._display_name(staged, signer_id))
-            )
+            # 署名拆成名字与雅号编号，「雅号·名字」由客户端按当前语种拼。
+            new_book.crafter_player_id = proxy_master_id or player.player_id
+            new_book.crafter_title_id = stall.equipped_craft_title_id if proxy_master_id else active_craft_title_id(sc)
+            new_book.crafter_name = stall.master_name if proxy_master_id else player_name_of(staged)
         sc.next_book_seq = book_id + 1
         next_rev = sc.scroll_craft_revision + 1
         sc.scroll_craft_revision = next_rev
@@ -1520,15 +1542,15 @@ class SceneSkillCraft:
                 sc.rare_books_crafted_count += 1
 
         if proxy_master_id != 0 and proxy_net_fee > 0:
-            prepared_outbox = await outbox.prepare_proxy_fee(
+            prepared_outbox = outbox is not None and await outbox.prepare_proxy_fee(
                 staged,
                 recipient_player_id=proxy_master_id,
                 net_gold=proxy_net_fee,
                 source_id=request.client_request_id,
-                buyer_name=self._display_name(staged, player.player_id),
+                buyer_name=player_name_of(staged),
             )
             if not prepared_outbox:
-                return self._finish(response, data, EQUIP_PROXY_MASTER_UNAVAILABLE)
+                return self._finish(response, data, UNAVAILABLE)
 
         client_request.remember(
             staged.client_request_ledger,
@@ -1552,7 +1574,7 @@ class SceneSkillCraft:
                 0,
                 1 if mode == CRAFT_MODE_TARGETED_RARE else 0,
                 proxy_net_fee,
-                self._buyer_display_name(staged, player.player_id),
+                player_name_of(staged),
             )
 
         logger.info(
@@ -1798,6 +1820,7 @@ class SceneSkillCraft:
             sealed_meta.crafter_name = book.crafter_name
         if book.crafter_player_id:
             sealed_meta.crafter_player_id = int(book.crafter_player_id)
+        sealed_meta.crafter_title_id = book.crafter_title_id
 
         add_err = await self.assets.add_items(staged, {}, instances=(sealed_item,))
         if add_err:
@@ -1909,6 +1932,7 @@ class SceneSkillCraft:
             new_book.crafter_name = sealed.crafter_name
         if sealed.crafter_player_id:
             new_book.crafter_player_id = int(sealed.crafter_player_id)
+        new_book.crafter_title_id = sealed.crafter_title_id
         sc.next_book_seq = book_id + 1
         next_rev = sc.scroll_craft_revision + 1
         sc.scroll_craft_revision = next_rev
@@ -2005,12 +2029,11 @@ class SceneSkillCraft:
         await get_proxy_stall_directory(self.scene).sync_player(player.player_id, staged)
         return self._finish(response, staged)
 
-    def list_proxy_stalls(self, _world, player, _route, _request):
+    async def list_proxy_stalls(self, _world, player, _route, _request):
         """列出同区跨节点/离线营业中的宗师代打摊位（含口碑、同队免费标记与 24h 极品热榜 Top 3）。"""
         response = self.protocol.message("ListCraftProxyStallsResponse")
-        viewer_id = player.player_id if player is not None else 0
-        for info in get_proxy_stall_directory(self.scene).list_stalls(scene=self.scene, viewer_player_id=viewer_id):
-            response.stalls.add().CopyFrom(info)
+        teammates = await read_team_roster(self.scene, player)
+        response.stalls.extend(get_proxy_stall_directory(self.scene).list_stalls(scene=self.scene, teammates=teammates))
         return response
 
     async def claim_scroll_collection_milestone(self, _world, player, _route, request):

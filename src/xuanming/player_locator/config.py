@@ -19,11 +19,19 @@ DEFAULT_SCAN_ROUND_SEC = 16.0
 DEFAULT_CLAIM_TTL_SEC = 30.0
 DEFAULT_CLAIM_HEARTBEAT_SEC = 10.0
 DEFAULT_SCENE_MANAGER_TIMEOUT_SEC = 5.0
+# scene_manager 没给重试间隔时，「等持有者释放」第一次重试延后的时长；与它给间隔时的下限同值。
 HOLDER_RELEASE_FIRST_RETRY_DELAY_SEC = 2.0
+# 清理到期会话时通知 gate / scene_manager 失败，隔多久再试：保证重登的玩家在登录的等待预算（25 秒）内至少等到一次重试。
+CLEANUP_FAILURE_RETRY_DELAY_SEC = 10.0
+# 一批到期 claim 同时处理的条数：各是不同玩家，耗时几乎全在等下游；逐条处理时一台 gate 崩溃留下的几千人要排队几十秒。
+LEASE_EXPIRY_CONCURRENCY = 32
 AFK_PASS_LEASE_TTL_SEC = 300
 AFK_PASS_PROBE_RETRY_SEC = 10
 DEFAULT_RECONCILE_INTERVAL_SEC = 60.0
-DEFAULT_DEAD_GATE_MEMBERS_PER_ROUND = 200
+# 一拍（60 秒）最多处理的死 gate 会话数：一台 gate 上的几千人要在一两拍里转完，转得慢的那些人重登会一直被当成在线。
+DEFAULT_DEAD_GATE_MEMBERS_PER_ROUND = 30_000
+MAX_DEAD_GATE_MEMBERS_PER_SEC = 1_000
+DEFAULT_INDEX_AUDIT_INTERVAL_SEC = 86_400
 DEFAULT_GATE_SCAN_COUNT = 100
 DEFAULT_LIVE_VIEW_HOLD_SEC = 1800.0
 
@@ -89,7 +97,7 @@ def parse_scene_manager_endpoints(
 
 @dataclass(frozen=True, slots=True)
 class PlayerLocatorConfig:
-    node_id: int = 103
+    node_id: int = 0  # 0 = 登记到 etcd 时自动占号
     host: str = "0.0.0.0"
     grpc_port: int = DEFAULT_GRPC_PORT
     advertise_host: str = "127.0.0.1"
@@ -108,6 +116,7 @@ class PlayerLocatorConfig:
     dead_gate_members_per_round: int = DEFAULT_DEAD_GATE_MEMBERS_PER_ROUND
     gate_scan_count: int = DEFAULT_GATE_SCAN_COUNT
     live_view_hold_sec: float = DEFAULT_LIVE_VIEW_HOLD_SEC
+    index_audit_interval_sec: int = DEFAULT_INDEX_AUDIT_INTERVAL_SEC  # ≤ 0 = 不审计
     scene_manager_endpoints: tuple[tuple[int, str], ...] = ()
 
     def scene_manager_endpoint_map(self) -> dict[int, str]:
@@ -115,7 +124,7 @@ class PlayerLocatorConfig:
         return dict(self.scene_manager_endpoints)
 
     def validate(self) -> None:
-        if not 0 < self.node_id < (1 << 17):
+        if not 0 <= self.node_id < (1 << 17):
             raise ValueError(f"player_locator node_id 无效: {self.node_id}")
         if not 0 <= self.grpc_port <= 65535:
             raise ValueError(f"player_locator grpc_port 无效: {self.grpc_port}")
@@ -167,7 +176,7 @@ class PlayerLocatorConfig:
         if env_endpoints is not None:
             merged_endpoints.update(parse_scene_manager_endpoints(env_endpoints))
         cfg = cls(
-            node_id=int(raw.get("node_id", 103)),
+            node_id=int(raw.get("node_id", 0)),
             host=str(raw.get("host", "0.0.0.0")),
             grpc_port=int(raw.get("grpc_port", DEFAULT_GRPC_PORT)),
             advertise_host=str(advertise),
@@ -186,6 +195,7 @@ class PlayerLocatorConfig:
             dead_gate_members_per_round=int(raw.get("dead_gate_members_per_round", DEFAULT_DEAD_GATE_MEMBERS_PER_ROUND)),
             gate_scan_count=int(raw.get("gate_scan_count", DEFAULT_GATE_SCAN_COUNT)),
             live_view_hold_sec=float(raw.get("live_view_hold_sec", DEFAULT_LIVE_VIEW_HOLD_SEC)),
+            index_audit_interval_sec=int(raw.get("index_audit_interval_sec", DEFAULT_INDEX_AUDIT_INTERVAL_SEC)),
             scene_manager_endpoints=tuple(sorted(merged_endpoints.items())),
         )
         cfg.validate()

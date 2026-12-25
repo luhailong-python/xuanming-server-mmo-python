@@ -24,8 +24,9 @@ def _build_sample_player(protocol: Protocol, player_id: int, *, name: str = "玄
     player.currency.values.extend([1000, 250])
     player.client_request_ledger.next_seq = 12
     player.client_request_ledger.forge_revision = 4
-    item = player.bag_component.items.add(item_uuid=9001, config_id=1001, stack_size=3, pos=2, bag_type=1)
-    item.acquire_seq = 7
+    player.bag_component.items.add(
+        pos=2, bag_type=1, instance={"item_id": 9001, "config_id": 1001, "size": 3, "acquire_seq": 7},
+    )
     player.bag_component.capacities.append(64)
     player.profile_component.name = name
     player.profile_component.gender = 1

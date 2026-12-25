@@ -1,4 +1,6 @@
 syntax = "proto3";
+
+import "proto/monopoly/board_state.proto";
 option go_package = "common/component";
 
 // 客户端请求幂等键账本(scene 侧玩家实体组件,**落库**)。设计文档:docs/design/client-request-idempotency.md。
@@ -140,4 +142,11 @@ message ClientRequestLedgerComp {
   EquipmentMaterialRewardLedger material_reward = 4;
   BattleEconomyLedger battle_economy = 5;
   RewardedAdLedger rewarded_ad = 6;
+
+  // Python 玩法扩展保留最近回执，随 WALLET 行与奖励一起提交。
+  monopoly.RollResult monopoly_last_roll = 10000;
+  // 地标进度和扣款回执使用独立序号，同一 WALLET 行保存。
+  monopoly.LandmarkProgress monopoly_landmarks = 10001;
+  // 当前骰子余额独立保存，掷骰重放不改写历史回执。
+  monopoly.DiceRecovery monopoly_dice = 10002;
 }

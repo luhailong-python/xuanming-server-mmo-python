@@ -1,6 +1,7 @@
 # 名匠代打共享摊位目录、口碑待回账与西市热榜改走按区 Redis（Python 版 r2-craft#4）
 
 > 日期：2026-11-27。状态：代码与单测已写，未运行（pytest 交 Gemini，命令见 §6）。
+> 2026-12-24 补：目录发布要确认、在线宗师对账、下单现读摊位与队伍名单、报价上限，见 §2.6；下文与它不一致的以 §2.6 为准。
 > 权威参照：C++ 仓 `cpp/libs/services/scene/player/system/player_craft.{h,cpp}` 与设计稿 `docs/design/craft-proxy-reputation-digest-and-hot-ranking.md` §2.2～§2.5；发现经过见 C++ 仓 `docs/design/actor-isolation-review-20261127.md` §3、§6。
 > 本仓实现：`src/xuanming/nodes/scene_skill_craft.py`（`CraftProxyStallDirectory`、`record_proxy_order_reputation`、`drain_pending_proxy_reputation`），接线在 `src/xuanming/runtime.py` 与 `src/xuanming/nodes/scene.py` `_load_player`。
 
@@ -59,8 +60,8 @@
    - Redis 故障只告警，保留旧镜像；
    - 刷新里出了意料之外的异常（非 Redis 故障，比如解析代码的缺陷），循环也只 `logger.exception` 一下，下一轮照刷。runtime 把任何后台任务结束都当成节点故障并停机，为展示用的目录停掉整个 scene 不值得。C++ 的定时器同样不会因为一次应答处理出错而停。
 4. **写穿**：`sync_player` 在摊位合格时更新镜像并 `HSET`；不合格时，若镜像里原来有、或已收摊，就删镜像并 `HDEL`。条件同 C++ `SyncPlayerProxyStall`。
-5. **买家解析摊位**：`find(master_id, scene=...)` 同 C++ `ResolveSharedProxyStall`。宗师在本节点在线时以他的存档为准（不可写就找不到），否则查镜像。补这一条是因为镜像现在会被整表刷新覆盖：宗师开摊那次写穿若失败，刷新会把他从镜像里抹掉，可他明明就在本节点，本节点的买家应该能找到他。
-6. **西市列表**：`list_stalls` 取镜像摊位与本节点在线宗师的实时快照，叠加待回账镜像 `(o, s, r)` 与近 24 小时热榜（`hot_window()`），Top 3 评选与 C++ 一致。遍历在线玩家改为按 `locations`（player_id → 所在世界）一人一次：原先按世界去重遍历，每个在线玩家都把他所在世界的全部玩家扫一遍，开销是在线人数的平方。
+5. **买家解析摊位**：`resolve_for_order(scene, 买家, 宗师)`，见 §2.6。
+6. **西市列表**：`list_stalls` 取镜像摊位与本节点在线宗师的实时快照，叠加待回账镜像 `(o, s, r)` 与近 24 小时热榜（`hot_window()`），Top 3 评选与 C++ 一致。本节点在线宗师从 `_local_masters`（`sync_player` 登记的、在本节点开着摊的宗师）里取：每 5 秒对账一次、每次出列表都要看他们的存档，逐个拆全部在线玩家的存档拆不起。
 
 ### 2.4 热榜近 24 小时：按小时分桶（11-27，C++ 与 Python 同改）
 
@@ -79,6 +80,17 @@
 
 - **刷新循环不因意外异常退出**：见上文 2.2 第 3 步。
 - **西市列表的平方级遍历**：见上文 2.2 第 6 步。`_find_online_player_in_scene` 也改为按 `locations` O(1) 直取，刷新后给待回账宗师逐个判断在线不再遍历全部在线玩家。
+
+### 2.6 发布要确认、按存档对账、下单现读（12-24，对照 C++ 设计稿 `craft-proxy-offline-and-support-enhance.md` §7、§8）
+
+- **发布要确认**：写穿失败原先只告警，别的节点就一直按旧条款接单。现在 `_unconfirmed` 按宗师记下「目录里该是什么」（`None` = 该删掉），只留最新的一次，Redis 应答之后才摘掉；每轮刷新开头先重发，排在整表读之前。连续第二轮还没确认记一行 WARN，之后每分钟一行。宗师改条款当场落盘生效，不等目录确认：写目录最多陪等 300 毫秒，到时没写下就回包，留给下一轮刷新重发。
+- **同一名宗师只有一条写在路上**（`_publishing`）：C++ 只有一条控制 Redis 连接，命令按发出顺序执行；Python 用连接池，重发与新发布并发时先后不定，旧条款可能盖掉新条款。写期间又有新的发布，由在路上的那一趟接着发。
+- **对账**：整表读回之后，本节点在线、可写的宗师以存档为准，对不上就照存档再发布一次。确认过的写入也会对不上：换节点前后两边写入的到达次序反了、主从切换丢了写入；改名、自己打出极品这类没有单独发布的变化也在这里补上。冻结、交接中的不算数，归属可能已到别的节点。
+- **下单现读**：成交是按条款收钱，不能用 5 秒一刷的镜像。`read_proxy_terms` 为这一单先读组队名单（最多 1.5 秒）、再读目录里这名宗师的条目（一次 `HGET`，最多 300 毫秒），两段之和小于 gate 场景 lane 的 2 秒。宗师在本节点时以他的存档为准，不可写就不接单。目录答了「没有」或条目不能用，按没有摊位算并从镜像里去掉；没读到（断连、报错、超时）也按摊位不可用拒单，不回退到镜像。读到的结果写回镜像。读放在请求号台账之后：重放不用再读。
+- **同队免费只看买家一侧现读的整队名单**，宗师不必在本节点；读不到按不同队收费，`max_proxy_fee_gold` 兜底。本地单进程模式没有组队权威可读，一律按不同队算。
+- **报价上限**：此刻的价高于 `max_proxy_fee_gold` 回 `kEquipProxyFeeChanged`(28039)，什么都不扣；更便宜照实际收。装备代打按每手的价比。
+- **署名拆开**：书与装备上存名字和雅号编号（`crafter_title_id`），「雅号·名字」由客户端按当前语种拼；没有名字发空串。
+- 待寄邮件备不成（没配发件密钥、出箱满了、取不到请求号）改回 1003，排在银两与材料检查之后，与 C++ `PrepareProxyFeePayout` 一致；原先回「宗师暂不可用」。
 
 ### 2.3 运行模式
 
@@ -104,7 +116,11 @@
 | 落盘结果未知 | 不归还（待存盘行会重试），镜像扣掉 |
 | 取走的应答丢了（断连、超时） | 只告警，不入账。脚本若已执行，这一批展示口碑丢失（同 C++，不涉银两） |
 | 取走之后、提交之前进程崩溃 | 这一批丢失（同 C++） |
-| Redis 写失败 | 告警，不影响已提交的订单；本节点镜像照记，下一次整表刷新覆盖时消失（同 C++） |
+| 口碑、热榜写失败 | 告警，不影响已提交的订单；本节点镜像照记，下一次整表刷新覆盖时消失（同 C++） |
+| 摊位发布失败，别的节点按旧条款接单 | 没确认的每轮刷新重发最新的一次（§2.6） |
+| 迟到的旧写入盖掉新条款 | 同一名宗师一次只有一条写在路上；换节点、主从切换造成的，由在线宗师对账补发 |
+| 镜像里是宗师刚改掉的价、刚收掉的摊 | 下单只认为这一单现读的条目；没读到就拒单 |
+| 下单时以为免费、此刻已经不同队 | 买家带 `max_proxy_fee_gold`，更贵就不成交 |
 | 在途的整表刷新带回取走前的值 | 西市列表最多 5 秒内多显示一次；之后回账取到全 0，只作废提示，不会记两次 |
 | Redis 计数为负（旧版多扣） | 读时按 0，取走时一并删掉 |
 | 计数溢出 | u32 饱和、int64 封顶；`:g` 只写 `(0, int64]` |
@@ -135,6 +151,7 @@
   - `.venv\Scripts\python -m pytest -q tests/test_cpp_60b0_skill_wanted_and_rent.py tests/test_latest_cpp_sync_systems.py`
   - `.venv\Scripts\python -m pytest -q tests/test_login_flow.py tests/test_login_full.py tests/test_login_state.py tests/test_cellroute_and_owner_authority.py tests/test_cpp_6b4a_trade_login_dualcontrol.py`（`FakeRedis` 的其他使用方）
   - `.venv\Scripts\python -m pytest -q`（全量）
+- [x] 12-24：发布确认、对账、下单现读与报价上限（§2.6）；`tests/test_craft_proxy_reputation_ledger.py` 加 4 例，机器人加 `craft-proxy-smoke` 场景（`src/xuanming/robot/scenarios.py`，本地运行时由 `tests/test_robot.py` 跑）
 - [ ] 真实 Redis 上的取走脚本与 C++ 同区混跑冒烟：未做
 
 ## 7. 已知边界

@@ -4,6 +4,7 @@ import asyncio
 from itertools import count
 
 from xuanming.data import ConfigTables, PlayerRowCodec, SqlitePlayerStore
+from xuanming.data.ranked_presets import ranked_rule
 from xuanming.nodes.scene import SceneNode
 from xuanming.nodes.scene_assets import SceneAssets
 from xuanming.nodes.scene_battle import SceneBattle
@@ -44,7 +45,7 @@ async def _make_scene(tmp_path, *, level: int = 60, gold: int = 100_000, now_ref
     data.derived_attributes_component.mana = 300
     data.currency.values.extend([gold, 0, 0])
     data.skill_list.SetInParent()
-    data.pet_component.SetInParent()
+    data.pet_component.starter_pet_granted = True  # 老角色:首宠早已发过
     data.season_component.SetInParent()
     data.craft_component.SetInParent()
     await store.commit(seed, codec.project(data), release=True)
@@ -251,7 +252,10 @@ def test_skill_loadout_502_503_exclusive_group_stats_and_snapshot(tmp_path):
             )
             assert not sw_rep.error_message.id and sw_rep.replayed
 
-            # 5. 启用自定义方案 2（当前为空）时，新学非主动战法 14001 会自动装配进当前方案。
+            # 5. 启用自定义方案 2（当前为空）时，新学非主动战法 14001 会自动装配进当前方案（卷宗技能先研习过技能书）。
+            data = scene.rows.assemble(player.snapshot)
+            data.craft_component.book_unlocked_skill_ids.append(14001)
+            await scene.commit_player_data(player, data)
             learned = await rpc(
                 "SceneSkillClientPlayer", "UpgradeSkill",
                 skill_table_id=14001, expected_rank=0, count=1,
@@ -282,7 +286,6 @@ def test_pet_entry_presets_500_and_tier_ascension_501(tmp_path):
             assert pet_info.cultivation_tier == 1
             # 初始缺少突破材料 3406 -> next_tier 展示清晰前置与 block_tip_id=26022。
             assert pet_info.next_tier.next_tier == 2
-            assert pet_info.next_tier.next_tier_name == "变异"
             assert pet_info.next_tier.cost_item_id == 3406 and pet_info.next_tier.cost_item_count == 10
             assert pet_info.next_tier.bonus_entry_points == 2
             assert not pet_info.next_tier.can_ascend and pet_info.next_tier.block_tip_id == PET_TIER_MATERIAL_NOT_ENOUGH
@@ -394,7 +397,7 @@ def test_pet_entry_presets_500_and_tier_ascension_501(tmp_path):
                 assert not res.error_message.id and res.new_tier == cur_tier + 1
             listed = await rpc("ScenePetClientPlayer", "GetPetList")
             top = listed.pets.pets[0]
-            assert top.cultivation_tier == 5 and top.cultivation_tier_name == "圣兽"
+            assert top.cultivation_tier == 5
             assert top.entries.total_points == 28 and top.next_tier.next_tier == 0
 
             maxed = await rpc(
@@ -471,6 +474,7 @@ def test_equip_enhance_tb_isolation_unseal_inherit_and_stage1_confirm(tmp_path):
             data = scene.rows.assemble(player.snapshot)
             for entry, it in assets.entries(data.bag_component, 0):
                 if it.item_id == 80001:
+                    it.bound = False
                     it.equip.enhance_level = 10
                     it.equip.enhance_pity_count = 19
                     it.equip.fixed_affixes.add(slot=1, affix_id=101)
@@ -479,6 +483,7 @@ def test_equip_enhance_tb_isolation_unseal_inherit_and_stage1_confirm(tmp_path):
                     assets.write_entry(entry, it)
             _add_bag_item(protocol, assets, data, item_id=80013, config_id=ENHANCEMENT_STONE_ID, size=100, bound=True)
             _add_bag_item(protocol, assets, data, item_id=80014, config_id=REFINE_TALISMAN_ID, size=29, bound=True)
+            _add_bag_item(protocol, assets, data, item_id=80015, config_id=ENHANCEMENT_STONE_ID, size=5, bound=False)
             await scene.commit_player_data(player, data)
 
             bag_pity = await rpc("SceneBagClientPlayer", "GetBag", bag_type=0)
@@ -497,9 +502,12 @@ def test_equip_enhance_tb_isolation_unseal_inherit_and_stage1_confirm(tmp_path):
 
             pity_ok = await rpc(
                 "SceneBagClientPlayer", "EnhanceEquip",
-                item_id=80001, client_request_id=6005, expected_level=10, expected_pity_count=19,
+                item_id=80001, client_request_id=6005, expected_level=10, expected_pity_count=19, allow_bound_materials=True,
             )
             assert not pity_ok.error_message.id and pity_ok.success and pity_ok.enhance_level == 11
+            # 淬灵符只有绑定的，装备反正要转绑：百炼石也先扣绑定堆，可交易的 5 颗一颗不动。
+            after = {it.item_id: it for it in pity_ok.bag.items}
+            assert after[80001].bound and after[80015].count == 5
 
             # 4. 流派副套继承符（INHERIT_ENHANCE=6, 3410）：#80002 从 #80001 无损继承 +11 并转为绑定。
             rules = await rpc("SceneBagClientPlayer", "GetEquipmentCraftRules")
@@ -614,7 +622,7 @@ def test_equip_enhance_tb_isolation_unseal_inherit_and_stage1_confirm(tmp_path):
 def test_prepare_battle_v3_standby_pets_available_seals_and_active_loadout(tmp_path):
     async def exercise():
         now = [1_760_000_000_000]
-        protocol, _, scene, _, skills, _, _, battle, rpc = await _make_scene(tmp_path, level=60, gold=50_000, now_ref=now)
+        protocol, tables, scene, _, skills, _, _, battle, rpc = await _make_scene(tmp_path, level=60, gold=50_000, now_ref=now)
         try:
             player = scene.locations[1].players[1]
             data = scene.rows.assemble(player.snapshot)
@@ -665,7 +673,10 @@ def test_prepare_battle_v3_standby_pets_available_seals_and_active_loadout(tmp_p
                 player_id=1, battle_id=902, battle_node_id=1,
                 deadline_ms=now[0] + 60_000, prepare_deadline_ms=now[0] + 30_000,
                 match_mode=3,
-                ranked_context={"season_id": 1, "use_free_preset": True},
+                ranked_context={
+                    "season_id": 1, "use_free_preset": True, "rule_version": ranked_rule(tables).rule_version,
+                    "members": [{"player_id": 1, "presets": {"character_preset_id": 101, "pet_preset_id": 201}}],
+                },
             )
             resp_free = await battle.prepare(req_free)
             assert not resp_free.error_message.id

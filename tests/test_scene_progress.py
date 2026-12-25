@@ -2,7 +2,9 @@ import asyncio
 import time
 from dataclasses import replace
 
+from xuanming.data import ConfigTables
 from xuanming.grpc_runtime import GrpcClient
+from xuanming.nodes.battle_tables import battle_table_fingerprint
 from xuanming.nodes.player_inbox import BATTLE
 from xuanming.nodes.scene_stats import player_stats
 from xuanming.runtime import Runtime, grpc_address
@@ -63,7 +65,7 @@ def test_client_mission_dungeon_and_durable_battle_inbox(tmp_path):
                     data = await control.call("/scene_node.SceneNodeGrpc/PrepareBattle", prepare.SerializeToString())
                     ready = p.parse("PrepareBattleResponse", data)
                     assert not ready.error_message.id
-                    assert ready.table_fingerprint == "899975f67ea0cb88eb19da8bfa43f6a4"
+                    assert ready.table_fingerprint == battle_table_fingerprint(ConfigTables())
                     assert ready.snapshot.max_health >= ready.snapshot.base_attributes.health > 0
                     await scene.battle.confirm(p.message("BattleConfirmedEvent", player_id=1, battle_id=42,
                                                          deadline_ms=now + 60000))

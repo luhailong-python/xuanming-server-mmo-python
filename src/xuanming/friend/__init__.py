@@ -85,7 +85,7 @@ from .redis_client import (
     SYNC_DIGEST_BUMP_SCRIPT,
 )
 from .service import FRIEND_SERVICE, FriendService, ROLE_FENCE_SERVICE
-from .sql_store import SCHEMA_FILE, SqlFriendStore, open_pool
+from .sql_store import SqlFriendStore, open_pool
 from .store import FriendDataServiceClient, FriendStoreCore, GrpcFriendDataServiceClient, MemoryFriendStore
 
 __all__ = [
@@ -158,7 +158,6 @@ __all__ = [
     "RequestNotFoundError",
     "RoleFenceRow",
     "RoleFenceUnavailableError",
-    "SCHEMA_FILE",
     "SYNC_DIGEST_BUMP_SCRIPT",
     "SYNC_DOMAIN_FRIEND_BLOCK",
     "SYNC_DOMAIN_FRIEND_LIST",

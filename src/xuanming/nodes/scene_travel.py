@@ -14,10 +14,13 @@ from weakref import WeakKeyDictionary
 
 from google.protobuf.message import DecodeError, Message
 
+from ..data import StoreRejected
 from ..grpc_runtime import GrpcClient
+from ..scene_manager.keys import owner_epoch_store_observed_key, pending_rollback_receipt
 from ..settings import secret
 from . import _handoff_lua as lua
 from .battle_control import service_digest, sign_service_call, verify_service_call
+from .scene_audit_snapshot import SNAPSHOT_LOGOUT
 
 _LOG = logging.getLogger(__name__)
 _DATA = "/data_service.DataService/"
@@ -33,9 +36,13 @@ _LATE_DISPATCH = 35.0
 _REPLY_WATCHDOG = 30.0
 _FREEZE_CAP = 70.0
 _RECOVERY_TICK = 5.0
+# 搬人没搬成，隔多久再搬（C++ kHostedResendDelays）：每次都要重新存盘、冻结、换一次交接资格，不能每拍都来。
+_EVACUATION_RETRY_DELAYS = (5.0, 20.0)
 _HOSTED_RETRY_DELAYS = (5.0, 20.0, 60.0)
 _HOSTED_WATCH_BUDGET = 480.0
 _HOSTED_READ_RETRY = 1.0
+_CONFIRM_BUDGET = 5.0
+_STORE_OBSERVED_TTL = 7 * 24 * 3600
 _HOSTED_READ = "#!lua\nreturn redis.call('MGET', KEYS[1], KEYS[2], KEYS[3])"
 _HOSTED_WATCH_PRESENCE = ("#!lua\nif redis.call('GET', KEYS[1]) ~= ARGV[1] or "
                           "redis.call('GET', KEYS[2]) ~= ARGV[2] then return 0 end "
@@ -212,17 +219,43 @@ class SceneTravel:
             raise
 
     async def confirm(self, admission: Admission) -> None:
+        """核对入场资格仍是现任。脚本只读，没有结果就重试；预算之内一直没有结果按没有资格算，不建实体。"""
         identity = admission.identity
-        if await self._eval(lua.CONFIRM, identity.player_id, identity.owner_epoch, admission.fence) != 0:
+        async with asyncio.timeout(_CONFIRM_BUDGET):
+            while True:
+                try:
+                    result = await self._eval(lua.CONFIRM, identity.player_id, identity.owner_epoch, admission.fence)
+                    break
+                except Exception:
+                    _LOG.warning("入场资格核对没有结果，稍后重试 player=%d", identity.player_id, exc_info=True)
+                    await asyncio.sleep(1)
+        if result != 0:
             raise AdmissionError("角色加载完成时已失去入场资格")
+
+    async def report_refused_claim(self, player_id: int, error: StoreRejected) -> None:
+        """认领被存档写权行拒绝时，把行上的归属代次报给 scene_manager（只升不降），它下一次铸造越过这个值。
+
+        玩家域 Redis 回退、墙钟又落后时，不报就会一直铸出被拒的代次，玩家怎么重登都进不来。只影响多快恢复，不参与任何围栏：
+        这次没报成，下一次认领被拒时会再报。
+        """
+        if (error.result not in ("LOAD_AND_CLAIM_STALE_OWNER", "LOAD_AND_CLAIM_NOT_HOLDER")
+                or not error.row_owner_epoch):
+            return
+        try:
+            await self._redis.eval(lua.STORE_OBSERVED, 1, owner_epoch_store_observed_key(player_id),
+                                   error.row_owner_epoch, _STORE_OBSERVED_TTL)
+        except Exception:
+            _LOG.warning("上报存档写权行代次失败 player=%d epoch=%d", player_id, error.row_owner_epoch, exc_info=True)
 
     async def _close_admission(self, admission: Admission, snapshot=None) -> None:
         identity = admission.identity
         save_seq = snapshot.save_seq if snapshot is not None else 0
+        # 带上这一代的登记原件：登记没落地时 SQL 里没有它，要据原件写下「关到这一代」，才挡得住迟到落地的同代登记。
         response = await self._data(
             "CloseRoleAdmissions", player_id=identity.player_id, scene_instance_id=identity.scene_instance_id,
             owner_revision=identity.owner_revision, through_generation=identity.generation,
             required_owner_epoch=snapshot.owner_epoch if save_seq else 0, required_save_seq=save_seq,
+            identity=identity,
         )
         if response.closed_through < identity.generation:
             raise AdmissionError("DataService 未确认入场世代已关闭")
@@ -285,6 +318,15 @@ class SceneTravel:
     def sealed(self, player_id: int) -> bool:
         return player_id in self._trade_drains
 
+    def busy(self, player_id: int) -> bool:
+        """换图已经发出或交接在途。先到先得：换图先发出，备战就让路（同 C++ IsSceneChangeBusy）。"""
+        return player_id in self._trips
+
+    def relocating(self, player_id: int) -> bool:
+        """服务器正在疏散他，不是他自己要走。"""
+        trip = self._trips.get(player_id)
+        return trip is not None and trip.evacuation
+
     async def seal(self, request) -> Message:
         if len(self._trade_secret) < 32 or not verify_service_call(
             _TRADE_SEAL, request, "trade", _now_ms(), self._trade_secret,
@@ -341,7 +383,12 @@ class SceneTravel:
                             raise AdmissionError("原封存实体在最终存盘前离开")
                         if not drain.saved:
                             await self.scene.flush_player_rows(player)
-                            await self.scene.commit_player_rows(player, self.scene._position_rows(player), force=True)
+                            # 交易封存把人请下线，会话到此为止：离场审计快照随这笔最终存盘带走。
+                            audits = self.scene.audit_snapshots
+                            snapshots = await audits.request(player_id, SNAPSHOT_LOGOUT) if audits else ()
+                            await self.scene.commit_player_rows(
+                                player, self.scene._position_rows(player), force=True, audit_snapshots=snapshots,
+                            )
                             drain.saved = True
                         if not player.snapshot.released:
                             player.snapshot = await self.scene.store.commit(player.snapshot, player.snapshot.rows, release=True)
@@ -388,7 +435,7 @@ class SceneTravel:
         started = 0
         for player in tuple(world.players.values()):
             hosted = player.disconnect_at is not None and self._hosted_ready(player)
-            if (player.player_id in self._trips or not (self._ready(player) or hosted)
+            if (player.player_id in self._trips or now < player.evacuate_after or not (self._ready(player) or hosted)
                     or self.scene.battle and self.scene.battle.frozen(player.player_id)):
                 continue
             if pacer is not None and not pacer.allow(self._clock):
@@ -797,6 +844,8 @@ class SceneTravel:
             finally:
                 if self._trips.get(player.player_id) is trip:
                     del self._trips[player.player_id]
+                if trip.evacuation and self._world(trip) is not None:
+                    player.evacuate_after = self._clock + _EVACUATION_RETRY_DELAYS[player.evacuate_after > 0]
 
     async def _handoff(self, trip: _Travel, failure: int) -> None:
         player = trip.player
@@ -856,11 +905,11 @@ class SceneTravel:
         except DecodeError:
             location = None
         info = self.scene.info
-        same_receipt = bool(location and location.rollback_receipt == f"{trip.epoch}:{trip.stamp}")
+        mark, receipt = f"{trip.epoch}:{trip.stamp}", location.rollback_receipt if location else ""
         rolled_back = bool(
             location and epoch >= trip.epoch + 2 and location.owner_epoch == epoch
             and location.zone_id == info.zone_id and location.node_id == str(info.node_id)
-            and same_receipt
+            and receipt == mark
         )
         if epoch == trip.epoch or rolled_back:
             trip.resume = (epoch, raw or b"", _rotate(trip.revoked, "H", epoch=epoch))
@@ -869,7 +918,8 @@ class SceneTravel:
             evidence in ("failed", "no_reply") and trip.zone != info.zone_id and location
             and not location.node_id and location.zone_id == trip.zone and location.owner_epoch == epoch
         )
-        await self._depose(trip, failure if needs_reset or same_receipt else 0)
+        # 本次的回执对不上其余核对，或回滚还没确认落盘：不能凭它恢复写权，提示并踢线，让玩家重新登录。
+        await self._depose(trip, failure if needs_reset or receipt in (mark, pending_rollback_receipt(mark)) else 0)
         return False
 
     async def _resume(self, trip: _Travel) -> None:

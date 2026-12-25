@@ -15,6 +15,8 @@ from typing import Protocol as TypingProtocol
 
 from google.protobuf.message import Message
 
+from ..asset_metrics import OUTCOME_FLIP, PARTIAL, UNKNOWN, AssetOpMetrics
+from ..asset_redelivery import next_retry_ms
 from ..cluster import SCENE
 from ..data.asset_ledger import (
     Outcome,
@@ -66,7 +68,6 @@ class AssetCallResult:
     sql_committed: bool = False
     partial: bool = False
     local: bool = False
-    absent: bool = False
 
     @property
     def is_scene_terminal(self) -> bool:
@@ -194,21 +195,6 @@ def carry_partial_reason(op: PendingAssetOp, res: AssetCallResult) -> AssetCallR
     return res
 
 
-def next_backoff_ms(
-    now_ms: int,
-    attempts: int,
-    base_ms: int,
-    max_ms: int,
-    *,
-    rnd: Callable[[], float] | None = None,
-) -> int:
-    """指数退避 + ±20% 抖动（与 Go assetop.NextAttemptMs 一致）。"""
-    shift = min(max(attempts, 0), 16)
-    delay = min(base_ms << shift, max_ms)
-    jitter = 0.5 if rnd is None else min(max(rnd(), 0.0), 0.999999)
-    return now_ms + int(delay * (0.8 + 0.4 * jitter))
-
-
 class GrpcDataServiceLedgerReader:
     """经 data_service.DataService/GetPlayerAssetOpLedger 强读 SQL 已提交账本。"""
 
@@ -300,11 +286,11 @@ class AssetOpCaller:
 
     async def do_credit(self, op: PendingAssetOp) -> tuple[AssetCallResult, BaseException | None]:
         try:
-            target, absent = await self._resolver.resolve(op.player_id)
+            target, _ = await self._resolver.resolve(op.player_id)
         except Exception as exc:
             return AssetCallResult(), exc
         if target is None:
-            return AssetCallResult(outcome=int(Outcome.NOT_HERE), local=True, absent=absent), None
+            return AssetCallResult(outcome=int(Outcome.NOT_HERE), local=True), None
 
         res, err = await self._invoke(target, op)
         if err is not None:
@@ -386,7 +372,9 @@ class AssetDeliveryLoop:
         ledger_read_min_attempts: int = 3,
         clock_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000,
         rnd: Callable[[], float] | None = None,
+        owned: Callable[[], Awaitable[frozenset[int] | None]] | None = None,
     ) -> None:
+        """``owned`` 给出本副本负责的片，不给就扫全部。"""
         if ledger_reader is None:
             raise ValueError("AssetDeliveryLoop requires a SqlCommittedLedgerReader")
         self._protocol = protocol
@@ -405,11 +393,14 @@ class AssetDeliveryLoop:
         self._clock_ms = clock_ms
         self._rnd = rnd if rnd is not None else random.random
         self._slots = asyncio.Semaphore(workers)
+        self._owned = owned
+        self.metrics = AssetOpMetrics("mail", (ASSET_STREAM_SYSTEM_CREDIT,))
 
     async def run(self, *, stop_event: asyncio.Event | None = None) -> None:
         while stop_event is None or not stop_event.is_set():
             try:
                 await self.tick()
+                self.metrics.round_done()
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -422,38 +413,44 @@ class AssetDeliveryLoop:
                 except asyncio.TimeoutError:
                     pass
 
-    async def tick(self, *, owned_shards: frozenset[int] | None = None) -> int:
+    async def tick(self) -> int:
         now = self._clock_ms()
         try:
-            op_ids = await self._store.list_due_ops(now, self._batch, owned_shards=owned_shards)
+            owned = await self._owned() if self._owned else None
+            self.metrics.owned(owned)
+            keys = await self._store.list_due_ops(now, self._batch, owned_shards=owned)
         except Exception:
+            self.metrics.store_error("list")
             logger.error("mail asset loop failed to list due ops", exc_info=True)
             return 0
-        if not op_ids:
+        if not keys:
             return 0
 
-        async def handle(oid: int) -> bool:
-            async with self._slots:
-                return await self.claim_and_process(oid)
-
-        results = await asyncio.gather(*(handle(oid) for oid in op_ids), return_exceptions=False)
+        results = await asyncio.gather(*(self._deliver(*key) for key in keys), return_exceptions=False)
         return sum(1 for done in results if done)
 
-    async def claim_and_process(self, op_id: int) -> bool:
+    async def _deliver(self, op_id: int, player_id: int) -> bool:
+        async with self._slots:
+            return await self.claim_and_process(op_id, player_id)
+
+    async def claim_and_process(self, op_id: int, player_id: int) -> bool:
         now = self._clock_ms()
         token = (secrets.randbits(64) | 1)
         try:
             op = await self._store.claim_op(
                 op_id,
+                player_id,
                 now,
                 now + self._lease_ms,
                 now + self._poison_delay_ms,
                 token,
             )
         except AssetOpPoisonRowError:
+            self.metrics.store_error("decode")
             logger.error("mail asset op poison payload postponed op_id=%d", op_id)
             return False
         except Exception:
+            self.metrics.store_error("claim")
             logger.error("mail asset op claim failed op_id=%d", op_id, exc_info=True)
             return False
         if op is None:
@@ -464,6 +461,7 @@ class AssetDeliveryLoop:
     async def process_one(self, op: PendingAssetOp) -> AssetCallResult:
         now = self._clock_ms()
         if op.stream != ASSET_STREAM_SYSTEM_CREDIT:
+            self.metrics.count(UNKNOWN, op.stream)
             logger.error("mail asset op invalid stream op_id=%d stream=%d", op.op_id, op.stream)
             await self._reschedule(op, now + self._max_backoff_ms, AssetCallResult(), now)
             return AssetCallResult()
@@ -494,6 +492,7 @@ class AssetDeliveryLoop:
                 now_ms=now,
             )
             if finalized and final_kind == FINAL_APPLIED_PARTIAL:
+                self.metrics.count(PARTIAL, op.stream)
                 logger.error(
                     "mail partial credit finalized to MANUAL op_id=%d player=%d seq=%d",
                     op.op_id,
@@ -507,14 +506,16 @@ class AssetDeliveryLoop:
             return res
 
         if action == LoopAction.RETRY:
-            next_ms = next_backoff_ms(
-                now, op.attempts, self._base_backoff_ms, self._max_backoff_ms, rnd=self._rnd
+            next_ms = next_retry_ms(
+                now, op.attempts, self._base_backoff_ms, self._max_backoff_ms, self._rnd,
+                can_park=False,  # 离线玩家照旧每分钟重投：Go 的邮件不停放、不订落地唤醒
             )
             stored = AssetCallResult(outcome=int(Outcome.RETRY)) if err is not None else res
             await self._reschedule(op, next_ms, stored, now)
             return res
 
         # LoopAction.ALERT（UNKNOWN 或结局翻转）：绝不终结，长退避重排
+        self.metrics.count(OUTCOME_FLIP if isinstance(err, AssetOpOutcomeFlipError) else UNKNOWN, op.stream)
         logger.error(
             "mail asset op alert, staying pending op_id=%d seq=%d outcome=%d reason=%d err=%s",
             op.op_id,
@@ -530,6 +531,7 @@ class AssetDeliveryLoop:
         try:
             ledger = await self._ledger_reader.read_sql_committed_ledger(op.player_id)
         except Exception:
+            self.metrics.store_error("ledger_read")
             logger.error("mail offline ledger read failed op_id=%d", op.op_id, exc_info=True)
             return res
         if ledger is None:
@@ -560,6 +562,7 @@ class AssetDeliveryLoop:
         try:
             ledger = await self._ledger_reader.read_sql_committed_ledger(op.player_id)
         except Exception:
+            self.metrics.store_error("ledger_read")
             logger.error("mail SQL commit ledger verification failed op_id=%d", op.op_id, exc_info=True)
             return unproved, None
         if ledger is None:

@@ -131,25 +131,35 @@ end
 return 1
 """
 
-# 原子挑人数最少且仍存活的大世界频道并预占成员
+# 原子挑一条仍存活的大世界频道并预占成员：按入参顺序取第一条人数不到软上限的，全都到了就取人数最少的。
+# ARGV 末尾是玩家号与软上限（0 = 只按人数最少）。
 LUA_RESERVE_BEST_WORLD_CHANNEL = """
-local n = #ARGV - 1
+local n = #ARGV - 2
 local player = ARGV[n + 1]
+local softCap = tonumber(ARGV[n + 2]) or 0
 local bestIdx = nil
-local bestCount = nil
+local leastIdx = nil
+local leastCount = nil
 
 for i = 1, n do
     local sceneNodeKey = KEYS[(i - 1) * 2 + 1]
     local membersKey = KEYS[(i - 1) * 2 + 2]
     if redis.call('GET', sceneNodeKey) == ARGV[i] then
         local count = redis.call('SCARD', membersKey)
-        if bestCount == nil or count < bestCount then
+        if softCap > 0 and count < softCap then
             bestIdx = i
-            bestCount = count
+            break
+        end
+        if leastCount == nil or count < leastCount then
+            leastIdx = i
+            leastCount = count
         end
     end
 end
 
+if bestIdx == nil then
+    bestIdx = leastIdx
+end
 if bestIdx == nil then
     return nil
 end
@@ -363,6 +373,21 @@ if ARGV[2] ~= '1' and redis.call('SCARD', KEYS[1]) > 0 then
 end
 redis.call('DEL', KEYS[1], KEYS[2], KEYS[3], KEYS[5])
 redis.call('ZREM', KEYS[4], ARGV[1])
+return 1
+"""
+
+# 把在册 Scene 节点写进负载集。跟随者的注册表镜像可能落后于领导者的清理，会把刚摘掉的死节点重新加回来，所以这是领导者
+# 独占的写：带围栏时在同一段脚本里核对选主锁键的值仍是本任期写进去的那个，旧领导者一个键都写不进去。
+# KEYS: 负载集、节点类型、death_at[、选主锁]；ARGV: 分数、节点、类型、"1"=保留 death_at[、本任期写进锁键的值]
+LUA_UPSERT_SCENE_NODE = """
+if KEYS[4] and redis.call('GET', KEYS[4]) ~= ARGV[5] then
+    return 0
+end
+redis.call('ZADD', KEYS[1], ARGV[1], ARGV[2])
+redis.call('SET', KEYS[2], ARGV[3])
+if ARGV[4] ~= '1' then
+    redis.call('DEL', KEYS[3])
+end
 return 1
 """
 
@@ -665,6 +690,54 @@ redis.call('DEL', KEYS[1], KEYS[4], KEYS[5])
 return 1
 """
 
+# 无资格持有者的带围栏撤销（与 Go luaRevokeUnqualifiedHolder 一致）：原子复核「没有任何进程以 E 持有该玩家」之后推进
+# owner_epoch 并删 location。KEYS 顺序见 keys.unqualified_revoke_keys；ARGV: location 原文、期望 E、读到的资格原件
+# （空 = 不存在）、读到的修订侧车（空 = 不存在）、期望的修订下界（空 = 不核）。
+# 1 = 已撤销；0 = location 已不在；-1 = location 或修订已变；-2 = owner_epoch 已不是 E；-3 = 资格原件与观察时不同；
+# -4 = 原件属于 E、比 E 新或写坏了；-5 = 有 E 代或写坏的标记。不是 1 时一个字节都没写。
+# 先 INCR 再删：INCR 是第一条写，它报错时整段一个字节都没写；Redis 脚本出错不回滚已执行的写。
+LUA_REVOKE_UNQUALIFIED_HOLDER = (
+    _LUA_CPP_HANDOFF_FENCE_HELPERS
+    + """
+if #KEYS ~= 7 or #ARGV ~= 5 or not uint(ARGV[2]) then
+    return redis.error_reply('UNQUALIFIED_REVOKE shape')
+end
+local cur = redis.call('GET', KEYS[1])
+if cur == false then
+    return 0
+end
+if cur ~= ARGV[1] or (redis.call('GET', KEYS[6]) or '') ~= ARGV[4] then
+    return -1
+end
+if ARGV[5] ~= '' and redis.call('GET', KEYS[7]) ~= ARGV[5] then
+    return -1
+end
+if redis.call('GET', KEYS[2]) ~= ARGV[2] then
+    return -2
+end
+local held = redis.call('HGET', KEYS[3], 'handoff_fence') or ''
+if held ~= ARGV[3] then
+    return -3
+end
+if held ~= '' then
+    local parsed = fence(held)
+    if not parsed or cmp(parsed.e, ARGV[2]) >= 0 then
+        return -4
+    end
+end
+local mark = redis.call('GET', KEYS[4])
+if mark then
+    local e = string.match(mark, '^(%d+):%d+$')
+    if e == nil or (string.gsub(e, '^0+(%d)', '%1')) == ARGV[2] then
+        return -5
+    end
+end
+redis.call('INCR', KEYS[2])
+redis.call('DEL', KEYS[1], KEYS[5], KEYS[6])
+return 1
+"""
+)
+
 # 离场等待持有者释放计时（使用 Redis 服务端 TIME）
 LUA_NOTE_LEAVE_RELEASE_WAIT = """
 local t = redis.call('TIME')
@@ -702,21 +775,133 @@ end
 return 0
 """
 
-# 世界频道死节点改派 CAS（与 Go world_init.go 属主改派同域同槽 {ctl:<zone>}）
-LUA_REASSIGN_SCENE_NODE = """
+# 十进制串 a 是否比 b 新：先比长度再比字典序，不经 tonumber，大于 2^53 也不丢精度（与 Go luaPlacementGenerationAfter 逐字一致）
+_LUA_GENERATION_AFTER = """
+local function generation_after(a, b)
+    if #a ~= #b then
+        return #a > #b
+    end
+    return a > b
+end
+"""
+
+# 世界频道换节点的比较并交换（与 Go world_init.go luaReassignSceneNode 同域同槽 {ctl:<zone>}）：属主还是规划时看到的那个、
+# 频道还在役、放置代次比高水位新，三样都成立才改。回 1 = 已改派，0 = 属主变了，2 = 已不在役，3 = 代次过期；后三种一个键不动。
+# 新节点的 INCR 放在所有写之前：计数键坏了要在动归属之前就失败，Lua 中途报错不回滚。
+LUA_REASSIGN_SCENE_NODE = (
+    _LUA_GENERATION_AFTER
+    + """
+if (redis.call('GET', KEYS[1]) or '') ~= ARGV[1] then
+    return 0
+end
+if redis.call('SISMEMBER', KEYS[7], ARGV[3]) == 0 then
+    return 2
+end
+if not generation_after(ARGV[4], redis.call('GET', KEYS[6]) or '0') then
+    return 3
+end
+redis.call('INCR', KEYS[5])
+redis.call('SET', KEYS[1], ARGV[2])
+redis.call('SET', KEYS[6], ARGV[4])
+redis.call('SADD', KEYS[4], ARGV[3])
+if ARGV[1] ~= '' then
+    redis.call('SREM', KEYS[2], ARGV[3])
+    local oldCount = tonumber(redis.call('GET', KEYS[3]) or '0') or 0
+    if oldCount > 0 then
+        redis.call('DECR', KEYS[3])
+    end
+end
+return 1
+"""
+)
+
+# 拆没拿到归属的预建实体之前：读属主，并把代次高水位抬到这次尝试的代次（与 Go luaFenceReclaim 同语义，返回属主）。
+# 抬过之后落地的改派代次一定更新，节点会把晚到的这次拆除当成过期的忽略。频道已被拆除时不写，免得留下没人删的键。
+LUA_FENCE_WORLD_CHANNEL_RECLAIM = (
+    _LUA_GENERATION_AFTER
+    + """
+local owner = redis.call('GET', KEYS[1]) or ''
+if owner ~= '' or redis.call('SISMEMBER', KEYS[3], ARGV[2]) == 1 then
+    if generation_after(ARGV[1], redis.call('GET', KEYS[2]) or '0') then
+        redis.call('SET', KEYS[2], ARGV[1])
+    end
+end
+return owner
+"""
+)
+
+# 世界频道伸缩的提交：判冷却、比对期望频道数旧值、写新值并起冷却，一步完成（与 Go world_autoscale.go 同域同键）。
+# 两个重叠的领导者只有一个提交得成。回 1 = 提交了，0 = 频道已不在路由集合里（只有缩容会回），2 = 冷却中，
+# 3 = 期望数在读过之后变了；后三种什么都没写。冷却标记的值是这次决策的令牌，客户端重发同一条命令时照样回 1。
+_LUA_WORLD_SCALE_GUARD = """
+local cooldown = redis.call('GET', KEYS[1])
+if cooldown then
+    if cooldown == ARGV[5] then
+        return 1
+    end
+    return 2
+end
+if redis.call('HGET', KEYS[2], ARGV[1]) ~= ARGV[2] then
+    return 3
+end
+"""
+_LUA_WORLD_SCALE_COMMIT = """
+redis.call('HSET', KEYS[2], ARGV[1], ARGV[3])
+redis.call('SET', KEYS[1], ARGV[5], 'EX', ARGV[4])
+return 1
+"""
+LUA_COMMIT_WORLD_SCALE_OUT = _LUA_WORLD_SCALE_GUARD + _LUA_WORLD_SCALE_COMMIT
+# 缩容把频道从路由集合移进排空集合；期望数同一步减一，否则补建会立刻把它建回来。
+LUA_BEGIN_DRAIN_WORLD_CHANNEL = (
+    _LUA_WORLD_SCALE_GUARD
+    + """
+if redis.call('SREM', KEYS[3], ARGV[6]) == 0 then
+    return 0
+end
+redis.call('SADD', KEYS[4], ARGV[6])
+redis.call('SET', KEYS[5], '1', 'EX', ARGV[7])
+"""
+    + _LUA_WORLD_SCALE_COMMIT
+)
+
+# 节点号持有者（与 Go node_holder.go luaPublishNodeHolder 逐条一致）：同一个 etcd 纪元里修订号更小的登记不覆盖更大的，
+# 旧纪元的记录直接让位。
+LUA_PUBLISH_NODE_HOLDER = (
+    _LUA_GENERATION_AFTER
+    + """
+local epoch = redis.call('GET', KEYS[3]) or '0'
+local current = redis.call('GET', KEYS[1])
+if current and (redis.call('GET', KEYS[2]) or '0') == epoch then
+    local sep = string.find(current, ':', 1, true)
+    if sep and generation_after(string.sub(current, 1, sep - 1), ARGV[1]) then
+        return 0
+    end
+end
+redis.call('SET', KEYS[1], ARGV[1] .. ':' .. ARGV[2], 'EX', ARGV[3])
+redis.call('SET', KEYS[2], epoch, 'EX', ARGV[3])
+return 1
+"""
+)
+
+# etcd 当前修订号的水位只升不降；已存值写坏了按没有处理。
+LUA_RAISE_ETCD_REVISION_SEEN = (
+    _LUA_GENERATION_AFTER
+    + """
+local current = redis.call('GET', KEYS[1])
+if current and string.match(current, '^[1-9][0-9]*$') and not generation_after(ARGV[1], current) then
+    return 0
+end
+redis.call('SET', KEYS[1], ARGV[1])
+return 1
+"""
+)
+
+# 认出 etcd 修订号倒退之后换纪元：水位仍是这一轮读到的值才换，返回新纪元；被别的写者改过就回 0。
+LUA_START_NEW_ETCD_EPOCH = """
 if redis.call('GET', KEYS[1]) ~= ARGV[1] then
     return 0
 end
+local epoch = redis.call('INCR', KEYS[2])
 redis.call('SET', KEYS[1], ARGV[2])
-redis.call('SREM', KEYS[2], ARGV[3])
-local oldCount = tonumber(redis.call('GET', KEYS[3]) or '0') or 0
-if oldCount > 0 then
-    redis.call('DECR', KEYS[3])
-end
-redis.call('SADD', KEYS[4], ARGV[3])
-redis.call('INCR', KEYS[5])
-if KEYS[6] ~= nil and ARGV[4] ~= '' and ARGV[4] ~= '0' then
-    redis.call('SET', KEYS[6], ARGV[4])
-end
-return 1
+return epoch
 """

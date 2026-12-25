@@ -197,6 +197,8 @@ redis.call('SET',KEYS[3],ARGV[2],'EX',ARGV[3])
 return 1
 """
 
+# 原件仍是本次的 H / F / R：撤成 R、删本族标记，回 {owner_epoch, location}。原件已被别人取代（目标节点已经登记、
+# 源端漏收了应答）：一个字节不写，只回同形读数，由源端按读数判。回错误的话源端会白冻到上限，再给已经到了目标节点的玩家补一条失败提示。
 JUDGE = _HELPERS + """
 if #KEYS~=4 or #ARGV~=4 then return redis.error_reply('HANDOFF outcome shape') end
 -- 将前三键映射为 owner/barrier/mark，第四键是只读 location。
@@ -210,9 +212,9 @@ if not held or not published or not next or raw==nil or not sameholder(held,publ
     or not sameholder(held,next) or held.k~='H' or next.k~='R'
     or (published.k~='F' and ARGV[2]~=ARGV[1]) or (published.k=='F' and published.t==held.t)
     or next.t==held.t or next.t==published.t then return redis.error_reply('HANDOFF outcome record') end
-if raw~=ARGV[1] and raw~=ARGV[2] and raw~=ARGV[3] then return redis.error_reply('HANDOFF outcome superseded') end
 local owner=redis.call('GET',KEYS[1])
 if not uint(owner) then return redis.error_reply('HANDOFF outcome owner') end
+if raw~=ARGV[1] and raw~=ARGV[2] and raw~=ARGV[3] then return {owner,redis.call('GET',location)} end
 local mark=redis.call('GET',KEYS[3])
 if mark then
     local e,t=string.match(mark,'^(%d+):(%d+)$')
@@ -240,5 +242,26 @@ if redis.call('EXISTS',KEYS[3])~=0 then return 0 end
 if raw==ARGV[2] then return 1 end
 if raw~=ARGV[1] then return 0 end
 redis.call('HSET',KEYS[2],'handoff_fence',ARGV[2])
+return 1
+"""
+
+# 单调写入存档写权行上见过的归属代次（player_ownership_comp.h kRecordStoreObservedOwnerEpochLua）：已有不小于它的值就不动。
+STORE_OBSERVED = """
+local function bytecmp(a,b)
+    if #a~=#b then if #a>#b then return 1 else return -1 end end
+    for i=1,#a do
+        local x,y=string.byte(a,i),string.byte(b,i)
+        if x~=y then if x>y then return 1 else return -1 end end
+    end
+    return 0
+end
+local function canonical(s)
+    return type(s)=='string' and #s>0 and #s<=20 and string.match(s,'^[1-9]%d*$')~=nil
+        and bytecmp(s,'18446744073709551615')<=0
+end
+if not canonical(ARGV[1]) then return redis.error_reply('OWNER_EPOCH_STORE_OBSERVED bad epoch') end
+local current=redis.call('GET',KEYS[1])
+if canonical(current) and bytecmp(current,ARGV[1])>=0 then return 0 end
+redis.call('SET',KEYS[1],ARGV[1],'EX',ARGV[2])
 return 1
 """

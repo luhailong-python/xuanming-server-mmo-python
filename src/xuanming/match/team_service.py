@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from typing import Protocol as TypingProtocol
 
 import grpc
@@ -19,34 +19,50 @@ from ..login.caller_auth import AuthError, CallerVerifier
 from ..protocol import Protocol
 from .config import MatchConfig
 from .errors import (
+    ERR_FEATURE_UNAVAILABLE,
+    ERR_INVALID_PARAMETER,
     ERR_TEAM_DUNGEON_NOT_OPEN,
     ERR_TEAM_INTERNAL,
     ERR_TEAM_MEMBER_IN_BATTLE,
+    ERR_TEAM_MEMBER_NOT_READY,
     ERR_TEAM_MEMBER_OFFLINE,
+    ERR_TEAM_NO_TEAM,
+    ERR_TEAM_PVP_PARTY_SIZE,
+    ERR_TEAM_RANKED_PRESET_INVALID,
     ERR_TEAM_SIZE_EXCEEDED,
+    MatchBusinessError,
     OriginalRoleError,
     TeamBusinessError,
     set_tip,
 )
-from .gather import BattleNodeResolver, GatherPipeline, PresenceProvider, select_battle_node
+from .gather import (
+    BattleNodeResolver,
+    GatherPipeline,
+    PresenceProvider,
+    dungeon_boss_trial_kind,
+    select_battle_node,
+)
 from .model import (
     MAX_TEAM_SIZE,
     MODE_PVE_TEAM,
     MODE_PVP_TEAM,
-    MODE_SKILL_CLONE,
     MODE_UNSPECIFIED,
+    TEAM_IDLE_TTL_MS,
     TEAM_LAUNCH_QUEUED,
     CallerIdentity,
     PlayerPresence,
     authenticate_gate_caller,
     has_session_metadata,
+    is_offline_hosted_presence,
+    offline_hosted_allowed,
     sign_internal_reply,
-    skill_clone_rule_from_boss_trial_kind,
     unique_ints,
     valid_trial_vow_mask,
     verify_internal_hmac,
 )
-from .ranked import RankedManager, _default_config_tables
+from .outbox import OutcomeOutboxWorker
+from .play_modes import SIZED_MODES, open_team_sizes
+from .ranked import RankedManager
 from .store import MatchStore, TeamMutationOutcome, TeamSnapshotResult
 from .team_voice import TeamVoiceConfig, TeamVoiceIssuer
 from .trial_cards import supports_trial_vows
@@ -56,6 +72,8 @@ logger = logging.getLogger(__name__)
 SERVICE_CLIENT_TEAM = "teampb.ClientPlayerTeam"
 SERVICE_TEAM_AUTHORITY = "teampb.TeamAuthority"
 CODE = grpc.StatusCode
+
+IDLE_TEAM_PAGE = 16  # 后台一轮最多解散几支闲置到期的队伍
 
 MSG_NOTIFY_TEAM_SNAPSHOT = 213
 MSG_NOTIFY_TEAM_INVITE = 215
@@ -145,6 +163,7 @@ class TeamGrpcService:
         gather: GatherPipeline,
         notifier: TeamNotifier | None = None,
         ranked: RankedManager | None = None,
+        outbox: OutcomeOutboxWorker | None = None,
         inline_gather: bool = False,
         clock_ms: Callable[[], int] | None = None,
         voice: TeamVoiceIssuer | None = None,
@@ -157,11 +176,16 @@ class TeamGrpcService:
         self.battle_nodes = battle_nodes
         self.gather = gather
         self.notifier = notifier or NullTeamNotifier()
+        self.outbox = outbox
+        self.leave_spectating: Callable[[int], Awaitable[bool]] | None = None  # 由 MatchServer 接到观战服务
+        self._idle_cursor = (0, 0)  # 闲置队伍扫到哪儿了：(到期时刻, 队伍号)
         self._inline_gather = inline_gather
         self._clock_ms = clock_ms or (lambda: time.time_ns() // 1_000_000)
         self.ranked = ranked if ranked is not None else RankedManager(protocol, store, clock_ms=self._clock_ms)
         self.voice = voice if voice is not None else TeamVoiceIssuer(TeamVoiceConfig.from_env())
         self._bg_tasks: set[asyncio.Task] = set()
+        if self.gather.on_formation_settled is None:
+            self.gather.on_formation_settled = self.finish_team_launches
 
     def services(self) -> dict[str, dict[str, Callable]]:
         return {
@@ -219,7 +243,12 @@ class TeamGrpcService:
     # -- 视图组装与副作用发布 -------------------------------------------------------------------------
 
     async def _member_view(self, pid: int, zone_id: int, is_leader: bool, join_seq: int, rec_member=None) -> Message:
-        pres = await self.presence.get_presence(pid)
+        try:
+            pres = await self.presence.get_presence(pid)
+        except Exception:
+            # 队伍改动这时已经提交，只是展示字段读不到：按离线显示，不把成功的操作报成失败
+            logger.warning("match team member presence unavailable player_id=%d", pid, exc_info=True)
+            pres = PlayerPresence(player_id=pid, level=0)
         view = self.protocol.message(
             "teampb.TeamMemberView",
             player_id=pid,
@@ -280,20 +309,18 @@ class TeamGrpcService:
             view.match_battle_config_id = snap.launch_config_id
             view.match_mode = snap.launch_mode
 
-        active_season = await self.store.get_active_ranked_season()
-        active_rule_ver = active_season.rule_version if active_season is not None else self.ranked.rule.rule_version
-        view.ranked_season_id = active_season.season_id if active_season is not None else 1
-        view.ranked_rule_version = active_rule_ver
-
         ordered = sorted(record.members, key=lambda m: (int(m.join_seq), int(m.player_id)))
-        all_confirmed = bool(ordered)
         for m in ordered:
             pid = int(m.player_id)
-            if not m.ranked_preset_confirmed or int(m.ranked_rule_version) != active_rule_ver:
-                all_confirmed = False
             mv = await self._member_view(pid, int(m.zone_id), pid == leader_id, int(m.join_seq), m)
             view.members.add().CopyFrom(mv)
-        view.ranked_presets_all_confirmed = all_confirmed
+        view.ranked_rule_version = self.ranked.rule.rule_version
+        view.ranked_presets_all_confirmed = bool(ordered) and all(
+            m.ranked_preset_confirmed
+            and m.ranked_rule_version == view.ranked_rule_version
+            and self.ranked.is_valid_preset_pair(m.ranked_character_preset_id, m.ranked_pet_preset_id)
+            for m in ordered
+        )
 
         if viewer_id == leader_id:
             for app in record.applications:
@@ -304,7 +331,39 @@ class TeamGrpcService:
                 iv.invitee.CopyFrom(await self._member_view(int(inv.invitee_id), int(inv.zone_id), False, 0))
         return view
 
-    async def _publish_outcome(self, caller_id: int, outcome: TeamMutationOutcome) -> None:
+    async def _queue_snapshot(self, outcome: TeamMutationOutcome) -> TeamSnapshotResult | None:
+        """视图里的「正在排队」取自整队开战单，不在队伍记录里；全队同一份，读队长的就够。"""
+        if outcome.record is None:
+            return None
+        return await self.store.get_my_team(int(outcome.record.leader_id))
+
+    async def finish_team_launches(self, player_ids: Iterable[int] | None = None) -> None:
+        """成局有了结果就给整队开战单收尾，并把结局推给队员；不给名单时扫一批没收尾的（进程中断留下的）。"""
+        for outcome in await self.store.finish_team_launches(player_ids):
+            await self.publish_outcome(0, outcome)
+
+    async def maintain(self) -> None:
+        """后台每一轮：给有了结果的整队开战单收尾，解散闲置到期的队伍。"""
+        await self.finish_team_launches()
+        page = await self.store.idle_teams(self._idle_cursor, IDLE_TEAM_PAGE)
+        self._idle_cursor = page[-1] if page else (0, 0)
+        for _, team_id in page:
+            try:
+                outcome = await self.store.expire_idle_team(team_id)
+            except Exception:  # 不挡后面的队伍，扫完一圈再来
+                logger.error("idle team not disbanded team_id=%d", team_id, exc_info=True)
+                continue
+            if outcome is not None:
+                await self.publish_outcome(0, outcome)
+
+    async def withdraw_team_launch(self, launch: Message, tip_code: int, culprit_player_id: int = 0) -> None:
+        """把一支凑不成局的整队撤出队列，只推这一条带原因的撤单。"""
+        key = (int(launch.actor_id), int(launch.request_high), int(launch.request_low))
+        outcome = await self.store.withdraw_team_launch(key, tip_code, culprit_player_id)
+        if outcome is not None:
+            await self.publish_outcome(0, outcome)
+
+    async def publish_outcome(self, caller_id: int, outcome: TeamMutationOutcome) -> None:
         """发布提交后的异步推送与 Scene 组队刷新信号。"""
         try:
             recipients: list[int] = []
@@ -313,6 +372,7 @@ class TeamGrpcService:
             elif outcome.reason not in (0, 1):
                 recipients = unique_ints((*outcome.joined, *outcome.kept, *outcome.left))
 
+            snap = await self._queue_snapshot(outcome) if recipients else None
             for pid in recipients:
                 if pid == caller_id:
                     continue
@@ -324,10 +384,14 @@ class TeamGrpcService:
                     epoch=outcome.epochs.get(pid, 0),
                     record=None if is_left else outcome.record,
                     now_ms=outcome.now_ms,
+                    snap=snap,
                 )
                 snap_msg = self.protocol.message(
                     "teampb.TeamSnapshotS2C", team=view, reason=outcome.reason, actor_id=outcome.actor_id
                 )
+                if outcome.tip_code:
+                    snap_msg.tip.id = outcome.tip_code
+                    snap_msg.tip.parameters.extend(str(param) for param in outcome.tip_params)
                 await self.notifier.push_to_player(pid, MSG_NOTIFY_TEAM_SNAPSHOT, snap_msg)
 
             if outcome.invited_player and outcome.record is not None:
@@ -433,8 +497,9 @@ class TeamGrpcService:
             epoch=outcome.epochs.get(caller.player_id, 0),
             record=None if is_left else outcome.record,
             now_ms=outcome.now_ms,
+            snap=await self._queue_snapshot(outcome),
         )
-        await self._publish_outcome(caller.player_id, outcome)
+        await self.publish_outcome(caller.player_id, outcome)
         return self.protocol.message("teampb.TeamResponse", team=view)
 
     async def _error_team_response(self, caller: CallerIdentity, code: int, *params: object) -> Message:
@@ -487,6 +552,11 @@ class TeamGrpcService:
             now_ms=snap.now_ms,
             snap=snap,
         )
+        if snap.record is not None and snap.idle_expires_ms - snap.now_ms < TEAM_IDLE_TTL_MS // 2:
+            try:
+                await self.store.touch_team(snap.team_id)
+            except Exception:
+                logger.warning("team idle deadline not renewed team_id=%d", snap.team_id, exc_info=True)
         resp = self.protocol.message("teampb.TeamResponse", team=view)
         if request.match_request_id and (snap.launch_state or snap.launch_battle_id):
             resp.match_intent.request_id = request.match_request_id
@@ -624,8 +694,9 @@ class TeamGrpcService:
         char_preset = int(request.character_preset_id)
         pet_preset = int(request.pet_preset_id)
         rule_ver = int(request.rule_version)
+        if rule_ver != self.ranked.rule.rule_version or not self.ranked.is_valid_preset_pair(char_preset, pet_preset):
+            return await self._error_team_response(caller, ERR_TEAM_RANKED_PRESET_INVALID)
         try:
-            await self.ranked.validate_team_preset_confirm(char_preset, pet_preset, rule_ver)
             outcome = await self.store.confirm_ranked_preset(
                 caller,
                 int(request.expected_team_id),
@@ -672,14 +743,11 @@ class TeamGrpcService:
         platform = int(request.platform)
         expected_team_id = int(request.expected_team_id)
         if platform == 0:
-            set_tip(resp.error_message, 1005)
-            return resp
+            return set_tip(resp, ERR_INVALID_PARAMETER)
         if expected_team_id == 0:
-            set_tip(resp.error_message, 4013)
-            return resp
-        if not self.voice.supported:
-            set_tip(resp.error_message, 1006)
-            return resp
+            return set_tip(resp, ERR_TEAM_NO_TEAM)
+        if not self.voice.offers(platform):
+            return set_tip(resp, ERR_FEATURE_UNAVAILABLE)
         snap = await self.store.get_my_team(caller.player_id)
         if (
             snap is None
@@ -688,8 +756,7 @@ class TeamGrpcService:
             or int(snap.team_id) != expected_team_id
             or not any(int(m.player_id) == caller.player_id for m in snap.record.members)
         ):
-            set_tip(resp.error_message, 4013)
-            return resp
+            return set_tip(resp, ERR_TEAM_NO_TEAM)
         pres = await self.presence.get_presence(caller.player_id)
         issued, code = await asyncio.to_thread(
             self.voice.issue,
@@ -700,11 +767,10 @@ class TeamGrpcService:
             minigame_login_code=str(request.minigame_login_code or ""),
         )
         if code != 0 or issued is None:
-            set_tip(resp.error_message, code or ERR_TEAM_INTERNAL)
-            return resp
+            return set_tip(resp, code or ERR_TEAM_INTERNAL)
         resp.platform = platform
         resp.team_id = int(snap.team_id)
-        resp.membership_epoch = int(snap.epoch)
+        resp.membership_epoch = int(snap.membership_epoch)
         resp.expire_at_ms = int(issued["expire_at_ms"])
         if "livekit" in issued:
             lk = issued["livekit"]
@@ -729,30 +795,25 @@ class TeamGrpcService:
     async def start_team_match(self, request: Message, context, path: str) -> Message:
         caller = await self._admit_client(context, path)
         mode = int(request.match_mode) or MODE_PVE_TEAM
-        if mode not in (MODE_PVE_TEAM, MODE_PVP_TEAM, MODE_SKILL_CLONE):
-            return await self._error_team_response(caller, ERR_TEAM_DUNGEON_NOT_OPEN)
         config_id = int(request.battle_config_id)
-        if mode == MODE_PVE_TEAM:
-            max_size = self.config.pve_team_sizes.get(config_id, 0)
-            if max_size <= 0:
-                return await self._error_team_response(caller, ERR_TEAM_DUNGEON_NOT_OPEN)
-        elif mode == MODE_SKILL_CLONE:
-            tables = _default_config_tables()
-            row = tables["Dungeon"].get(config_id) if (tables is not None and "Dungeon" in tables.tables) else None
-            kind = int(getattr(row, "boss_trial_kind", 0)) if row is not None else 0
-            if skill_clone_rule_from_boss_trial_kind(kind) == 0:
-                return await self._error_team_response(caller, ERR_TEAM_DUNGEON_NOT_OPEN)
-            max_size = MAX_TEAM_SIZE
-        else:
-            max_size = MAX_TEAM_SIZE
+        sizes = open_team_sizes(mode, config_id) if mode in SIZED_MODES else None
+        if not sizes:
+            return await self._error_team_response(caller, ERR_TEAM_DUNGEON_NOT_OPEN)
 
         snap = await self.store.get_my_team(caller.player_id)
         if snap.record is None or (int(request.expected_team_id) and snap.team_id != int(request.expected_team_id)):
             return await self._error_team_response(caller, 4013)  # ERR_TEAM_NO_TEAM
         member_ids = [int(m.player_id) for m in snap.record.members]
         target_size = int(request.target_team_size) or len(member_ids)
-        if target_size < len(member_ids) or target_size > min(max_size, MAX_TEAM_SIZE):
+        if target_size < len(member_ids) or target_size > sizes[-1]:
             return await self._error_team_response(caller, ERR_TEAM_SIZE_EXCEEDED)
+        if target_size not in sizes:
+            return await self._error_team_response(caller, ERR_TEAM_DUNGEON_NOT_OPEN)
+
+        if mode == MODE_PVP_TEAM and target_size == MAX_TEAM_SIZE and len(member_ids) == MAX_TEAM_SIZE - 1:
+            return await self._error_team_response(caller, ERR_TEAM_PVP_PARTY_SIZE)  # 四人车只差一个，补位的人会被孤立
+        if mode == MODE_PVP_TEAM and int(request.ranked_rule_version) not in (0, self.ranked.rule.rule_version):
+            return await self._error_team_response(caller, ERR_TEAM_RANKED_PRESET_INVALID)
 
         trial_vow_mask = int(getattr(request, "trial_vow_mask", 0))
         if trial_vow_mask != 0:
@@ -764,10 +825,16 @@ class TeamGrpcService:
             ):
                 return await self._error_team_response(caller, ERR_TEAM_DUNGEON_NOT_OPEN)
 
+        allow_hosted = offline_hosted_allowed(
+            mode, dungeon_boss_trial_kind(config_id), self.config.offline_hosted_pvp,
+        )
+        now_ms = int(self._clock_ms())
         member_zones: dict[int, int] = {}
         for pid in member_ids:
             pres = await self.presence.get_presence(pid)
-            if not pres.online:
+            if not pres.online and not (
+                allow_hosted and pid != caller.player_id and is_offline_hosted_presence(pres, now_ms)
+            ):
                 return await self._error_team_response(caller, ERR_TEAM_MEMBER_OFFLINE, pid)
             if pres.in_battle:
                 return await self._error_team_response(caller, ERR_TEAM_MEMBER_IN_BATTLE, pid)
@@ -781,6 +848,11 @@ class TeamGrpcService:
                 return await self._error_team_response(caller, ERR_TEAM_INTERNAL)
             immediate_node = (node.node_id, node.node_uuid, node.grpc_endpoint, node.physical_region, node.release_track)
 
+        if self.outbox is not None:
+            await self.outbox.release_finished_tickets(member_ids)
+        for pid in member_ids:
+            if self.leave_spectating is not None and not await self.leave_spectating(pid):
+                return await self._error_team_response(caller, ERR_TEAM_MEMBER_NOT_READY, pid)
         try:
             outcome, formation, launch = await self.store.start_team_match(
                 caller,
@@ -794,8 +866,9 @@ class TeamGrpcService:
                 battle_deadline_ms=self.config.battle_deadline_sec * 1000,
                 queue_ttl_ms=self.config.queue_ttl_sec * 1000,
                 trial_vow_mask=trial_vow_mask,
+                ranked_rule_version=int(request.ranked_rule_version),
             )
-        except TeamBusinessError as exc:
+        except (TeamBusinessError, MatchBusinessError) as exc:
             return await self._error_team_response(caller, exc.code, *exc.params)
 
         if formation is not None:

@@ -1,11 +1,13 @@
 """从当前玩家的持久组件构造 Scene 只读响应。"""
 
+import time
+from functools import lru_cache
+
 from ..data import ConfigTables, PlayerRowKind
-from ..data.asset_inventory import AssetInventory, held_item_count
+from ..data.asset_inventory import BAG_CAPACITY, AssetInventory, bag_capacity, held_item_count
 
 _INVALID_TABLE_DATA = 1002
 _INVALID_PARAMETER = 1005
-_BAG_CAPACITY = (100, 200, 10, 200)
 _EQUIPMENT_BAG = 2
 _MAX_BATTLE_RESULTS = 10
 _MAX_GEM_SOCKETS = 8
@@ -34,10 +36,13 @@ def register_player_handlers(scene) -> None:
 
 
 def actor_profile_fields(scene, player) -> dict:
-    """同 C++ AOI 出生通知，从角色存档读外观、性别和职业。"""
+    """同 C++ AOI 出生通知，从角色存档读外观（试用没到期的按试用形象）、性别和职业。"""
+    from .scene_appearance import effective_appearance_id  # 放到顶层会循环引入
+
     data = _read_row(scene, player, PlayerRowKind.PROFILE)
+    now_sec = scene.appearance.now_s() if scene.appearance is not None else int(time.time())
     return {
-        "appearance_id": data.profile_component.appearance_id,
+        "appearance_id": effective_appearance_id(data, now_sec),
         "gender": data.profile_component.gender,
         "class_id": getattr(data.uint32_pb_component, "class"),
     }
@@ -54,26 +59,22 @@ def _currency(scene, player):
 
 def _bag(scene, tables: ConfigTables, player, bag_type: int):
     response = scene.protocol.message("GetBagResponse")
-    if bag_type >= len(_BAG_CAPACITY):
+    if bag_type >= len(BAG_CAPACITY):
         response.error_message.id = _INVALID_PARAMETER
         return response
 
     saved = _read_row(scene, player, PlayerRowKind.BAG).bag_component
-    capacity = saved.capacities[bag_type] if bag_type < len(saved.capacities) else _BAG_CAPACITY[bag_type]
+    capacity = bag_capacity(saved, bag_type)
     slots = {}
     items = {}
     countable = {}
     for entry in saved.items:
         if entry.bag_type != bag_type:
             continue
-        if entry.HasField("instance"):
-            item = entry.instance
-            item_id, config_id, count = item.item_id, item.config_id, item.size
-        else:
-            item = entry
-            item_id, config_id, count = entry.item_uuid, entry.config_id, entry.stack_size
+        item = entry.instance
+        item_id, config_id, count = item.item_id, item.config_id, item.size
         if (
-            not all((item_id, config_id, count)) or item_id in items
+            not item_id or not count or item_id in items
             or entry.pos in slots or entry.pos >= capacity
         ):
             response.error_message.id = _INVALID_TABLE_DATA
@@ -82,7 +83,7 @@ def _bag(scene, tables: ConfigTables, player, bag_type: int):
         items[item_id] = (config_id, count, item.equip if item.HasField("equip") else None)
         if bag_type == 0:
             countable.setdefault(config_id, 0)
-            if not entry.HasField("instance") or AssetInventory.countable(item):
+            if AssetInventory.countable(item):
                 countable[config_id] += count
 
     for item_id, (config_id, count, equip) in sorted(items.items()):
@@ -100,7 +101,7 @@ def _bag(scene, tables: ConfigTables, player, bag_type: int):
         for slot in keys:
             row = equips.get(slot)
             if row.name or slot in slots:
-                layout.equip_slots.add(slot=slot, equip_kind=row.equip_kind, name=row.name)
+                layout.equip_slots.add(slot=slot, equip_kind=row.equip_kind)
     wallet = _read_row(scene, player, PlayerRowKind.WALLET)
     response.bag.currency.CopyFrom(wallet.currency)
     if bag_type == 0:
@@ -127,6 +128,16 @@ def _enhances_base_attribute(profile: int, attr) -> bool:
     return attr.effect == 3 and attr.effect_param in (1, 3, 4, 6)
 
 
+@lru_cache(maxsize=4)  # 配表快照只读，热更换的是新对象，键随之不同
+def _enhance_index(table) -> dict:
+    """强化表按（档位, 级别）索引；同一级配了两行就当没配。"""
+    index = {}
+    for row in table.rows():
+        key = int(getattr(row, "profile_id", 0)), int(getattr(row, "level", 0) or row.id)
+        index[key] = None if key in index else row
+    return index
+
+
 def _enhance_row_for_profile(tables: ConfigTables, profile: int, level: int):
     table = tables["EquipEnhance"]
     if profile == 0:
@@ -134,17 +145,7 @@ def _enhance_row_for_profile(tables: ConfigTables, profile: int, level: int):
         if row is not None and int(getattr(row, "profile_id", 0)) == 0 and getattr(row, "level", 0) in (0, level):
             return row
         return None
-    found = None
-    for row in table.rows():
-        if int(getattr(row, "profile_id", 0)) != profile:
-            continue
-        row_level = int(getattr(row, "level", 0) or row.id)
-        if row_level != level:
-            continue
-        if found is not None:
-            return None
-        found = row
-    return found
+    return _enhance_index(table).get((profile, level))
 
 
 def _max_enhance_level_for_profile(tables: ConfigTables, profile: int) -> int:
@@ -159,7 +160,7 @@ def _fill_item(tables: ConfigTables, info, equip) -> None:
     if row is None:
         return
     info.max_stack, info.equip_kind = row.max_stack_size, row.equip_kind
-    info.name, info.description, info.icon_key = row.name, row.description, row.icon_key
+    info.icon_key = row.icon_key
     if not row.equip_kind:
         gem = tables["EquipGem"].get(info.config_id)
         if gem is not None:
@@ -210,7 +211,7 @@ def _fill_item(tables: ConfigTables, info, equip) -> None:
         cap = applicable.cap if applicable is not None else 0
         line = info.affixes.add(cap=cap, tier=affix.tier, seq=affix.seq)
         _fill_line(line, attr, min(affix.value, cap))
-    _fill_sockets(tables, info, equip, row.equip_kind)
+    _fill_sockets(tables, info, equip, row)
 
 
 def _fill_enhance_preview(tables: ConfigTables, target, row) -> None:
@@ -224,7 +225,6 @@ def _fill_enhance_preview(tables: ConfigTables, target, row) -> None:
         target.material_count = row.material_count
         material = tables["Item"].get(row.material_id)
         if material is not None:
-            target.material_name = material.name
             target.material_icon_key = material.icon_key
     extra_id = int(getattr(row, "extra_material_id", 0))
     extra_count = int(getattr(row, "extra_material_count", 0))
@@ -233,27 +233,29 @@ def _fill_enhance_preview(tables: ConfigTables, target, row) -> None:
         target.extra_material_count = extra_count
         extra_mat = tables["Item"].get(extra_id)
         if extra_mat is not None:
-            target.extra_material_name = extra_mat.name
             target.extra_material_icon_key = extra_mat.icon_key
 
 
-def _fill_sockets(tables: ConfigTables, info, equip, equip_kind: int) -> None:
+def _fill_sockets(tables: ConfigTables, info, equip, item_row) -> None:
     socket_definitions = {}
-    for row in tables["EquipGemSocket"].find_all(equip_kind, field="equip_kind"):
+    for row in tables["EquipGemSocket"].find_all(item_row.equip_kind, field="equip_kind"):
         socket_definitions.setdefault(row.socket, row)
     occupied = {}
     for index, gem in enumerate(equip.gems):
         if gem.gem_config_id:
             occupied.setdefault(gem.socket, (index, gem.gem_config_id))
     for index, definition in sorted(socket_definitions.items()):
-        socket = info.gem_sockets.add(socket=index, gem_type=definition.gem_type, name=definition.name)
+        # 新档装备（equip_profile 非 0）没有开放镶嵌：空孔不下发，已有记录照常显示、可取下。
+        if item_row.equip_profile and index not in occupied:
+            continue
+        socket = info.gem_sockets.add(socket=index, gem_type=definition.gem_type, socket_config_id=definition.id)
         if index not in occupied:
             continue
         record_index, config_id = occupied[index]
         socket.gem_config_id = config_id
         gem_item = tables["Item"].get(config_id)
         if gem_item is not None:
-            socket.gem_name, socket.gem_icon_key = gem_item.name, gem_item.icon_key
+            socket.gem_icon_key = gem_item.icon_key
         gem = tables["EquipGem"].get(config_id)
         if gem is not None and record_index < _MAX_GEM_SOCKETS:
             _gem_attribute(tables, gem, socket.attr)
@@ -279,7 +281,7 @@ def _gem_attribute(tables: ConfigTables, gem, line) -> None:
 
 
 def _fill_line(line, attr, value: int) -> None:
-    line.attr_id, line.name, line.value = attr.id, attr.name, value
+    line.attr_id, line.value = attr.id, value
     line.percent = bool(attr.percent)
 
 

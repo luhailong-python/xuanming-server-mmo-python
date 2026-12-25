@@ -46,7 +46,7 @@ def load_required_secret(environ, env_name: str) -> bytes:
 class RankConfig:
     """rank 节点配置：由 ``[rank_node]`` 与环境变量组装。"""
 
-    node_id: int = 110
+    node_id: int = 0  # 0 = 登记到 etcd 时自动占号
     host: str = "0.0.0.0"
     grpc_port: int = DEFAULT_GRPC_PORT
     advertise_host: str = ""
@@ -64,7 +64,6 @@ class RankConfig:
     request_budget_sec: float = 3.0
     data_service: str = ""
     mail_service: str = ""
-    bootstrap_schema: bool = False
     mail_secret_env: str = DEFAULT_MAIL_SECRET_ENV
     mail_max_personal_mail_ttl_days: int = DEFAULT_MAIL_MAX_PERSONAL_TTL_DAYS
     admin_allow_unapproved: bool = False
@@ -91,10 +90,8 @@ class RankConfig:
         raw.setdefault("physical_region", settings.physical_region)
         raw.setdefault("release_track", settings.release_track)
         raw.setdefault("data_service", settings.data_service)
-        if not raw.get("advertise_host"):
-            pod_ip = environ.get("POD_IP", "").strip()
-            if pod_ip:
-                raw["advertise_host"] = pod_ip
+        if pod_ip := environ.get("POD_IP", "").strip():  # 副本各登记各的地址；advertise_host 写的是几个副本共用的服务名
+            raw["advertise_host"] = pod_ip
 
         producers_raw = raw.pop("producers", None)
         if producers_raw is None:
@@ -122,7 +119,7 @@ class RankConfig:
         return config
 
     def validate(self, *, settings: Settings | None = None) -> None:
-        if not 0 < self.node_id < (1 << 17):
+        if not 0 <= self.node_id < (1 << 17):
             raise ValueError(f"rank node_id invalid: {self.node_id}")
         if not 0 <= self.grpc_port <= 65535:
             raise ValueError(f"rank grpc_port invalid: {self.grpc_port}")

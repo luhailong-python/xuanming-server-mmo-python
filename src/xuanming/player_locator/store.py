@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import logging
+import time
 import uuid
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import Protocol
@@ -69,6 +70,21 @@ class SessionStore(Protocol):
         self, player_id: int, gate_uuid: str, member: str, expected: bytes | None,
     ) -> bool: ...
     async def release_gate_index_if_empty(self, slot: int, gate_uuid: str) -> bool: ...
+    def scan_session_player_ids(self, count: int) -> AsyncIterator[list[int]]:
+        """逐页（一次 SCAN 一页，可以是空页）列出玩家域里全部会话键的玩家号。
+
+        只保证开始时就在、期间没换主也没迁槽的键都列到；同一个玩家可能列到不止一次。
+        """
+        ...
+    async def repair_gate_index_member(self, player_id: int, gate_uuid: str, expected: bytes) -> bool:
+        """会话仍是 ``expected`` 时把它补进 gate 索引；原先就在、或会话已变都返回 False。"""
+        ...
+    async def claim_index_audit(self, ttl_sec: int) -> bool: ...
+    async def hold_index_audit(self, ttl_sec: int) -> None: ...
+    async def join_scan(self, role: str, replica: str, valid_ms: int) -> list[str]:
+        """登记 ``replica`` 还在做 ``role`` 这种扫描，回此刻在册的全部副本。有主节点连不上就抛错，不登记。"""
+        ...
+    async def leave_scan(self, role: str, replica: str) -> None: ...
     async def replace_session_and_cancel_lease(
         self, player_id: int, expected: bytes | None, updated: bytes, ttl_ms: int,
         previous_gate: str, next_gate: str,
@@ -240,6 +256,44 @@ class RedisSessionStore:
         )
         return int(result) == 1
 
+    async def scan_session_player_ids(self, count: int) -> AsyncIterator[list[int]]:
+        # 不用 scan_iter：它把空页吞掉，调用方没法按 SCAN 次数限速。Cluster 逐个主节点扫。
+        primaries = self.redis.get_primaries() if hasattr(self.redis, "get_primaries") else [None]
+        for node in primaries:
+            target = {} if node is None else {"target_nodes": node}
+            cursor = 0
+            while True:
+                cursor, raw_keys = await self.redis.scan(cursor, match=keys.SESSION_KEY_PATTERN, count=count, **target)
+                if isinstance(cursor, dict):  # Cluster 按节点名回游标
+                    (cursor,) = cursor.values()
+                ids = (keys.parse_session_key(_as_text(raw_key)) for raw_key in raw_keys)
+                yield [player_id for player_id in ids if player_id is not None]
+                if cursor == 0:
+                    break
+
+    async def repair_gate_index_member(self, player_id: int, gate_uuid: str, expected: bytes) -> bool:
+        script = self._lazy_script("repair_gate_index_member", lua.REPAIR_GATE_INDEX_MEMBER_LUA)
+        result = await script(
+            keys=list(keys.repair_gate_index_member_keys(player_id, gate_uuid)),
+            args=[expected, str(player_id), gate_uuid],
+        )
+        return int(result) == 1
+
+    async def claim_index_audit(self, ttl_sec: int) -> bool:
+        return bool(await self.redis.set(keys.GATE_INDEX_AUDIT_KEY, "1", nx=True, ex=ttl_sec))
+
+    async def hold_index_audit(self, ttl_sec: int) -> None:
+        await self.redis.set(keys.GATE_INDEX_AUDIT_KEY, "1", ex=ttl_sec)
+
+    async def join_scan(self, role: str, replica: str, valid_ms: int) -> list[str]:
+        if hasattr(self.redis, "get_primaries"):  # Cluster：登记表只在一个主节点上，别的主节点要另外探
+            await self.redis.ping(target_nodes=self.redis.PRIMARIES)
+        script = self._lazy_script("join_scan", lua.JOIN_SCAN_LUA)
+        return [_as_text(member) for member in await script(keys=[keys.scanners_key(role)], args=[replica, valid_ms])]
+
+    async def leave_scan(self, role: str, replica: str) -> None:
+        await self.redis.zrem(keys.scanners_key(role), replica)
+
     async def replace_session_and_cancel_lease(
         self, player_id: int, expected: bytes | None, updated: bytes, ttl_ms: int,
         previous_gate: str, next_gate: str,
@@ -404,6 +458,8 @@ class MemorySessionStore:
         self.fail_afk_probe: bool = False
         self.fail_session_read: bool = False
         self.on_before_cas: Callable[[str, int], None] | None = None
+        self.audit_claim_ttl_sec: int | None = None  # 索引审计占用键最近一次写下的 TTL；内存孪生不让它过期
+        self.clock_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000  # 「Redis 的钟」，只有扫描登记用它
 
     def set_location_bytes(self, player_id: int, raw: bytes) -> None:
         self.strings[keys.location_key(player_id)] = raw
@@ -527,6 +583,16 @@ class MemorySessionStore:
             self.ttls[key] = int(ttl_seconds)
         return True
 
+    async def join_scan(self, role: str, replica: str, valid_ms: int) -> list[str]:
+        now_ms, key = self.clock_ms(), keys.scanners_key(role)
+        for member in self._zrangebyscore(key, now_ms, len(self.zsets.get(key, ()))):
+            self._zrem(key, member)
+        self._zadd(key, replica, now_ms + valid_ms)
+        return list(self.zsets[key])
+
+    async def leave_scan(self, role: str, replica: str) -> None:
+        self._zrem(keys.scanners_key(role), replica)
+
     async def list_registered_gates(self, slots: Sequence[int]) -> list[tuple[int, str]]:
         pairs: list[tuple[int, str]] = []
         for slot in slots:
@@ -584,6 +650,30 @@ class MemorySessionStore:
         self.sets.pop(idx_key, None)
         self._srem(keys.gate_registry_key(slot), gate_uuid)
         return True
+
+    async def scan_session_player_ids(self, count: int) -> AsyncIterator[list[int]]:
+        ids = [pid for key in sorted(self.strings) if (pid := keys.parse_session_key(key)) is not None]
+        for start in range(0, len(ids), count):
+            yield ids[start:start + count]
+
+    async def repair_gate_index_member(self, player_id: int, gate_uuid: str, expected: bytes) -> bool:
+        s_key, index_key, registry_key = keys.repair_gate_index_member_keys(player_id, gate_uuid)
+        if self.strings.get(s_key) != expected:
+            return False
+        members = self.sets.setdefault(index_key, set())
+        added = str(player_id) not in members
+        members.add(str(player_id))
+        self.sets.setdefault(registry_key, set()).add(gate_uuid)
+        return added
+
+    async def claim_index_audit(self, ttl_sec: int) -> bool:
+        if self.audit_claim_ttl_sec is not None:
+            return False
+        self.audit_claim_ttl_sec = ttl_sec
+        return True
+
+    async def hold_index_audit(self, ttl_sec: int) -> None:
+        self.audit_claim_ttl_sec = ttl_sec
 
     async def replace_session_and_cancel_lease(
         self, player_id: int, expected: bytes | None, updated: bytes, ttl_ms: int,

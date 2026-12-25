@@ -7,7 +7,7 @@
 ## 1. 平替 C++ 服务端定位
 
 - **全量契约与行为对齐**：Python 服务端面向客户端与外部依赖，全协议（`.proto` / `message_id.txt` / `event_id.txt`）、全配置表、全微服务（Gate / Scene / Battle / Login / DB / DataService / Router / Match / SceneManager / PlayerLocator / PlayerInbox / Chat / Mail / Rank / Friend / Payment / Trade / Guild / MallGame / GmAdmin / ConfigNode / ContentGuard / SaTokenAuth）以及核心玩法与战斗逻辑均与 `xuanming-server-mmo-cpp` 保持契约与行为一致，客户端无需适配即可直接无缝平替。
-- **权威基线追踪**：当前对齐 C++ 基线 Commit 为 `b2aa309f9612d2fd79a35cce47a489bfd6bf6763`（短 SHA：`b2aa309f9`，含工作区 `linghe-ferry` 导航与就近寻路、消息号 `591~603`、84 张配表 v119 与 570 条路由）；增量同步流程见 [AGENTS.md §4](../../AGENTS.md#4-对照-c-仓增量移植流程)。
+- **权威基线追踪**：当前对齐 C++ 基线 Commit 为 `1b3848507225a219ff9912f470d57f6137da92d2`（短 SHA：`1b3848507`，574 条路由、84 张配表 v177；战斗引擎与全天帮战由同期另两个会话核销）；增量同步流程见 [AGENTS.md §4](../../AGENTS.md#4-对照-c-仓增量移植流程)。
 
 ---
 
@@ -17,6 +17,7 @@
   - 一键脚本：`启动玄冥服务器.bat`
   - 标准 CLI 入口：`python -m xuanming run local --config config/local.toml`
 - **全量进程内托管**：单进程同时托管 Gate + Scene + Battle 及 `LocalServiceHub`（进程内直接复用正式 Friend / Chat / Mail / Guild / Team / Match / Rank / Payment / Trade / ContentGuard 微服务与 `Memory*Store`），使用内存目录、ProtoJSON 角色存档与 `local_accounts.json` 本地角色名册，**零外部中间件依赖**（无需安装或启动 MySQL / TiDB / Redis / etcd / Kafka）。
+- **地图与分线**：单进程没有 SceneManager，启动时按 `World` 表给每张图建一条分线，场景号就用地图号；登录一律落在 1 号图。跨区传送不开放。
 - **回环绑定与日志诊断**：
   - 本地模式强制仅监听回环地址（`127.0.0.1` / `::1`），防止开发节点暴露至局域网或公网。
   - 静默控制台启动日志统一落盘至 `run/logs/server-console.log`；若进程异常退出，启动脚本必须自动展示日志末尾 **40 行**并执行 `pause`，避免窗口闪退丢失现场。

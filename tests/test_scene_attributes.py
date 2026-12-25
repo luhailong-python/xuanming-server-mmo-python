@@ -39,7 +39,8 @@ def test_attribute_points_and_scheme_spend_survive_restart(tmp_path, monkeypatch
                 assert [row.pool_id for row in opening.panel.pools] == [1]
                 assert opening.panel.pools[0].remaining == 5
                 assert len(opening.panel.combat) == 15
-                assert [(row.scheme_id, row.name) for row in opening.panel.schemes] == [(1, "方案一")]
+                assert [(row.scheme_id, row.name) for row in opening.panel.schemes] == [(1, "@@i18n:202076")]
+                assert {row.combat_id: row.attribute_id for row in opening.panel.combat}[1] > 0
                 denied = await _rpc(client, 4, "AllocateAttributePoints", pool_id=1, allocated={103: 6})
                 assert denied.error_message.id == 25003
                 suggested = await _rpc(client, 5, "AutoAllocateAttributePoints", pool_id=1)
@@ -53,7 +54,7 @@ def test_attribute_points_and_scheme_spend_survive_restart(tmp_path, monkeypatch
                 assert not (await _gold(client, 8, 1700)).error_message.id
                 created = await _rpc(client, 9, "CreateAttributeScheme", client_request_id=2)
                 assert not created.error_message.id and created.scheme_id == 2 and not created.replayed
-                assert created.panel.schemes[1].name == "方案二"
+                assert created.panel.schemes[1].name == "@@i18n:202077"
                 switched = await _rpc(client, 10, "SwitchAttributeScheme", scheme_id=2)
                 assert not switched.error_message.id and switched.panel.active_scheme_id == 2
                 assert switched.panel.pools[0].remaining == 5

@@ -327,6 +327,13 @@ def test_endpoint_url_validation_and_openai_markdown_parsing():
     assert parse_openai_endpoint_url("ftp://example.com/v1") is None
     assert parse_openai_endpoint_url("https://user:pass@api.groq.com/v1") is None
     assert parse_openai_endpoint_url("http://bad host/v1") is None
+    assert parse_openai_endpoint_url("http://127.0.0.1:11434").path == "/v1/chat/completions"
+    cfg = PveLlmConfig.from_env({  # 变量名与三个版本共用的部署说明一致
+        "MMORPG_PVE_LLM_ENABLED": "1", "MMORPG_PVE_LLM_BASE_URL": " http://127.0.0.1:11434/v1/chat/completions ",
+        "MMORPG_PVE_LLM_CIRCUIT_FAILURES": "2", "MMORPG_PVE_LLM_CIRCUIT_COOLDOWN_MS": "999999", "MMORPG_PVE_LLM_TIMEOUT_MS": "1",
+    })
+    assert cfg.enabled and cfg.endpoint_url == "http://127.0.0.1:11434/v1/chat/completions"
+    assert (cfg.failure_threshold, cfg.cooldown_ms, cfg.timeout_ms) == (2, 300_000, 300)
 
     fenced = (
         "```json\n"

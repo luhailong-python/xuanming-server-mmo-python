@@ -44,7 +44,6 @@ def _seal(
     protocol: Protocol,
     seal_id: int,
     effect_id: int,
-    name: str,
     *,
     season_id: int = 1,
     active_rounds: int = 0,
@@ -60,7 +59,6 @@ def _seal(
         per_round_limit=1 if active_rounds == 0 else 0,
         battle_limit=battle_limit,
         active_rounds=active_rounds,
-        name=name,
     )
 
 
@@ -224,8 +222,8 @@ def test_tactical_prep_504_505_privacy_swap_and_early_lockin():
     clients = BattleClients(protocol, node)
     assert isinstance(clients._limits, dict)
 
-    seal101 = _seal(protocol, 101, 1, "破阵锐印")
-    seal103 = _seal(protocol, 103, 6, "固阵守印", active_rounds=2, battle_limit=1)
+    seal101 = _seal(protocol, 101, 1)
+    seal103 = _seal(protocol, 103, 6, active_rounds=2, battle_limit=1)
 
     p1 = _player(
         protocol,
@@ -249,7 +247,7 @@ def test_tactical_prep_504_505_privacy_swap_and_early_lockin():
         1,
         equipped_seal=seal101,
         available_seals=(seal101, seal103),
-        pets=(_pet(protocol, 6001, 201, 18, "绯耳灵", hp=3200, speed=280),),
+        pets=(_pet(protocol, 6001, 201, 18, "", hp=3200, speed=280),),
     )
     p4 = _player(protocol, 202, 1, ai_controlled=True)
 
@@ -363,9 +361,16 @@ def test_tactical_prep_504_505_privacy_swap_and_early_lockin():
     assert not node.dispatch(tickets[201], 504, protocol.message("UpdateBattlePrepRequest", battle_id=99301, ready=True)).error_message.id
     assert not room.engine.is_in_prep_phase
     assert room.replay is not None
+    # 战报看配装按亮牌后的最终阵容；没起名的灵宠留空，由客户端按种类查表显示。
+    builds = {build.player_id: build for build in room.replay._replay.actor_builds}
+    assert (builds[101].season_seal_id, builds[101].active_pet_table_id, builds[101].active_pet_name) == (
+        103, 12, "苍嶂麟",
+    )
+    assert (builds[201].active_pet_table_id, builds[201].active_pet_name) == (18, "")
     assert room.action_deadline_ms > clock()
-    new_starts = [(pid, mid, msg) for pid, mid, msg in lobby_pushes[lobby_before:] if mid == 143]
-    assert {pid for pid, _, _ in new_starts} == {101, 102, 201, 202}
+    # 三名真人都已直连：开战包走直连，不绕大厅；202 是守旗阵托管快照，没有客户端，谁也不推给它。
+    assert len(lobby_pushes) == lobby_before
+    assert all(any(mid == 143 for mid, _ in frames[pid]) for pid in (101, 102, 201))
     assert any(mid == 161 for mid, _ in frames[9001])
 
     # 验证最终阵容：101 赛季印为 103，灵宠原地替换为苍嶂麟(5002)并保留 actor_id 与阵位，AI 单位 202 仍为自动。
@@ -375,7 +380,9 @@ def test_tactical_prep_504_505_privacy_swap_and_early_lockin():
     actor_101 = next(a for a in post.actors if a.actor_id == 101)
     swapped_pet = next(a for a in post.actors if a.actor_type == 3 and a.owner_player_id == 101)
     actor_202 = next(a for a in post.actors if a.actor_id == 202)
-    assert actor_101.equipment_effects.season_seal.seal_id == 103
+    # 配装只留在引擎里，不下发给客户端。
+    assert not actor_101.HasField("equipment_effects")
+    assert room.engine.actors[101].equipment_effects.season_seal.seal_id == 103
     assert swapped_pet.actor_id == initial_pet_actor_id
     assert swapped_pet.formation_slot == initial_pet_slot
     assert swapped_pet.pet_id == 5002 and swapped_pet.pet_table_id == 12 and swapped_pet.max_health == 5500
@@ -401,8 +408,8 @@ def test_tactical_prep_timer_expiry_and_skip_rules():
         on_outcome=lambda _bid, _out: None,
         tables=tables,
     )
-    seal101 = _seal(protocol, 101, 1, "破阵锐印")
-    seal103 = _seal(protocol, 103, 6, "固阵守印", active_rounds=2, battle_limit=1)
+    seal101 = _seal(protocol, 101, 1)
+    seal103 = _seal(protocol, 103, 6, active_rounds=2, battle_limit=1)
 
     # 1) 15 秒定时器到期后 tick() 自动锁阵并进入第 1 回合。
     req = _create_request(
@@ -460,7 +467,7 @@ def test_tactical_prep_timer_expiry_and_skip_rules():
                 101,
                 0,
                 active_season_id=1,
-                available_seals=(_seal(protocol, 101, 1, "跨季印", season_id=2),),
+                available_seals=(_seal(protocol, 101, 1, season_id=2),),  # 跨季印
             ),
             _player(protocol, 201, 1),
         ],
@@ -769,6 +776,8 @@ def test_prepare_cast_charging_unleash_and_freeze_interrupt():
         buffs=buffs_guaranteed,
         max_rounds=20,
     )
+    # 控制命中有上限、对人战再打八折；这里看的是打断流程，掷骰固定为必中。
+    eng_int.rng.unit = lambda: 0.0
     eng_int.pending[101] = protocol.message("BattleAction", action_type=2, skill_table_id=10115, target_id=201)
     eng_int.pending[201] = protocol.message("BattleAction", action_type=3)
     eng_int.resolve()
@@ -831,6 +840,8 @@ def test_specialization_exclusive_group_forbid_and_hit_vulnerability_control_imm
         buffs=buffs_100,
         max_rounds=20,
     )
+    # 控制命中有上限、对人战再打八折；这里看的是触发流程，掷骰固定为必中。
+    eng_aura.rng.unit = lambda: 0.0
     assert any(b.buff_table_id == 141010 for b in eng_aura.actors[201].buffs)
     assert any(b.buff_table_id == 141020 for b in eng_aura.actors[101].buffs)
 

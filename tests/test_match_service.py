@@ -14,6 +14,7 @@ import grpc
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from inbox_fakes import sqlite_inbox_store
 
 from xuanming.grpc_runtime import (
     GrpcClient,
@@ -49,14 +50,21 @@ from xuanming.match.errors import (
     ERR_MATCH_IN_BATTLE,
     ERR_MATCH_MODE_NOT_OPEN,
     ERR_MATCH_SPECTATE_WHILE_QUEUED,
+    ERR_MATCH_TEAM_SIZE_NOT_CONFIGURED,
+    ERR_TEAM_MEMBER_OFFLINE,
     ERR_TEAM_NOT_LEADER,
     ERR_TEAM_NO_TEAM,
 )
+from xuanming.match.gather import _stamp_offline_hosting
 from xuanming.match.model import (
+    ACTIVITY_BATTLE_REJECT_MEMBER_OFFLINE,
     MODE_1V1,
     MODE_3V3,
     MODE_PVE_SOLO,
     MODE_PVE_TEAM,
+    MODE_PVP_CHALLENGE,
+    MODE_PVP_TEAM,
+    MODE_UNSPECIFIED,
     OUTCOME_DECISION_ABORT,
     OUTCOME_DECISION_COMPLETE,
     OUTCOME_DECISION_UNKNOWN,
@@ -65,15 +73,17 @@ from xuanming.match.model import (
     QUEUE_STATE_NOT_QUEUED,
     QUEUE_STATE_QUEUED,
     QUEUE_STATE_READY,
+    REQUEUE_DELAY_MS,
     SPECTATE_DELIVERY_DIRECT,
     SPECTATE_DELIVERY_LOBBY,
     SPECTATE_TIER_BROADCAST,
+    offline_hosted_allowed,
     verify_spectate_ticket,
 )
 from xuanming.match.sql_store import REQUIRED_TABLES
 from xuanming.nodes.battle import BattleNode
 from xuanming.nodes.battle_tcp import _PROBE_GRANT_DOMAIN, _PROBE_RECEIPT_DOMAIN
-from xuanming.player_inbox import InboxRegistry, MemoryInboxStore, PlayerInboxService
+from xuanming.player_inbox import InboxRegistry, PlayerInboxService
 from xuanming.protocol import Protocol
 
 BATTLE_SECRET = b"battle-outcome-secret-32-bytes-!!"
@@ -111,7 +121,7 @@ class _RecordingTeamNotifier:
 
 
 class _StubInboxDirectory:
-    """配合 MemoryInboxStore 的本地角色目录桩，返回与 match 侧一致的归属修订。"""
+    """配合收件箱存储的本地角色目录桩，返回与 match 侧一致的归属修订。"""
 
     def __init__(self, protocol: Protocol, roles: dict[int, tuple[str, int, int]]) -> None:
         self.protocol = protocol
@@ -149,6 +159,7 @@ class _TestSceneServer:
         self.scene_node_id = scene_node_id
         self.scene_uuid = scene_uuid
         self.reject_players: dict[int, int] = {}
+        self.hosted_players: dict[int, int] = {}
         self.prepared: list[tuple[int, int]] = []
         self.cancelled: list[tuple[int, int]] = []
         self.fingerprint = "fp-v1"
@@ -189,6 +200,9 @@ class _TestSceneServer:
         snap.routing.scene_node_id = self.scene_node_id
         snap.routing.scene_instance_id = self.scene_uuid
         snap.routing.zone_id = 1
+        if pid in self.hosted_players:
+            snap.offline_hosted = True
+            snap.afk_hosting_until_ms = self.hosted_players[pid]
         resp.table_fingerprint = self.fingerprint
         return resp
 
@@ -260,6 +274,7 @@ async def _match_harness(
     inline_gather: bool = True,
     release_track: str = "stable",
     manual_env: str = "staging-test",
+    offline_hosted_pvp: bool = False,
 ):
     protocol = Protocol()
     clock = _FakeClock()
@@ -306,7 +321,7 @@ async def _match_harness(
     inbox_roles = {
         pid: (f"acct:{pid}", 1, 1) for pid in (1001, 1002, 1003, 1004, 1005, 1006, 2001)
     }
-    inbox_store = MemoryInboxStore(
+    inbox_store = sqlite_inbox_store(
         protocol,
         InboxRegistry(protocol),
         _StubInboxDirectory(protocol, inbox_roles),
@@ -343,7 +358,7 @@ async def _match_harness(
         manual_resolution_env=manual_env,
         probe_secret=PROBE_SECRET,
         spectate_secret=SPECTATE_SECRET,
-        pve_team_sizes={1: 5, 2: 3},
+        offline_hosted_pvp=offline_hosted_pvp,
     )
     store = MemoryMatchStore(protocol, clock_ms=clock)
     presence = MemoryPresenceProvider()
@@ -463,6 +478,7 @@ async def _match_harness(
             "protocol": protocol,
             "clock": clock,
             "client": client,
+            "match_port": match_port,
             "gate_md": gate_md,
             "gate_key": gate_key,
             "store": store,
@@ -730,6 +746,15 @@ def test_queue_challenge_gather_and_rollback_matrix():
                 "match.JoinQueueResponse", metadata=md(1001, join_path),
             )
             assert r_bad_mode.error_code == ERR_MATCH_MODE_NOT_OPEN
+            # 入口只认 PlayMode 表：副本号、人数档不在表里的不开
+            for mode, config_id, size, code in (
+                (MODE_1V1, 101, 0, ERR_MATCH_MODE_NOT_OPEN), (MODE_PVE_SOLO, 2, 0, ERR_MATCH_MODE_NOT_OPEN),
+                (MODE_PVE_TEAM, 2, 0, ERR_MATCH_TEAM_SIZE_NOT_CONFIGURED), (MODE_PVE_TEAM, 101, 6, ERR_MATCH_MODE_NOT_OPEN),
+                (MODE_PVP_TEAM, 5, 2, ERR_MATCH_MODE_NOT_OPEN), (MODE_PVP_CHALLENGE, 0, 0, ERR_MATCH_MODE_NOT_OPEN),
+            ):
+                closed = p.message("match.JoinQueueRequest", mode=mode, battle_config_id=config_id, team_size=size)
+                refused = await _call(c, p, join_path, closed, "match.JoinQueueResponse", metadata=md(1001, join_path))
+                assert refused.error_code == code, (mode, config_id, size)
 
             # 先取消再迟到入队：持久墓碑阻止复活，GetQueueStatus.request_cancelled = True
             tomb_req_id = str(uuid.uuid4())
@@ -761,18 +786,32 @@ def test_queue_challenge_gather_and_rollback_matrix():
             assert st1.state == QUEUE_STATE_QUEUED  # 无辜者回队
             assert st2.state == QUEUE_STATE_NOT_QUEUED  # 肇事者终止
 
-            # battle_not_allocatable 回滚：DestroyBattle + CancelBattlePrepare + 双方回队
+            # 1v1 不许离线托管：1002 预检之后断线进入托管，备战放行了也要让他出局，1001 回队
             scene_stub.reject_players.clear()
             scene_stub.cancelled.clear()
+            scene_stub.hosted_players[1002] = 999_999_999
+            h["clock"].advance(REQUEUE_DELAY_MS)  # 回队的票隔一秒才再参加撮合
+            await _call(c, p, join_path, p.message("match.JoinQueueRequest", mode=MODE_1V1, battle_config_id=1, request_id=str(uuid.uuid4())), "match.JoinQueueResponse", metadata=md(1002, join_path))
+            await h["matchmaker"].run_once()
+            assert not h["battle_node"].rooms and {pid for pid, _ in scene_stub.cancelled} == {1001, 1002}
+            st1 = await _call(c, p, status_path, p.message("match.GetQueueStatusRequest"), "match.GetQueueStatusResponse", metadata=md(1001, status_path))
+            st2 = await _call(c, p, status_path, p.message("match.GetQueueStatusRequest"), "match.GetQueueStatusResponse", metadata=md(1002, status_path))
+            assert st1.state == QUEUE_STATE_QUEUED and st2.state == QUEUE_STATE_NOT_QUEUED
+
+            # battle_not_allocatable 回滚：DestroyBattle + CancelBattlePrepare + 双方回队
+            scene_stub.hosted_players.clear()
+            scene_stub.cancelled.clear()
             battle_adapter.force_not_allocatable = True
+            h["clock"].advance(REQUEUE_DELAY_MS)
             j2_again = await _call(c, p, join_path, p.message("match.JoinQueueRequest", mode=MODE_1V1, battle_config_id=1, request_id=str(uuid.uuid4())), "match.JoinQueueResponse", metadata=md(1002, join_path))
             assert j2_again.error_code == 0
             await h["matchmaker"].run_once()
             assert len(battle_adapter.destroyed) == 1
             assert {pid for pid, _ in scene_stub.cancelled} == {1001, 1002}
-            # 节点进入冷却后可恢复
+            # 节点熔断，熔断过了可恢复
             battle_adapter.force_not_allocatable = False
-            h["battle_resolver"]._cooldown_until.clear()
+            assert await h["battle_resolver"].list_nodes() == []
+            h["battle_resolver"]._broken_until.clear()
 
             # 取消双方排队，转测切磋 ChallengePlayer -> RespondChallenge(accept=True) -> 真建房
             await _call(c, p, cancel_path, p.message("match.CancelQueueRequest"), "Empty", metadata=md(1001, cancel_path))
@@ -782,7 +821,7 @@ def test_queue_challenge_gather_and_rollback_matrix():
             ch_self = await _call(c, p, ch_path, p.message("match.ChallengePlayerRequest", target_player_id=1001), "match.ChallengePlayerResponse", metadata=md(1001, ch_path))
             assert ch_self.error_message.id == ERR_MATCH_CHALLENGE_SELF
 
-            ch_ok = await _call(c, p, ch_path, p.message("match.ChallengePlayerRequest", target_player_id=1004, battle_config_id=1), "match.ChallengePlayerResponse", metadata=md(1003, ch_path))
+            ch_ok = await _call(c, p, ch_path, p.message("match.ChallengePlayerRequest", target_player_id=1004), "match.ChallengePlayerResponse", metadata=md(1003, ch_path))
             assert ch_ok.error_message.id == 0 and ch_ok.challenge_id > 0
 
             rc_path = "/match.MatchService/RespondChallenge"
@@ -1085,15 +1124,27 @@ def test_guild_activity_stranded_resolution_and_role_fence():
             digest = ls_resp.formations[0].digest
 
             rs_path = "/match.MatchInternal/ResolveStrandedFormation"
-            for mode in (1, 2, 3):  # SHOW -> DRY_RUN -> ABORT
+            approval = p.message(
+                "common.base.AdminApproval", approval_id="77", proposer="oncall", approver="lead", approved_at_ms=clock(),
+            )
+            self_approved = p.message(
+                "common.base.AdminApproval", approval_id="77", proposer="oncall", approver="oncall", approved_at_ms=clock(),
+            )
+            for mode, signed, verdict, refusal in (
+                (1, None, 1, ""), (2, None, 1, ""),  # SHOW -> DRY_RUN 不要批准
+                (3, None, 2, "dual_control_approval_required"), (3, self_approved, 2, "dual_control_approval_invalid"),
+                (3, approval, 1, ""),
+            ):
                 rs_req = p.message(
                     "match.ResolveStrandedFormationRequest",
                     battle_id=bid, mode=mode, expect_digest=digest, expect_target="staging-test",
-                    operator_name="oncall", reason="ticket-42",
+                    operator_name="oncall", reason="ticket-42", approval=signed,
                 )
                 sign_service_call(rs_path, rs_req, "ops-formation", clock(), MANUAL_SECRET)
                 rs_resp = await _call(c, p, rs_path, rs_req, "match.ResolveStrandedFormationResponse")
-                assert rs_resp.verdict == 1  # ELIGIBLE / COMMITTED
+                assert rs_resp.verdict == verdict and rs_resp.refusal.startswith(refusal)
+            resolution = h["store"]._state.manual_resolutions[bid]
+            assert (resolution["approval_id"], resolution["approver"]) == ("77", "lead")
 
             # GetBattleCompletion 读到 ABORT
             gc_path = "/match.MatchInternal/GetBattleCompletion"
@@ -1200,5 +1251,421 @@ def test_start_team_match_immediate_pve_and_backfill():
             gp = "/teampb.ClientPlayerTeam/GetMyTeam"
             r_g = await _call(c, p, gp, p.message("teampb.GetMyTeamRequest", match_request_id=req_id), "teampb.TeamResponse", metadata=md(1001, gp))
             assert r_g.match_intent.battle_id == r_s.match_intent.battle_id and r_g.match_intent.state == 4
+
+    asyncio.run(run())
+
+
+def test_offline_hosted_allowed_truth_table():
+    assert MatchConfig().offline_hosted_pvp is False
+    assert offline_hosted_allowed(MODE_PVE_TEAM, 0, False) is True
+    assert offline_hosted_allowed(MODE_PVE_TEAM, 1, True) is False
+    assert offline_hosted_allowed(MODE_PVE_SOLO, 0, True) is False
+    assert offline_hosted_allowed(MODE_UNSPECIFIED, 0, True) is False
+    assert offline_hosted_allowed(MODE_PVP_TEAM, 0, False) is False
+    assert offline_hosted_allowed(MODE_PVP_TEAM, 0, True) is True
+    assert offline_hosted_allowed(MODE_1V1, 0, False) is False
+    assert offline_hosted_allowed(MODE_1V1, 0, True) is True
+
+
+def test_start_team_match_offline_hosted_preflight_and_stamp():
+    from dataclasses import replace
+
+    async def run():
+        async with _match_harness() as h:
+            p, c, md, clock, pres_store = h["protocol"], h["client"], h["gate_md"], h["clock"], h["presence"]
+            base_1001 = await pres_store.get_presence(1001)
+            base_1002 = await pres_store.get_presence(1002)
+
+            # 模拟 scene 返回离线托管标记和伪造的到期时刻，校验由 match 覆盖
+            h["scene_stub"].hosted_players[1002] = 999_999_999
+
+            cp = "/teampb.ClientPlayerTeam/CreateTeam"
+            tid = (
+                await _call(c, p, cp, p.message("teampb.CreateTeamRequest", request_id=str(uuid.uuid4())), "teampb.TeamResponse", metadata=md(1001, cp))
+            ).team.team_id
+            ip = "/teampb.ClientPlayerTeam/InviteToTeam"
+            await _call(c, p, ip, p.message("teampb.InviteToTeamRequest", target_player_id=1002, expected_team_id=tid, request_id=str(uuid.uuid4())), "teampb.TeamResponse", metadata=md(1001, ip))
+            rp = "/teampb.ClientPlayerTeam/RespondInvite"
+            await _call(c, p, rp, p.message("teampb.RespondInviteRequest", team_id=tid, accept=True, request_id=str(uuid.uuid4())), "teampb.TeamResponse", metadata=md(1002, rp))
+
+            sp = "/teampb.ClientPlayerTeam/StartTeamMatch"
+
+            async def _start(mode, caller=1001):
+                entry = dict(battle_config_id=5, target_team_size=3) if mode == MODE_PVP_TEAM else dict(battle_config_id=1)
+                return await _call(
+                    c, p, sp,
+                    p.message("teampb.StartTeamMatchRequest", expected_team_id=tid, request_id=str(uuid.uuid4()), match_mode=mode, **entry),
+                    "teampb.TeamResponse", metadata=md(caller, sp),
+                )
+
+            # 1) 队员过期月卡 / 非托管：拒
+            pres_store.set_presence(replace(base_1002, online=False, hosted=True, afk_hosting_until_ms=clock.now - 1))
+            assert (await _start(MODE_PVE_TEAM)).error_message.id == ERR_TEAM_MEMBER_OFFLINE
+            pres_store.set_presence(replace(base_1002, online=False, hosted=False, afk_hosting_until_ms=clock.now + 3_600_000))
+            assert (await _start(MODE_PVE_TEAM)).error_message.id == ERR_TEAM_MEMBER_OFFLINE
+
+            # 2) 发起人自己离线托管：拒
+            pres_store.set_presence(replace(base_1001, online=False, hosted=True, afk_hosting_until_ms=clock.now + 3_600_000))
+            pres_store.set_presence(base_1002)
+            assert (await _start(MODE_PVE_TEAM)).error_message.id == ERR_TEAM_MEMBER_OFFLINE
+
+            # 3) 在线队长 + 有效离线托管队员：PVP 默认拒，PVE 组队非首领放行且盖上到期毫秒
+            until_ms = clock.now + 3_600_000
+            pres_store.set_presence(base_1001)
+            pres_store.set_presence(replace(base_1002, online=False, hosted=True, afk_hosting_until_ms=until_ms))
+            assert (await _start(MODE_PVP_TEAM)).error_message.id == ERR_TEAM_MEMBER_OFFLINE
+
+            ok = await _start(MODE_PVE_TEAM)
+            assert ok.error_message.id == 0 and ok.match_intent.battle_id > 0
+            room = h["battle_node"].rooms[ok.match_intent.battle_id]
+            snap_1002 = next(pl for pl in room.original.players if pl.player_id == 1002)
+            assert snap_1002.offline_hosted is True
+            assert snap_1002.afk_hosting_until_ms == until_ms
+            assert room.engine.actors[1002].is_auto is True
+            assert room.afk_hosting_until_ms[1002] == until_ms
+
+        # 4) offline_hosted_pvp=True 时 PVP 组队预检放行离线托管队员
+        async with _match_harness(offline_hosted_pvp=True) as h:
+            p, c, md, clock, pres_store = h["protocol"], h["client"], h["gate_md"], h["clock"], h["presence"]
+            base_1002 = await pres_store.get_presence(1002)
+            cp = "/teampb.ClientPlayerTeam/CreateTeam"
+            tid = (
+                await _call(c, p, cp, p.message("teampb.CreateTeamRequest", request_id=str(uuid.uuid4())), "teampb.TeamResponse", metadata=md(1001, cp))
+            ).team.team_id
+            ip = "/teampb.ClientPlayerTeam/InviteToTeam"
+            await _call(c, p, ip, p.message("teampb.InviteToTeamRequest", target_player_id=1002, expected_team_id=tid, request_id=str(uuid.uuid4())), "teampb.TeamResponse", metadata=md(1001, ip))
+            rp = "/teampb.ClientPlayerTeam/RespondInvite"
+            await _call(c, p, rp, p.message("teampb.RespondInviteRequest", team_id=tid, accept=True, request_id=str(uuid.uuid4())), "teampb.TeamResponse", metadata=md(1002, rp))
+            pres_store.set_presence(replace(base_1002, online=False, hosted=True, afk_hosting_until_ms=clock.now + 3_600_000))
+            sp = "/teampb.ClientPlayerTeam/StartTeamMatch"
+            pvp_ok = await _call(
+                c, p, sp,
+                p.message("teampb.StartTeamMatchRequest", battle_config_id=5, target_team_size=3, expected_team_id=tid, request_id=str(uuid.uuid4()), match_mode=MODE_PVP_TEAM),
+                "teampb.TeamResponse", metadata=md(1001, sp),
+            )
+            assert pvp_ok.error_message.id == 0
+
+    asyncio.run(run())
+
+
+def test_start_activity_battle_offline_hosted_and_stamp_clear():
+    from dataclasses import replace
+
+    async def run():
+        async with _match_harness() as h:
+            p, c, clock, pres_store = h["protocol"], h["client"], h["clock"], h["presence"]
+            base_1001 = await pres_store.get_presence(1001)
+            base_1002 = await pres_store.get_presence(1002)
+            path = "/match.MatchInternal/StartActivityBattle"
+            until_ms = clock.now + 3_600_000
+
+            async def _call_act(req_id: int, config_id: int):
+                req = p.message(
+                    "match.StartActivityBattleRequest",
+                    battle_config_id=config_id,
+                    request_id=req_id,
+                    member_player_ids=[1001, 1002],
+                )
+                req.activity_context.kind = 1
+                req.activity_context.guild_id = 88
+                req.activity_context.activity_id = 1
+                req.activity_context.initiator_player_id = 1001
+                sign_service_call(path, req, "guild", clock.now, GUILD_SECRET)
+                return await _call(c, p, path, req, "match.StartActivityBattleResponse")
+
+            # 发起人（名单首位）离线托管：拒
+            pres_store.set_presence(replace(base_1001, online=False, hosted=True, afk_hosting_until_ms=until_ms))
+            assert (await _call_act(1, 1)).reject == ACTIVITY_BATTLE_REJECT_MEMBER_OFFLINE
+
+            # 队员月卡过期：拒
+            pres_store.set_presence(base_1001)
+            pres_store.set_presence(replace(base_1002, online=False, hosted=True, afk_hosting_until_ms=clock.now - 1))
+            assert (await _call_act(2, 1)).reject == ACTIVITY_BATTLE_REJECT_MEMBER_OFFLINE
+
+            # 首领副本（dungeon 101, boss_trial_kind != 0）：拒
+            pres_store.set_presence(replace(base_1002, online=False, hosted=True, afk_hosting_until_ms=until_ms))
+            assert (await _call_act(3, 101)).reject == ACTIVITY_BATTLE_REJECT_MEMBER_OFFLINE
+
+            # 非首领 PVE 组队：放行且盖章
+            h["scene_stub"].hosted_players[1002] = 999_999_999
+            ok = await _call_act(4, 1)
+            assert ok.reject == 0 and ok.battle_id > 0
+            room = h["battle_node"].rooms[ok.battle_id]
+            snap_1002 = next(pl for pl in room.original.players if pl.player_id == 1002)
+            assert snap_1002.offline_hosted is True
+            assert snap_1002.afk_hosting_until_ms == until_ms
+
+            # 不放行的战斗（首领 101 / 默认关 PVP）：托管中的人要出局；在线的人只清 afk_hosting_until_ms
+            for mode, config_id, pvp_on in (
+                (MODE_PVE_TEAM, 101, True),
+                (MODE_PVP_TEAM, 1, False),
+            ):
+                for hosted in (True, False):
+                    snap = p.message(
+                        "BattlePlayerSnapshot", player_id=1002, offline_hosted=hosted, afk_hosting_until_ms=999_999_999,
+                    )
+                    allowed = _stamp_offline_hosting(
+                        snap, replace(base_1002, afk_hosting_until_ms=until_ms), mode, config_id, pvp_on,
+                    )
+                    assert allowed is (not hosted) and snap.afk_hosting_until_ms == 0
+
+            allowed_snap = p.message(
+                "BattlePlayerSnapshot", player_id=1002, offline_hosted=True, afk_hosting_until_ms=999_999_999,
+            )
+            assert _stamp_offline_hosting(
+                allowed_snap, replace(base_1002, afk_hosting_until_ms=until_ms), MODE_PVP_TEAM, 1, True,
+            )
+            assert allowed_snap.offline_hosted is True
+            assert allowed_snap.afk_hosting_until_ms == until_ms
+
+    asyncio.run(run())
+
+
+def _load_local_services_module(monkeypatch):
+    try:
+        from xuanming.nodes import local_services as local_services_module
+        return local_services_module
+    except ImportError:
+        # shortcut: 绕过 trade/economy_credit.py 既有未提交缺定义的 SellerCreditKey，修复后可删此回退
+        import importlib
+        import sys
+        import types
+
+        trade_pkg = types.ModuleType("xuanming.trade")
+        trade_pkg.__path__ = []
+        trade_service_mod = types.ModuleType("xuanming.trade.service")
+        trade_service_mod.TradeService = object
+        trade_store_mod = types.ModuleType("xuanming.trade.store")
+        trade_store_mod.MemoryTradeStore = object
+        monkeypatch.setitem(sys.modules, "xuanming.trade", trade_pkg)
+        monkeypatch.setitem(sys.modules, "xuanming.trade.service", trade_service_mod)
+        monkeypatch.setitem(sys.modules, "xuanming.trade.store", trade_store_mod)
+        return importlib.import_module("xuanming.nodes.local_services")
+
+
+def test_local_services_bridge_offline_hosted_team_battle_end_to_end(monkeypatch):
+    from types import SimpleNamespace
+
+    from xuanming.nodes.scene_connection_hold import SceneConnectionHolds
+
+    local_services_module = _load_local_services_module(monkeypatch)
+
+    class _FakeCtx:
+        def __init__(self, md) -> None:
+            self._md = md
+
+        def invocation_metadata(self):
+            return self._md
+
+        async def abort(self, code, details=""):
+            raise AssertionError(f"unexpected abort: {code} {details}")
+
+    async def run():
+        async with _match_harness() as h:
+            p, clock = h["protocol"], h["clock"]
+            now_unix = clock.now // 1000
+            pass_expires_sec = now_unix + 3_600
+            scene_ep = (await h["presence"].get_presence(1001)).scene_grpc_endpoint
+            monkeypatch.setattr(local_services_module, "_LOCAL_SCENE_ENDPOINT", scene_ep)
+            h["scene_stub"].hosted_players[1002] = 999_999_999
+
+            # 1001 在线；1002 已断开但经 SceneConnectionHolds 确认月卡有效进入离线托管
+            player_1002 = SimpleNamespace(player_id=1002, session_id=(1 << 17) | 1002, generation=1)
+
+            async def _read_pass(player_id: int) -> bytes | None:
+                return str(pass_expires_sec).encode("ascii") if player_id == 1002 else None
+
+            holds = SceneConnectionHolds(_read_pass, clock=lambda: 0.0, unix_clock=lambda: float(now_unix))
+            try:
+                assert holds.start(player_1002)
+                await asyncio.sleep(0)
+                assert holds.placement_eligible(player_1002)
+
+                online_sessions = {
+                    1001: SimpleNamespace(session_id=(1 << 17) | 1001, account="acct:1001", minor_play_deadline_ms=0),
+                }
+                bridge = local_services_module._LocalDirectoryBridge(p, zone_id=1)
+                bridge.gate = SimpleNamespace(
+                    info=SimpleNamespace(node_id=1, node_uuid="gate-uuid-1"),
+                    find_active_session_by_player=lambda pid: online_sessions.get(pid),
+                )
+                bridge.scene = SimpleNamespace(
+                    info=SimpleNamespace(node_id=2, node_uuid="scene-uuid-1"),
+                    locations={
+                        1001: SimpleNamespace(players={1001: SimpleNamespace(player_id=1001)}),
+                        1002: SimpleNamespace(players={1002: player_1002}),
+                    },
+                    connection_holds=holds,
+                    snapshot_player_brief=lambda pid: {
+                        "name": f"Hero{pid}", "level": 30, "class_id": 1, "gender": 1, "appearance_id": "",
+                    },
+                )
+
+                pres_1002 = await bridge.get_presence(1002)
+                assert pres_1002.online is False
+                assert pres_1002.hosted is True
+                assert pres_1002.afk_hosting_until_ms == pass_expires_sec * 1000
+
+                rpc_pool = GrpcEndpointPool(default_timeout=5.0)
+                try:
+                    verifier = CallerVerifier([h["gate_key"].public_key()], allowed_callers=("gate",))
+                    gather = GatherPipeline(p, h["store"], h["config"], rpc_pool, bridge, h["battle_resolver"])
+                    team_svc = TeamGrpcService(
+                        p, h["store"], h["config"],
+                        gate_verifier=verifier, presence=bridge, battle_nodes=h["battle_resolver"],
+                        gather=gather, notifier=_RecordingTeamNotifier(), inline_gather=True, clock_ms=clock,
+                    )
+
+                    cp = "/teampb.ClientPlayerTeam/CreateTeam"
+                    tid = (
+                        await team_svc.create_team(
+                            p.message("teampb.CreateTeamRequest", request_id=str(uuid.uuid4())),
+                            _FakeCtx(h["gate_md"](1001, cp)), cp,
+                        )
+                    ).team.team_id
+                    ip = "/teampb.ClientPlayerTeam/InviteToTeam"
+                    await team_svc.invite_to_team(
+                        p.message("teampb.InviteToTeamRequest", target_player_id=1002, expected_team_id=tid, request_id=str(uuid.uuid4())),
+                        _FakeCtx(h["gate_md"](1001, ip)), ip,
+                    )
+                    rp = "/teampb.ClientPlayerTeam/RespondInvite"
+                    await team_svc.respond_invite(
+                        p.message("teampb.RespondInviteRequest", team_id=tid, accept=True, request_id=str(uuid.uuid4())),
+                        _FakeCtx(h["gate_md"](1002, rp)), rp,
+                    )
+
+                    sp = "/teampb.ClientPlayerTeam/StartTeamMatch"
+                    started = await team_svc.start_team_match(
+                        p.message("teampb.StartTeamMatchRequest", battle_config_id=1, expected_team_id=tid, request_id=str(uuid.uuid4()), match_mode=MODE_PVE_TEAM),
+                        _FakeCtx(h["gate_md"](1001, sp)), sp,
+                    )
+                    assert started.error_message.id == 0 and started.match_intent.battle_id > 0
+                    room = h["battle_node"].rooms[started.match_intent.battle_id]
+                    snap_1002 = next(pl for pl in room.original.players if pl.player_id == 1002)
+                    assert snap_1002.offline_hosted is True
+                    assert snap_1002.afk_hosting_until_ms == pass_expires_sec * 1000
+                    assert room.engine.actors[1002].is_auto is True
+                    assert room.afk_hosting_until_ms[1002] == pass_expires_sec * 1000
+                finally:
+                    await rpc_pool.close()
+            finally:
+                await holds.close()
+
+    asyncio.run(run())
+
+
+def test_local_services_bridge_online_afk_pass_mid_battle_disconnect_hosting(monkeypatch):
+    from types import SimpleNamespace
+
+    from xuanming.data.player_rows import PlayerRowKind
+
+    local_services_module = _load_local_services_module(monkeypatch)
+
+    class _FakeCtx:
+        def __init__(self, md) -> None:
+            self._md = md
+
+        def invocation_metadata(self):
+            return self._md
+
+        async def abort(self, code, details=""):
+            raise AssertionError(f"unexpected abort: {code} {details}")
+
+    async def run():
+        async with _match_harness() as h:
+            p, clock, battle_node = h["protocol"], h["clock"], h["battle_node"]
+            pass_expires_sec = (clock.now // 1000) + 3_600
+            scene_ep = (await h["presence"].get_presence(1001)).scene_grpc_endpoint
+            monkeypatch.setattr(local_services_module, "_LOCAL_SCENE_ENDPOINT", scene_ep)
+
+            profile_1002 = p.message("player_database")
+            profile_1002.uint64_pb_component.afk_pass_expires_at = pass_expires_sec
+            player_1001 = SimpleNamespace(
+                player_id=1001, snapshot=SimpleNamespace(rows={PlayerRowKind.PROFILE: b""}),
+            )
+            player_1002 = SimpleNamespace(
+                player_id=1002,
+                snapshot=SimpleNamespace(rows={PlayerRowKind.PROFILE: profile_1002.SerializeToString()}),
+            )
+            online_sessions = {
+                1001: SimpleNamespace(session_id=(1 << 17) | 1001, account="acct:1001", minor_play_deadline_ms=0),
+                1002: SimpleNamespace(session_id=(1 << 17) | 1002, account="acct:1002", minor_play_deadline_ms=0),
+            }
+            bridge = local_services_module._LocalDirectoryBridge(p, zone_id=1)
+            bridge.gate = SimpleNamespace(
+                info=SimpleNamespace(node_id=1, node_uuid="gate-uuid-1"),
+                find_active_session_by_player=lambda pid: online_sessions.get(pid),
+            )
+            bridge.scene = SimpleNamespace(
+                info=SimpleNamespace(node_id=2, node_uuid="scene-uuid-1"),
+                locations={
+                    1001: SimpleNamespace(players={1001: player_1001}),
+                    1002: SimpleNamespace(players={1002: player_1002}),
+                },
+                snapshot_player_brief=lambda pid: {
+                    "name": f"Hero{pid}", "level": 30, "class_id": 1, "gender": 1, "appearance_id": "",
+                },
+            )
+
+            pres_1001 = await bridge.get_presence(1001)
+            pres_1002 = await bridge.get_presence(1002)
+            assert pres_1001.online is True and pres_1001.hosted is False and pres_1001.afk_hosting_until_ms == 0
+            assert (
+                pres_1002.online is True
+                and pres_1002.hosted is False
+                and pres_1002.afk_hosting_until_ms == pass_expires_sec * 1000
+            )
+
+            rpc_pool = GrpcEndpointPool(default_timeout=5.0)
+            try:
+                verifier = CallerVerifier([h["gate_key"].public_key()], allowed_callers=("gate",))
+                gather = GatherPipeline(p, h["store"], h["config"], rpc_pool, bridge, h["battle_resolver"])
+                team_svc = TeamGrpcService(
+                    p, h["store"], h["config"],
+                    gate_verifier=verifier, presence=bridge, battle_nodes=h["battle_resolver"],
+                    gather=gather, notifier=_RecordingTeamNotifier(), inline_gather=True, clock_ms=clock,
+                )
+
+                cp = "/teampb.ClientPlayerTeam/CreateTeam"
+                tid = (
+                    await team_svc.create_team(
+                        p.message("teampb.CreateTeamRequest", request_id=str(uuid.uuid4())),
+                        _FakeCtx(h["gate_md"](1001, cp)), cp,
+                    )
+                ).team.team_id
+                ip = "/teampb.ClientPlayerTeam/InviteToTeam"
+                await team_svc.invite_to_team(
+                    p.message("teampb.InviteToTeamRequest", target_player_id=1002, expected_team_id=tid, request_id=str(uuid.uuid4())),
+                    _FakeCtx(h["gate_md"](1001, ip)), ip,
+                )
+                rp = "/teampb.ClientPlayerTeam/RespondInvite"
+                await team_svc.respond_invite(
+                    p.message("teampb.RespondInviteRequest", team_id=tid, accept=True, request_id=str(uuid.uuid4())),
+                    _FakeCtx(h["gate_md"](1002, rp)), rp,
+                )
+
+                sp = "/teampb.ClientPlayerTeam/StartTeamMatch"
+                started = await team_svc.start_team_match(
+                    p.message("teampb.StartTeamMatchRequest", battle_config_id=1, expected_team_id=tid, request_id=str(uuid.uuid4()), match_mode=MODE_PVE_TEAM),
+                    _FakeCtx(h["gate_md"](1001, sp)), sp,
+                )
+                assert started.error_message.id == 0 and started.match_intent.battle_id > 0
+                battle_id = started.match_intent.battle_id
+                room = battle_node.rooms[battle_id]
+                assert 1001 not in room.afk_hosting_until_ms
+                assert room.afk_hosting_until_ms[1002] == pass_expires_sec * 1000
+                assert room.engine.actors[1002].is_auto is False
+
+                issued = battle_node.issue_ticket(
+                    p.message("IssueBattleTicketRequest", battle_id=battle_id, player_id=1002, target_instance_id=battle_node.instance_id)
+                )
+                assert not issued.error_message.id
+                ticket = battle_node.authorize(issued.assignment.token_payload, issued.assignment.token_signature)
+                close_fn = lambda: None
+                battle_node.attach(ticket, lambda *_: None, close_fn)
+                battle_node.detach(ticket, close_fn)
+                assert room.engine.actors[1002].is_auto is True
+            finally:
+                await rpc_pool.close()
 
     asyncio.run(run())

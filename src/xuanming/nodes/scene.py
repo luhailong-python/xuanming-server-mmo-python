@@ -2,6 +2,7 @@ import asyncio
 import inspect
 import logging
 import math
+import os
 import time
 from collections import defaultdict
 from collections.abc import Callable
@@ -15,10 +16,13 @@ from google.protobuf.message import DecodeError
 from ..data import PlayerRowKind, PlayerSnapshot, StoreRejected, StoreUnavailable
 from ..data.navigation import navigation_contract
 from ..protocol import RouteNode, RpcKind
+from ..rpc_metrics import INBAND_FAULTS
+from ..tip_axis import is_fault_tip
 from .scene_afk import FRAME_MASK, FrameActivity
 from .scene_actor_sync import SceneActorSync
 from .scene_aoi import SceneAoi
 from .scene_aoi_load import AoiLoadMonitor, PRESSURE_LEVELS
+from .scene_audit_snapshot import SNAPSHOT_LOGIN, SNAPSHOT_LOGOUT
 from .scene_channels import SceneChannels
 from .scene_combat_engagement import SceneCombatEngagement
 from .scene_connection_hold import (
@@ -35,7 +39,8 @@ MOVE_CORRECTION_EPSILON = 0.5
 TELEPORT_SETTLE_SECONDS = 3.0
 TELEPORT_SETTLE_RADIUS = 3.0
 DEFAULT_SPAWN: Position = (180., 200., 0.)
-SAVE_INTERVAL = 30
+# 每名玩家隔几秒定时存一次盘，也就是进程崩溃时最多丢多久的进度；与 C++ 同名同缺省。
+SAVE_INTERVAL = max(1, int(os.getenv("SCENE_PLAYER_SAVE_INTERVAL_SECONDS") or 60))
 SHUTDOWN_SAVE_BUDGET = 15.0
 SHUTDOWN_SAVE_RETRY = 0.25
 STALE_SAVE_RESULTS = {"SAVE_PLAYER_STALE_OWNER", "SAVE_PLAYER_NOT_HOLDER", "SAVE_PLAYER_UNCLAIMED"}
@@ -66,6 +71,12 @@ def _replayable_on_another_scene(route) -> bool:
 
 def _may_retry_handoff(route) -> bool:
     return bool(_replayable_on_another_scene(route) and route.kind == RpcKind.REQUEST)
+
+
+def _carries_tip(response) -> bool:
+    """应答有没有 TipInfoMessage 类型的 error_message；Empty 一类没有。"""
+    tip = response.DESCRIPTOR.fields_by_name.get("error_message")
+    return bool(tip and tip.message_type and tip.message_type.full_name == "TipInfoMessage")
 
 
 def xyz(value) -> Position:
@@ -102,6 +113,7 @@ class PendingSave:
     periodic: bool
     release: bool
     on_committed: Callable[[PlayerSnapshot], None] | None = None
+    audit_snapshots: tuple = ()  # 随这一笔提交的审计快照请求；重试原样带着
 
 
 @dataclass(slots=True)
@@ -118,9 +130,13 @@ class Player:
     admission: object = None
     motion: Motion = field(default_factory=Motion)
     disconnect_at: float | None = None
+    # 离场是因为他自己断线或退出，不是服务器在搬他（C++ PlayerExitIntentComp.clientDisconnected）；重新登录时清掉。
+    client_gone: bool = False
     disconnect_save_due: bool = False
     save_at: float = field(default_factory=lambda: time.monotonic() + SAVE_INTERVAL)
     pending_save: PendingSave | None = None
+    verify_claim: bool = False  # 下一次存盘没有改动也写一笔，核对写权还在
+    evacuate_after: float = 0.  # 服务器搬他没搬成，过了这一刻才再试
     seen_battles: set[int] = field(default_factory=set)
     battle_expired_id: int = 0
     asset_anomaly: dict | None = None
@@ -153,8 +169,16 @@ class World:
         self.actors: dict[int, Player | Npc] = {}
         self.pending_entrants = 0
         self.draining = False
+        self.placed_at = 0.  # 最近一次 CreateScene 点到它的时刻
         self.aoi = SceneAoi(pressure=pressure)
-        self.aoi_reentry: set[int] = set()
+
+    @property
+    def scene_id(self) -> int:
+        return self.info.scene_id
+
+    @property
+    def scene_config_id(self) -> int:
+        return self.info.scene_config_id
 
     def add(self, player: Player) -> None:
         self.players[player.player_id] = player
@@ -163,7 +187,6 @@ class World:
     def remove(self, player: Player) -> None:
         del self.players[player.player_id]
         del self.actors[player.entity]
-        self.aoi_reentry.discard(player.entity)
 
     def add_npc(self, npc: Npc) -> None:
         self.npcs[npc.entity] = npc
@@ -211,10 +234,16 @@ class SceneNode:
         self.battle = None
         self.travel = None
         self.combat_engagement = SceneCombatEngagement(self)
+        self.audit_snapshots = None
         self.inbox = None
         self.mail_outbox = None
         self.landing = None
         self.team = None
+        self.pets = None
+        self.afk_pass = None
+        self.identity_guard = None
+        self.appearance = None
+        self.cosmetic_gifts = None
         self.connection_holds = SceneConnectionHolds(on_hosting=self._hosting_started, hold_seconds=disconnect_grace)
         self.navigation = {}
         self.actor_sync = SceneActorSync(self, emit_many)
@@ -314,26 +343,6 @@ class SceneNode:
             for name, prefix, counters in tags
         }
 
-    def render_prometheus_metrics(self) -> str:
-        """汇总本 Scene 节点已挂载子系统的 Prometheus 文本格式指标。"""
-        chunks: list[str] = []
-        if self.inbox is not None and hasattr(self.inbox, "render_metrics"):
-            chunks.append(self.inbox.render_metrics())
-        if self.mail_outbox is not None and hasattr(self.mail_outbox, "render_metrics"):
-            chunks.append(self.mail_outbox.render_metrics())
-        assets = getattr(self, "assets", None)
-        if assets is not None and hasattr(assets, "render_metrics"):
-            chunks.append(assets.render_metrics())
-        if self.battle is not None:
-            if hasattr(self.battle, "render_battle_freeze_metrics"):
-                chunks.append(self.battle.render_battle_freeze_metrics())
-            if hasattr(self.battle, "render_battle_settlement_metrics"):
-                chunks.append(self.battle.render_battle_settlement_metrics())
-        team_metrics = getattr(self, "team_follow_metrics", None)
-        if team_metrics is not None and hasattr(team_metrics, "render_metrics"):
-            chunks.append(team_metrics.render_metrics())
-        return "".join(chunks)
-
     def register(self, service: str, method: str, handler, *, mutating: bool = False) -> None:
         route = next((
             route for route in self.protocol.routes.values()
@@ -368,6 +377,8 @@ class SceneNode:
         world = self.worlds.setdefault(
             scene_id, World(info, self.navigation.get(request.config_id), pressure=self.aoi_load.pressure_factor),
         )
+        # 已经有的场景又被点到，说明它（重新）归本节点：之前的疏散作废，归属对账也从头算宽限。
+        world.placed_at, world.draining = time.monotonic(), False
         return self.protocol.message("CreateSceneResponse", scene_info=world.info)
 
     def destroy(self, request):
@@ -379,15 +390,20 @@ class SceneNode:
             self._placement[request.scene_id] = newest, max(destroyed, generation)
         world = self.worlds.get(request.scene_id)
         if world is not None:
-            if world.players or world.pending_entrants:
-                world.draining = True
-                if self.travel:
-                    self.travel.drain(world)
-            else:
-                for npc in tuple(world.npcs.values()):
-                    self.despawn_npc(npc)
-                del self.worlds[request.scene_id]
+            self.release_world(world)
         return self.protocol.message("Empty")
+
+    def release_world(self, world: World) -> bool:
+        """场景不再归本节点：还有人就先疏散，没人了才拆掉。返回这次有没有拆掉。"""
+        if world.players or world.pending_entrants:
+            world.draining = True
+            if self.travel:
+                self.travel.drain(world)
+            return False
+        for npc in tuple(world.npcs.values()):
+            self.despawn_npc(npc)
+        del self.worlds[world.scene_id]
+        return True
 
     def _actor_id(self) -> int:
         sequence = next(self._ids)
@@ -539,6 +555,7 @@ class SceneNode:
                                         raise
                                 if not restored:
                                     self._evict(previous, old)
+                                    await self._give_back_claim(player_id, old.snapshot, old)
                                 raise
                             old.admission = admitted
                             if former:
@@ -546,6 +563,8 @@ class SceneNode:
                                     await self.travel.retire(former, transferred=True)
                                 except Exception:
                                     logger.exception("关闭旧角色入场世代待重试 player_id=%s", player_id)
+                            if rebound and not hosted:
+                                await self._claim_before_reuse(previous, old)
                         if not hosted and (rebound or old.disconnect_at is not None):
                             self.connection_holds.forget(old)
                             if was_held:
@@ -555,6 +574,7 @@ class SceneNode:
                                 del self.sessions[old_key]
                             old.gate_uuid, old.session_id = key
                             old.disconnect_at = None
+                            old.client_gone = False
                             old.disconnect_save_due = False
                             old.motion = Motion()
                             self.actor_sync.mark(old, "velocity")
@@ -569,15 +589,21 @@ class SceneNode:
                                 self._announce_neighbors(world, old)
                         if rebound and self.battle:
                             await self.battle.restore(old)
+                        if not hosted and not self.connection_holds.held(old):
+                            await self._seal_hosted_recap(old)
                         if rebound and self.inbox:
                             self.inbox.landed(old)
                         if self.landing:
                             self.landing.wake(old)
                         if self.team:
                             self.team.entered(old)
+                        if self.pets:
+                            await self.pets.grant_starter(old)
                         return self.protocol.message("Empty")
-                    await self._remove(previous, old, release_credential=False)
+                    await self._remove(previous, old, release_credential=False, session_over=False)
                 player = await self._load_player(request, gate_uuid, world, admission=replacement_admission)
+                if not hosted:
+                    await self._seal_hosted_recap(player)
                 if self._closing or self._admission_closed:
                     # Shutdown can start while load/claim is awaiting I/O. Do
                     # not publish a late actor after the shutdown snapshot.
@@ -594,6 +620,7 @@ class SceneNode:
                 if hosted:
                     player.disconnect_at = time.monotonic() + self.disconnect_grace
                     if not self.connection_holds.start(player):
+                        await self._give_back_claim(player_id, player.snapshot, player)
                         if self.travel and player.admission:
                             await self.travel.retire(player.admission)
                         self.enter_fence_counters["reject_hosted_invalid"] += 1
@@ -610,15 +637,62 @@ class SceneNode:
                     self.battle.notify_reconnect(player)
                 if self.inbox:
                     self.inbox.landed(player)
+                if self.appearance:
+                    self.appearance.landed(player)
+                if self.cosmetic_gifts:
+                    self.cosmetic_gifts.landed(player)
                 if self.landing:
                     self.landing.wake(player)
                 if self.team:
                     self.team.entered(player)
+                if self.pets:
+                    await self.pets.grant_starter(player)
+                # 只在会话开始时拍：换图、换线、排空改派、托管落点都以 LOGIN_NONE 进场，是同一段会话换了地方。
+                if self.audit_snapshots and request.enter_gs_type:
+                    self.schedule_player_task(player_id, lambda: self._login_snapshot(player))
         return self.protocol.message("Empty")
+
+    async def _login_snapshot(self, player: Player) -> None:
+        """进场审计快照紧跟着单独存一笔，内容就是进场初始化之后的状态。"""
+        if not self.mutable(player):
+            return
+        snapshots = await self.audit_snapshots.request(player.player_id, SNAPSHOT_LOGIN)
+        if snapshots:
+            await self.commit_player_rows(player, player.snapshot.rows, audit_snapshots=snapshots)
+
+    async def _claim_before_reuse(self, world: World, player: Player) -> None:
+        """换了客户端来复用本节点上的角色之前，按他的代次重新认领一次写权。
+
+        同落点重连不铸造新代次，判死释放此刻可能正把写权行围掉：不认领就接着用，围写落地之后他的存盘全被拒、按失去写权清掉，
+        重连之后的进度全丢。认领让写权行的认领序号前进，在途的比较并写落空；围写先落地的，认领被拒，当场清掉，玩家重登从库里载入。
+        """
+        try:
+            player.snapshot = await self.store.load_and_claim(
+                player.player_id, player.snapshot.owner, player.snapshot.owner_epoch,
+            )
+        except StoreRejected as error:
+            logger.warning("复用角色之前认领写权被拒，清理本地实体 player_id=%s result=%s", player.player_id, error.result)
+            await self.travel.report_refused_claim(player.player_id, error)
+            self._evict(world, player)
+            await self.travel.retire(player.admission)
+            raise
+
+    async def _give_back_claim(self, player_id: int, snapshot: PlayerSnapshot, player: Player | None) -> None:
+        """手里有写权却没有实体了：写权行还停在「本代次、本节点、未释放」，不交还的话查库的都当他在线。有实体的连同位置一起存下。"""
+        try:
+            if player is None:
+                await self.store.release(snapshot)
+                return
+            await self.flush_player_rows(player)
+            if not player.snapshot.released:
+                await self.store.commit(player.snapshot, self._position_rows(player), release=True)
+        except Exception:
+            logger.warning("入场没成，交还写权失败 player_id=%s", player_id, exc_info=True)
 
     async def _load_player(self, request, gate_uuid, world, *, admission=None):
         if admission is None and self.travel:
             admission = await self.travel.admit(request)
+        snapshot = player = None
         try:
             snapshot = await self.store.load_and_claim(
                 request.player_id, self.info.node_uuid.encode(), request.owner_epoch,
@@ -653,7 +727,11 @@ class SceneNode:
             if admission:
                 await self.travel.confirm(admission)
             return player
-        except BaseException:
+        except BaseException as error:
+            if snapshot is not None:
+                await self._give_back_claim(request.player_id, snapshot, player)
+            elif admission and isinstance(error, StoreRejected):
+                await self.travel.report_refused_claim(request.player_id, error)
             if admission:
                 try:
                     await self.travel.retire(admission)
@@ -808,11 +886,12 @@ class SceneNode:
                 if reason == 2:
                     await self._connection_lost(world, player)
                 else:
+                    player.client_gone = True
                     await self._remove(world, player)
                 reply.message_content.CopyFrom(self.protocol.content(content.message_id, content.id))
                 return reply
-            error, body = 0, b""
-            if handler is None or player.disconnect_at is not None or self._closing:
+            error, tip, body = 0, 0, b""
+            if handler is None:
                 error = 1003
             elif route.kind not in (RpcKind.ONE_WAY, RpcKind.REQUEST):
                 error = 1005
@@ -820,12 +899,11 @@ class SceneNode:
                 try:
                     message = self.protocol.parse(route.request_type, content.serialized_message)
                     # 退出优先；只有明确仍在跨节点交接的玩家才允许重投。
-                    if self._releasing(player):
+                    if self._releasing(player) or player.disconnect_at is not None or self._closing:
                         self.exit_persist_counters["exit_client_msg_rejected"] += 1
                         if route.kind == RpcKind.REQUEST:
                             response = self.protocol.message(route.response_type)
-                            tip = response.DESCRIPTOR.fields_by_name.get("error_message")
-                            if tip and tip.message_type and tip.message_type.full_name == "TipInfoMessage":
+                            if _carries_tip(response):
                                 response.error_message.id = 1006
                             reply.message_content.CopyFrom(self.protocol.content(
                                 content.message_id, content.id, body=response.SerializeToString()))
@@ -847,10 +925,13 @@ class SceneNode:
                         response = await response
                     if response is not None:
                         body = response.SerializeToString()
+                        tip = response.error_message.id if _carries_tip(response) else 0
                 except (DecodeError, ValueError):
                     error = 1005
                 except (StoreRejected, StoreUnavailable):
                     error = 1003
+            if route is not None:
+                self._observe_tip(route.service, route.method, error or tip)
             reply.message_content.CopyFrom(
                 self.protocol.content(content.message_id, content.id, body=body, error=error),
             )
@@ -859,6 +940,31 @@ class SceneNode:
     def _hosting_started(self, player: Player) -> None:
         if self.team is not None:
             self.team.hosting(player)
+        if self.afk_pass is not None:
+            self.schedule_player_task(player.player_id, lambda: self._open_hosted_recap(player))
+
+    async def _open_hosted_recap(self, player: Player) -> None:
+        if self.connection_holds.hosted(player):
+            await self._update_hosted_recap(player, self.afk_pass.on_hosting_started)
+
+    async def _seal_hosted_recap(self, player: Player) -> None:
+        """有客户端登录进来，离线托管就结束了：收获简报还开着就封口，由 GetAfkPass 下发。
+
+        不看有没有接回保留：托管中节点停过、角色从库里载入时没有保留可接，不封的话简报永远不弹，还会并进下一次托管。
+        """
+        if self.afk_pass is not None:
+            await self._update_hosted_recap(player, self.afk_pass.on_hosting_ended)
+
+    async def _update_hosted_recap(self, player: Player, change) -> None:
+        if not self.mutable(player):
+            return
+        try:
+            await self.flush_player_rows(player)
+            data = self.rows.assemble(player.snapshot)
+            if change(data, self.afk_pass.now_s()):
+                await self.commit_player_data(player, data)
+        except (StoreRejected, StoreUnavailable):
+            logger.warning("托管收获简报存盘失败 player_id=%s", player.player_id, exc_info=True)
 
     def _stop_motion(self, world: World, player: Player) -> None:
         if player.motion.velocity != ZERO:
@@ -876,6 +982,7 @@ class SceneNode:
         )
         if decision is HoldDecision.EXIT_NOW:
             self.connection_lost_hold_counters["exit_now"] += 1
+            player.client_gone = True
             await self._remove(world, player)
         elif decision is HoldDecision.HOLD and self.connection_holds.start(player):
             self.connection_lost_hold_counters["held"] += 1
@@ -918,7 +1025,9 @@ class SceneNode:
                     self.release_fence_counters["accepted"] += 1
                     if self.connection_holds.held(player):
                         self.connection_lost_hold_counters["superseded_by_exit"] += 1
-                    await self._remove(world, player, release_credential=request.session_ended)
+                    player.client_gone |= request.session_ended
+                    await self._remove(world, player, release_credential=request.session_ended,
+                                       session_over=request.session_ended)
             else:
                 self.release_fence_counters["not_found"] += 1
                 if self.travel and request.session_ended:
@@ -932,6 +1041,7 @@ class SceneNode:
                 return
             player = world.players[player_id]
             if player.session_id == session_id and player.gate_uuid == gate_uuid:
+                player.client_gone = True
                 await self._remove(world, player)
 
     def _lock(self, player_id: int) -> asyncio.Lock:
@@ -1009,6 +1119,7 @@ class SceneNode:
             player.snapshot = await self.store.commit(
                 player.snapshot, pending.rows, force=pending.force,
                 periodic=pending.periodic, release=pending.release,
+                **({"audit_snapshots": pending.audit_snapshots} if pending.audit_snapshots else {}),
             )
         except StoreRejected:
             player.pending_save = None
@@ -1024,7 +1135,7 @@ class SceneNode:
                     logger.exception("执行存档后的通知失败 player_id=%s", player.player_id)
 
     async def commit_player_rows(
-        self, player: Player, rows, *, force: bool = True, on_committed=None,
+        self, player: Player, rows, *, force: bool = True, on_committed=None, audit_snapshots=(),
     ) -> PlayerSnapshot:
         if player.pending_save is not None:
             raise StoreUnavailable("玩家有待确认存档，请先确认原件")
@@ -1039,7 +1150,7 @@ class SceneNode:
             self.save_seq_counters["personal_floor_issued"] += 1
         elif observed_seq > floor:
             self._save_seq_floor[player.player_id] = observed_seq
-        player.pending_save = PendingSave(dict(rows), force, False, False, on_committed)
+        player.pending_save = PendingSave(dict(rows), force, False, False, on_committed, audit_snapshots)
         await self.flush_player_rows(player)
         return player.snapshot
 
@@ -1062,7 +1173,11 @@ class SceneNode:
         if changed:
             rows[PlayerRowKind.PROFILE] = profile.SerializeToString(deterministic=True)
 
-    async def _remove(self, world: World, player: Player, *, release_credential: bool = True) -> None:
+    async def _remove(self, world: World, player: Player, *, release_credential: bool = True,
+                      hosting_ended: bool = False, session_over: bool = True) -> None:
+        """退出并交还写权。session_over：这段会话到此为止（不是换到别处接着玩），离场审计快照随最终存盘带走；拿不准按结束算。"""
+        # 断线保留中的角色不管因为什么退出，他本人都早已不在。
+        player.client_gone |= self.connection_holds.held(player)
         self.connection_holds.forget(player)
         player.disconnect_at = float("inf")
         self._stop_motion(world, player)
@@ -1071,7 +1186,14 @@ class SceneNode:
         try:
             await self.flush_player_rows(player)
             if not player.snapshot.released:
-                player.pending_save = PendingSave(self._position_rows(player), False, False, True)
+                snapshots = (await self.audit_snapshots.request(player.player_id, SNAPSHOT_LOGOUT)
+                             if session_over and self.audit_snapshots else ())
+                rows = self._position_rows(player)
+                if hosting_ended and self.afk_pass is not None:
+                    profile = self.protocol.parse("player_database", rows.get(PlayerRowKind.PROFILE, b""))
+                    if self.afk_pass.on_hosting_ended(profile, self.afk_pass.now_s()):
+                        rows[PlayerRowKind.PROFILE] = profile.SerializeToString(deterministic=True)
+                player.pending_save = PendingSave(rows, False, False, True, audit_snapshots=snapshots)
                 await self.flush_player_rows(player)
             if self.travel and player.admission:
                 await self.travel.retire(player.admission, player.snapshot, release=release_credential)
@@ -1128,6 +1250,10 @@ class SceneNode:
             self.inbox.departed(player)
         if self.mail_outbox:
             self.mail_outbox.departed(player)
+        if self.appearance:
+            self.appearance.departed(player)
+        if self.cosmetic_gifts:
+            self.cosmetic_gifts.departed(player)
         if self.buffs is not None:
             self.buffs.discard(player)
 
@@ -1152,9 +1278,13 @@ class SceneNode:
             self.inbox.tick()
         if self.mail_outbox:
             self.mail_outbox.tick()
+        if self.cosmetic_gifts:
+            self.cosmetic_gifts.tick()
         if self.skill_casts is not None:
             await self.skill_casts.tick(delta)
         self.combat_engagement.update(delta)
+        if self.skill_casts is not None:
+            self.skill_casts.leave_finished_combat()
         for world in tuple(self.worlds.values()):
             if world.draining and self.travel:
                 self.travel.drain(world)
@@ -1197,10 +1327,11 @@ class SceneNode:
                         self._broadcast_move(world, player)
         if self.team:
             self.team.tick(delta)
+        # 每步都问一遍，不只问位置变了的：停步、战斗冻结只清速度，移动中攒下的位移要在这里补判；
+        # 瞬移后重新入格、名额空出后补回附近的人也靠这里。
         for world in self.worlds.values():
-            for entity in sorted(world.aoi_reentry):
-                self._visibility(world, world.aoi.move(entity, world.actors[entity].transform.position))
-            world.aoi_reentry.clear()
+            for player in world.players.values():
+                self._reevaluate_visibility(world, player)
         self.actor_sync.tick()
         self.current_frame = (self.current_frame + 1) & FRAME_MASK
         if self.aoi_load.observe(time.monotonic() - step_started, self.tick_interval):
@@ -1230,20 +1361,23 @@ class SceneNode:
                 held = self.connection_holds.held(player)
                 evacuating_hosted = bool(held and world.draining and self.travel
                                          and self.connection_holds.placement_eligible(player))
-                if held and ((world.draining and not evacuating_hosted) or self.connection_holds.expired(player, now)):
-                    if self.connection_holds.expired(player, now):
+                expired = self.connection_holds.expired(player, now)
+                if held and (world.draining and not evacuating_hosted or expired):
+                    if expired:
                         self.connection_lost_hold_counters["expired"] += 1
-                    await self._remove(world, player)
+                    # 月卡到期就是托管结束，简报随退出存盘一起封口；疏散会在别的节点接着托管，不封。
+                    await self._remove(world, player, hosting_ended=expired and self.connection_holds.hosted(player))
                 elif player.disconnect_at is not None and not held:
                     if now >= player.disconnect_at:
                         await self._remove(world, player)
                 elif now >= player.save_at and self.mutable(player):
-                    player.save_at = now + SAVE_INTERVAL
+                    urgent = self.identity_guard.save_interval if self.identity_guard is not None else None
+                    player.save_at = now + (urgent or SAVE_INTERVAL)
                     try:
-                        if held and player.disconnect_save_due:
+                        if held and player.disconnect_save_due or urgent or player.verify_claim:
                             await self.flush_player_rows(player)
-                            await self.commit_player_rows(player, self._position_rows(player), force=False)
-                            player.disconnect_save_due = False
+                            await self.commit_player_rows(player, self._position_rows(player), force=player.verify_claim)
+                            player.disconnect_save_due = player.verify_claim = False
                         else:
                             await self._periodic_save(player)
                     except StoreUnavailable:
@@ -1306,6 +1440,8 @@ class SceneNode:
                     await self.inbox.close()
                 if self.mail_outbox:
                     await self.mail_outbox.close()
+                if self.cosmetic_gifts:
+                    await self.cosmetic_gifts.close()
                 if self.battle:
                     await self.battle.close()
                 while True:
@@ -1432,10 +1568,13 @@ class SceneNode:
         player.transform.position = position
         if teleport:
             self._visibility(world, world.aoi.reset(player.entity, position))
-            world.aoi_reentry.add(player.entity)
-        elif player.entity not in world.aoi_reentry:
-            self._visibility(world, world.aoi.move(player.entity, position))
+        elif world.aoi.ready(player.entity):  # 瞬移后还没重新入格的，留给这一步末尾
+            self._reevaluate_visibility(world, player)
         self.actor_sync.mark(player, "transform")
+
+    def _reevaluate_visibility(self, world, player) -> None:
+        if changes := world.aoi.move(player.entity, player.transform.position, moving=player.motion.velocity != ZERO):
+            self._visibility(world, changes)
 
     def set_velocity(self, player, velocity) -> None:
         if player.motion.velocity != velocity:
@@ -1567,7 +1706,15 @@ class SceneNode:
                 if player.disconnect_at is None:
                     self.emit(player, content)
 
+    def _observe_tip(self, service: str, method: str, code: int) -> None:
+        """回给玩家的 tip 码按 Tip.xlsx 的 fault 列定性：故障码打日志并计数。热关停回的 1003 不进这里，玩家号不进标签。"""
+        if is_fault_tip(code):
+            logger.error("rpc_inband_fault method=%s/%s code=%s", service, method, code)
+            INBAND_FAULTS.inc(method=f"{service}/{method}", source="tip_info", code=code)
+
     def _push(self, player, name, message) -> None:
+        if name == "SceneClientPlayerCommonSendTipToClient":
+            self._observe_tip("SceneClientPlayerCommon", "SendTipToClient", message.id)
         if player.disconnect_at is None:
             self.emit(player, self.protocol.content(
                 self.protocol.message_ids[name], body=message.SerializeToString(),

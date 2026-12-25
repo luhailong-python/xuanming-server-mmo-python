@@ -22,7 +22,7 @@ def test_item_holds_protect_consumption_and_allow_own_battle():
     inventory = AssetInventory(protocol, tables)
     config = next(row.id for row in tables["Item"].rows() if row.battle_usable)
     data = protocol.message("player_database")
-    data.bag_component.items.add(item_uuid=1, config_id=config, stack_size=10)
+    data.bag_component.items.add(instance={"item_id": 1, "config_id": config, "size": 10})
     assert not inventory.place_item_hold(data, 40, {config: 6}, created_at_ms=1, review_after_ms=2)
     assert not inventory.place_item_hold(data, 41, {config: 2}, created_at_ms=1, review_after_ms=2)
     assert inventory.removable_count(data, config) == 2
@@ -32,6 +32,62 @@ def test_item_holds_protect_consumption_and_allow_own_battle():
     assert release_item_hold(data, 40)
     assert inventory.removable_count(data, config) == 1
     assert not release_item_hold(data, 40)
+
+
+def test_loading_repairs_a_broken_bag_instead_of_locking_it(caplog):
+    protocol, tables = Protocol(), ConfigTables()
+    inventory = AssetInventory(protocol, tables)
+    rows = tables["Item"].rows()
+    stack = next(row.id for row in rows if row.max_stack_size > 2 and not row.equip_kind)
+    weapon, artifact = (next(row.id for row in rows if row.equip_kind == kind) for kind in (11, 16))
+    data = protocol.message("player_database", player_id=7)
+    bag = data.bag_component
+    bag.capacities.extend([3, 200, 10])  # 旧档：装备栏少一格
+
+    def put(bag_type, pos, item_id, config_id=stack, size=1, seq=0, to=bag.items):
+        to.add(bag_type=bag_type, pos=pos,
+               instance={"item_id": item_id, "config_id": config_id, "size": size, "acquire_seq": seq})
+
+    bag.items.add(bag_type=0, pos=0)  # 没带实例
+    put(0, 0, 1, seq=5)
+    put(0, 0, 2)  # 撞格，也没盖过入包序号
+    put(0, 0, 1, size=9)  # 重复
+    put(0, 1, 0)  # 没身份
+    put(0, 1, 3, size=0)
+    put(0, 999, 4, config_id=4_000_000_000)  # 越界，配表里也没有这件
+    put(0, 2, 5)  # 装不下
+    put(2, 5, 6, weapon)  # 武器存在衣服那一格
+    put(2, 10, 8, artifact)
+    put(2, 10, 9, artifact)
+    put(7, 3, 10)  # 认不出的包类型
+    dynamic = bag.dynamic_bags.add(bag_id=77, capacity=2)
+    put(0, 1, 11, to=dynamic.items)
+    put(0, 1, 12, to=dynamic.items)
+
+    inventory.restore_bag(data)
+    assert [(entry.bag_type, entry.pos, entry.instance.item_id, entry.instance.acquire_seq) for entry in bag.items] == [
+        (0, 0, 1, 5), (0, 1, 2, 6), (0, 2, 4, 7), (2, 3, 6, 1), (2, 9, 9, 3), (2, 10, 8, 2), (7, 3, 10, 0)]
+    assert [(entry.pos, entry.instance.item_id) for entry in dynamic.items] == [(0, 12), (1, 11)]
+    assert list(bag.capacities) == [3, 200, 11, 200]
+    assert "no room, item dropped player=7 bag=0 capacity=3 item=5" in caplog.text
+
+    saved = data.SerializeToString(deterministic=True)
+    caplog.clear()
+    inventory.restore_bag(data)
+    assert data.SerializeToString(deterministic=True) == saved and not caplog.records  # 好的存档原样不动
+    assert inventory.sort_bag(data, 0)[0] == 0  # 收拾完整个包能用了
+
+
+def test_two_artifacts_fit_in_the_equipment_bag():
+    protocol, tables = Protocol(), ConfigTables()
+    inventory = AssetInventory(protocol, tables)
+    artifact = next(row.id for row in tables["Item"].rows() if row.equip_kind == 16)
+    data = protocol.message("player_database", player_id=1)
+    data.level_component.level = 200
+    for guid in (1, 2):
+        data.bag_component.items.add(pos=guid, instance={"item_id": guid, "config_id": artifact, "size": 1})
+    assert [inventory.equip_item(data, guid, wear=True) for guid in (1, 2)] == [0, 0]
+    assert [(entry.bag_type, entry.pos) for entry in data.bag_component.items] == [(2, 9), (2, 10)]
 
 
 def _sign(rpc, request, caller):
@@ -69,15 +125,18 @@ def test_asset_signature_matches_cpp_and_window_prunes():
     )
     ledger = p.message("PlayerAssetOpLedgerComp")
     first = _request(p, 1, 1, 24)
-    second = _request(p, 1, 1025, 24)
+    second = _request(p, 1, 257, 24)
     assert record(ledger, first, Outcome.REJECTED, 27000)
     assert record(ledger, second, Outcome.APPLIED, 0)
     assert valid(ledger)
     stream = find_stream(ledger, 1)
     assert stream.watermark == 1 and len(stream.receipts) == 1
     assert classify(stream, 17, 1) == Outcome.UNKNOWN
-    assert classify(stream, 17, 1025) == Outcome.APPLIED
-    assert classify(stream, 18, 1025) == Outcome.UNKNOWN
+    assert classify(stream, 17, 257) == Outcome.APPLIED
+    assert classify(stream, 18, 257) == Outcome.UNKNOWN
+    # 同纪元跳号上限与窗口同宽：再往后一个号就不认。
+    assert classify(stream, 17, 257 + 256) is None
+    assert classify(stream, 17, 257 + 257) == Outcome.UNKNOWN
 
 
 class _LostAck:
@@ -279,6 +338,105 @@ def test_trade_return_restores_escrow_despite_gain_blocks(tmp_path):
     asyncio.run(exercise())
 
 
+def test_trade_debit_leaves_bound_items_and_waits_for_a_held_battle(tmp_path):
+    async def exercise():
+        p, scene, assets, _ = await _scene(tmp_path)
+        try:
+            player = scene.locations[1].players[1]
+            config = next(row.id for row in assets.tables["Item"].rows() if row.battle_usable and row.max_stack_size >= 10)
+            data = scene.rows.assemble(player.snapshot)
+            bag = data.bag_component.items
+            bag[0].instance.bound = True
+            bag.add(pos=1, instance={"item_id": 40, "config_id": config, "size": 9, "bound": True, "acquire_seq": 2})
+            bag.add(pos=2, instance={"item_id": 41, "config_id": config, "size": 5, "acquire_seq": 3})
+            assert not assets.place_item_hold(data, 7, {config: 11}, created_at_ms=1, review_after_ms=2)
+            assert await assets._save(player, data)
+
+            async def debit(sequence, **bundle):
+                request = _request(p, 3, sequence, 1, **bundle)
+                return await assets.debit(_sign("debit", request, "trade"))
+
+            def left():
+                stored = scene.rows.assemble(player.snapshot).bag_component.items
+                return {entry.instance.item_id: entry.instance.size for entry in stored}
+
+            for sequence, bundle in ((1, {"items": [{"config_id": config, "count": 6}]}), (2, {"item_uuids": [30]})):
+                answer = await debit(sequence, **bundle)
+                assert (answer.outcome, answer.reason.id, answer.durable) == (Outcome.REJECTED, 27004, True)
+
+            wanted = {"items": [{"config_id": config, "count": 4}]}
+            answer = await debit(3, **wanted)  # 14 件里押着 11 件，只剩 3 件能动
+            assert (answer.outcome, answer.reason.id, answer.durable) == (Outcome.RETRY, 27002, False)
+            assert left() == {30: 1, 40: 9, 41: 5}
+
+            data = scene.rows.assemble(player.snapshot)
+            assert release_item_hold(data, 7) and await assets._save(player, data)
+            answer = await debit(3, **wanted)  # 战斗结清后，同一单照原序号重投就能扣到
+            assert answer.outcome == Outcome.APPLIED and answer.durable
+            assert left() == {30: 1, 40: 9, 41: 1}
+        finally:
+            await scene.close()
+            await assets.close()
+
+    asyncio.run(exercise())
+
+
+def test_payment_reversal_reaches_every_bag_and_recall_takes_named_items_in_order(tmp_path):
+    async def exercise():
+        p, scene, assets, _ = await _scene(tmp_path)
+        try:
+            player = scene.locations[1].players[1]
+            rows = assets.tables["Item"].rows()
+            stack = next(row.id for row in rows if row.max_stack_size >= 10 and not row.equip_kind)
+            weapon = next(row.id for row in rows if row.equip_kind == 11 and row.max_stack_size == 1)
+            data = scene.rows.assemble(player.snapshot)
+            bag = data.bag_component
+            del bag.items[:]
+
+            def put(to, kind, pos, item_id, config, size=1):
+                to.add(bag_type=kind, pos=pos, instance={
+                    "item_id": item_id, "config_id": config, "size": size, "bound": True, "acquire_seq": item_id})
+
+            put(bag.items, 0, 0, 40, stack, 2)
+            put(bag.items, 0, 1, 41, weapon)
+            put(bag.items, 1, 0, 42, stack, 3)
+            put(bag.items, 1, 1, 43, weapon)
+            put(bag.items, 2, 3, 44, weapon)
+            put(bag.items, 3, 0, 45, stack, 4)
+            put(bag.dynamic_bags.add(bag_id=9, capacity=5).items, 0, 0, 46, stack, 5)
+            assert await assets._save(player, data)
+
+            def left():
+                stored = scene.rows.assemble(player.snapshot).bag_component
+                return {entry.instance.item_id: entry.instance.size
+                        for entries in (stored.items, *(box.items for box in stored.dynamic_bags)) for entry in entries}
+
+            async def debit(stream, sequence, tx, caller, **bundle):
+                return await assets.debit(_sign("debit", _request(p, stream, sequence, tx, **bundle), caller))
+
+            # 普通交易按数量只收可叠加的非装备；撤销付款连绑定的、存仓库的、穿在身上的都收得回。
+            swords = {"items": [{"config_id": weapon, "count": 4}]}
+            assert (await debit(3, 1, 1, "trade", **swords)).reason.id == 27004
+            answer = await debit(3, 2, 31, "trade", **swords)
+            assert (answer.outcome, answer.reason.id) == (Outcome.REJECTED, 27004)  # 一共只有 3 件，不透支
+            assert len(left()) == 7
+            answer = await debit(3, 3, 31, "trade", items=[{"config_id": stack, "count": 10}, {"config_id": weapon, "count": 2}])
+            assert answer.outcome == Outcome.APPLIED and answer.durable and not answer.partial
+            assert left() == {44: 1, 46: 4}  # 背包、仓库、临时格、动态包依次扣，身上那件最后才动
+
+            data = scene.rows.assemble(player.snapshot)
+            put(data.bag_component.items, 0, 0, 47, weapon)
+            assert await assets._save(player, data)
+            answer = await debit(6, 1, 19, "data_service", items=[{"config_id": weapon, "count": 1}], item_uuids=[44, 47])
+            assert answer.outcome == Outcome.APPLIED and answer.snapshot.recall_lines[0].taken == 1
+            assert left() == {46: 4, 47: 1}  # 按点名的先后收，不按背包先后
+        finally:
+            await scene.close()
+            await assets.close()
+
+    asyncio.run(exercise())
+
+
 def test_credit_overflow_rejected_before_items_and_respects_debt(tmp_path):
     async def exercise():
         p, scene, assets, _ = await _scene(tmp_path)
@@ -369,7 +527,7 @@ def test_inventory_plans_are_atomic_and_preserve_unknown_instances():
         assert not gains
         assert await inventory.add_items(data, {item.id: 1}, gains=gains) == 0
         assert gains == [AssetGain("item", item.id, 1)]
-        assert data.bag_component.items[0].item_uuid == 90
+        assert data.bag_component.items[0].instance.item_id == 90
         entry = data.bag_component.items[0]
         entry.instance.MergeFromString(b"\x98\x06\x01")
         before = data.SerializeToString(deterministic=True)
@@ -382,10 +540,10 @@ def test_item_audit_aggregates_stackable_grants_on_the_first_written_item():
     p, tables = Protocol(), ConfigTables()
     item = next(row for row in tables["Item"].rows() if row.max_stack_size > 1 and not row.equip_kind)
     before = p.message("player_database")
-    before.bag_component.items.add(item_uuid=42, config_id=item.id, stack_size=1, acquire_seq=1)
+    before.bag_component.items.add(instance={"item_id": 42, "config_id": item.id, "size": 1, "acquire_seq": 1})
     after = p.parse("player_database", before.SerializeToString())
-    after.bag_component.items[0].stack_size = item.max_stack_size
-    after.bag_component.items.add(item_uuid=12, config_id=item.id, stack_size=2, acquire_seq=2)
+    after.bag_component.items[0].instance.size = item.max_stack_size
+    after.bag_component.items.add(instance={"item_id": 12, "config_id": item.id, "size": 2, "acquire_seq": 2})
     audit = AssetAudit(p, 1, (), tables, None, None)
     result = audit.prepare(1, before, after, 11, correlation=90, item_extra={"source": "mystery_merchant"})
     assert len(result.entries) == 1
@@ -408,7 +566,7 @@ def test_bag_client_rpcs_commit_gems_and_replay_enhancement(tmp_path):
                 and assets.tables["EquipGemSocket"].find_all(candidate.equip_kind, field="equip_kind")
             )
             old = bag.bag_component.items[0]
-            old.instance.config_id = old.config_id = item.id
+            old.instance.config_id = item.id
             old.instance.equip.enhance_level = 0
             bag.level_component.level = max(1, item.equip_level)
             setattr(bag.uint32_pb_component, "class", item.equip_class)

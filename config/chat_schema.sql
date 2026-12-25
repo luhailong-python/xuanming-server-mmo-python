@@ -63,3 +63,30 @@ CREATE TABLE IF NOT EXISTS chat_private_daily_target (
   accepted_at DATETIME(3) NOT NULL,
   PRIMARY KEY(sender_player_id,day_ymd,target_player_id)
 ) ENGINE=InnoDB /*T![ttl] TTL=`accepted_at` + INTERVAL 30 DAY */ /*T![ttl] TTL_ENABLE='ON' */ /*T![ttl] TTL_JOB_INTERVAL='24h' */;
+
+-- 世界频道平台补审的三张表：待办、认领、结局，都只追加，保留期同原件。
+CREATE TABLE IF NOT EXISTS chat_platform_recheck (
+  sender_player_id BIGINT UNSIGNED NOT NULL,
+  accepted_ms BIGINT UNSIGNED NOT NULL,
+  accepted_at DATETIME(3) NOT NULL,
+  PRIMARY KEY(sender_player_id,accepted_ms),
+  KEY idx_chat_recheck_ms(accepted_ms,sender_player_id)
+) ENGINE=InnoDB /*T![ttl] TTL=`accepted_at` + INTERVAL 30 DAY */ /*T![ttl] TTL_ENABLE='ON' */ /*T![ttl] TTL_JOB_INTERVAL='24h' */;
+
+CREATE TABLE IF NOT EXISTS chat_platform_recheck_claim (
+  sender_player_id BIGINT UNSIGNED NOT NULL,
+  accepted_ms BIGINT UNSIGNED NOT NULL,
+  attempt INT UNSIGNED NOT NULL,
+  claimed_ms BIGINT UNSIGNED NOT NULL,
+  accepted_at DATETIME(3) NOT NULL,
+  PRIMARY KEY(sender_player_id,accepted_ms,attempt)
+) ENGINE=InnoDB /*T![ttl] TTL=`accepted_at` + INTERVAL 30 DAY */ /*T![ttl] TTL_ENABLE='ON' */ /*T![ttl] TTL_JOB_INTERVAL='24h' */;
+
+CREATE TABLE IF NOT EXISTS chat_platform_recheck_done (
+  sender_player_id BIGINT UNSIGNED NOT NULL,
+  accepted_ms BIGINT UNSIGNED NOT NULL,
+  outcome TINYINT UNSIGNED NOT NULL,
+  done_ms BIGINT UNSIGNED NOT NULL,
+  accepted_at DATETIME(3) NOT NULL,
+  PRIMARY KEY(sender_player_id,accepted_ms)
+) ENGINE=InnoDB /*T![ttl] TTL=`accepted_at` + INTERVAL 30 DAY */ /*T![ttl] TTL_ENABLE='ON' */ /*T![ttl] TTL_JOB_INTERVAL='24h' */;

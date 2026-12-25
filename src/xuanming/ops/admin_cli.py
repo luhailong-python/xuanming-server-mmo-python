@@ -8,7 +8,9 @@
 5. ``data-consistency-check``：严格只读跨表一致性审计（校验 ``player_route`` / ``account_role`` / ``mail`` / ``guild`` 与帮会榜）；
 6. ``kafka-dlq``：``inspect`` / ``replay-plan`` 校验 JSONL 死信信封并生成无静默丢弃的重放计划；
 7. ``devpay-notify``：按 ``payment/channels.py`` 协议计算 HMAC-SHA256 签名并向 ``PaymentNotifyServer`` 投递开发联调回调；
-8. ``battle-script-review``：``list`` / ``approve`` / ``reject`` 通过真实 gRPC 调用 ``match.MatchInternal`` 审核玩家战斗剧本。
+8. ``battle-script-review``：``list`` / ``approve`` / ``reject`` 通过真实 gRPC 调用 ``match.MatchInternal`` 审核玩家战斗剧本；
+9. ``assetopfix`` / ``commercefix`` / ``formationfix`` / ``mailadmin``（``ops/repair.py``）、``create-residual``（``ops/create_residual.py``）：人工处置，
+   退出码见各自的文件头。
 """
 
 from __future__ import annotations
@@ -49,6 +51,7 @@ from xuanming.content_guard.wordlist import (
     compile_matcher,
     parse_lexicon,
 )
+from xuanming.data_service.shards import directory_databases, valid_shard_count
 from xuanming.grpc_runtime import GrpcClient, sign_service_call
 from xuanming.login.password_auth import (
     SqlPasswordAuthStore,
@@ -70,6 +73,7 @@ from xuanming.match.battle_scripts import (
 )
 from xuanming.match.config import MIN_HMAC_SECRET_BYTES, OPS_CALLER_SECRET_ENV
 from xuanming.match.model import valid_operator_text
+from xuanming.ops import create_residual, repair
 from xuanming.payment.channels import DEVPAY_SIGNATURE_HEADER, devpay_sign
 from xuanming.payment.config import DEVPAY_SECRET_ENV, MIN_SECRET_BYTES
 from xuanming.payment.errors import InvalidKeyError
@@ -78,6 +82,7 @@ from xuanming.payment.model import (
     out_trade_no,
     valid_transaction_id,
 )
+from xuanming.portal_sql import STRICT_MODE
 from xuanming.protocol import Protocol
 
 from .dbcheck import _assert_identifier, _assert_read_only_sql, _decode_str
@@ -735,34 +740,25 @@ async def _ro_query_all(pool, sql: str, args=None):
             return await cursor.fetchall()
 
 
-async def _infer_live_zones(route_pool) -> tuple[set[int], ConsistencyCheckItem]:
-    """在 ``player_route.home_zone`` 上按索引跳读全部不同区号，同时核对值范围形状。"""
-    live: set[int] = set()
-    malformed_samples: list[str] = []
-    scanned = 0
-    malformed = 0
-    cursor_from = 0
-
+async def _infer_live_zones(route_pools: Sequence) -> tuple[set[int], ConsistencyCheckItem]:
+    """在目录每一片的 ``player_route.home_zone`` 上按索引跳读全部不同区号，同时核对值范围形状。"""
+    values: set[int] = set()
     try:
-        while True:
-            row = await _ro_query_one(
-                route_pool,
-                "SELECT home_zone FROM player_route WHERE home_zone >= %s ORDER BY home_zone LIMIT 1",
-                (cursor_from,),
-            )
-            if row is None or row[0] is None:
-                break
-            zone = int(row[0])
-            if zone < cursor_from:
-                raise RuntimeError(f"next home_zone from {cursor_from} returned non-increasing {zone}")
-            scanned += 1
-            if zone == 0 or zone > ROUTE_ZONE_MAX:
-                malformed += 1
-                if len(malformed_samples) < 10:
-                    malformed_samples.append(f"home_zone={zone}")
-            else:
-                live.add(zone)
-            cursor_from = zone + 1
+        for route_pool in route_pools:
+            cursor_from = 0
+            while True:
+                row = await _ro_query_one(
+                    route_pool,
+                    "SELECT home_zone FROM player_route WHERE home_zone >= %s ORDER BY home_zone LIMIT 1",
+                    (cursor_from,),
+                )
+                if row is None or row[0] is None:
+                    break
+                zone = int(row[0])
+                if zone < cursor_from:
+                    raise RuntimeError(f"next home_zone from {cursor_from} returned non-increasing {zone}")
+                values.add(zone)
+                cursor_from = zone + 1
     except Exception as exc:
         return set(), ConsistencyCheckItem(
             name="route home_zone values",
@@ -772,15 +768,17 @@ async def _infer_live_zones(route_pool) -> tuple[set[int], ConsistencyCheckItem]
             notes=f"CHECK FAILED: player_route home_zone scan failed: {exc}",
         )
 
-    if malformed > 0:
+    scanned = len(values)
+    live = {zone for zone in values if 0 < zone <= ROUTE_ZONE_MAX}
+    if malformed := sorted(values - live):
         return live, ConsistencyCheckItem(
             name="route home_zone values",
             severity="block",
-            bad_count=malformed,
+            bad_count=len(malformed),
             total_count=scanned,
             notes=(
-                f"{malformed}/{scanned} distinct player_route.home_zone values malformed "
-                f"(excluded from live zones), samples: {', '.join(malformed_samples)}"
+                f"{len(malformed)}/{scanned} distinct player_route.home_zone values malformed "
+                f"(excluded from live zones), samples: {', '.join(f'home_zone={zone}' for zone in malformed[:10])}"
             ),
         )
     return live, ConsistencyCheckItem(
@@ -792,8 +790,8 @@ async def _infer_live_zones(route_pool) -> tuple[set[int], ConsistencyCheckItem]
     )
 
 
-async def _check_player_account_linkage(route_pool) -> ConsistencyCheckItem:
-    if route_pool is None:
+async def _check_player_account_linkage(route_pools: Sequence) -> ConsistencyCheckItem:
+    if not route_pools:
         return ConsistencyCheckItem(
             name="player->account linkage",
             severity="warn",
@@ -802,9 +800,8 @@ async def _check_player_account_linkage(route_pool) -> ConsistencyCheckItem:
             notes="NOT CHECKED: no route database handle",
         )
     try:
-        row = await _ro_query_one(route_pool, _ACCOUNT_LINKAGE_SQL)
-        total = int(row[0] or 0) if row else 0
-        bad = int(row[1] or 0) if row else 0
+        rows = [await _ro_query_one(route_pool, _ACCOUNT_LINKAGE_SQL) for route_pool in route_pools]
+        total, bad = sum(int(row[0] or 0) for row in rows), sum(int(row[1] or 0) for row in rows)
     except Exception as exc:
         return ConsistencyCheckItem(
             name="player->account linkage",
@@ -1016,7 +1013,7 @@ async def _check_guild_rank_orphans(
 async def run_data_consistency_check(
     *,
     pool=None,
-    route_pool=None,
+    route_pools: Sequence = (),
     guild_pool=None,
     mail_pool=None,
     rank_keys_provider: Callable[[], Iterable[str] | Awaitable[Iterable[str]]] | None = None,
@@ -1024,7 +1021,7 @@ async def run_data_consistency_check(
     guild_schema: str = "",
     dry_run: bool = False,
 ) -> ConsistencyReport:
-    """执行严格只读跨表一致性审计（支持注入单库或分库异步连接池以及 ``dry_run``）。"""
+    """执行严格只读跨表一致性审计（支持注入单库或分库异步连接池以及 ``dry_run``）。``route_pools`` 是账号目录的全部分片。"""
     if dry_run:
         planned_zones = tuple(sorted(set(int(z) for z in (live_zones or ()))))
         checks = (
@@ -1066,7 +1063,7 @@ async def run_data_consistency_check(
         )
         return ConsistencyReport(dry_run=True, passed=True, live_zones=planned_zones, checks=checks)
 
-    eff_route = route_pool if route_pool is not None else pool
+    eff_route = route_pools or (() if pool is None else (pool,))
     eff_guild = guild_pool if guild_pool is not None else pool
     eff_mail = mail_pool if mail_pool is not None else pool
 
@@ -1082,8 +1079,8 @@ async def run_data_consistency_check(
             notes="NOT CHECKED: --live-zones given explicitly, route values not scanned",
         )
     else:
-        if eff_route is None:
-            raise ValueError("route_pool or explicit live_zones is required for data-consistency-check")
+        if not eff_route:
+            raise ValueError("route_pools or explicit live_zones is required for data-consistency-check")
         known_zones, shape_item = await _infer_live_zones(eff_route)
 
     checks = (
@@ -1804,21 +1801,21 @@ def _emit_output(payload: object, *, as_json: bool, text: str) -> None:
         print(text)
 
 
-async def _open_mysql_pool(dsn: str, *, read_only: bool = False):
+async def _open_mysql_pool(dsn: str, *, read_only: bool = False, database: str = ""):
     import aiomysql
 
     params = parse_mysql_dsn(dsn)
     init_cmd = (
         "SET SESSION transaction_read_only = 1"
         if read_only
-        else "SET SESSION transaction_isolation='READ-COMMITTED'"
+        else f"SET SESSION transaction_isolation='READ-COMMITTED', {STRICT_MODE}"
     )
     return await aiomysql.create_pool(
         host=params["host"],
         port=params["port"],
         user=params["user"],
         password=params["password"],
-        db=params["database"],
+        db=database or params["database"],
         minsize=1,
         maxsize=2,
         connect_timeout=3,
@@ -1899,12 +1896,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_mz_plan.add_argument("--source-zone", type=int, required=True)
     p_mz_plan.add_argument("--target-zone", type=int, required=True)
     p_mz_plan.add_argument("--existing-json", type=Path, default=None, help="JSON map of existing src->dst merges.")
-    p_mz_plan.add_argument("--dsn", default="", help="Route directory shard 0 DSN.")
+    p_mz_plan.add_argument("--dsn", default="", help="DSN of directory shard 0, the only one with zone_merged_into (<base>_00 when sharded).")
     p_mz_plan.add_argument("--json", action="store_true", dest="as_json")
 
     p_mz_val = mz_sub.add_parser("validate", help="Validate an existing zone_merged_into mapping table.")
     p_mz_val.add_argument("--existing-json", type=Path, default=None, help="JSON map of existing src->dst merges.")
-    p_mz_val.add_argument("--dsn", default="", help="Route directory shard 0 DSN.")
+    p_mz_val.add_argument("--dsn", default="", help="DSN of directory shard 0, the only one with zone_merged_into (<base>_00 when sharded).")
     p_mz_val.add_argument("--source-zone", type=int, default=0)
     p_mz_val.add_argument("--target-zone", type=int, default=0)
     p_mz_val.add_argument("--json", action="store_true", dest="as_json")
@@ -1912,7 +1909,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_mz_apply = mz_sub.add_parser("apply", help="Apply a zone merge mapping (supports --dry-run).")
     p_mz_apply.add_argument("--source-zone", type=int, required=True)
     p_mz_apply.add_argument("--target-zone", type=int, required=True)
-    p_mz_apply.add_argument("--dsn", required=True, help="Route directory shard 0 DSN.")
+    p_mz_apply.add_argument("--dsn", required=True, help="DSN of directory shard 0, the only one with zone_merged_into (<base>_00 when sharded).")
     p_mz_apply.add_argument("--dry-run", action="store_true", help="Validate against DB without writing.")
     p_mz_apply.add_argument("--json", action="store_true", dest="as_json")
 
@@ -1921,7 +1918,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "data-consistency-check",
         help="Read-only cross-table auditor for player_route, account_role, mail, and guild.",
     )
-    p_dcc.add_argument("--route-dsn", default="", help="Route/account database DSN.")
+    p_dcc.add_argument("--route-dsn", default="", help="Account directory DSN with the base database name.")
+    p_dcc.add_argument("--route-logical-shards", type=int, default=1,
+                       help="Directory shard count, the same as data_service_node.logical_shards.")
     p_dcc.add_argument("--guild-dsn", default="", help="Guild database DSN (defaults to --route-dsn).")
     p_dcc.add_argument("--mail-dsn", default="", help="Mail database DSN (defaults to --route-dsn).")
     p_dcc.add_argument("--guild-schema", default="", help="Optional schema name qualifying the guild table.")
@@ -2020,6 +2019,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         p_act.add_argument("--timeout", type=float, default=5.0, help="gRPC call timeout in seconds.")
         p_act.add_argument("--json", action="store_true", dest="as_json")
 
+    repair.add_parsers(sub)
+    create_residual.add_parser(sub)
     return parser
 
 
@@ -2238,14 +2239,19 @@ async def _run_data_consistency_check(args: argparse.Namespace) -> int:
             dry_run=True,
         )
     else:
+        if not valid_shard_count(args.route_logical_shards):
+            raise ValueError(f"--route-logical-shards must be a divisor of 64, got {args.route_logical_shards}")
         pools = []
         route_pool = None
         guild_pool = None
         mail_pool = None
         try:
             if args.route_dsn:
-                route_pool = await _open_mysql_pool(args.route_dsn, read_only=True)
-                pools.append(route_pool)
+                base = parse_mysql_dsn(args.route_dsn)["database"]
+                for database in directory_databases(base, args.route_logical_shards):
+                    pools.append(await _open_mysql_pool(args.route_dsn, read_only=True, database=database))
+                route_pool = pools[0]
+            route_pools = tuple(pools)
             if args.guild_dsn:
                 guild_pool = await _open_mysql_pool(args.guild_dsn, read_only=True)
                 pools.append(guild_pool)
@@ -2253,8 +2259,7 @@ async def _run_data_consistency_check(args: argparse.Namespace) -> int:
                 mail_pool = await _open_mysql_pool(args.mail_dsn, read_only=True)
                 pools.append(mail_pool)
             report = await run_data_consistency_check(
-                pool=route_pool,
-                route_pool=route_pool,
+                route_pools=route_pools,
                 guild_pool=guild_pool if guild_pool is not None else route_pool,
                 mail_pool=mail_pool if mail_pool is not None else route_pool,
                 live_zones=live_zones,
@@ -2439,6 +2444,8 @@ async def _dispatch_async(args: argparse.Namespace) -> int:
         return await _run_devpay_notify(args)
     if args.command == "battle-script-review":
         return await _run_battle_script_review(args)
+    if hasattr(args, "handler"):
+        return await repair.run(args)
     raise ValueError(f"unknown admin-cli command: {args.command}")
 
 
@@ -2446,6 +2453,7 @@ def main(argv: list[str] | None = None) -> int:
     """运维管理 CLI 统一入口，返回退出码（0=成功，1=校验/业务拒绝，2=致命异常）。"""
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    args.argv = sys.argv[1:] if argv is None else list(argv)
     try:
         return asyncio.run(_dispatch_async(args))
     except (

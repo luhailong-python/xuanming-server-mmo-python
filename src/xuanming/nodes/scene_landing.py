@@ -3,10 +3,11 @@
 import asyncio
 import logging
 
+from ..asset_redelivery import wake_channel
 from ..data.asset_ledger import UINT64_MAX
+from ..data.id_segments import work_shard
 
 logger = logging.getLogger(__name__)
-WAKE_CHANNEL = "assetop:wake"
 WAKE_COALESCE_SECONDS = 5
 IO_TIMEOUT_SECONDS = 2
 MAX_PENDING = 1024
@@ -95,7 +96,7 @@ class SceneLanding:
     async def _publish_wake(self, player_id) -> None:
         try:
             async with asyncio.timeout(IO_TIMEOUT_SECONDS):
-                await self._control_redis.publish(WAKE_CHANNEL, str(player_id))
+                await self._control_redis.spublish(wake_channel(work_shard(player_id)), str(player_id))
         except Exception as error:
             logger.warning("Asset wake failed for player %d (%s)", player_id, type(error).__name__)
 

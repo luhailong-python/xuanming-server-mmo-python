@@ -2,14 +2,23 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping
+from itertools import chain
 from secrets import randbelow
 
 from google.protobuf.unknown_fields import UnknownFieldSet
 
+from ..metrics import Counter
 from .asset_anomaly import AssetGain
 from .asset_ledger import INT64_MAX, UINT64_MAX
+
+logger = logging.getLogger(__name__)
+
+_CLAWBACK_SKIPPED = Counter(
+    "scene_currency_clawback_version_skew_total",
+    "Deferred clawbacks skipped on this scene node because the debt carries fields unknown to this version; should stay 0.")
 
 INVALID_DATA = 1002
 UNAVAILABLE = 1003
@@ -19,7 +28,7 @@ BAG_FULL = 6005
 BAG_INSUFFICIENT = 6007
 INSUFFICIENT = 27000
 BLOCKED = 27005
-BAG_CAPACITY = (100, 200, 10, 200)
+BAG_CAPACITY = (100, 200, 11, 200)  # 人物背包、仓库、装备栏、临时格
 MAX_NEW_STACKS = 4096
 TEMPORARY_NOT_FOUND = 6015
 TEMPORARY_BAG_FULL = 6016
@@ -129,6 +138,8 @@ class AssetInventory:
         if counts_as_gain and self.currency_blocked(data, kind):
             return BLOCKED
         debt, owed = self._credit_plan(data, kind, amount, now_seconds=now_seconds)
+        if debt is not None and carries_unknown(debt):
+            _CLAWBACK_SKIPPED.inc()
         new_balance = balance(data, kind) + amount - owed
         if new_balance > UINT64_MAX:
             return INVALID
@@ -181,34 +192,74 @@ class AssetInventory:
         data.currency.debts.sort(key=lambda item: item.currency_type)
         return 0
 
-    def item(self, entry):
-        if entry.HasField("instance"):
-            return clone(entry.instance)
-        result = self.protocol.message(
-            "ItemComp", item_id=entry.item_uuid, config_id=entry.config_id,
-            size=entry.stack_size, acquire_seq=entry.acquire_seq,
-        )
-        if entry.HasField("equip"):
-            result.equip.CopyFrom(entry.equip)
-        return result
+    @staticmethod
+    def item(entry):
+        """条目里的完整实例（唯一权威）的副本。"""
+        return clone(entry.instance)
 
     @staticmethod
     def write_entry(entry, item) -> None:
         entry.instance.CopyFrom(item)
-        entry.item_uuid = item.item_id
-        entry.config_id = item.config_id
-        entry.stack_size = item.size
-        entry.acquire_seq = item.acquire_seq
-        if item.HasField("equip"):
-            entry.equip.CopyFrom(item.equip)
-        else:
-            entry.ClearField("equip")
+
+    def restore_bag(self, data) -> None:
+        """读档时把背包收拾到可用（同 C++ ``bag_marshal::Unmarshal``）：格子对不上就换一格，不因此丢东西。
+
+        不收拾的话，存档里一条坏条目就让整个包此后收不进也取不出。
+        """
+        bag, slots = data.bag_component, self.tables["EquipSlot"].rows()
+        worn = max([BAG_CAPACITY[2], *(slot.id + 1 for slot in slots if slot.name and slot.equip_kind)])
+        if bag_capacity(bag, 2) < worn:
+            bag.capacities.extend(BAG_CAPACITY[len(bag.capacities):])
+            bag.capacities[2] = worn
+        for kind in range(len(BAG_CAPACITY)):
+            self._restore_entries(f"player={data.player_id} bag={kind}", bag.items,
+                                  [entry for entry in bag.items if entry.bag_type == kind],
+                                  bag_capacity(bag, kind), slots if kind == 2 else ())
+        self._order(bag.items)  # 认不出的包类型原样留在最后
+        for dynamic in bag.dynamic_bags:
+            self._restore_entries(f"player={data.player_id} dynamic_bag={dynamic.bag_id}", dynamic.items,
+                                  list(dynamic.items), dynamic.capacity)
+            dynamic.items.sort(key=lambda entry: (entry.pos, entry.instance.item_id))
+
+    def _restore_entries(self, where: str, items, held, capacity: int, slots=()) -> None:
+        """``held`` 是 ``items`` 里同一个包的条目；``slots`` 是装备栏的槽位表，别的包不给。"""
+        watermark = max((entry.instance.acquire_seq for entry in held if entry.instance.size), default=0)
+        ids, taken, dropped = set(), set(), []
+        for entry in held:
+            item = entry.instance
+            if not item.size or not item.item_id or item.item_id in ids:
+                if item.size or not entry.HasField("instance"):
+                    logger.error("Bag restore dropped a broken entry %s pos=%d item=%d config=%d",
+                                 where, entry.pos, item.item_id, item.config_id)
+                dropped.append(entry)
+                continue
+            if not item.acquire_seq:
+                item.acquire_seq = watermark = min(watermark + 1, UINT64_MAX)
+            row = self.tables["Item"].get(item.config_id) if slots else None
+            kind = row.equip_kind if row is not None else 0
+            accepting = [slot.id for slot in slots if kind and slot.equip_kind == kind]
+            # 装备先认存档里那一格，再找同部位的空格；都不行（或不是装备栏）才照存档位置、再从头找空格。
+            wanted = chain((entry.pos,) if entry.pos in accepting else (), accepting, (entry.pos,), range(capacity))
+            pos = next((pos for pos in wanted if pos < capacity and pos not in taken), None)
+            if pos is None:
+                logger.error("Bag restore found no room, item dropped %s capacity=%d item=%d config=%d",
+                             where, capacity, item.item_id, item.config_id)
+                dropped.append(entry)
+                continue
+            if pos != entry.pos:
+                logger.error("Bag restore moved an item %s pos=%d->%d item=%d config=%d",
+                             where, entry.pos, pos, item.item_id, item.config_id)
+                entry.pos = pos
+            ids.add(item.item_id)
+            taken.add(pos)
+        for entry in dropped:
+            items.remove(entry)
 
     def all_ids(self, bag) -> set[int]:
         entries = list(bag.items)
         for dynamic in bag.dynamic_bags:
             entries.extend(dynamic.items)
-        return {entry.instance.item_id if entry.HasField("instance") else entry.item_uuid for entry in entries}
+        return {entry.instance.item_id for entry in entries}
 
     def entries(self, bag, kind: int):
         return [(entry, self.item(entry)) for entry in bag.items if entry.bag_type == kind]
@@ -218,7 +269,7 @@ class AssetInventory:
         ids, slots = set(), set()
         for entry, item in entries:
             if (
-                not item.item_id or not item.config_id or not item.size or item.item_id in ids
+                not item.item_id or not item.size or item.item_id in ids
                 or entry.pos >= capacity or entry.pos in slots
             ):
                 return False
@@ -235,7 +286,10 @@ class AssetInventory:
 
     def _drain(self, entries, config: int, amount: int) -> tuple[int, bool]:
         known = total = 0
-        for entry, item in sorted(entries, key=lambda row: (row[0].pos, row[1].acquire_seq, row[1].item_id)):
+        # 先扣绑定堆，把可交易堆留给玩家（同 C++ ItemStore::DrainStacks）。
+        for entry, item in sorted(
+            entries, key=lambda row: (not row[1].bound, row[0].pos, row[1].acquire_seq, row[1].item_id),
+        ):
             if item.config_id != config:
                 continue
             total += item.size
@@ -457,7 +511,7 @@ class AssetInventory:
 
     def _order(self, entries) -> None:
         entries.sort(
-            key=lambda entry: (entry.bag_type, entry.pos, entry.item_uuid)
+            key=lambda entry: (entry.bag_type, entry.pos, entry.instance.item_id)
             if entry.bag_type < len(BAG_CAPACITY) else (len(BAG_CAPACITY), 0, 0),
         )
 

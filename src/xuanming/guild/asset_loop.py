@@ -8,13 +8,25 @@ import logging
 import random
 import secrets
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections import Counter
+from collections.abc import Awaitable, Callable, Iterator, Sequence
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from enum import IntEnum
-from typing import Protocol as TypingProtocol
+from typing import NamedTuple, Protocol as TypingProtocol
 
 from google.protobuf.message import Message
 
+from ..asset_metrics import ABANDONED, OUTCOME_FLIP, PARTIAL, UNKNOWN, AssetOpMetrics
+from ..asset_redelivery import (
+    ABANDON_AFTER_MS,
+    ABANDON_INTERVAL_SEC,
+    ABANDON_PAGE_SIZE,
+    LandingWake,
+    next_retry_ms,
+    scene_never_saw,
+)
 from ..cluster import SCENE
 from ..data.asset_ledger import (
     Outcome,
@@ -39,6 +51,7 @@ from .model import (
     OP_STATUS_APPLIED_PARTIAL,
     OP_STATUS_REJECTED,
     PendingAssetOp,
+    WarOwedConvertStatus,
 )
 from .store import GuildStoreCore
 
@@ -52,7 +65,29 @@ _RPC_PATHS = {
 _LEDGER_PATH = "/data_service.DataService/GetPlayerAssetOpLedger"
 
 DEFAULT_REQUERY_DELAYS_SEC = (0.1, 0.2, 0.4)
-DEFAULT_ABANDON_GRACE_MS = 60_000
+# 帮徽买断待退款的转换节拍：一页 50 行，一轮至多 500 行，看不完下一轮从断点接着看。
+EMBLEM_REFUND_INTERVAL_SEC = 10.0
+EMBLEM_REFUND_PAGE_SIZE = 50
+EMBLEM_REFUND_MAX_ROWS = 500
+
+_SYNC_DELIVERY: ContextVar[bool] = ContextVar("guild_asset_sync_delivery", default=False)
+
+
+@contextmanager
+def sync_delivery() -> Iterator[None]:
+    """玩家 RPC 里当场投递时套上：他手上拿着回包，结局就在里面，终结推送据此不再重复告诉他。
+
+    没有人拿着回包的投递（Kafka 结算、后台重投）不要套，否则收款人什么提示也收不到。
+    """
+    token = _SYNC_DELIVERY.set(True)
+    try:
+        yield
+    finally:
+        _SYNC_DELIVERY.reset(token)
+
+
+def is_sync_delivery() -> bool:
+    return _SYNC_DELIVERY.get()
 
 
 class LoopAction(IntEnum):
@@ -71,18 +106,19 @@ class AssetCallResult:
     durable: bool = False
     sql_committed: bool = False
     partial: bool = False
-    local: bool = False
-    absent: bool = False
-    player_released: bool = False
+    local: bool = False  # 没找到玩家所在的场景，请求根本没发出去
+    absent: bool = False  # 连位置都没有：他不在线，下次上线一定会进场
 
     @property
     def is_scene_terminal(self) -> bool:
         return self.outcome in (int(Outcome.APPLIED), int(Outcome.REJECTED))
 
 
-@dataclass(frozen=True, slots=True)
-class LedgerSnapshot:
-    """data_service.GetPlayerAssetOpLedger 读取结果（含 player_released 永久释放标记）。"""
+class LedgerSnapshot(NamedTuple):
+    """data_service.GetPlayerAssetOpLedger 读取结果。
+
+    `player_released` 只说明此刻没有场景持有这名玩家，正常下线存完盘就是这样，不代表角色没了。
+    """
 
     ledger: Message | None
     player_released: bool = False
@@ -213,20 +249,6 @@ def carry_partial_reason(op: PendingAssetOp, res: AssetCallResult) -> AssetCallR
     ):
         return replace(res, reason=ERR_ASSET_PARTIAL_APPLIED)
     return res
-
-
-def next_backoff_ms(
-    now_ms: int,
-    attempts: int,
-    base_ms: int,
-    max_ms: int,
-    *,
-    rnd: Callable[[], float] | None = None,
-) -> int:
-    shift = min(max(attempts, 0), 16)
-    delay = min(base_ms << shift, max_ms)
-    jitter = 0.5 if rnd is None else min(max(rnd(), 0.0), 0.999999)
-    return now_ms + int(delay * (0.8 + 0.4 * jitter))
 
 
 class GrpcDataServiceLedgerReader:
@@ -414,10 +436,12 @@ class GuildAssetOpLoop:
         await_durable_delay_ms: int = 500,
         poison_delay_ms: int = 3_600_000,
         ledger_read_min_attempts: int = 3,
-        abandon_grace_ms: int = DEFAULT_ABANDON_GRACE_MS,
         clock_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000,
         rnd: Callable[[], float] | None = None,
+        owned: Callable[[], Awaitable[frozenset[int] | None]] | None = None,
+        wake: LandingWake | None = None,
     ) -> None:
+        """``owned`` 给出本副本负责的片，不给就扫全部。接了 ``wake``，离线玩家的指令才会停放。"""
         if ledger_reader is None:
             raise ValueError("GuildAssetOpLoop requires a SqlCommittedLedgerReader")
         self._protocol = protocol
@@ -433,68 +457,173 @@ class GuildAssetOpLoop:
         self._await_durable_delay_ms = await_durable_delay_ms
         self._poison_delay_ms = poison_delay_ms
         self._ledger_read_min_attempts = ledger_read_min_attempts
-        self._abandon_grace_ms = abandon_grace_ms
         self._clock_ms = clock_ms
         self._rnd = rnd if rnd is not None else random.random
         self._slots = asyncio.Semaphore(workers)
+        self._owned, self._wake = owned, wake
+        self._refund_cursor = (0, 0, 0)
+        self._abandon_cursor = 0
+        self.metrics = AssetOpMetrics("guild", (ASSET_STREAM_GUILD_DEBIT, ASSET_STREAM_GUILD_CREDIT))
 
     async def run(self, *, stop_event: asyncio.Event | None = None) -> None:
+        """三条互不等待的循环：重投到期的资产指令；把帮徽买断的待退款转成退款指令；放弃挂了太久的指令。"""
+        wake = self._wake.listening(self._store.list_pending_asset_ops, self._deliver) if self._wake else nullcontext()
+        async with wake, asyncio.TaskGroup() as loops:
+            loops.create_task(self._every(self._interval_sec, self.tick, stop_event))
+            loops.create_task(self._every(EMBLEM_REFUND_INTERVAL_SEC, self.convert_emblem_refunds_once, stop_event))
+            loops.create_task(self._every(ABANDON_INTERVAL_SEC, self.abandon_stale_once, stop_event))
+
+    @staticmethod
+    async def _every(
+        interval_sec: float, step: Callable[[], Awaitable[object]], stop_event: asyncio.Event | None
+    ) -> None:
         while stop_event is None or not stop_event.is_set():
             try:
-                await self.tick()
-            except asyncio.CancelledError:
-                raise
+                await step()
             except Exception:
-                logger.error("guild asset op loop tick failed", exc_info=True)
+                logger.error("guild asset op loop round failed step=%s", step.__name__, exc_info=True)
             if stop_event is None:
-                await asyncio.sleep(self._interval_sec)
+                await asyncio.sleep(interval_sec)
             else:
                 try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=self._interval_sec)
+                    await asyncio.wait_for(stop_event.wait(), timeout=interval_sec)
                 except asyncio.TimeoutError:
                     pass
 
-    async def tick(self, *, owned_shards: frozenset[int] | None = None) -> int:
+    async def convert_emblem_refunds_once(self) -> Counter[str]:
+        """一轮待退款转换：逐行现发指令号，转成 GUILD_CREDIT 退款指令，由重投循环投递。返回各去向的行数。
+
+        读到表尾回到表头。某人本轮已判收不了（未决已满、角色冻结），他名下其余行本轮不再试也不再发号；
+        一行失败只影响这一行。每个副本都跑，两个副本同时转一行时由他的护栏副本行锁排队，后到的读到行已不在。
+        """
+        stats: Counter[str] = Counter()
+        waiting: set[int] = set()
+        while stats["scanned"] < EMBLEM_REFUND_MAX_ROWS:
+            page = await self._store.list_emblem_refund_owed(self._refund_cursor, EMBLEM_REFUND_PAGE_SIZE)
+            for owed in page:
+                stats["scanned"] += 1
+                if owed.player_id not in waiting:
+                    try:
+                        status = await self._store.convert_emblem_refund_owed(
+                            owed, await self._store.allocate_op_id(), self._clock_ms()
+                        )
+                    except Exception:
+                        stats["failed"] += 1
+                        logger.error(
+                            "guild emblem refund conversion failed purchase_op_id=%d player=%d",
+                            owed.purchase_op_id,
+                            owed.player_id,
+                            exc_info=True,
+                        )
+                    else:
+                        if status == WarOwedConvertStatus.CONVERTED:
+                            stats["converted"] += 1
+                        elif status == WarOwedConvertStatus.ABANDONED:
+                            # 挂起判定挡着有欠款的角色进删角冻结，走到这里说明角色是绕过护栏删掉的。
+                            stats["abandoned"] += 1
+                            logger.error(
+                                "guild emblem refund abandoned, player removed purchase_op_id=%d player=%d",
+                                owed.purchase_op_id,
+                                owed.player_id,
+                            )
+                        elif status in (WarOwedConvertStatus.STILL_FULL, WarOwedConvertStatus.FROZEN):
+                            stats["waiting"] += 1
+                            waiting.add(owed.player_id)
+                self._refund_cursor = owed.cursor()
+            if len(page) < EMBLEM_REFUND_PAGE_SIZE:
+                self._refund_cursor = (0, 0, 0)
+                break
+        if stats["scanned"]:
+            logger.info("guild emblem refund round %s", dict(stats))
+        return stats
+
+    async def abandon_stale_once(self) -> int:
+        """终结挂了 180 天还没有结局的指令，退还同「被拒」；返回放弃了几笔。
+
+        不可逆，所以先要证明场景从没处理过、今后也不会再收到它：其实扣过款再退是复制，其实还能发的奖励作废是丢东西。
+        证据不全就只还租约，下回翻到再看；账本里已有结局的由重投循环照那个结局终结。
+        """
+        now = self._clock_ms()
+        page = await self._store.list_abandon_candidates(
+            now - ABANDON_AFTER_MS, self._abandon_cursor, ABANDON_PAGE_SIZE
+        )
+        self._abandon_cursor = page[-1][0] if len(page) == ABANDON_PAGE_SIZE else 0
+        abandoned = 0
+        for op_id, player_id in page:
+            op = await self._claim(op_id, player_id)
+            if op is None:
+                continue
+            try:
+                if await scene_never_saw(op, now, self._ledger_reader.read_sql_committed_ledger):
+                    await self._store.abandon_asset_op(op, now)
+                    abandoned += 1
+                    self.metrics.count(ABANDONED, op.stream)
+                    logger.warning(  # 事后人工补偿靠它定位
+                        "guild asset op abandoned op_id=%d player=%d kind=%d seq=%d created_ms=%d last_send_ms=%d",
+                        op.op_id,
+                        op.player_id,
+                        op.kind,
+                        op.seq,
+                        op.created_ms,
+                        op.last_send_ms,
+                    )
+                    continue
+            except AssetOpLeaseLostError:
+                continue  # 判定期间被别人接管，他可能已经发出请求
+            except Exception:
+                self.metrics.store_error("abandon")
+                logger.error("guild asset op abandon check failed op_id=%d", op.op_id, exc_info=True)
+            await self._store.release_asset_op_lease(op, now)
+        return abandoned
+
+    async def tick(self) -> int:
         now = self._clock_ms()
         try:
-            op_ids = await self._store.list_due_asset_ops(now, self._batch, owned_shards=owned_shards)
+            owned = await self._owned() if self._owned else None
+            self.metrics.owned(owned)
+            keys = await self._store.list_due_asset_ops(now, self._batch, owned_shards=owned)
         except Exception:
+            self.metrics.store_error("list")
             logger.error("guild asset loop failed to list due ops", exc_info=True)
-            return 0
-        if not op_ids:
-            return 0
+            keys = []
 
-        async def _handle(oid: int) -> bool:
-            async with self._slots:
-                return await self.claim_and_process(oid)
-
-        results = await asyncio.gather(*(_handle(oid) for oid in op_ids), return_exceptions=False)
+        results = await asyncio.gather(*(self._deliver(*key) for key in keys), return_exceptions=False)
+        self.metrics.round_done()
         return sum(1 for done in results if done)
 
-    async def deliver_now(self, op_id: int) -> AssetCallResult | None:
-        """同步首投快路径：按租约认领单条资产指令并尝试即时投递与终结。"""
+    async def _deliver(self, op_id: int, player_id: int) -> bool:
+        async with self._slots:
+            return await self.claim_and_process(op_id, player_id)
+
+    async def deliver_now(self, op_id: int, player_id: int) -> AssetCallResult | None:
+        """按租约认领单条资产指令并尝试即时投递与终结。"""
+        op = await self._claim(op_id, player_id)
+        return None if op is None else await self.process_one(op)
+
+    async def _claim(self, op_id: int, player_id: int) -> PendingAssetOp | None:
+        """领不到（别人正持有、已终结、行坏了、读库出错）返回 None。"""
         now = self._clock_ms()
         token = secrets.randbits(64) | 1
         try:
-            op = await self._store.claim_asset_op(
+            return await self._store.claim_asset_op(
                 op_id,
+                player_id,
                 now,
                 now + self._lease_ms,
                 now + self._poison_delay_ms,
                 token,
             )
         except AssetOpPoisonRowError:
+            self.metrics.store_error("decode")
             logger.error("guild asset op poison payload postponed op_id=%d", op_id)
             return None
         except Exception:
-            logger.error("guild asset op sync claim failed op_id=%d", op_id, exc_info=True)
+            self.metrics.store_error("claim")
+            logger.error("guild asset op claim failed op_id=%d", op_id, exc_info=True)
             return None
-        if op is None:
-            return None
-        return await self.process_one(op)
 
-    async def claim_and_process(self, op_id: int) -> bool:
-        return (await self.deliver_now(op_id)) is not None
+    async def claim_and_process(self, op_id: int, player_id: int) -> bool:
+        return (await self.deliver_now(op_id, player_id)) is not None
 
     def _select_rpc(self, op: PendingAssetOp, now_ms: int) -> str | None:
         if op.stream not in (ASSET_STREAM_GUILD_DEBIT, ASSET_STREAM_GUILD_CREDIT):
@@ -507,6 +636,7 @@ class GuildAssetOpLoop:
         now = self._clock_ms()
         rpc = self._select_rpc(op, now)
         if rpc is None:
+            self.metrics.count(UNKNOWN, op.stream)
             logger.error("guild asset op invalid stream op_id=%d stream=%d", op.op_id, op.stream)
             await self._reschedule(op, now + self._max_backoff_ms, AssetCallResult(), now)
             return AssetCallResult()
@@ -514,20 +644,7 @@ class GuildAssetOpLoop:
         res, err = await self._caller.do(rpc, op)
 
         if err is None and res.local and op.attempts >= self._ledger_read_min_attempts:
-            res = await self._try_offline_ledger(op, res, now)
-            if res.player_released and res.local and res.absent and op.lease_token != 0:
-                if op.last_send_ms == 0 or (now - op.last_send_ms) >= self._abandon_grace_ms:
-                    try:
-                        await self._store.abandon_asset_op(op, now)
-                        logger.info(
-                            "guild asset op abandoned for released player op_id=%d player=%d",
-                            op.op_id,
-                            op.player_id,
-                        )
-                        return res
-                    except AssetOpLeaseLostError:
-                        logger.info("guild asset op lease taken over during abandon op_id=%d", op.op_id)
-                        return res
+            res = await self._try_offline_ledger(op, res)
 
         # 终结前一律强制核对 SQL 已提交账本，不以 Scene 在线回包直接入账。
         if err is None and not res.sql_committed and res.is_scene_terminal:
@@ -548,6 +665,7 @@ class GuildAssetOpLoop:
                 now,
             )
             if finalized and final_status == OP_STATUS_APPLIED_PARTIAL:
+                self.metrics.count(PARTIAL, op.stream)
                 logger.error(
                     "guild partial asset op finalized to APPLIED_PARTIAL op_id=%d player=%d seq=%d",
                     op.op_id,
@@ -561,13 +679,15 @@ class GuildAssetOpLoop:
             return res
 
         if action == LoopAction.RETRY:
-            next_ms = next_backoff_ms(
-                now, op.attempts, self._base_backoff_ms, self._max_backoff_ms, rnd=self._rnd
+            next_ms = next_retry_ms(
+                now, op.attempts, self._base_backoff_ms, self._max_backoff_ms, self._rnd,
+                can_park=self._wake is not None and res.absent,
             )
             stored = AssetCallResult(outcome=int(Outcome.RETRY)) if err is not None else res
             await self._reschedule(op, next_ms, stored, now)
             return res
 
+        self.metrics.count(OUTCOME_FLIP if isinstance(err, AssetOpOutcomeFlipError) else UNKNOWN, op.stream)
         logger.error(
             "guild asset op alert, staying pending op_id=%d seq=%d outcome=%d reason=%d err=%s",
             op.op_id,
@@ -579,12 +699,12 @@ class GuildAssetOpLoop:
         await self._reschedule(op, now + self._max_backoff_ms, res, now)
         return res
 
-    async def _try_offline_ledger(
-        self, op: PendingAssetOp, res: AssetCallResult, now_ms: int
-    ) -> AssetCallResult:
+    async def _try_offline_ledger(self, op: PendingAssetOp, res: AssetCallResult) -> AssetCallResult:
+        """人不在线也可能是场景处理完、存了盘才下线的：账本里有结局就用它，没有就还是「没找到人」。"""
         try:
             snap = await self._ledger_reader.read_sql_committed_ledger(op.player_id)
         except Exception:
+            self.metrics.store_error("ledger_read")
             logger.error("guild offline ledger read failed op_id=%d", op.op_id, exc_info=True)
             return res
         if snap.ledger is not None:
@@ -605,8 +725,6 @@ class GuildAssetOpLoop:
                     sql_committed=True,
                     partial=partial,
                 )
-        if snap.player_released:
-            return replace(res, player_released=True)
         return res
 
     async def _verify_sql_commit(
@@ -616,6 +734,7 @@ class GuildAssetOpLoop:
         try:
             snap = await self._ledger_reader.read_sql_committed_ledger(op.player_id)
         except Exception:
+            self.metrics.store_error("ledger_read")
             logger.error("guild SQL commit ledger verification failed op_id=%d", op.op_id, exc_info=True)
             return unproved, None
         if snap.ledger is None:

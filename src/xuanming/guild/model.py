@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from google.protobuf.message import Message
 
 from ..data import ConfigTables
+from ..data_service.names import GO_SPACE, go_lower
 from .errors import (
     ERR_GUILD_ACTIVITY_ALREADY_CLAIMED,
     ERR_GUILD_ACTIVITY_JOIN_TOO_RECENT,
@@ -17,6 +18,7 @@ from .errors import (
     ERR_GUILD_ACTIVITY_NOT_OPEN,
     ERR_GUILD_ACTIVITY_THRESHOLD_NOT_REACHED,
 )
+from .war_rows import FeudRow, WarTable
 
 DATABASE_NAME = "mmorpg_guild"
 GUILD_NODE_TYPE = 15  # common.base.eNodeType.GuildNodeService
@@ -71,6 +73,8 @@ TX_GUILD_BOUNTY_ESCROW = 41
 TX_GUILD_WAR_REWARD = 42
 TX_GUILD_BOUNTY_PAYOUT = 43
 TX_GUILD_EMBLEM_UNLOCK = 62
+TX_GUILD_BOUNTY_REFUND = 63
+TX_GUILD_EMBLEM_REFUND = 64
 ASSET_OP_FRESH_ATTEMPT_LIMIT = 3
 
 OP_STATUS_UNSPECIFIED = 0
@@ -96,6 +100,7 @@ OP_KIND_WAR_REWARD = 5
 OP_KIND_BOUNTY_ESCROW = 6
 OP_KIND_BOUNTY_PAYOUT = 7
 OP_KIND_EMBLEM_UNLOCK = 8
+OP_KIND_EMBLEM_REFUND = 9
 
 MAX_GUILD_EMBLEM_ID = 6
 
@@ -112,9 +117,11 @@ COUNTER_KIND_UNSPECIFIED = 0
 COUNTER_KIND_DONATE = 1
 COUNTER_KIND_SHOP = 2
 COUNTER_KIND_ACTIVITY = 3
+COUNTER_KIND_WAR_BOUNTY_PAYOUT = 4
+COUNTER_KIND_WAR_PUBLIC_BOUNTY = 5  # player_id 列放帮会号
 
 ASSET_OP_MAX_PENDING = 16
-ASSET_OP_MAX_SPAN = 512
+ASSET_OP_MAX_SPAN = 128  # 账本窗口 256 位的一半，另一半留给 scene 从未见过就被终结的号
 RECENT_RESULT_WINDOW_MS = 600_000
 RECENT_RESULT_LIMIT = 5
 RECENT_SCAN_LIMIT = 20
@@ -204,6 +211,13 @@ ROLE_BLOCKER_TRIAL_REWARD_OWED = "guild_trial_reward_owed"
 ROLE_BLOCKER_TRIAL_LAUNCH_ROLE = "guild_trial_launch_role"
 ROLE_BLOCKER_TRIAL_LOBBY_SLOT = "guild_trial_lobby_slot"
 ROLE_BLOCKER_WAR_CREDIT_OWED = "guild_war_credit_owed"
+ROLE_BLOCKER_EMBLEM_REFUND_OWED = "guild_emblem_refund_owed"
+
+# 落地摘要的域（scene.SyncDomain）
+SYNC_DOMAIN_GUILD = 6  # GetPlayerGuild 的结果
+SYNC_DOMAIN_GUILD_APPLICATION = 7  # 本人的入帮申请列表
+SYNC_DOMAIN_GUILD_ECONOMY = 8  # 捐献页与商店页
+SYNC_DOMAIN_GUILD_ACTIVITY = 9  # 活动页
 
 # 内容安全场景常量（对应 content_guard.TextScene）
 TEXT_SCENE_GUILD_NAME = 2
@@ -270,7 +284,7 @@ def demoted_leader_role(officers_after_target: int, max_officers: int) -> int:
 
 def guild_name_norm(display: str) -> str | None:
     """返回帮名全局唯一键：NFKC -> trim -> lower；空串或超 48 字符返回 None。"""
-    norm = unicodedata.normalize("NFKC", display).strip().lower()
+    norm = go_lower(unicodedata.normalize("NFKC", display).strip(GO_SPACE))
     if not norm or len(norm) > MAX_GUILD_NAME_NORM_RUNES:
         return None
     return norm
@@ -278,7 +292,7 @@ def guild_name_norm(display: str) -> str | None:
 
 def normalize_guild_name(raw: str) -> tuple[str, str] | None:
     """去首尾空白并校验长度与控制字符，返回 ``(display_name, name_norm)``。"""
-    name = raw.strip()
+    name = raw.strip(GO_SPACE)
     if not name or len(name) > MAX_GUILD_NAME_RUNES:
         return None
     for ch in name:
@@ -548,6 +562,8 @@ class FinalizedAssetOp:
     guild_id: int
     kind: int
     status: int
+    # 帮徽买断扣了灵石但徽记没置上、已记一笔待退款。由终结事务给出，推送不靠重读帮会去猜。
+    emblem_refund_owed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -724,6 +740,25 @@ class WarCreditOwed:
 
 
 @dataclass(frozen=True, slots=True)
+class EmblemRefundOwed:
+    """guild_emblem_refund_owed：帮徽买断的灵石已扣而徽记无处可置，欠下单人的一笔原额退款。"""
+
+    player_id: int
+    purchase_op_id: int  # 已扣到账的那笔买断指令号；一笔买断至多欠一次、退一次
+    guild_id: int
+    emblem_id: int
+    payload: bytes  # 买断的扣款包原样，退款按它原额退回
+    created_ms: int
+
+    def cursor(self) -> tuple[int, int, int]:
+        """读过这一行之后的翻页位置，`(0, 0, 0)` 表示从头读。"""
+        return self.created_ms, self.player_id, self.purchase_op_id
+
+
+EMBLEM_REFUND_OWED = WarTable("guild_emblem_refund_owed", EmblemRefundOwed, ("player_id", "purchase_op_id"))
+
+
+@dataclass(frozen=True, slots=True)
 class TrialRewardOp:
     """结算前为单个候选人预分配的物品指令号与租约令牌。"""
 
@@ -793,6 +828,7 @@ class ActivityTxResult:
 class DisbandResult:
     zone_id: int
     member_ids: tuple[int, ...]
+    forfeited_feud: FeudRow | None = None  # 正在打、随解散判给对手的约战
 
 
 @dataclass(frozen=True, slots=True)
@@ -828,6 +864,16 @@ class RolePurgeResult:
     disbanded: bool = False
     successor: int = 0
     members: tuple[int, ...] = ()
+    more: bool = False  # 这一批提交了，但还没清完，要再调一次
+
+
+@dataclass(frozen=True, slots=True)
+class PlayerGuild:
+    """一名玩家此刻所在的帮；帮会号 0 = 没入帮。"""
+
+    guild_id: int = 0
+    name: str = ""
+    zone_id: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -925,7 +971,6 @@ def provable_cutoff_ms(now_ms: int, terminal_retention_days: int, cleanup_waterm
 class ActivityRuleRow:
     activity_id: int
     activity_type: int
-    name: str
     enabled: bool
     start_at_ms: int
     end_at_ms: int
@@ -1110,7 +1155,6 @@ class GuildLevelConfig:
 @dataclass(frozen=True, slots=True)
 class GuildDonateConfig:
     donate_id: int
-    name: str
     currency_type: int
     cost_amount: int
     contribution_gain: int
@@ -1122,7 +1166,6 @@ class GuildDonateConfig:
 @dataclass(frozen=True, slots=True)
 class GuildShopConfig:
     goods_id: int
-    name: str
     category: int
     item_id: int
     item_count: int
@@ -1200,7 +1243,6 @@ class GuildTableCatalog:
             did = int(row.id)
             donates[did] = GuildDonateConfig(
                 donate_id=did,
-                name=str(row.name),
                 currency_type=int(row.currency_type),
                 cost_amount=int(row.cost_amount),
                 contribution_gain=int(row.contribution_gain),
@@ -1214,7 +1256,6 @@ class GuildTableCatalog:
             gid = int(row.id)
             shops[gid] = GuildShopConfig(
                 goods_id=gid,
-                name=str(row.name),
                 category=int(row.category),
                 item_id=int(row.item_id),
                 item_count=int(row.item_count),
@@ -1230,7 +1271,6 @@ class GuildTableCatalog:
                 ActivityRuleRow(
                     activity_id=int(row.id),
                     activity_type=int(row.type),
-                    name=str(row.name),
                     enabled=bool(row.enabled),
                     start_at_ms=int(getattr(row, "start_at_ms", 0)),
                     end_at_ms=int(getattr(row, "end_at_ms", 0)),
@@ -1277,8 +1317,8 @@ class GuildTableCatalog:
             raise ValueError(f"GuildRule.application_expire_hours out of range: {self.rule.application_expire_hours}")
         if not 1 <= self.rule.max_pending_applications_per_player <= 10:
             raise ValueError("GuildRule.max_pending_applications_per_player out of [1,10]")
-        if not 1 <= self.rule.max_pending_applications_per_guild <= 500:
-            raise ValueError("GuildRule.max_pending_applications_per_guild out of [1,500]")
+        if not 1 <= self.rule.max_pending_applications_per_guild <= 200:
+            raise ValueError("GuildRule.max_pending_applications_per_guild out of [1,200]")
         if not self.levels:
             raise ValueError("GuildLevel table is empty")
         prev_members = 0

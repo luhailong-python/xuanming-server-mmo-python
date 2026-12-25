@@ -30,7 +30,7 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 # 与 Go 侧 table_sync/internal/bundle 保持一致的安全上限。
-MAX_BUNDLE_BYTES: int = 256 * 1024 * 1024
+MAX_BUNDLE_BYTES: int = 64 * 1024 * 1024
 MAX_BUNDLE_FILES: int = 1024
 BUNDLE_MANIFEST_FILENAME: str = "bundle_manifest.json"
 POINTER_FILENAME: str = "POINTER.json"

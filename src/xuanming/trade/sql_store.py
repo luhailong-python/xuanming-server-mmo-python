@@ -13,7 +13,6 @@ import logging
 import random
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from pathlib import Path
 from typing import TypeVar
 
 import aiomysql
@@ -21,15 +20,21 @@ import pymysql
 from google.protobuf.message import Message
 
 from .. import portal_sql
+from ..data.id_segments import mod_shard_filter, work_shard, work_shard_filter
 from ..protocol import Protocol
 from .economy_credit import (
     MAX_DAILY_PLAYER_TRADE_SCAN_ROWS,
     MAX_REFERENCE_SCAN_ROWS,
+    PAIR_REVIEW_SCAN_ROWS,
+    ContractSeller,
     MarketFillSample,
-    SellerCreditKey,
     SellerCreditProfile,
+    SellerCreditRuling,
     SellerReviewRecord,
     SellerViolationRecord,
+    decode_cleared_credit,
+    decode_known_tokens,
+    encode_cleared_credit,
     saturating_add_uint64,
     workflow_currency_outflow,
 )
@@ -46,11 +51,11 @@ from .model import (
     ASSET_OP_MAX_SPAN,
     ASSET_STREAM_TRADE_DEBIT,
     COMMERCE_CANCELLED,
-    COMMERCE_ESCROWING,
+    COMMERCE_KIND_AUCTION_LOT,
     COMMERCE_KIND_CONSIGNMENT,
     COMMERCE_KIND_MARKET_MATCH,
+    COMMERCE_KIND_RMB_CONSIGNMENT,
     COMMERCE_KIND_SKILL_BOOK_WANTED,
-    COMMERCE_MANUAL,
     COMMERCE_SETTLED,
     COMMERCE_WAITING,
     DUE_STATUSES,
@@ -70,21 +75,29 @@ from .model import (
     MAX_ROLE_PENDING_COMMERCE,
     OP_FINALIZABLE_STATUSES,
     OP_REF_KIND_ORDER,
+    OP_ROLE_CLEAR_STATUSES,
+    OP_STATUS_ABANDONED,
     OP_STATUS_APPLIED,
     OP_STATUS_PENDING,
     OP_TERMINAL_STATUSES,
     ROLE_BLOCKER_ASSET_OP,
     ROLE_BLOCKER_COMMERCE,
     ROLE_BLOCKER_TOO_MANY_DEALS,
+    TX_PAYMENT_REVERSAL,
     CommerceCursor,
     LegOutcome,
     ListingQuery,
     PendingAssetOp,
     RoleFenceRow,
     WantedBoardCursor,
+    fill_settled_ms,
     on_book,
+    party_history_ms,
 )
 from .store import (
+    CLEANUP_BATCH_ROWS,
+    MARKET_DEPTH_LEVELS,
+    PURGE_BATCH_ROWS,
     RoleFenceDirectory,
     TradeStoreBase,
     TradeTx,
@@ -93,11 +106,12 @@ from .store import (
     _decode_workflow,
     _is_role_pending_commerce,
     _op_from_record,
+    check_abandonable,
 )
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_FILE = Path(__file__).resolve().parents[3] / "config" / "trade_schema.sql"
+# 代码用到的表，用例核对它们都在 config/trade_schema.sql 里声明了（库里有没有由启动时的 require_schema 核对）。
 REQUIRED_TABLES = (
     "trade_listing",
     "trade_favorite",
@@ -105,91 +119,51 @@ REQUIRED_TABLES = (
     "trade_asset_op",
     "trade_commerce",
     "trade_commerce_guard",
-    "role_fence",
-)
-SELLER_CREDIT_TABLES = (
     "trade_seller_credit",
-    "trade_seller_completed_order",
     "trade_seller_review",
     "trade_seller_violation",
+    "role_fence",
 )
-SELLER_CREDIT_SCHEMA_DDL = """
-CREATE TABLE IF NOT EXISTS `trade_seller_credit` (
-  `seller_player_id` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:1',
-  `owner_revision` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:2',
-  `owner_account` MEDIUMTEXT COMMENT 'pb:3',
-  `ownership_changed` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:4',
-  `ownership_changed_at_ms` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:5',
-  `epoch_started_at_ms` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:6',
-  `completed_orders` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:7',
-  `positive_reviews` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:8',
-  `neutral_reviews` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:9',
-  `negative_reviews` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:10',
-  `violation_count` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:11',
-  `env_credit_cleared` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:12',
-  `env_reset_count` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:13',
-  `last_env_changed_at_ms` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:14',
-  `last_ip` MEDIUMTEXT COMMENT 'pb:15',
-  `last_device_id` MEDIUMTEXT COMMENT 'pb:16',
-  `known_devices_json` MEDIUMTEXT COMMENT 'pb:17',
-  `credit_score` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:18',
-  `star_rating_tenths` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:19',
-  `positive_rate_bps` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:20',
-  `risk_tier` MEDIUMTEXT COMMENT 'pb:21',
-  `updated_ms` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:22',
-  PRIMARY KEY (`seller_player_id`,`owner_revision`) /*T![clustered_index] NONCLUSTERED */
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci /*T! SHARD_ROW_ID_BITS=4 PRE_SPLIT_REGIONS=4 */ COMMENT='trade_seller_credit';
-
-CREATE TABLE IF NOT EXISTS `trade_seller_completed_order` (
-  `record_id` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:1',
-  `order_id` VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL DEFAULT '' COMMENT 'pb:2',
-  `seller_player_id` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:3',
-  `owner_revision` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:4',
-  `created_ms` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:5',
-  PRIMARY KEY (`record_id`) /*T![clustered_index] NONCLUSTERED */,
-  UNIQUE KEY `uk_trade_seller_completed_order` (`order_id`),
-  INDEX `idx_trade_seller_completed_order_0` (`seller_player_id`,`owner_revision`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci /*T! SHARD_ROW_ID_BITS=4 PRE_SPLIT_REGIONS=4 */ COMMENT='trade_seller_completed_order';
-
-CREATE TABLE IF NOT EXISTS `trade_seller_review` (
-  `review_id` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:1',
-  `order_id` VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL DEFAULT '' COMMENT 'pb:2',
-  `seller_player_id` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:3',
-  `seller_owner_revision` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:4',
-  `buyer_player_id` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:5',
-  `buyer_account` MEDIUMTEXT COMMENT 'pb:6',
-  `buyer_ip` MEDIUMTEXT COMMENT 'pb:7',
-  `buyer_device_id` MEDIUMTEXT COMMENT 'pb:8',
-  `rating` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:9',
-  `counted_for_score` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:10',
-  `comment` MEDIUMTEXT COMMENT 'pb:11',
-  `created_ms` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:12',
-  PRIMARY KEY (`review_id`) /*T![clustered_index] NONCLUSTERED */,
-  UNIQUE KEY `uk_trade_seller_review` (`order_id`),
-  INDEX `idx_trade_seller_review_0` (`seller_player_id`,`seller_owner_revision`,`created_ms`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci /*T! SHARD_ROW_ID_BITS=4 PRE_SPLIT_REGIONS=4 */ COMMENT='trade_seller_review';
-
-CREATE TABLE IF NOT EXISTS `trade_seller_violation` (
-  `violation_id` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:1',
-  `case_id` VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL DEFAULT '' COMMENT 'pb:2',
-  `order_id` MEDIUMTEXT COMMENT 'pb:3',
-  `seller_player_id` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:4',
-  `seller_owner_revision` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:5',
-  `seller_account` MEDIUMTEXT COMMENT 'pb:6',
-  `reason` MEDIUMTEXT COMMENT 'pb:7',
-  `recorded_ms` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:8',
-  PRIMARY KEY (`violation_id`) /*T![clustered_index] NONCLUSTERED */,
-  UNIQUE KEY `uk_trade_seller_violation` (`case_id`),
-  INDEX `idx_trade_seller_violation_0` (`seller_player_id`,`seller_owner_revision`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci /*T! SHARD_ROW_ID_BITS=4 PRE_SPLIT_REGIONS=4 */ COMMENT='trade_seller_violation';
-"""
 _SELLER_CREDIT_COLUMNS = (
-    "`seller_player_id`,`owner_revision`,`owner_account`,`ownership_changed`,`ownership_changed_at_ms`,"
-    "`epoch_started_at_ms`,`completed_orders`,`positive_reviews`,`neutral_reviews`,`negative_reviews`,`violation_count`,"
-    "`env_credit_cleared`,`env_reset_count`,`last_env_changed_at_ms`,`last_ip`,`last_device_id`,`known_devices_json`,"
-    "`credit_score`,`star_rating_tenths`,`positive_rate_bps`,`risk_tier`,`updated_ms`"
+    "seller_player_id",
+    "owner_revision",
+    "owner_account",
+    "ownership_changed",
+    "ownership_changed_at_ms",
+    "epoch_started_at_ms",
+    "completed_orders",
+    "positive_reviews",
+    "neutral_reviews",
+    "negative_reviews",
+    "violation_count",
+    "env_credit_cleared",
+    "env_reset_count",
+    "last_env_changed_at_ms",
+    "last_ip",
+    "known_devices_json",
+    "known_networks_json",
+    "cleared_credit_json",
+    "credit_score",
+    "star_rating_tenths",
+    "positive_rate_bps",
+    "risk_tier",
+    "updated_ms",
 )
-DB_NOW_MS = "CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000 AS UNSIGNED)"
+_SQL_READ_SELLER_CREDIT = (
+    f"SELECT {','.join(f'`{c}`' for c in _SELLER_CREDIT_COLUMNS)} FROM `trade_seller_credit` WHERE `seller_player_id`=%s"
+)
+_SQL_SAVE_SELLER_CREDIT = (
+    f"INSERT INTO `trade_seller_credit` ({','.join(f'`{c}`' for c in _SELLER_CREDIT_COLUMNS)}) "
+    f"VALUES ({','.join(['%s'] * len(_SELLER_CREDIT_COLUMNS))}) ON DUPLICATE KEY UPDATE "
+    + ",".join(f"`{c}`=VALUES(`{c}`)" for c in _SELLER_CREDIT_COLUMNS[1:])
+)
+_SELLER_VIOLATION_COLUMNS = (
+    "`commerce_id`,`seller_player_id`,`seller_owner_revision`,`seller_account`,"
+    "`reason`,`recorded_ms`,`operator`,`approver`,`approval_id`,"
+    "`revoke_reason`,`revoked_ms`,`revoke_operator`,`revoke_approver`,`revoke_approval_id`"
+)
+_MARKET_DEPTH_SCAN_ROWS = 2000  # 盘口深度每侧最多读的挂单数：同价挂单再多也只按最优的这么多张合计
+DB_NOW_MS ="CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000 AS UNSIGNED)"
 LOCK_ERRORS = (1205, 1213, 9007)
 DUP_ENTRY = 1062
 TX_MAX_ATTEMPTS = 3
@@ -235,28 +209,44 @@ _INSERT_FAVORITE_SQL = (
 )
 _DELETE_FAVORITE_SQL = "DELETE FROM `trade_favorite` WHERE `player_id`=%s AND `listing_id`=%s"
 
-_SQL_LOCK_ASSET_OP = "SELECT `op_id` FROM `trade_asset_op` WHERE `op_id`=%s FOR UPDATE"
+# trade_asset_op 在 TiDB 上按 player_id 分区、主键是 (op_id, player_id)：按主键的语句都带两列，只读一个分区。
+_SQL_LOCK_ASSET_OP = "SELECT `op_id` FROM `trade_asset_op` WHERE `op_id`=%s AND `player_id`=%s FOR UPDATE"
 _SQL_CLAIM_ASSET_OP = (
     "UPDATE `trade_asset_op` SET "
     "`last_send_ms`=GREATEST(IF(`last_send_ms`=0,GREATEST(`created_ms`,`updated_ms`),`last_send_ms`),`lease_until_ms`),"
     "`lease_until_ms`=%s,`lease_token`=%s,`updated_ms`=%s "
-    "WHERE `op_id`=%s AND `status`=%s AND `lease_until_ms`<%s"
+    "WHERE `op_id`=%s AND `player_id`=%s AND `status`=%s AND `lease_until_ms`<%s"
 )
 _SQL_RESCHEDULE_ASSET_OP = (
     "UPDATE `trade_asset_op` SET "
     "`attempts`=`attempts`+1,`next_attempt_ms`=%s,`lease_until_ms`=0,"
     "`durable`=%s,`last_outcome`=%s,`last_reason`=%s,`updated_ms`=%s,"
     "`last_send_ms`=IF(%s,GREATEST(`last_send_ms`,%s),`last_send_ms`) "
-    "WHERE `op_id`=%s AND `status`=%s AND `lease_token`=%s"
+    "WHERE `op_id`=%s AND `player_id`=%s AND `status`=%s AND `lease_token`=%s"
 )
 _SQL_POISON_ASSET_OP = (
     "UPDATE `trade_asset_op` SET `last_outcome`=0,`next_attempt_ms`=%s,`lease_until_ms`=0,`updated_ms`=%s "
-    "WHERE `op_id`=%s AND `lease_token`=%s AND `status`=%s"
+    "WHERE `op_id`=%s AND `player_id`=%s AND `lease_token`=%s AND `status`=%s"
 )
 _SQL_FINALIZE_ASSET_OP = (
     "UPDATE `trade_asset_op` SET `status`=%s,`durable`=1,`last_outcome`=%s,`last_reason`=%s,"
     "`lease_until_ms`=0,`next_attempt_ms`=%s,`updated_ms`=%s "
-    "WHERE `op_id`=%s AND `status`=%s"
+    "WHERE `op_id`=%s AND `player_id`=%s AND `status`=%s"
+)
+_SQL_ABANDON_ASSET_OP = (
+    "UPDATE `trade_asset_op` SET `status`=%s,`lease_until_ms`=0,`next_attempt_ms`=%s,`updated_ms`=%s "
+    "WHERE `op_id`=%s AND `player_id`=%s AND `status`=%s AND `lease_token`=%s"
+)
+# 人工终结：读证据之后只要有人领过、投过、重排过这一行，就写不成。
+_SQL_RESOLVE_ASSET_OP_IF_QUIET = (
+    "UPDATE `trade_asset_op` SET `status`=%s,`resolved_by`=%s,`resolve_reason`=%s,`lease_until_ms`=0,"
+    "`next_attempt_ms`=%s,`updated_ms`=%s WHERE `op_id`=%s AND `player_id`=%s AND `status`=%s "
+    "AND `lease_until_ms`=%s AND `last_send_ms`=%s AND `attempts`=%s"
+)
+# 可以清掉的终态指令。终结语句把 next_attempt_ms 写成终结时刻，所以按它判龄，走 (status, next_attempt_ms) 索引。
+_CLEARABLE_ASSET_OP = (
+    f"`status` IN ({','.join(str(s) for s in sorted(OP_ROLE_CLEAR_STATUSES))}) AND `next_attempt_ms`<%s "
+    f"AND `receipt_ack_pending`=0 AND (`ref_kind`<>{OP_REF_KIND_ORDER} OR `business_consumed`=1)"
 )
 _SQL_WAKE_COMMERCE = (
     f"UPDATE `trade_commerce` SET `updated_ms`=%s WHERE `commerce_id`=%s AND `updated_ms`>%s "
@@ -390,6 +380,33 @@ def _scan_asset_op(protocol: Protocol, row) -> Message:
     )
 
 
+def _scan_seller_credit(row) -> SellerCreditProfile:
+    return SellerCreditProfile(
+        seller_player_id=int(row[0]),
+        owner_revision=int(row[1]),
+        owner_account=_to_str(row[2]),
+        ownership_changed=bool(row[3]),
+        ownership_changed_at_ms=int(row[4]),
+        epoch_started_at_ms=int(row[5]),
+        completed_orders=int(row[6]),
+        positive_reviews=int(row[7]),
+        neutral_reviews=int(row[8]),
+        negative_reviews=int(row[9]),
+        violation_count=int(row[10]),
+        env_credit_cleared=bool(row[11]),
+        env_reset_count=int(row[12]),
+        last_env_changed_at_ms=int(row[13]),
+        last_ip=_to_str(row[14]),
+        known_devices=decode_known_tokens(_to_str(row[15])),
+        known_networks=decode_known_tokens(_to_str(row[16])),
+        cleared=decode_cleared_credit(_to_str(row[17])),
+        credit_score=int(row[18]),
+        star_rating_tenths=int(row[19]),
+        positive_rate_bps=int(row[20]),
+        risk_tier=_to_str(row[21]),
+    )
+
+
 def _build_listing_filter(q: ListingQuery) -> tuple[str, list]:
     conds: list[str] = []
     args: list = []
@@ -453,7 +470,7 @@ async def open_pool(
     minsize: int = 1,
 ):
     """创建 aiomysql 连接池（严格模式、显式事务控制）。"""
-    return await aiomysql.create_pool(
+    return portal_sql.track_pool("trade", await aiomysql.create_pool(
         host=host,
         port=port,
         user=user,
@@ -463,7 +480,8 @@ async def open_pool(
         charset="utf8mb4",
         maxsize=maxsize,
         minsize=minsize,
-    )
+        init_command=f"SET SESSION {portal_sql.STRICT_MODE}",
+    ))
 
 
 class _SqlTx:
@@ -504,26 +522,29 @@ class _SqlTx:
 
     async def role_pending_blocker(self, state: Message) -> str:
         pid = int(state.player_id)
-        await self._cur.execute(
-            "SELECT `commerce_id`,`kind`,`status`,`workflow_proto` FROM `trade_commerce` "
-            "WHERE (`seller_player_id`=%s OR `buyer_player_id`=%s) "
-            "AND (`status` NOT IN (7,11) OR `status` IS NULL) "
-            "ORDER BY `commerce_id` LIMIT %s FOR UPDATE",
-            (pid, pid, MAX_ROLE_PENDING_COMMERCE + 1),
-        )
-        rows = await self._cur.fetchall()
-        if len(rows) > MAX_ROLE_PENDING_COMMERCE:
-            return ROLE_BLOCKER_TOO_MANY_DEALS
-        for row in rows:
-            rec = self._protocol.message(
-                "trade.TradeCommerceRecord",
-                commerce_id=int(row[0]),
-                kind=int(row[1]),
-                status=int(row[2]),
-                workflow_proto=_to_bytes(row[3]),
+        count = 0
+        # 买、卖两侧各查一次，各走 (当事人, status) 索引，只读、只锁没结案的行：写成一条 OR 要读完他的全部历史合同。
+        for party in ("seller_player_id", "buyer_player_id"):
+            await self._cur.execute(
+                "SELECT `commerce_id`,`kind`,`status`,`buyer_player_id`,`workflow_proto` FROM `trade_commerce` "
+                f"WHERE `{party}`=%s AND (`status` NOT IN (7,11) OR `status` IS NULL) "
+                "ORDER BY `commerce_id` LIMIT %s FOR UPDATE",
+                (pid, MAX_ROLE_PENDING_COMMERCE + 1),
             )
-            if _is_role_pending_commerce(self._protocol, rec, state):
-                return ROLE_BLOCKER_COMMERCE
+            for row in await self._cur.fetchall():
+                count += 1
+                if count > MAX_ROLE_PENDING_COMMERCE:
+                    return ROLE_BLOCKER_TOO_MANY_DEALS
+                rec = self._protocol.message(
+                    "trade.TradeCommerceRecord",
+                    commerce_id=int(row[0]),
+                    kind=int(row[1]),
+                    status=int(row[2] or 0),
+                    buyer_player_id=int(row[3]),
+                    workflow_proto=_to_bytes(row[4]),
+                )
+                if _is_role_pending_commerce(self._protocol, rec, state):
+                    return ROLE_BLOCKER_COMMERCE
         await self._cur.execute(
             "SELECT `op_id` FROM `trade_asset_op` WHERE `player_id`=%s "
             "AND (`status` NOT IN (2,3,4,6) OR `status` IS NULL) LIMIT 1 FOR UPDATE",
@@ -533,8 +554,186 @@ class _SqlTx:
             return ROLE_BLOCKER_ASSET_OP
         return ""
 
-    async def purge_favorites(self, player_id: int) -> None:
-        await self._cur.execute("DELETE FROM `trade_favorite` WHERE `player_id`=%s", (int(player_id),))
+    async def purge_role(self, player_id: int) -> bool:
+        pid = int(player_id)
+        await self._cur.execute("DELETE FROM `trade_favorite` WHERE `player_id`=%s", (pid,))
+        await self._cur.execute("DELETE FROM `trade_seller_credit` WHERE `seller_player_id`=%s", (pid,))
+        return await self.forget_buyer(pid, "")
+
+    # -- 卖家信用（对齐 Go seller_credit_sql.go，调用方已锁住卖家的护栏行） --
+
+    async def get_credit_profile(self, seller_player_id: int) -> SellerCreditProfile | None:
+        await self._cur.execute(_SQL_READ_SELLER_CREDIT, (int(seller_player_id),))
+        row = await self._cur.fetchone()
+        return None if row is None else _scan_seller_credit(row)
+
+    async def save_credit_profile(self, profile: SellerCreditProfile) -> None:
+        await self._cur.execute(
+            _SQL_SAVE_SELLER_CREDIT,
+            (
+                int(profile.seller_player_id),
+                int(profile.owner_revision),
+                str(profile.owner_account),
+                1 if profile.ownership_changed else 0,
+                int(profile.ownership_changed_at_ms),
+                int(profile.epoch_started_at_ms),
+                int(profile.completed_orders),
+                int(profile.positive_reviews),
+                int(profile.neutral_reviews),
+                int(profile.negative_reviews),
+                int(profile.violation_count),
+                1 if profile.env_credit_cleared else 0,
+                int(profile.env_reset_count),
+                int(profile.last_env_changed_at_ms),
+                str(profile.last_ip),
+                json.dumps(profile.known_devices, ensure_ascii=False),
+                json.dumps(profile.known_networks, ensure_ascii=False),
+                encode_cleared_credit(profile.cleared),
+                int(profile.credit_score),
+                int(profile.star_rating_tenths),
+                int(profile.positive_rate_bps),
+                str(profile.risk_tier),
+                time.time_ns() // 1_000_000,
+            ),
+        )
+
+    async def get_seller_review(self, order_id: str) -> SellerReviewRecord | None:
+        await self._cur.execute(
+            "SELECT `order_id`,`seller_player_id`,`seller_owner_revision`,`buyer_player_id`,`buyer_account`,"
+            "`buyer_ip`,`buyer_device_id`,`rating`,`counted_for_score`,`comment`,`created_ms` "
+            "FROM `trade_seller_review` WHERE `order_id`=%s",
+            (str(order_id),),
+        )
+        row = await self._cur.fetchone()
+        if row is None:
+            return None
+        return SellerReviewRecord(
+            order_id=_to_str(row[0]),
+            seller_player_id=int(row[1]),
+            seller_owner_revision=int(row[2]),
+            buyer_player_id=int(row[3]),
+            buyer_account=_to_str(row[4]),
+            buyer_ip=_to_str(row[5]),
+            buyer_device_id=_to_str(row[6]),
+            rating=int(row[7]),
+            counted_for_score=bool(row[8]),
+            comment=_to_str(row[9]),
+            created_at_ms=int(row[10]),
+        )
+
+    async def count_pair_scored_reviews(
+        self,
+        seller_player_id: int,
+        owner_revision: int,
+        buyer_key: str,
+        buyer_ip: str,
+        buyer_device_id: str,
+        since_ms: int,
+        now_ms: int,
+    ) -> int:
+        await self._cur.execute(
+            "SELECT COUNT(*) FROM (SELECT `buyer_account`,`buyer_ip`,`buyer_device_id`,`counted_for_score` "
+            "FROM `trade_seller_review` WHERE `seller_player_id`=%s AND `seller_owner_revision`=%s "
+            "AND `created_ms`>=%s AND `created_ms`<=%s ORDER BY `created_ms` DESC LIMIT %s) recent "
+            "WHERE `counted_for_score`=1 AND (`buyer_account`=%s OR (%s<>'' AND `buyer_ip`=%s) "
+            "OR (%s<>'' AND `buyer_device_id`=%s))",
+            (
+                int(seller_player_id),
+                int(owner_revision),
+                int(since_ms),
+                int(now_ms),
+                PAIR_REVIEW_SCAN_ROWS,
+                buyer_key,
+                buyer_ip,
+                buyer_ip,
+                buyer_device_id,
+                buyer_device_id,
+            ),
+        )
+        return int((await self._cur.fetchone())[0])
+
+    async def save_seller_review(self, rec: SellerReviewRecord) -> None:
+        await self._cur.execute(
+            "INSERT INTO `trade_seller_review` (`order_id`,`seller_player_id`,`seller_owner_revision`,"
+            "`buyer_player_id`,`buyer_account`,`buyer_ip`,`buyer_device_id`,`rating`,`counted_for_score`,"
+            "`comment`,`created_ms`) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+            (
+                str(rec.order_id),
+                int(rec.seller_player_id),
+                int(rec.seller_owner_revision),
+                int(rec.buyer_player_id),
+                str(rec.buyer_account),
+                str(rec.buyer_ip),
+                str(rec.buyer_device_id),
+                int(rec.rating),
+                1 if rec.counted_for_score else 0,
+                str(rec.comment),
+                int(rec.created_at_ms),
+            ),
+        )
+
+    async def get_seller_violation(self, contract_id: int) -> SellerViolationRecord | None:
+        await self._cur.execute(
+            f"SELECT {_SELLER_VIOLATION_COLUMNS} FROM `trade_seller_violation` WHERE `commerce_id`=%s",
+            (int(contract_id),),
+        )
+        row = await self._cur.fetchone()
+        if row is None:
+            return None
+        return SellerViolationRecord(
+            contract_id=int(row[0]),
+            seller=ContractSeller(player_id=int(row[1]), owner_revision=int(row[2]), account=_to_str(row[3])),
+            ruling=SellerCreditRuling(
+                reason=_to_str(row[4]),
+                at_ms=int(row[5]),
+                operator=_to_str(row[6]),
+                approver=_to_str(row[7]),
+                approval_id=_to_str(row[8]),
+            ),
+            revocation=SellerCreditRuling(
+                reason=_to_str(row[9]),
+                at_ms=int(row[10]),
+                operator=_to_str(row[11]),
+                approver=_to_str(row[12]),
+                approval_id=_to_str(row[13]),
+            ),
+        )
+
+    async def save_seller_violation(self, rec: SellerViolationRecord) -> None:
+        await self._cur.execute(
+            f"INSERT INTO `trade_seller_violation` ({_SELLER_VIOLATION_COLUMNS}) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'',0,'','','')",
+            (
+                int(rec.contract_id),
+                int(rec.seller.player_id),
+                int(rec.seller.owner_revision),
+                rec.seller.account,
+                rec.ruling.reason,
+                int(rec.ruling.at_ms),
+                rec.ruling.operator,
+                rec.ruling.approver,
+                rec.ruling.approval_id,
+            ),
+        )
+
+    async def save_violation_revocation(self, contract_id: int, ruling: SellerCreditRuling) -> None:
+        await self._cur.execute(
+            "UPDATE `trade_seller_violation` SET `revoke_reason`=%s,`revoked_ms`=%s,`revoke_operator`=%s,"
+            "`revoke_approver`=%s,`revoke_approval_id`=%s WHERE `commerce_id`=%s AND `revoked_ms`=0",
+            (ruling.reason, int(ruling.at_ms), ruling.operator, ruling.approver, ruling.approval_id, int(contract_id)),
+        )
+        if self._cur.rowcount != 1:
+            raise StoreUnavailableError(f"contract {contract_id} has no violation record left to revoke")
+
+    async def forget_buyer(self, buyer_player_id: int, keep_account: str) -> bool:
+        await self._cur.execute(
+            "UPDATE `trade_seller_review` SET `buyer_account`='',`buyer_ip`='',`buyer_device_id`='',`comment`='' "
+            "WHERE `buyer_player_id`=%s AND `buyer_account` NOT IN ('',%s) LIMIT %s",
+            (int(buyer_player_id), str(keep_account), PURGE_BATCH_ROWS),
+        )
+        return self._cur.rowcount == PURGE_BATCH_ROWS
+
+    # -- 合同与资产指令 --
 
     async def lock_guard(self, guard_id: int) -> None:
         gid = int(guard_id)
@@ -555,8 +754,9 @@ class _SqlTx:
         is_on_book = 1 if on_book(rec, w) else 0
         try:
             await self._cur.execute(
-                f"INSERT INTO `trade_commerce`({_COMMERCE_COLUMNS}) VALUES "
-                "(%s,%s,UNHEX(%s),%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,UNHEX(%s),%s,%s,%s)",
+                f"INSERT INTO `trade_commerce`({_COMMERCE_COLUMNS},"
+                "`work_shard`,`fill_settled_ms`,`seller_history_ms`,`buyer_history_ms`) VALUES "
+                "(%s,%s,UNHEX(%s),%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,UNHEX(%s),%s,%s,%s,%s,%s,%s,%s)",
                 (
                     int(rec.commerce_id),
                     str(rec.request_key),
@@ -580,6 +780,10 @@ class _SqlTx:
                     int(rec.parent_id),
                     int(rec.counterparty_id),
                     is_on_book,
+                    work_shard(int(rec.commerce_id)),
+                    fill_settled_ms(rec, rec.status, rec.updated_ms),
+                    party_history_ms(rec.seller_player_id, rec.created_ms),
+                    party_history_ms(rec.buyer_player_id, rec.created_ms),
                 ),
             )
         except Exception as exc:
@@ -594,7 +798,8 @@ class _SqlTx:
         await self._cur.execute(
             "UPDATE `trade_commerce` SET `status`=%s,`seller_player_id`=%s,`buyer_player_id`=%s,"
             "`filled_quantity`=%s,`expires_ms`=%s,`updated_ms`=%s,`version`=`version`+1,"
-            "`workflow_proto`=UNHEX(%s),`on_book`=%s WHERE `commerce_id`=%s AND `version`=%s",
+            "`workflow_proto`=UNHEX(%s),`on_book`=%s,`fill_settled_ms`=%s,`seller_history_ms`=%s,`buyer_history_ms`=%s "
+            "WHERE `commerce_id`=%s AND `version`=%s",
             (
                 int(rec.status),
                 int(rec.seller_player_id),
@@ -604,6 +809,9 @@ class _SqlTx:
                 int(now_ms),
                 raw.hex(),
                 is_on_book,
+                fill_settled_ms(rec, rec.status, now_ms),
+                party_history_ms(rec.seller_player_id, rec.created_ms),
+                party_history_ms(rec.buyer_player_id, rec.created_ms),
                 int(rec.commerce_id),
                 int(rec.version),
             ),
@@ -617,9 +825,15 @@ class _SqlTx:
 
     async def save_commerce_status(self, rec: Message, status: int, now_ms: int) -> None:
         await self._cur.execute(
-            "UPDATE `trade_commerce` SET `status`=%s,`updated_ms`=%s,`version`=`version`+1 "
+            "UPDATE `trade_commerce` SET `status`=%s,`updated_ms`=%s,`version`=`version`+1,`fill_settled_ms`=%s "
             "WHERE `commerce_id`=%s AND `version`=%s",
-            (int(status), int(now_ms), int(rec.commerce_id), int(rec.version)),
+            (
+                int(status),
+                int(now_ms),
+                fill_settled_ms(rec, status, now_ms),
+                int(rec.commerce_id),
+                int(rec.version),
+            ),
         )
         if self._cur.rowcount != 1:
             raise StoreUnavailableError("commerce version changed during save_status")
@@ -636,15 +850,14 @@ class _SqlTx:
     async def find_market_counterparty(self, taker: Message) -> int | None:
         return await _sql_find_market_counterparty(self._cur, taker)
 
-    async def count_pending_market_fills(self, parent_id: int) -> int:
-        pid = int(parent_id)
+    async def has_open_market_fill(self, order: Message) -> bool:
+        column = "parent_id" if int(order.side) == 1 else "counterparty_id"
         await self._cur.execute(
-            "SELECT COALESCE(SUM(`status` NOT IN (7,11)),0) FROM `trade_commerce` "
-            "WHERE `kind`=4 AND `side`=0 AND (`parent_id`=%s OR `counterparty_id`=%s)",
-            (pid, pid),
+            f"SELECT `commerce_id` FROM `trade_commerce` WHERE `{column}`=%s AND `status` NOT IN (7,11) "
+            "AND `kind`=4 AND `side`=0 LIMIT 1",
+            (int(order.commerce_id),),
         )
-        row = await self._cur.fetchone()
-        return int(row[0] or 0)
+        return await self._cur.fetchone() is not None
 
     async def count_active_wanted_orders(self, buyer_player_id: int, limit: int = MAX_ACTIVE_WANTED_ORDERS) -> int:
         await self._cur.execute(
@@ -676,6 +889,25 @@ class _SqlTx:
         )
         rows = await self._cur.fetchall()
         return len(rows)
+
+    async def count_open_sales(self, seller_player_id: int, limit: int) -> int:
+        """卖家还没结案的挂售（寄售、拍卖、人民币寄售与集市卖单），最多数到 limit。"""
+        await self._cur.execute(
+            "SELECT `commerce_id` FROM `trade_commerce` "
+            "WHERE `seller_player_id`=%s AND (`kind` IN (%s,%s,%s) OR `kind`=%s AND `side`=2) "
+            "AND `parent_id`=0 AND `status` NOT IN (%s,%s) ORDER BY `commerce_id` LIMIT %s FOR UPDATE",
+            (
+                int(seller_player_id),
+                COMMERCE_KIND_CONSIGNMENT,
+                COMMERCE_KIND_AUCTION_LOT,
+                COMMERCE_KIND_RMB_CONSIGNMENT,
+                COMMERCE_KIND_MARKET_MATCH,
+                COMMERCE_CANCELLED,
+                COMMERCE_SETTLED,
+                int(limit),
+            ),
+        )
+        return len(await self._cur.fetchall())
 
     async def allocate_seqs(
         self, now_ms: int, keys: Sequence[tuple[int, int]]
@@ -756,35 +988,36 @@ class _SqlTx:
             ),
         )
 
-    async def read_leg_outcome(self, op_id: int) -> LegOutcome | None:
-        return await _sql_read_leg_outcome(self._cur, op_id)
+    async def read_leg_outcome(self, op_id: int, player_id: int) -> LegOutcome | None:
+        return await _sql_read_leg_outcome(self._cur, op_id, player_id)
 
-    async def expire_commerce_escrow_debits(self, commerce_id: int, now_ms: int) -> None:
+    async def _lock_commerce_ops(self, commerce_id: int) -> list[tuple[int, int]]:
+        """按 op_id 升序逐行锁住一张合同名下的资产指令，返回它们的主键。"""
         await self._cur.execute(
-            "SELECT `op_id` FROM `trade_asset_op` WHERE `ref_kind`=2 AND `ref_id`=%s ORDER BY `op_id`",
+            "SELECT `op_id`,`player_id` FROM `trade_asset_op` WHERE `ref_kind`=2 AND `ref_id`=%s ORDER BY `op_id`",
             (int(commerce_id),),
         )
-        op_ids = [int(r[0]) for r in await self._cur.fetchall()]
-        for oid in op_ids:
-            await self._cur.execute(_SQL_LOCK_ASSET_OP, (oid,))
-            if await self._cur.fetchone() is None:
-                continue
+        keys = [(int(r[0]), int(r[1])) for r in await self._cur.fetchall()]
+        locked = []
+        for key in keys:
+            await self._cur.execute(_SQL_LOCK_ASSET_OP, key)
+            if await self._cur.fetchone() is not None:
+                locked.append(key)
+        return locked
+
+    async def expire_commerce_escrow_debits(self, commerce_id: int, now_ms: int) -> None:
+        for key in await self._lock_commerce_ops(commerce_id):
             await self._cur.execute(
-                "UPDATE `trade_asset_op` SET `deadline_ms`=%s WHERE `op_id`=%s AND `stream`=3 AND `status`=1",
-                (int(now_ms), oid),
+                "UPDATE `trade_asset_op` SET `deadline_ms`=%s "
+                "WHERE `op_id`=%s AND `player_id`=%s AND `stream`=3 AND `status`=1",
+                (int(now_ms), *key),
             )
 
     async def mark_commerce_ops_consumed(self, commerce_id: int) -> None:
-        await self._cur.execute(
-            "SELECT `op_id` FROM `trade_asset_op` WHERE `ref_kind`=2 AND `ref_id`=%s ORDER BY `op_id`",
-            (int(commerce_id),),
-        )
-        op_ids = [int(r[0]) for r in await self._cur.fetchall()]
-        for oid in op_ids:
-            await self._cur.execute(_SQL_LOCK_ASSET_OP, (oid,))
-            if await self._cur.fetchone() is None:
-                continue
-            await self._cur.execute("UPDATE `trade_asset_op` SET `business_consumed`=1 WHERE `op_id`=%s", (oid,))
+        for key in await self._lock_commerce_ops(commerce_id):
+            await self._cur.execute(
+                "UPDATE `trade_asset_op` SET `business_consumed`=1 WHERE `op_id`=%s AND `player_id`=%s", key
+            )
 
 
 async def _sql_find_market_counterparty(cur, taker: Message) -> int | None:
@@ -809,10 +1042,11 @@ async def _sql_find_market_counterparty(cur, taker: Message) -> int | None:
     return None if row is None else int(row[0])
 
 
-async def _sql_read_leg_outcome(cur, op_id: int) -> LegOutcome | None:
+async def _sql_read_leg_outcome(cur, op_id: int, player_id: int) -> LegOutcome | None:
     await cur.execute(
-        "SELECT `status`,`escrow_snapshot`,`resolved_by`,`next_attempt_ms` FROM `trade_asset_op` WHERE `op_id`=%s",
-        (int(op_id),),
+        "SELECT `status`,`escrow_snapshot`,`resolved_by`,`next_attempt_ms` FROM `trade_asset_op` "
+        "WHERE `op_id`=%s AND `player_id`=%s",
+        (int(op_id), int(player_id)),
     )
     row = await cur.fetchone()
     if row is None:
@@ -836,41 +1070,10 @@ class SqlTradeStore(TradeStoreBase):
         protocol: Protocol,
         *,
         role_directory: RoleFenceDirectory | None = None,
-        id_allocator: Callable[[], Awaitable[int]] | None = None,
         clock_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000,
     ) -> None:
         super().__init__(protocol, role_directory=role_directory, clock_ms=clock_ms)
         self._pool = pool
-        self._id_allocator = id_allocator
-        self._local_seq = 0
-
-    async def _next_credit_id(self) -> int:
-        if self._id_allocator is not None:
-            return int(await self._id_allocator())
-        self._local_seq += 1
-        return (self.now_ms() << 16) | (self._local_seq & 0xFFFF)
-
-    async def bootstrap(self) -> None:
-        """幂等建表（读取 config/trade_schema.sql 并补建卖家信用 4 表）。"""
-        ddl = SCHEMA_FILE.read_text(encoding="utf-8") + "\n" + SELLER_CREDIT_SCHEMA_DDL
-        lines = [line for line in ddl.splitlines() if not line.lstrip().startswith("--")]
-        statements = [stmt.strip() for stmt in "\n".join(lines).split(";") if stmt.strip()]
-        async with self._pool.acquire() as conn:
-            async with conn.cursor() as cur:
-                for stmt in statements:
-                    await cur.execute(stmt)
-            await conn.commit()
-
-    async def verify_schema(self) -> None:
-        """启动期验表：校验 7 张必选表均存在，缺失即 fail-closed 拒启。"""
-        async with self._pool.acquire() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute("SHOW TABLES")
-                existing = {_to_str(row[0]).lower() for row in await cur.fetchall()}
-            await conn.commit()
-        missing = [t for t in REQUIRED_TABLES if t not in existing]
-        if missing:
-            raise RuntimeError(f"trade schema missing required tables: {missing}")
 
     async def run_tx(self, body: Callable[[TradeTx], Awaitable[T]]) -> T:
         for attempt in range(TX_MAX_ATTEMPTS):
@@ -921,10 +1124,13 @@ class SqlTradeStore(TradeStoreBase):
 
     # -- P1 Catalog ---------------------------------------------------------------------------------
 
-    async def count_listings(self, query: ListingQuery) -> int:
+    async def count_listings(self, query: ListingQuery, limit: int) -> int:
+        """最多数到 limit：翻不到的页不数，热门分类的商品再多也只读这么多行。"""
         where, args = _build_listing_filter(query)
-        row = await self._query_one("SELECT COUNT(*) FROM `trade_listing`" + where, args)
-        return int(row[0] or 0)
+        row = await self._query_one(
+            f"SELECT COUNT(*) FROM (SELECT 1 FROM `trade_listing`{where} LIMIT %s) AS reachable", [*args, int(limit)]
+        )
+        return int(row[0])
 
     async def query_listings(self, query: ListingQuery, offset: int, limit: int) -> list[Message]:
         where, args = _build_listing_filter(query)
@@ -1045,13 +1251,20 @@ class SqlTradeStore(TradeStoreBase):
         return None if row is None else _scan_commerce(self.protocol, row)
 
     async def list_commerce_orders(self, player_id: int, after: CommerceCursor, limit: int) -> list[Message]:
-        pid = int(player_id)
+        """我作为卖方、买方的合同各按自己的 (当事人, 历史时刻, 合同号) 索引取一页再合并，读多少行只和一页有关。"""
+
+        def side(party: str, history: str) -> str:
+            return (
+                f"(SELECT {_COMMERCE_COLUMNS} FROM `trade_commerce` WHERE `{party}`=%s AND `kind`<>1 "
+                f"AND (`{history}`>%s OR (`{history}`=%s AND `commerce_id`>%s)) "
+                f"ORDER BY `{history}`,`commerce_id` LIMIT %s)"
+            )
+
+        page = (int(player_id), after.created_ms, after.created_ms, after.commerce_id, int(limit))
         rows = await self._query(
-            f"SELECT {_COMMERCE_COLUMNS} FROM `trade_commerce` "
-            "WHERE (`created_ms`>%s OR (`created_ms`=%s AND `commerce_id`>%s)) "
-            "AND `kind`<>1 AND (`seller_player_id`=%s OR `buyer_player_id`=%s) "
-            "ORDER BY `created_ms`,`commerce_id` LIMIT %s",
-            (after.created_ms, after.created_ms, after.commerce_id, pid, pid, int(limit)),
+            f"{side('seller_player_id', 'seller_history_ms')} UNION ALL "
+            f"{side('buyer_player_id', 'buyer_history_ms')} ORDER BY `created_ms`,`commerce_id` LIMIT %s",
+            (*page, *page, int(limit)),
         )
         return [_scan_commerce(self.protocol, r) for r in rows]
 
@@ -1089,8 +1302,8 @@ class SqlTradeStore(TradeStoreBase):
         rows = await self._query(
             f"SELECT {_COMMERCE_COLUMNS} FROM `trade_commerce` "
             "WHERE `buyer_player_id`=%s AND `kind`=%s AND `status` NOT IN (%s,%s) "
-            "AND (`created_ms`>%s OR (`created_ms`=%s AND `commerce_id`>%s)) "
-            "ORDER BY `created_ms`,`commerce_id` LIMIT %s",
+            "AND (`buyer_history_ms`>%s OR (`buyer_history_ms`=%s AND `commerce_id`>%s)) "
+            "ORDER BY `buyer_history_ms`,`commerce_id` LIMIT %s",
             (
                 int(poster_player_id),
                 COMMERCE_KIND_SKILL_BOOK_WANTED,
@@ -1108,32 +1321,35 @@ class SqlTradeStore(TradeStoreBase):
         rows = await self._query(
             f"SELECT {_COMMERCE_COLUMNS} FROM `trade_commerce` "
             "WHERE `kind`=4 AND `side`<>0 AND `seller_player_id`=%s "
-            "AND (`created_ms`>%s OR (`created_ms`=%s AND `commerce_id`>%s)) "
-            "ORDER BY `created_ms`,`commerce_id` LIMIT %s",
+            "AND (`seller_history_ms`>%s OR (`seller_history_ms`=%s AND `commerce_id`>%s)) "
+            "ORDER BY `seller_history_ms`,`commerce_id` LIMIT %s",
             (int(player_id), after.created_ms, after.created_ms, after.commerce_id, int(limit)),
         )
         return [_scan_commerce(self.protocol, r) for r in rows]
 
     async def query_market_depth(
-        self, market_id: int, item_config_id: int, currency_type: int, limit: int
+        self, market_id: int, item_config_id: int, currency_type: int
     ) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
-        bids_rows = await self._query(
-            "SELECT `unit_price`,SUM(`quantity`-`filled_quantity`) FROM `trade_commerce` "
-            "WHERE `kind`=4 AND `side`=1 AND `market_id`=%s AND `item_config_id`=%s "
-            "AND `currency_type`=%s AND `status`=3 AND `on_book`=1 AND `filled_quantity`<`quantity` "
-            "GROUP BY `unit_price` ORDER BY `unit_price` DESC LIMIT %s",
-            (int(market_id), int(item_config_id), int(currency_type), int(limit)),
-        )
-        asks_rows = await self._query(
-            "SELECT `unit_price`,SUM(`quantity`-`filled_quantity`) FROM `trade_commerce` "
-            "WHERE `kind`=4 AND `side`=2 AND `market_id`=%s AND `item_config_id`=%s "
-            "AND `currency_type`=%s AND `status`=3 AND `on_book`=1 AND `filled_quantity`<`quantity` "
-            "GROUP BY `unit_price` ORDER BY `unit_price` ASC LIMIT %s",
-            (int(market_id), int(item_config_id), int(currency_type), int(limit)),
-        )
-        asks = [(int(r[0]), int(r[1])) for r in asks_rows]
-        bids = [(int(r[0]), int(r[1])) for r in bids_rows]
-        return asks, bids
+        async def side_depth(side: int, order: str) -> list[tuple[int, int]]:
+            rows = await self._query(
+                "SELECT `unit_price`,SUM(`remaining`) FROM ("
+                "SELECT `unit_price`,`quantity`-`filled_quantity` AS `remaining` FROM `trade_commerce` "
+                "WHERE `kind`=4 AND `side`=%s AND `market_id`=%s AND `item_config_id`=%s "
+                "AND `currency_type`=%s AND `status`=3 AND `on_book`=1 AND `filled_quantity`<`quantity` "
+                f"ORDER BY `unit_price` {order} LIMIT %s) AS best "
+                f"GROUP BY `unit_price` ORDER BY `unit_price` {order} LIMIT %s",
+                (
+                    side,
+                    int(market_id),
+                    int(item_config_id),
+                    int(currency_type),
+                    _MARKET_DEPTH_SCAN_ROWS,
+                    MARKET_DEPTH_LEVELS,
+                ),
+            )
+            return [(int(r[0]), int(r[1])) for r in rows]
+
+        return await side_depth(2, "ASC"), await side_depth(1, "DESC")
 
     async def browse_commerce_offers(self, kind: int, after_id: int, now_ms: int, limit: int) -> list[Message]:
         rows = await self._query(
@@ -1144,21 +1360,25 @@ class SqlTradeStore(TradeStoreBase):
         )
         return [_scan_commerce(self.protocol, r) for r in rows]
 
-    async def list_due_commerce(self, now_ms: int, limit: int) -> list[Message]:
+    async def list_due_commerce(
+        self, now_ms: int, limit: int, owned_shards: frozenset[int] | None = None
+    ) -> list[Message]:
+        shard_sql, shards = work_shard_filter("`work_shard`", owned_shards)
         rows = await self._query(
             f"SELECT {_COMMERCE_COLUMNS} FROM `trade_commerce` "
-            f"WHERE `status` IN ({_DUE_STATUSES_SQL}) AND `updated_ms`<=%s "
+            f"WHERE `status` IN ({_DUE_STATUSES_SQL}) AND `updated_ms`<=%s AND {shard_sql} "
             "ORDER BY `updated_ms`,`commerce_id` LIMIT %s",
-            (int(now_ms), int(limit)),
+            (int(now_ms), *shards, int(limit)),
         )
         return [_scan_commerce(self.protocol, r) for r in rows]
 
     async def list_manual_commerce(self, after_updated_ms: int, after_id: int, limit: int) -> list[Message]:
+        shard_sql, shards = work_shard_filter("`work_shard`")
         rows = await self._query(
             f"SELECT {_COMMERCE_COLUMNS} FROM `trade_commerce` "
-            "WHERE `status`=10 AND (`updated_ms`>%s OR (`updated_ms`=%s AND `commerce_id`>%s)) "
+            f"WHERE {shard_sql} AND `status`=10 AND (`updated_ms`>%s OR (`updated_ms`=%s AND `commerce_id`>%s)) "
             "ORDER BY `updated_ms`,`commerce_id` LIMIT %s",
-            (int(after_updated_ms), int(after_updated_ms), int(after_id), int(limit)),
+            (*shards, int(after_updated_ms), int(after_updated_ms), int(after_id), int(limit)),
         )
         return [_scan_commerce(self.protocol, r) for r in rows]
 
@@ -1189,10 +1409,10 @@ class SqlTradeStore(TradeStoreBase):
             await conn.commit()
             return cid
 
-    async def read_leg_outcome(self, op_id: int) -> LegOutcome | None:
+    async def read_leg_outcome(self, op_id: int, player_id: int) -> LegOutcome | None:
         async with self._pool.acquire() as conn:
             async with conn.cursor() as cur:
-                outcome = await _sql_read_leg_outcome(cur, op_id)
+                outcome = await _sql_read_leg_outcome(cur, op_id, player_id)
             await conn.commit()
             return outcome
 
@@ -1234,25 +1454,23 @@ class SqlTradeStore(TradeStoreBase):
         limit: int,
         fresh_only: bool,
         owned_shards: frozenset[int] | None,
-    ) -> list[int]:
+    ) -> list[tuple[int, int]]:
         cmp_op = "<" if fresh_only else ">="
         args: list = [OP_STATUS_PENDING, int(now_ms), int(now_ms), FRESH_ATTEMPT_LIMIT]
         shard_sql = ""
         if owned_shards is not None:
-            if not owned_shards:
-                return []
-            holders = ",".join(["%s"] * len(owned_shards))
-            shard_sql = f" AND MOD(`player_id`,64) IN ({holders})"
-            args.extend(sorted(owned_shards))
+            shard_cond, shards = work_shard_filter("MOD(`player_id`,64)", owned_shards)
+            shard_sql = f" AND {shard_cond}"
+            args.extend(shards)
         args.append(int(limit))
         rows = await self._query(
-            f"SELECT `op_id` FROM `trade_asset_op` "
+            f"SELECT `op_id`,`player_id` FROM `trade_asset_op` "
             f"WHERE `status`=%s AND `next_attempt_ms`<=%s AND `lease_until_ms`<%s "
             f"AND `attempts`{cmp_op}%s{shard_sql} "
             f"ORDER BY `next_attempt_ms` ASC,`op_id` ASC LIMIT %s",
             args,
         )
-        return [int(r[0]) for r in rows]
+        return [(int(r[0]), int(r[1])) for r in rows]
 
     async def list_due_ops(
         self,
@@ -1260,8 +1478,8 @@ class SqlTradeStore(TradeStoreBase):
         limit: int,
         *,
         owned_shards: frozenset[int] | None = None,
-    ) -> list[int]:
-        """两段式到期扫描（attempts < 3 优先），防止老行饿死新托管指令。"""
+    ) -> list[tuple[int, int]]:
+        """两段式到期扫描（attempts < 3 优先），防止老行饿死新托管指令。返回完整主键 (op_id, player_id)。"""
         if limit <= 0:
             return []
         fresh = await self._list_due_segment(now_ms, limit, True, owned_shards)
@@ -1269,15 +1487,118 @@ class SqlTradeStore(TradeStoreBase):
             return fresh
         aged = await self._list_due_segment(now_ms, limit - len(fresh), False, owned_shards)
         seen = set(fresh)
-        for oid in aged:
-            if oid not in seen:
-                fresh.append(oid)
-                seen.add(oid)
+        for key in aged:
+            if key not in seen:
+                fresh.append(key)
+                seen.add(key)
         return fresh
+
+    async def list_pending_ops(self, player_id: int, limit: int) -> list[int]:
+        """这名玩家没了结的指令号，落地唤醒用。不看下次投递时刻和租约：唤醒就是要提前，租约由随后的认领判。"""
+        rows = await self._query(
+            "SELECT `op_id` FROM `trade_asset_op` WHERE `player_id`=%s AND `status`=%s "
+            "ORDER BY `stream`,`stream_epoch`,`seq` LIMIT %s",
+            (int(player_id), OP_STATUS_PENDING, int(limit)),
+        )
+        return [int(r[0]) for r in rows]
+
+    async def list_abandon_candidates(self, created_before_ms: int, after_op_id: int, limit: int) -> list[tuple[int, int]]:
+        """自动放弃的候选：挂了很久还没终结的扣款指令，按 op_id 翻页。只给候选，认领之后再逐行核证据。"""
+        rows = await self._query(
+            "SELECT `op_id`,`player_id` FROM `trade_asset_op` WHERE `status`=%s AND `stream`=%s AND `tx_type`<>%s "
+            "AND `created_ms`<%s AND `op_id`>%s ORDER BY `op_id` LIMIT %s",
+            (
+                OP_STATUS_PENDING, ASSET_STREAM_TRADE_DEBIT, TX_PAYMENT_REVERSAL,
+                int(created_before_ms), int(after_op_id), int(limit),
+            ),
+        )
+        return [(int(r[0]), int(r[1])) for r in rows]
+
+    async def abandon_op(self, op: PendingAssetOp, now_ms: int) -> None:
+        """带租约令牌终结成 ABANDONED；令牌对不上抛 AssetOpLeaseLostError。"""
+        check_abandonable(op)
+        if not await self._close_op(op.op_id, op.player_id, now_ms, _SQL_ABANDON_ASSET_OP, (
+                OP_STATUS_ABANDONED, int(now_ms), int(now_ms), op.op_id, op.player_id, OP_STATUS_PENDING, op.lease_token)):
+            raise AssetOpLeaseLostError(f"asset op lease lost op_id={op.op_id}")
+
+    async def _close_op(self, op_id: int, player_id: int, now_ms: int, sql: str, args: Sequence) -> bool:
+        """不是 scene 给的结局（自动放弃、人工判定），所以不置 durable、不改 last_outcome。写成了就叫醒它所属的合同。"""
+        async def _tx(tx: TradeTx) -> int | None:
+            assert isinstance(tx, _SqlTx)
+            await tx._cur.execute(_SQL_LOCK_ASSET_OP, (op_id, player_id))
+            await tx._cur.execute(sql, args)
+            if tx._cur.rowcount != 1:
+                return None
+            await tx._cur.execute(
+                "SELECT `ref_kind`,`ref_id` FROM `trade_asset_op` WHERE `op_id`=%s AND `player_id`=%s",
+                (op_id, player_id),
+            )
+            ref_kind, ref_id = await tx._cur.fetchone()
+            return int(ref_id) if int(ref_kind) == OP_REF_KIND_ORDER else 0
+
+        wake_id = await self.run_tx(_tx)
+        if wake_id:
+            try:
+                await self.wake_commerce(wake_id, now_ms)
+            except Exception:
+                logger.error("trade wake commerce failed cid=%d op_id=%d", wake_id, op_id, exc_info=True)
+        return wake_id is not None
+
+    # -- 人工处置（ops/repair.py） ----------------------------------------------------------------
+    async def find_op(self, op_id: int) -> Message | None:
+        """人工入口只有 op_id，要看全部分区。读到两行说明 op_id 已不唯一：报错，不替人挑一行。"""
+        rows = await self._query(f"SELECT {_ASSET_OP_COLUMNS} FROM `trade_asset_op` WHERE `op_id`=%s LIMIT 2", (int(op_id),))
+        if len(rows) > 1:
+            raise StoreUnavailableError(f"trade_asset_op {op_id} belongs to more than one player")
+        return _scan_asset_op(self.protocol, rows[0]) if rows else None
+
+    async def list_stuck_ops(self, created_before_ms: int, limit: int) -> list[Message]:
+        rows = await self._query(
+            f"SELECT {_ASSET_OP_COLUMNS} FROM `trade_asset_op` WHERE `status`=%s AND `created_ms`<%s "
+            "ORDER BY `created_ms`,`op_id` LIMIT %s", (OP_STATUS_PENDING, int(created_before_ms), int(limit)))
+        return [_scan_asset_op(self.protocol, row) for row in rows]
+
+    async def resolve_op_if_quiet(self, row: Message, final_status: int, operator: str, reason: str, now_ms: int) -> bool:
+        """按人的判定终结。``row`` 是读证据时的那一行，之后变过就写不成，返回 False。"""
+        return await self._close_op(row.op_id, row.player_id, now_ms, _SQL_RESOLVE_ASSET_OP_IF_QUIET, (
+            final_status, operator, reason, now_ms, now_ms, row.op_id, row.player_id, OP_STATUS_PENDING,
+            row.lease_until_ms, row.last_send_ms, row.attempts))
+
+    async def release_op_lease(self, op: PendingAssetOp, now_ms: int) -> None:
+        """这一轮不放弃：只还租约，不动 attempts / next_attempt_ms / last_send_ms。行已被接管就没有可还的。"""
+        async with self._pool.acquire() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "UPDATE `trade_asset_op` SET `lease_until_ms`=0,`updated_ms`=%s "
+                "WHERE `op_id`=%s AND `player_id`=%s AND `status`=%s AND `lease_token`=%s",
+                (int(now_ms), op.op_id, op.player_id, OP_STATUS_PENDING, op.lease_token),
+            )
+            await conn.commit()
+
+    async def cleanup_terminal_ops(self, cutoff_ms: int, owned_shards: frozenset[int] | None = None) -> int:
+        """删终结早于 cutoff_ms 的资产指令，只删 owned_shards 那几片玩家的，至多一批，返回删了几行。
+
+        未决的永不删；部分到账的留作人工补偿的依据；合同的指令要等合同不再读它、收据也确认过才删。
+        """
+        mine, shards = mod_shard_filter("`player_id`", owned_shards)
+        keys = await self._query(
+            f"SELECT `op_id`,`player_id` FROM `trade_asset_op` WHERE {_CLEARABLE_ASSET_OP} AND {mine} LIMIT %s",
+            (int(cutoff_ms), *shards, CLEANUP_BATCH_ROWS),
+        )
+        deleted = 0
+        async with self._pool.acquire() as conn, conn.cursor() as cur:
+            for op_id, player_id in keys:
+                await cur.execute(
+                    f"DELETE FROM `trade_asset_op` WHERE `op_id`=%s AND `player_id`=%s AND {_CLEARABLE_ASSET_OP}",
+                    (int(op_id), int(player_id), int(cutoff_ms)),
+                )
+                deleted += cur.rowcount
+                await conn.commit()  # 一行一提交：每次只锁这一行
+        return deleted
 
     async def claim_op(
         self,
         op_id: int,
+        player_id: int,
         now_ms: int,
         lease_until_ms: int,
         poison_until_ms: int,
@@ -1287,15 +1608,23 @@ class SqlTradeStore(TradeStoreBase):
             async with conn.cursor() as cur:
                 await cur.execute(
                     _SQL_CLAIM_ASSET_OP,
-                    (int(lease_until_ms), int(token), int(now_ms), int(op_id), OP_STATUS_PENDING, int(now_ms)),
+                    (
+                        int(lease_until_ms),
+                        int(token),
+                        int(now_ms),
+                        int(op_id),
+                        int(player_id),
+                        OP_STATUS_PENDING,
+                        int(now_ms),
+                    ),
                 )
                 affected = cur.rowcount
             await conn.commit()
         if affected != 1:
             return None
         row = await self._query_one(
-            f"SELECT {_ASSET_OP_COLUMNS} FROM `trade_asset_op` WHERE `op_id`=%s",
-            (int(op_id),),
+            f"SELECT {_ASSET_OP_COLUMNS} FROM `trade_asset_op` WHERE `op_id`=%s AND `player_id`=%s",
+            (int(op_id), int(player_id)),
         )
         if row is None:
             return None
@@ -1303,18 +1632,18 @@ class SqlTradeStore(TradeStoreBase):
         try:
             return _op_from_record(self.protocol, rec, token)
         except AssetOpPoisonRowError:
-            await self._mark_poison(op_id, token, now_ms, poison_until_ms)
+            await self._mark_poison(op_id, player_id, token, now_ms, poison_until_ms)
             raise
 
-    async def _mark_poison(self, op_id: int, token: int, now_ms: int, poison_until_ms: int) -> None:
+    async def _mark_poison(self, op_id: int, player_id: int, token: int, now_ms: int, poison_until_ms: int) -> None:
         async def _tx(tx: TradeTx) -> None:
             assert isinstance(tx, _SqlTx)
-            await tx._cur.execute(_SQL_LOCK_ASSET_OP, (int(op_id),))
+            await tx._cur.execute(_SQL_LOCK_ASSET_OP, (int(op_id), int(player_id)))
             if await tx._cur.fetchone() is None:
                 return
             await tx._cur.execute(
                 _SQL_POISON_ASSET_OP,
-                (int(poison_until_ms), int(now_ms), int(op_id), int(token), OP_STATUS_PENDING),
+                (int(poison_until_ms), int(now_ms), int(op_id), int(player_id), int(token), OP_STATUS_PENDING),
             )
 
         try:
@@ -1334,7 +1663,7 @@ class SqlTradeStore(TradeStoreBase):
     ) -> None:
         async def _tx(tx: TradeTx) -> None:
             assert isinstance(tx, _SqlTx)
-            await tx._cur.execute(_SQL_LOCK_ASSET_OP, (op.op_id,))
+            await tx._cur.execute(_SQL_LOCK_ASSET_OP, (op.op_id, op.player_id))
             if await tx._cur.fetchone() is None:
                 raise AssetOpLeaseLostError(f"asset op vanished op_id={op.op_id}")
             await tx._cur.execute(
@@ -1348,6 +1677,7 @@ class SqlTradeStore(TradeStoreBase):
                     0 if local else 1,
                     int(now_ms),
                     op.op_id,
+                    op.player_id,
                     OP_STATUS_PENDING,
                     op.lease_token,
                 ),
@@ -1374,12 +1704,12 @@ class SqlTradeStore(TradeStoreBase):
 
         async def _tx(tx: TradeTx) -> tuple[bool, int]:
             assert isinstance(tx, _SqlTx)
-            await tx._cur.execute(_SQL_LOCK_ASSET_OP, (op.op_id,))
+            await tx._cur.execute(_SQL_LOCK_ASSET_OP, (op.op_id, op.player_id))
             if await tx._cur.fetchone() is None:
                 return False, 0
             await tx._cur.execute(
-                "SELECT `ref_kind`,`ref_id`,`stream` FROM `trade_asset_op` WHERE `op_id`=%s",
-                (op.op_id,),
+                "SELECT `ref_kind`,`ref_id`,`stream` FROM `trade_asset_op` WHERE `op_id`=%s AND `player_id`=%s",
+                (op.op_id, op.player_id),
             )
             meta = await tx._cur.fetchone()
             ref_kind, ref_id, stream = int(meta[0]), int(meta[1]), int(meta[2])
@@ -1394,6 +1724,7 @@ class SqlTradeStore(TradeStoreBase):
                     int(now_ms),
                     int(now_ms),
                     op.op_id,
+                    op.player_id,
                     OP_STATUS_PENDING,
                 ),
             )
@@ -1402,8 +1733,9 @@ class SqlTradeStore(TradeStoreBase):
             if snapshot is not None and final_status == OP_STATUS_APPLIED and stream == ASSET_STREAM_TRADE_DEBIT:
                 snap_bytes = snapshot.SerializeToString(deterministic=True)
                 await tx._cur.execute(
-                    "UPDATE `trade_asset_op` SET `escrow_snapshot`=UNHEX(%s),`receipt_ack_pending`=1 WHERE `op_id`=%s",
-                    (snap_bytes.hex(), op.op_id),
+                    "UPDATE `trade_asset_op` SET `escrow_snapshot`=UNHEX(%s),`receipt_ack_pending`=1 "
+                    "WHERE `op_id`=%s AND `player_id`=%s",
+                    (snap_bytes.hex(), op.op_id, op.player_id),
                 )
             wake_id = ref_id if ref_kind == OP_REF_KIND_ORDER else 0
             return True, wake_id
@@ -1416,12 +1748,15 @@ class SqlTradeStore(TradeStoreBase):
                 logger.error("trade post-finalize wake commerce failed cid=%d op_id=%d", wake_cid, op.op_id, exc_info=True)
         return finalized
 
-    async def list_ack_due_ops(self, after_op_id: int, limit: int) -> list[PendingAssetOp | tuple[int, None]]:
+    async def list_ack_due_ops(
+        self, after_op_id: int, limit: int, owned_shards: frozenset[int] | None = None
+    ) -> list[PendingAssetOp | tuple[int, None]]:
+        mine, shards = mod_shard_filter("`player_id`", owned_shards)
         rows = await self._query(
             "SELECT `op_id`,`player_id`,`stream`,`stream_epoch`,`seq`,`tx_type`,`payload` "
             "FROM `trade_asset_op` WHERE `receipt_ack_pending`=1 AND `status`=2 AND `durable`=1 "
-            "AND `op_id`>%s ORDER BY `op_id` LIMIT %s",
-            (int(after_op_id), int(limit)),
+            f"AND `op_id`>%s AND {mine} ORDER BY `op_id` LIMIT %s",
+            (int(after_op_id), *shards, int(limit)),
         )
         out: list[PendingAssetOp | tuple[int, None]] = []
         for r in rows:
@@ -1441,232 +1776,21 @@ class SqlTradeStore(TradeStoreBase):
                 out.append((int(r[0]), None))
         return out
 
-    async def mark_op_acked(self, op_id: int) -> None:
+    async def mark_op_acked(self, op_id: int, player_id: int) -> None:
         async with self._pool.acquire() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
-                    "UPDATE `trade_asset_op` SET `receipt_ack_pending`=0 WHERE `op_id`=%s AND `status`=2 AND `durable`=1",
-                    (int(op_id),),
+                    "UPDATE `trade_asset_op` SET `receipt_ack_pending`=0 "
+                    "WHERE `op_id`=%s AND `player_id`=%s AND `status`=2 AND `durable`=1",
+                    (int(op_id), int(player_id)),
                 )
             await conn.commit()
 
     # -- 卖家信用、近 7 日成交参考价与当面交易单日流出（对齐 Go seller_credit_sql.go / reference_price.go / player_trade_guard.go） --
 
-    async def get_credit_profile(self, key: SellerCreditKey) -> SellerCreditProfile | None:
-        row = await self._query_one(
-            f"SELECT {_SELLER_CREDIT_COLUMNS} FROM `trade_seller_credit` "
-            "WHERE `seller_player_id`=%s AND `owner_revision`=%s",
-            (int(key.seller_player_id), int(key.owner_revision)),
-        )
-        if row is None:
-            return None
-        known_raw = _to_str(row[16])
-        known: tuple[str, ...] = ()
-        if known_raw:
-            try:
-                parsed = json.loads(known_raw)
-                if isinstance(parsed, list):
-                    known = tuple(str(x) for x in parsed)
-            except Exception:
-                known = ()
-        return SellerCreditProfile(
-            seller_player_id=int(row[0]),
-            owner_revision=int(row[1]),
-            owner_account=_to_str(row[2]),
-            ownership_changed=bool(row[3]),
-            ownership_changed_at_ms=int(row[4]),
-            epoch_started_at_ms=int(row[5]),
-            completed_orders=int(row[6]),
-            positive_reviews=int(row[7]),
-            neutral_reviews=int(row[8]),
-            negative_reviews=int(row[9]),
-            violation_count=int(row[10]),
-            env_credit_cleared=bool(row[11]),
-            env_reset_count=int(row[12]),
-            last_env_changed_at_ms=int(row[13]),
-            last_ip=_to_str(row[14]),
-            last_device_id=_to_str(row[15]),
-            known_devices=known,
-            credit_score=int(row[17]),
-            star_rating_tenths=int(row[18]),
-            positive_rate_bps=int(row[19]),
-            risk_tier=_to_str(row[20]),
-        )
-
-    async def has_prior_credit_epoch(self, seller_player_id: int, current_revision: int) -> bool:
-        row = await self._query_one(
-            "SELECT 1 FROM `trade_seller_credit` WHERE `seller_player_id`=%s AND `owner_revision`<%s LIMIT 1",
-            (int(seller_player_id), int(current_revision)),
-        )
-        return row is not None
-
-    async def save_credit_profile(self, profile: SellerCreditProfile) -> None:
-        known_json = json.dumps(list(profile.known_devices), ensure_ascii=False) if profile.known_devices else "[]"
-        now = self.now_ms()
-        async with self._pool.acquire() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(
-                    f"INSERT INTO `trade_seller_credit` ({_SELLER_CREDIT_COLUMNS}) "
-                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
-                    "ON DUPLICATE KEY UPDATE "
-                    "`owner_account`=VALUES(`owner_account`),`ownership_changed`=VALUES(`ownership_changed`),"
-                    "`ownership_changed_at_ms`=VALUES(`ownership_changed_at_ms`),"
-                    "`epoch_started_at_ms`=VALUES(`epoch_started_at_ms`),"
-                    "`completed_orders`=VALUES(`completed_orders`),`positive_reviews`=VALUES(`positive_reviews`),"
-                    "`neutral_reviews`=VALUES(`neutral_reviews`),`negative_reviews`=VALUES(`negative_reviews`),"
-                    "`violation_count`=VALUES(`violation_count`),`env_credit_cleared`=VALUES(`env_credit_cleared`),"
-                    "`env_reset_count`=VALUES(`env_reset_count`),`last_env_changed_at_ms`=VALUES(`last_env_changed_at_ms`),"
-                    "`last_ip`=VALUES(`last_ip`),`last_device_id`=VALUES(`last_device_id`),"
-                    "`known_devices_json`=VALUES(`known_devices_json`),`credit_score`=VALUES(`credit_score`),"
-                    "`star_rating_tenths`=VALUES(`star_rating_tenths`),`positive_rate_bps`=VALUES(`positive_rate_bps`),"
-                    "`risk_tier`=VALUES(`risk_tier`),`updated_ms`=VALUES(`updated_ms`)",
-                    (
-                        int(profile.seller_player_id),
-                        int(profile.owner_revision),
-                        str(profile.owner_account),
-                        1 if profile.ownership_changed else 0,
-                        int(profile.ownership_changed_at_ms),
-                        int(profile.epoch_started_at_ms),
-                        int(profile.completed_orders),
-                        int(profile.positive_reviews),
-                        int(profile.neutral_reviews),
-                        int(profile.negative_reviews),
-                        int(profile.violation_count),
-                        1 if profile.env_credit_cleared else 0,
-                        int(profile.env_reset_count),
-                        int(profile.last_env_changed_at_ms),
-                        str(profile.last_ip),
-                        str(profile.last_device_id),
-                        known_json,
-                        int(profile.credit_score),
-                        int(profile.star_rating_tenths),
-                        int(profile.positive_rate_bps),
-                        str(profile.risk_tier),
-                        int(now),
-                    ),
-                )
-            await conn.commit()
-
-    async def mark_seller_order_completed(self, order_id: str, key: SellerCreditKey) -> bool:
-        rec_id = await self._next_credit_id()
-        now = self.now_ms()
-        async with self._pool.acquire() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(
-                    "INSERT IGNORE INTO `trade_seller_completed_order` "
-                    "(`record_id`,`order_id`,`seller_player_id`,`owner_revision`,`created_ms`) "
-                    "VALUES (%s,%s,%s,%s,%s)",
-                    (int(rec_id), str(order_id), int(key.seller_player_id), int(key.owner_revision), int(now)),
-                )
-                inserted = cur.rowcount == 1
-            await conn.commit()
-        return inserted
-
-    async def get_seller_review_by_order(self, order_id: str) -> SellerReviewRecord | None:
-        row = await self._query_one(
-            "SELECT `order_id`,`seller_player_id`,`seller_owner_revision`,`buyer_player_id`,"
-            "`buyer_account`,`buyer_ip`,`buyer_device_id`,`rating`,`counted_for_score`,`comment`,`created_ms` "
-            "FROM `trade_seller_review` WHERE `order_id`=%s",
-            (str(order_id),),
-        )
-        if row is None:
-            return None
-        return SellerReviewRecord(
-            order_id=_to_str(row[0]),
-            seller_player_id=int(row[1]),
-            seller_owner_revision=int(row[2]),
-            buyer_player_id=int(row[3]),
-            buyer_account=_to_str(row[4]),
-            buyer_ip=_to_str(row[5]),
-            buyer_device_id=_to_str(row[6]),
-            rating=int(row[7]),
-            counted_for_score=bool(row[8]),
-            comment=_to_str(row[9]),
-            created_at_ms=int(row[10]),
-        )
-
-    async def count_pair_scored_reviews(
-        self,
-        key: SellerCreditKey,
-        buyer_key: str,
-        buyer_ip: str,
-        buyer_device_id: str,
-        since_ms: int,
-        now_ms: int,
-    ) -> int:
-        row = await self._query_one(
-            "SELECT COUNT(*) FROM `trade_seller_review` "
-            "WHERE `seller_player_id`=%s AND `seller_owner_revision`=%s AND `counted_for_score`=1 "
-            "AND `created_ms`>=%s AND `created_ms`<=%s "
-            "AND (`buyer_account`=%s OR (%s<>'' AND `buyer_ip`=%s) OR (%s<>'' AND `buyer_device_id`=%s))",
-            (
-                int(key.seller_player_id),
-                int(key.owner_revision),
-                int(since_ms),
-                int(now_ms),
-                str(buyer_key),
-                str(buyer_ip),
-                str(buyer_ip),
-                str(buyer_device_id),
-                str(buyer_device_id),
-            ),
-        )
-        return int(row[0] or 0) if row is not None else 0
-
-    async def save_seller_review(self, rec: SellerReviewRecord) -> None:
-        review_id = await self._next_credit_id()
-        async with self._pool.acquire() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(
-                    "INSERT INTO `trade_seller_review` "
-                    "(`review_id`,`order_id`,`seller_player_id`,`seller_owner_revision`,`buyer_player_id`,"
-                    "`buyer_account`,`buyer_ip`,`buyer_device_id`,`rating`,`counted_for_score`,`comment`,`created_ms`) "
-                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-                    (
-                        int(review_id),
-                        str(rec.order_id),
-                        int(rec.seller_player_id),
-                        int(rec.seller_owner_revision),
-                        int(rec.buyer_player_id),
-                        str(rec.buyer_account),
-                        str(rec.buyer_ip),
-                        str(rec.buyer_device_id),
-                        int(rec.rating),
-                        1 if rec.counted_for_score else 0,
-                        str(rec.comment),
-                        int(rec.created_at_ms),
-                    ),
-                )
-            await conn.commit()
-
-    async def has_seller_violation(self, case_id: str) -> bool:
-        row = await self._query_one(
-            "SELECT 1 FROM `trade_seller_violation` WHERE `case_id`=%s LIMIT 1",
-            (str(case_id),),
-        )
-        return row is not None
-
-    async def save_seller_violation(self, rec: SellerViolationRecord) -> None:
-        violation_id = await self._next_credit_id()
-        async with self._pool.acquire() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(
-                    "INSERT INTO `trade_seller_violation` "
-                    "(`violation_id`,`case_id`,`order_id`,`seller_player_id`,`seller_owner_revision`,"
-                    "`seller_account`,`reason`,`recorded_ms`) "
-                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
-                    (
-                        int(violation_id),
-                        str(rec.case_id),
-                        str(rec.order_id),
-                        int(rec.seller_player_id),
-                        int(rec.seller_owner_revision),
-                        str(rec.seller_account),
-                        str(rec.reason),
-                        int(rec.recorded_at_ms),
-                    ),
-                )
-            await conn.commit()
+    async def get_credit_profile(self, seller_player_id: int) -> SellerCreditProfile | None:
+        row = await self._query_one(_SQL_READ_SELLER_CREDIT, (int(seller_player_id),))
+        return None if row is None else _scan_seller_credit(row)
 
     async def list_settled_market_fills(
         self,
@@ -1677,10 +1801,10 @@ class SqlTradeStore(TradeStoreBase):
         limit: int = MAX_REFERENCE_SCAN_ROWS,
     ) -> list[MarketFillSample]:
         rows = await self._query(
-            "SELECT `unit_price`,`quantity`,`updated_ms`,`workflow_proto` FROM `trade_commerce` "
-            "WHERE `kind`=4 AND `side`=0 AND `status`=%s AND `item_config_id`=%s AND `currency_type`=%s "
-            "AND `updated_ms`>=%s AND `updated_ms`<=%s ORDER BY `updated_ms` DESC,`commerce_id` DESC LIMIT %s",
-            (COMMERCE_SETTLED, int(item_config_id), int(currency_type), int(floor_ms), int(now_ms), int(limit)),
+            "SELECT `unit_price`,`quantity`,`fill_settled_ms`,`workflow_proto` FROM `trade_commerce` "
+            "WHERE `item_config_id`=%s AND `currency_type`=%s AND `fill_settled_ms`>=%s AND `fill_settled_ms`<=%s "
+            "AND `kind`=4 AND `side`=0 AND `status`=%s ORDER BY `fill_settled_ms` DESC,`commerce_id` DESC LIMIT %s",
+            (int(item_config_id), int(currency_type), int(floor_ms), int(now_ms), COMMERCE_SETTLED, int(limit)),
         )
         samples: list[MarketFillSample] = []
         for row in rows:
@@ -1713,11 +1837,11 @@ class SqlTradeStore(TradeStoreBase):
         currency_type: int,
         day_start_ms: int,
     ) -> int:
-        async def _sum_side(col: str, *, as_seller: bool) -> int:
+        async def _sum_side(side: str, *, as_seller: bool) -> int:
             rows = await self._query(
                 f"SELECT `workflow_proto` FROM `trade_commerce` "
-                f"WHERE `{col}`=%s AND `kind`=2 AND `status` IN (1,3,4,5,10,11) AND `created_ms`>=%s "
-                "ORDER BY `commerce_id` DESC LIMIT %s",
+                f"WHERE `{side}_player_id`=%s AND `{side}_history_ms`>=%s AND `kind`=2 "
+                "AND `status` IN (1,3,4,5,10,11) ORDER BY `commerce_id` DESC LIMIT %s",
                 (int(player_id), int(day_start_ms), MAX_DAILY_PLAYER_TRADE_SCAN_ROWS),
             )
             if len(rows) >= MAX_DAILY_PLAYER_TRADE_SCAN_ROWS:
@@ -1730,6 +1854,6 @@ class SqlTradeStore(TradeStoreBase):
                 total = saturating_add_uint64(total, part)
             return total
 
-        seller_sum = await _sum_side("seller_player_id", as_seller=True)
-        buyer_sum = await _sum_side("buyer_player_id", as_seller=False)
+        seller_sum = await _sum_side("seller", as_seller=True)
+        buyer_sum = await _sum_side("buyer", as_seller=False)
         return saturating_add_uint64(seller_sum, buyer_sum)

@@ -1,14 +1,14 @@
 """mall_game 领域模型、状态常量、格式校验与业务异常定义。
 
 所有 JSON 字段命名与 Java ``mall_game`` 控制器/API 记录逐字一致（camelCase），
-保证现有 Python ``payment/mall_client.py``、``trade/mall_adapter.py`` 与 ``portal_mall_admin.py`` 零改造直连。
+保证现有 Python ``payment/mall_client.py``、``trade/mall_adapter.py`` 与 ``gm_admin/ops.py`` 零改造直连。
 """
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 # 金额与发放上限常量（与 Java CommerceStore / DeliveryStore 对齐）
 MAX_AMOUNT_MINOR = 9_000_000_000_000_000
@@ -19,8 +19,8 @@ INT64_MAX = 9_223_372_036_854_775_807
 UINT64_MAX = (1 << 64) - 1
 EXPIRY_GRACE_MS = 60_000
 
-# 存储合同戳（与 Java SchemaVerifier.STORAGE_CONTRACT 一致）
-STORAGE_CONTRACT = "mall-game-official-sku-v3-manual-resolution"
+# 存储合同戳（与 Java SchemaVerifier.STORAGE_CONTRACT 一致）：表结构一变就换，启动时与库里的种子行核对。
+STORAGE_CONTRACT = "mall-game-official-sku-v6-reversal-refund"
 
 # 订单状态编码（对应 oms_order.status）
 ORDER_STATUS_AWAITING_PAYMENT = 0
@@ -63,6 +63,20 @@ BOUND_OFFICIAL_REVERSAL_STATUSES = frozenset((
     ORDER_STATUS_REVERSED,
 ))
 
+# 扣回待办收到的结论 -> 订单状态
+REVERSAL_RECEIPT_STATES = {
+    "REVERSED": ORDER_STATUS_REVERSED,
+    "DELIVERED": ORDER_STATUS_DELIVERED,
+    "REFUND_PENDING": ORDER_STATUS_REFUND_PENDING,
+    "MANUAL": ORDER_STATUS_MANUAL,
+}
+
+
+def reversal_state_matches(revision: int, state: str) -> bool:
+    """结论必须与修订号相符：撤销（奇数）只能 REVERSED / MANUAL，恢复（偶数）只能 DELIVERED / REFUND_PENDING / MANUAL。"""
+    return state == "MANUAL" or (state == "REVERSED") == (revision % 2 == 1)
+
+
 # 付款事实
 FACT_PAID = "PAID"
 FACT_REVOKED = "REVOKED"
@@ -87,9 +101,11 @@ ALLOWED_CURRENCY_TYPES = frozenset((0, 1, 2))
 RMB_ASSET_KINDS = frozenset(("ITEMS", "CURRENCY", "PET", "CHARACTER"))
 
 # 人工处置动作集合
-MANUAL_ORDER_ACTIONS = frozenset(("RETRY_REVERSAL", "MARK_REVERSED", "MARK_DELIVERED", "CREATE_REFUND"))
+# 没有「标已交付」和「建退款」：发放到没到账只有交易的合同知道，商城只把待办交还交易收敛；付款被撤销是商城自己收到的渠道事实，所以留 MARK_REVERSED。
+MANUAL_ORDER_ACTIONS = frozenset(("RETRY_DELIVERY", "RETRY_REVERSAL", "MARK_REVERSED"))
 MANUAL_REFUND_ACTIONS = frozenset(("RETRY_REFUND", "MARK_REFUNDED", "MARK_REVOKED"))
-MANUAL_CONSIGNMENT_ACTIONS = frozenset(("RETURN_TO_SELLER", "UNFREEZE_INCOME", "FORFEIT_INCOME"))
+MANUAL_CONSIGNMENT_ACTIONS = frozenset(("RETRY_DELIVERY", "RETURN_TO_SELLER", "UNFREEZE_INCOME", "FORFEIT_INCOME"))
+INCOME_DISPUTE_ACTIONS = frozenset(("FREEZE_DISPUTE", "RELEASE_DISPUTE"))
 
 # 严格格式正则
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -103,6 +119,18 @@ PLAYER_ID_RE = re.compile(r"^[1-9][0-9]{0,19}$")
 ACTOR_RE = re.compile(r"^[a-z][a-z0-9-]{2,63}$")
 CLOSE_REASON_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 NON_NEG_INT_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
+CASE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
+
+
+class AdminCaller(NamedTuple):
+    """管理写命令是谁下的：签名主体，和后台带来的双人复核批准记录（只有本机开发才放行没带的）。"""
+
+    subject: str
+    approval: dict[str, Any] | None = None
+
+    def bind(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """批准记录也算进命令摘要：同一请求号换了批准人就是另一条命令。"""
+        return payload if self.approval is None else {**payload, "approval": self.approval}
 
 
 class CommerceError(Exception):
@@ -162,6 +190,53 @@ def validate_request_id(value: Any) -> str:
     if not isinstance(value, str) or not REQUEST_ID_RE.fullmatch(value):
         raise CommerceError(400, "INVALID_REQUEST_ID", "请求号非法")
     return value
+
+
+def validate_escrow_reference(value: Any) -> str:
+    """托管引用：交易发来的是 ``trade:<合同号>``，也收纯数字。"""
+    number = value.removeprefix("trade:") if isinstance(value, str) else value
+    validate_uint64_str(number, status=400, code="INVALID_RMB", message="人民币寄售或结算参数非法")
+    return value
+
+
+def validate_designated_buyer(account: str | None, seller_account: str) -> None:
+    if account is not None and validate_account(account) == seller_account:
+        raise CommerceError(409, "DESIGNATED_SELLER", "定向买家不能与卖家相同")
+
+
+def income_dispute_payload(
+    request_id: str, order_id: str, action: str, amount_fen: int, case_id: str, reason: str
+) -> dict[str, Any]:
+    """校验逐单争议冻结 / 释放的请求，回进命令摘要的请求体。"""
+    if (
+        not UUID_RE.fullmatch(order_id)
+        or action not in INCOME_DISPUTE_ACTIONS
+        or not 1 <= amount_fen <= MAX_AMOUNT_MINOR
+        or not CASE_ID_RE.fullmatch(case_id)
+    ):
+        raise CommerceError(400, "INVALID_INCOME_DISPUTE", "invalid income dispute request")
+    return {
+        "requestId": request_id, "orderId": order_id, "action": action,
+        "amountFen": amount_fen, "caseId": case_id, "reason": reason,
+    }
+
+
+def next_dispute_frozen(action: str, amount_fen: int, free_fen: int, frozen_fen: int) -> int:
+    """这次冻结 / 释放之后还冻着多少。只能冻没被提现预留、没出款、没没收的部分。"""
+    if action == "FREEZE_DISPUTE":
+        if free_fen < amount_fen:
+            raise CommerceError(
+                409, "INSUFFICIENT_INCOME",
+                "free seller income insufficient to freeze; funds may already be reserved or paid out",
+            )
+        return frozen_fen + amount_fen
+    if frozen_fen < amount_fen:
+        raise CommerceError(409, "DISPUTE_RELEASE_EXCEEDED", "dispute release exceeds currently frozen amount")
+    return frozen_fen - amount_fen
+
+
+def dispute_state(frozen_fen: int) -> str:
+    return f"DISPUTE_FROZEN:{frozen_fen}" if frozen_fen else "DISPUTE_RELEASED"
 
 
 def validate_proof(value: Any) -> str:
@@ -353,6 +428,11 @@ class Sku:
             "priceMinor": self.price_minor,
             "currency": self.currency,
             "available": self.stock - self.locked_stock,
+            # 每份的发放物，两种只有一种非 0；玩家看到的名字由客户端按编号拼，title 只是后台备注名
+            "itemConfigId": self.item_config_id,
+            "countPerUnit": self.count_per_unit,
+            "currencyType": self.currency_type,
+            "currencyAmount": self.currency_amount,
         }
 
 
@@ -496,6 +576,7 @@ class RmbConsignment:
     state: str
     current_order_sn: str | None
     created_ms: int
+    designated_buyer_account: str | None = None
 
     def to_dict(self, now_ms: int) -> dict[str, Any]:
         if self.state == "LISTED":
@@ -521,6 +602,7 @@ class RmbConsignment:
             "state": self.state,
             "phase": phase,
             "orderId": self.current_order_sn,
+            "designatedBuyerAccount": self.designated_buyer_account,
         }
 
 
@@ -553,6 +635,13 @@ class RmbIncome:
     paid_fen: int = 0
     forfeited_fen: int = 0
     available_ms: int = 0
+    dispute_frozen_fen: int = 0
+    dispute_case_id: str | None = None
+
+    @property
+    def free_fen(self) -> int:
+        """没被提现预留、没出款、没没收、也没因争议冻结的部分。"""
+        return self.net_fen - self.reserved_fen - self.paid_fen - self.forfeited_fen - self.dispute_frozen_fen
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -564,6 +653,8 @@ class RmbIncome:
             "paidFen": self.paid_fen,
             "availableMs": self.available_ms,
             "forfeitedFen": self.forfeited_fen,
+            "disputeFrozenFen": self.dispute_frozen_fen,
+            "disputeCaseId": self.dispute_case_id,
         }
 
 

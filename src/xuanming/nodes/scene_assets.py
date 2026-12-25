@@ -25,6 +25,8 @@ from ..data.asset_ledger import (
 )
 from ..data.asset_anomaly import AssetGain
 from ..data import client_request
+from ..metrics import Counter
+from .scene_equip_tables import equipment_table_problems
 from .scene_player import _bag, _scaled
 
 logger = logging.getLogger(__name__)
@@ -70,6 +72,11 @@ _WAREHOUSE_EXPAND_STEP = 20
 _WAREHOUSE_MAX_CAPACITY = 300
 _WAREHOUSE_EXPAND_PRICE_DIAMOND = 60
 _TX_AUCTION_RETURN = 30
+_TX_PAYMENT_REVERSAL = 31  # 真钱付款被渠道撤销后，把官方订单发放的东西扣回
+_TX_GUILD_BOUNTY_REFUND = 63
+_TX_GUILD_EMBLEM_REFUND = 64
+# 帮会流上不判获取封禁的两种退款（追杀令本金退还发布人、帮徽买断原额退回）：只许退回当初扣走的那一种货币。
+_GUILD_REFUND_TX = frozenset({_TX_GUILD_BOUNTY_REFUND, _TX_GUILD_EMBLEM_REFUND})
 CURRENCY_GOLD = 0
 CURRENCY_DIAMOND = 1
 CURRENCY_BIND_DIAMOND = 2
@@ -79,8 +86,8 @@ ALWAYS_BOUND_ITEM_IDS = frozenset({3404, 3405, 3408, 3409, 3410, 3421})
 SEALED_SKILL_BOOK_CONFIG_ID = 3414
 _RULES = {
     1: ("debit", (24, 41, 62)),
-    2: ("credit", (25, 26, 42, 43)),
-    3: ("debit", (1, 3, 4, 21)),
+    2: ("credit", (25, 26, 42, 43, _TX_GUILD_BOUNTY_REFUND, _TX_GUILD_EMBLEM_REFUND)),
+    3: ("debit", (1, 3, 4, _TX_PAYMENT_REVERSAL)),
     4: ("credit", (1, 4, 30)),
     5: ("credit", (2, 8, 9)),
     6: ("debit", (19,)),
@@ -107,6 +114,13 @@ ASSET_OP_VERSION_SKEW_NAMES: tuple[str, ...] = (
     "asset_config",
 )
 assert len(ASSET_OP_VERSION_SKEW_NAMES) == len(AssetOpVersionSkewWhere)
+_VERSION_SKEW = Counter(
+    "scene_asset_op_version_skew_total",
+    "Asset channel requests on this scene node since process start answered RETRY with kFeatureUnavailable because this version "
+    "cannot interpret them, by where.", {"where": ASSET_OP_VERSION_SKEW_NAMES})
+_OWNER_EPOCH_UNKNOWN = Counter(
+    "scene_asset_op_owner_epoch_unknown_total",
+    "Asset channel requests on this scene node since process start answered RETRY because the player's ownership epoch was never minted.")
 
 
 class SceneAssets(AssetInventory):
@@ -145,34 +159,20 @@ class SceneAssets(AssetInventory):
         self.anomaly = AssetAnomaly(
             self._is_current_player, emit_anomaly, journal_path=anomaly_journal_path,
         )
-        self._version_skew: list[int] = [0] * len(ASSET_OP_VERSION_SKEW_NAMES)
-        self._owner_epoch_unknown: int = 0
 
-    def _count_version_skew(self, where: AssetOpVersionSkewWhere) -> None:
-        self._version_skew[int(where)] += 1
+    @staticmethod
+    def _count_version_skew(where: AssetOpVersionSkewWhere) -> None:
+        _VERSION_SKEW.inc(where=ASSET_OP_VERSION_SKEW_NAMES[where])
 
-    def version_skew_count(self, where: AssetOpVersionSkewWhere) -> int:
+    @staticmethod
+    def version_skew_count(where: AssetOpVersionSkewWhere) -> int:
         """读取进程内指定资产通道版本错位累计计数。"""
-        return self._version_skew[int(where)]
+        return _VERSION_SKEW.value(where=ASSET_OP_VERSION_SKEW_NAMES[where])
 
-    def owner_epoch_unknown_count(self) -> int:
+    @staticmethod
+    def owner_epoch_unknown_count() -> int:
         """读取进程内因 owner_epoch 未铸造被拦截的资产请求累计计数。"""
-        return self._owner_epoch_unknown
-
-    def render_metrics(self) -> str:
-        """导出 Prometheus 文本格式资产通道指标（对齐 C++ PlayerAssetOpSystem::WriteMetrics）。"""
-        lines = [
-            "# HELP scene_asset_op_version_skew_total Asset channel requests on this scene node since process start answered RETRY with kFeatureUnavailable because this version cannot interpret them, by where.",
-            "# TYPE scene_asset_op_version_skew_total counter",
-        ]
-        for idx, name in enumerate(ASSET_OP_VERSION_SKEW_NAMES):
-            lines.append(f'scene_asset_op_version_skew_total{{where="{name}"}} {self._version_skew[idx]}')
-        lines.extend([
-            "# HELP scene_asset_op_owner_epoch_unknown_total Asset channel requests on this scene node since process start answered RETRY because the player's ownership epoch was never minted.",
-            "# TYPE scene_asset_op_owner_epoch_unknown_total counter",
-            f"scene_asset_op_owner_epoch_unknown_total {self._owner_epoch_unknown}",
-        ])
-        return "\n".join(lines) + "\n"
+        return _OWNER_EPOCH_UNKNOWN.value()
 
     async def close(self) -> None:
         await self.anomaly.close()
@@ -203,6 +203,12 @@ class SceneAssets(AssetInventory):
                 await self.anomaly.record(player, gain, timestamp)
 
         return committed
+
+    def validate_tables(self) -> bool:
+        problems = equipment_table_problems(self)
+        for problem in problems:
+            logger.error("Equipment table validation failed: %s", problem)
+        return not problems
 
     def grpc_methods(self) -> dict:
         return {
@@ -303,7 +309,7 @@ class SceneAssets(AssetInventory):
         if outcome is not None:
             return self._replay(stream, request, outcome)
         if not player.snapshot.owner_epoch:
-            self._owner_epoch_unknown += 1
+            _OWNER_EPOCH_UNKNOWN.inc()
             logger.warning(
                 "[AssetOp] blocked: owner_epoch unknown rpc=%s player_id=%s stream=%s seq=%s",
                 rpc, request.player_id, request.stream, request.seq,
@@ -434,15 +440,19 @@ class SceneAssets(AssetInventory):
             )
         if len(currencies) > 4 or len(grants) > 16 or len(guids) > 8 or len(instances) > 8:
             return False
-        if request.stream == 1:
+        # 帮会扣款与两种帮会退款：恰好一条货币，不带任何物品与宝宝。
+        if request.stream == 1 or request.tx_type in _GUILD_REFUND_TX:
             return self._single_currency(bundle) and not (instances or has_pet)
         if request.stream not in (3, 4) and (guids or instances or bundle.pet_id or has_pet):
             return False
         if rpc == "debit":
             if instances or has_pet or not (currencies or grants or guids or bundle.pet_id):
                 return False
+            # 官方发放什么就能扣回什么；其余按数量扣的只收可叠加的非装备，装备的强化、镶嵌只能随实例转走。
             return all(
-                item.count <= 4096 and (row is None or row.max_stack_size > 1 and not row.equip_kind)
+                item.count <= 4096 and (
+                    request.tx_type == _TX_PAYMENT_REVERSAL or row is None or row.max_stack_size > 1 and not row.equip_kind
+                )
                 for item in grants for row in (self.tables["Item"].get(item.config_id),)
             )
         if guids or bundle.pet_id or not (currencies or grants or instances or has_pet):
@@ -489,16 +499,52 @@ class SceneAssets(AssetInventory):
         if any(balance(data, entry.currency_type) < entry.amount for entry in bundle.currencies):
             return Outcome.REJECTED, INSUFFICIENT, False
         ids = set(bundle.item_uuids)
-        if ids or bundle.pet_id:
-            if not request.correlation_id:
+        quantities = {item.config_id: item.count for item in bundle.items}
+        reversal = request.tx_type == _TX_PAYMENT_REVERSAL and quantities and not ids
+        # 差额在认不出的新字段里（skew）或押在没结算的战斗里（held）都会自己消失：先把其余确定性检查跑完，再回重试。
+        skew = held = False
+        if reversal:
+            for config, needed in quantities.items():
+                row, order = self.tables["Item"].get(config), self._recall_order(data, config)
+                if sum(limit for _, limit in order) < needed:
+                    if any(not self.countable(item) for own, _ in order for _, item in own):
+                        skew = True
+                    elif held_item_count(data, config):
+                        held = True
+                    else:
+                        return Outcome.REJECTED, _INVALID_BUNDLE, False
+                    continue
+                removed, left = set(), needed
+                for own, limit in order:
+                    want = min(left, limit)
+                    if row.max_stack_size > 1 and not row.equip_kind:
+                        left -= self._drain(own, config, want)[0]
+                        removed.update(item.item_id for _, item in own if not item.size)
+                    else:
+                        picks = sorted(item.item_id for _, item in own if item.size == 1 and self.countable(item))[:want]
+                        removed.update(picks)
+                        left -= len(picks)
+                if left:
+                    return Outcome.REJECTED, _INVALID_BUNDLE, False
+                self._remove_ids(data.bag_component, removed)
+        elif quantities:
+            stored = {config: [item for _, item in self.entries(data.bag_component, 0) if item.config_id == config]
+                      for config in quantities}
+            if any(sum(item.size for item in stored[config]) < count for config, count in quantities.items()):
                 return Outcome.REJECTED, _INVALID_BUNDLE, False
+            skew = any(sum(item.size for item in stored[config] if self.countable(item)) < count
+                       for config, count in quantities.items())
+            # 只收可交易的：连绑定堆一起扣，自用道具就被洗成了可交易资产。
+            if not skew and any(count > self.total_tradable_count(data, config) for config, count in quantities.items()):
+                return Outcome.REJECTED, _INVALID_BUNDLE, False
+            held = any(count > self.removable_tradable_count(data, config) for config, count in quantities.items())
         if ids:
             entries = {item.item_id: item for _, item in self.entries(data.bag_component, 0)}
             removing = {}
             for guid in bundle.item_uuids:
                 item = entries.get(guid)
                 row = None if item is None else self.tables["Item"].get(item.config_id)
-                if row is None or row.max_stack_size != 1 or item.size != 1:
+                if row is None or row.max_stack_size != 1 or item.size != 1 or item.bound:
                     return Outcome.REJECTED, _INVALID_BUNDLE, False
                 if self.countable(item):
                     removing[item.config_id] = removing.get(item.config_id, 0) + item.size
@@ -508,8 +554,7 @@ class SceneAssets(AssetInventory):
                 snapshot.items.add(
                     item_uuid=guid, config_id=item.config_id, stack_size=item.size, instance_proto=payload,
                 )
-            if any(count > self.removable_count(data, config) for config, count in removing.items()):
-                return Outcome.RETRY, BAG_INSUFFICIENT, False
+            held |= any(count > self.removable_count(data, config) for config, count in removing.items())
         pet_index = None
         if bundle.pet_id:
             if data.pet_component.active_pet_id == bundle.pet_id:
@@ -531,26 +576,24 @@ class SceneAssets(AssetInventory):
                 break
             if pet_index is None:
                 return Outcome.REJECTED, _INVALID_BUNDLE, False
-        if bundle.items:
-            result = self.consume_items(data, {item.config_id: item.count for item in bundle.items})
-            if result == BAG_INSUFFICIENT:
-                return Outcome.REJECTED, _INVALID_BUNDLE, False
-            if result == FEATURE_UNAVAILABLE:
-                self._count_version_skew(AssetOpVersionSkewWhere.DEBIT)
-                logger.warning(
-                    "[AssetOp] metric=persist_version_skew where=asset_debit player_id=%s seq=%s correlation_id=%s",
-                    request.player_id, request.seq, request.correlation_id,
-                )
-                return Outcome.RETRY, result, False
+        if skew:
+            self._count_version_skew(AssetOpVersionSkewWhere.DEBIT)
+            logger.warning(
+                "[AssetOp] metric=persist_version_skew where=asset_debit player_id=%s seq=%s correlation_id=%s",
+                request.player_id, request.seq, request.correlation_id,
+            )
+            return Outcome.RETRY, FEATURE_UNAVAILABLE, False
+        if held:
+            logger.warning(
+                "[AssetOp] metric=asset_debit_items_held player_id=%s seq=%s correlation_id=%s",
+                request.player_id, request.seq, request.correlation_id,
+            )
+            return Outcome.RETRY, _IN_BATTLE, False
+        if quantities and not reversal:
+            result, _ = self.consume_items_tb(data, quantities, tradable_only=True)
             if result:
                 return Outcome.RETRY, result, False
-        if ids:
-            if any(count > self.removable_count(data, config) for config, count in removing.items()):
-                return Outcome.RETRY, BAG_INSUFFICIENT, False
-            for index in range(len(data.bag_component.items) - 1, -1, -1):
-                entry = data.bag_component.items[index]
-                if entry.bag_type == 0 and self.item(entry).item_id in ids:
-                    del data.bag_component.items[index]
+        self._remove_ids(data.bag_component, ids)
         if pet_index is not None:
             del data.pet_component.pets[pet_index]
         for entry in bundle.currencies:
@@ -561,7 +604,8 @@ class SceneAssets(AssetInventory):
 
     async def _apply_credit(self, data, request, gains):
         bundle = request.bundle
-        counts_as_gain = request.tx_type != _TX_AUCTION_RETURN
+        # 退回本人托管或付出过的资产不是新增获得，不判获取封禁。
+        counts_as_gain = request.tx_type != _TX_AUCTION_RETURN and request.tx_type not in _GUILD_REFUND_TX
         if counts_as_gain and (any(self.currency_blocked(data, value.currency_type) for value in bundle.currencies) or any(
             self.item_gain_blocked(data, item.config_id) for item in (*bundle.items, *bundle.item_instances)
         )):
@@ -653,45 +697,63 @@ class SceneAssets(AssetInventory):
         )
         return Outcome.APPLIED, _PARTIAL if error else 0, bool(error)
 
-    def _recall_items(self, data, request, snapshot):
-        item = request.bundle.items[0]
-        config, requested = item.config_id, item.count
-        # 召回跨多个背包和实例进行，预留期间保守重试，避免越过人物背包预留。
-        from ..data.asset_inventory import held_item_count
-        if held_item_count(data, config):
-            return Outcome.RETRY, BAG_INSUFFICIENT, False
+    def _recall_order(self, data, config):
+        """一种物品在全部包里的条目与最多能收走的数量，按收回次序：人物背包、仓库、临时格、动态包（按编号）、装备栏。
+
+        穿在身上的最后才动；押在没结算的战斗里的份额只占人物背包，不收。
+        """
         bag = data.bag_component
         groups = [[entry for entry in bag.items if entry.bag_type == kind] for kind in (0, 1, 3)]
         groups.extend(box.items for box in sorted(bag.dynamic_bags, key=lambda box: box.bag_id))
         groups.append([entry for entry in bag.items if entry.bag_type == 2])
-        ordered = [[(entry, self.item(entry)) for entry in entries] for entries in groups]
-        matching = [stored for entries in ordered for _, stored in entries if stored.config_id == config]
-        countable = sum(stored.size for stored in matching if not carries_unknown(stored))
-        if countable < requested and any(carries_unknown(stored) for stored in matching):
-            self._count_version_skew(AssetOpVersionSkewWhere.RECALL)
-            logger.warning(
-                "[AssetOp] metric=persist_version_skew where=asset_recall player_id=%s seq=%s correlation_id=%s config_id=%s",
-                request.player_id, request.seq, request.correlation_id, config,
-            )
-            return Outcome.RETRY, FEATURE_UNAVAILABLE, False
-        row = self.tables["Item"].get(config)
-        taken = 0
-        removed = set()
-        if row.max_stack_size > 1:
-            for entries in ordered:
-                taken += self._drain(entries, config, requested - taken)[0]
-                removed.update(stored.item_id for _, stored in entries if stored.size == 0 and stored.config_id == config)
-        else:
-            available = {
-                stored.item_id for stored in matching if stored.size == 1 and not carries_unknown(stored)
-            }
-            hints = [guid for guid in request.bundle.item_uuids if guid in available]
-            removed.update(hints[:requested])
-            taken = len(removed)
+        order = []
+        for entries in groups:
+            own = [(entry, self.item(entry)) for entry in entries if entry.instance.config_id == config]
+            order.append((own, sum(item.size for _, item in own if self.countable(item))))
+        order[0] = (order[0][0], max(0, order[0][1] - held_item_count(data, config)))
+        return order
+
+    @staticmethod
+    def _remove_ids(bag, ids) -> None:
         for entries in (bag.items, *(box.items for box in bag.dynamic_bags)):
             for index in range(len(entries) - 1, -1, -1):
-                if self.item(entries[index]).item_id in removed:
+                if entries[index].instance.item_id in ids:
                     del entries[index]
+
+    def _recall_items(self, data, request, snapshot):
+        """有多少收多少，差额记缺口。差额押在没结算的战斗里、或在认不出的新字段里时先不记账，等下次收全。"""
+        config, requested = request.bundle.items[0].config_id, request.bundle.items[0].count
+        order = self._recall_order(data, config)
+        if sum(limit for _, limit in order) < requested:
+            if any(not self.countable(item) for own, _ in order for _, item in own):
+                self._count_version_skew(AssetOpVersionSkewWhere.RECALL)
+                logger.warning(
+                    "[AssetOp] metric=persist_version_skew where=asset_recall player_id=%s seq=%s correlation_id=%s "
+                    "config_id=%s", request.player_id, request.seq, request.correlation_id, config,
+                )
+                return Outcome.RETRY, FEATURE_UNAVAILABLE, False
+            if held_item_count(data, config):
+                logger.warning(
+                    "[AssetOp] metric=asset_recall_items_held player_id=%s seq=%s correlation_id=%s config_id=%s",
+                    request.player_id, request.seq, request.correlation_id, config,
+                )
+                return Outcome.RETRY, _IN_BATTLE, False
+        taken, removed = 0, set()
+        if self.tables["Item"].get(config).max_stack_size > 1:
+            for own, limit in order:
+                taken += self._drain(own, config, min(requested - taken, limit))[0]
+                removed.update(item.item_id for _, item in own if not item.size)
+        else:
+            # 不可叠加的只收流水点名的那几件：同款的别的实例可能是正当得来、强化过的，毁了补不回来。
+            room = [limit for _, limit in order]
+            place = {item.item_id: index for index, (own, _) in enumerate(order) for _, item in own
+                     if item.size == 1 and self.countable(item)}
+            for guid in request.bundle.item_uuids:
+                if len(removed) < requested and guid in place and room[place[guid]]:
+                    room[place[guid]] -= 1
+                    removed.add(guid)
+            taken = len(removed)
+        self._remove_ids(data.bag_component, removed)
         snapshot.recall_lines.add(config_id=config, requested=requested, taken=taken, shortfall=requested - taken)
         return Outcome.APPLIED, 0, False
 
@@ -1104,7 +1166,7 @@ class SceneAssets(AssetInventory):
         """返回指定背包中指定物品的纯可交易总数量。"""
         return sum(
             item.size for _, item in self.entries(data.bag_component, bag_type)
-            if item.config_id == config and not item.bound
+            if item.config_id == config and not item.bound and self.countable(item)
         )
 
     def consume_items_tb(
@@ -1147,13 +1209,13 @@ class SceneAssets(AssetInventory):
                     skew = True
                     continue
                 return BAG_INSUFFICIENT, False
-            # 优先扣纯可交易堆，再扣绑定堆；任一扣到绑定堆即标 consumed_bound=True。
+            # 先扣绑定堆，把可交易堆留给玩家（同 C++ ItemStore::DrainStacks）；扣到绑定堆即标 consumed_bound=True。
             ordered = sorted(
                 (
                     (entry, item) for entry, item in matching
                     if self.countable(item) and (not tradable_only or not item.bound)
                 ),
-                key=lambda pair: (1 if pair[1].bound else 0, pair[0].pos, pair[1].acquire_seq, pair[1].item_id),
+                key=lambda pair: (not pair[1].bound, pair[0].pos, pair[1].acquire_seq, pair[1].item_id),
             )
             remaining = amount
             for entry, item in ordered:
@@ -1273,26 +1335,17 @@ class SceneAssets(AssetInventory):
                 out_sealed = info.sealed_skill_book
                 out_sealed.Clear()
                 out_sealed.skill_table_id = int(sealed.skill_table_id)
-                skill_row = self.tables["Skill"].get(sealed.skill_table_id)
-                if skill_row is not None:
-                    out_sealed.skill_name = skill_row.name
                 out_sealed.scroll_id = int(sealed.scroll_id)
-                if "SkillScrollCraft" in self.tables.tables and sealed.scroll_id:
-                    scroll_row = self.tables["SkillScrollCraft"].get(sealed.scroll_id)
-                    if scroll_row is not None:
-                        out_sealed.scroll_name = scroll_row.name
                 out_sealed.rarity_tier = int(sealed.rarity_tier)
-                if sealed.crafter_name:
-                    out_sealed.crafter_name = sealed.crafter_name
-                    info.crafter_name = sealed.crafter_name
-                if sealed.crafter_player_id:
-                    out_sealed.crafter_player_id = int(sealed.crafter_player_id)
-                    info.crafter_player_id = int(sealed.crafter_player_id)
+                out_sealed.crafter_name = info.crafter_name = sealed.crafter_name
+                out_sealed.crafter_player_id = info.crafter_player_id = int(sealed.crafter_player_id)
+                out_sealed.crafter_title_id = info.crafter_title_id = int(sealed.crafter_title_id)
             row = self.tables["Item"].get(stored.config_id)
             if row is not None and row.equip_kind and stored.HasField("equip"):
                 info.enhance_pity_count = int(stored.equip.enhance_pity_count)
                 info.crafter_name = stored.equip.crafter_name
                 info.crafter_player_id = int(stored.equip.crafter_player_id)
+                info.crafter_title_id = int(stored.equip.crafter_title_id)
                 profile = int(getattr(row, "equip_profile", 0))
                 if profile != 0:
                     max_lvl = self._max_enhance_level(profile)
@@ -1318,7 +1371,6 @@ class SceneAssets(AssetInventory):
                             preview.material_count = next_row.material_count
                             mat = self.tables["Item"].get(next_row.material_id)
                             if mat is not None:
-                                preview.material_name = mat.name
                                 preview.material_icon_key = mat.icon_key
                         extra_id = int(getattr(next_row, "extra_material_id", 0))
                         extra_count = int(getattr(next_row, "extra_material_count", 0))
@@ -1327,7 +1379,6 @@ class SceneAssets(AssetInventory):
                             preview.extra_material_count = extra_count
                             extra_mat = self.tables["Item"].get(extra_id)
                             if extra_mat is not None:
-                                preview.extra_material_name = extra_mat.name
                                 preview.extra_material_icon_key = extra_mat.icon_key
                         pity_limit = int(getattr(next_row, "pity_limit", 0))
                         cur_pity = int(stored.equip.enhance_pity_count) if pity_limit else 0
@@ -1452,24 +1503,16 @@ class SceneAssets(AssetInventory):
                 return stock_err, False, 0
 
         equip_currently_bound = bool(item.bound)
-        primary_tradable_only = False
-        extra_tradable_only = False
-        needs_any_bound = False
-        # 可交易装备强化 T/B 隔离：任一所需材料可交易充足时该项严格仅扣可交易堆；
-        # 任一项可交易不足时默认拒回 28027，须玩家显式传 allow_bound_materials=true 才放行并按实际扣除绑定堆传染。
-        if not equip_currently_bound:
-            if needs_material:
-                if self.removable_tradable_count(data, material_id) >= material_count:
-                    primary_tradable_only = True
-                else:
-                    needs_any_bound = True
-            if needs_extra:
-                if self.removable_tradable_count(data, extra_material_id) >= extra_material_count:
-                    extra_tradable_only = True
-                else:
-                    needs_any_bound = True
-            if needs_any_bound and not request.allow_bound_materials:
-                return _EQUIP_BIND_CONFIRM_REQUIRED, False, 0
+        materials = {material_id: material_count} if needs_material else {}
+        if needs_extra:
+            materials[extra_material_id] = extra_material_count
+        # 可交易装备强化 T/B 隔离：全部所需材料的可交易库存都够，才严格仅扣可交易堆；任一材料须动用绑定堆
+        # （+11～+15 必耗绑定天工淬灵符 3421）时默认拒回 28027，玩家确认后照常先扣绑定堆，装备随之转绑。
+        tradable_only = not equip_currently_bound and all(
+            self.removable_tradable_count(data, cfg_id) >= count for cfg_id, count in materials.items()
+        )
+        if not equip_currently_bound and not tradable_only and not request.allow_bound_materials:
+            return _EQUIP_BIND_CONFIRM_REQUIRED, False, 0
 
         cost_gold = int(rule.cost_gold)
         if cost_gold > 0:
@@ -1496,24 +1539,12 @@ class SceneAssets(AssetInventory):
                 return _ENHANCE_GOLD, False, 0
 
         consumed_bound = False
-        if needs_material:
-            error, primary_bound = self.consume_items_tb(
-                data, {material_id: material_count}, tradable_only=primary_tradable_only,
-            )
+        if materials:
+            error, consumed_bound = self.consume_items_tb(data, materials, tradable_only=tradable_only)
             if error == BAG_INSUFFICIENT:
                 return _ENHANCE_MATERIAL, False, 0
             if error:
                 return error, False, 0
-            consumed_bound = consumed_bound or primary_bound
-        if needs_extra:
-            error, extra_bound = self.consume_items_tb(
-                data, {extra_material_id: extra_material_count}, tradable_only=extra_tradable_only,
-            )
-            if error == BAG_INSUFFICIENT:
-                return _ENHANCE_MATERIAL, False, 0
-            if error:
-                return error, False, 0
-            consumed_bound = consumed_bound or extra_bound
 
         error, entry, item, _ = self._equipment_entry(data, request.item_id)
         if error:
@@ -1563,7 +1594,8 @@ class SceneAssets(AssetInventory):
         return self._paired_bags(route, player, 2, "equipment")
 
     def _inlay(self, data, item, row, socket: int, occupied, config: int) -> int:
-        if not item.HasField("equip"):
+        # 新档装备的宝石规则未定，不沿用同部位的旧孔位；已有记录仍可显示、生效与取下。
+        if row.equip_profile or not item.HasField("equip"):
             return _SOCKET_INVALID
         gem = self.tables["EquipGem"].get(config)
         gem_item = self.tables["Item"].get(config)

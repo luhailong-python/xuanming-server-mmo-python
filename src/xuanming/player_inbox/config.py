@@ -80,7 +80,7 @@ def resolve_admin_token(literal: str, env_name: str, environ) -> str:
 class PlayerInboxConfig:
     """player_inbox 节点配置：由 ``[player_inbox_node]`` 与环境变量组装。"""
 
-    node_id: int = 109
+    node_id: int = 0  # 0 = 登记到 etcd 时自动占号
     host: str = "0.0.0.0"
     grpc_port: int = DEFAULT_GRPC_PORT
     advertise_host: str = ""
@@ -102,8 +102,8 @@ class PlayerInboxConfig:
     kafka: str = ""
     kafka_generation: int = 1
     kafka_partitions: int = 256
-    bootstrap_schema: bool = False
     enqueue_types: tuple[str, ...] = ()
+    terminal_payload_retention_days: int = 14  # 条目终结满这么多天只把载荷置空，0 = 不清
     admin_token_env: str = ""
     admin_token: str = ""
     admin_allow_unapproved: bool = False
@@ -135,10 +135,8 @@ class PlayerInboxConfig:
         raw.setdefault("kafka", settings.kafka)
         raw.setdefault("kafka_generation", settings.kafka_generation)
         raw.setdefault("kafka_partitions", settings.kafka_partitions)
-        if not raw.get("advertise_host"):
-            pod_ip = environ.get("POD_IP", "").strip()
-            if pod_ip:
-                raw["advertise_host"] = pod_ip
+        if pod_ip := environ.get("POD_IP", "").strip():  # 副本各登记各的地址；advertise_host 写的是几个副本共用的服务名
+            raw["advertise_host"] = pod_ip
 
         literal_admin = str(raw.pop("admin_token", "") or "")
         admin_env = str(raw.pop("admin_token_env", "") or "")
@@ -158,7 +156,7 @@ class PlayerInboxConfig:
         return config
 
     def validate(self, *, settings: Settings | None = None, protocol: Protocol | None = None) -> None:
-        if not 0 < self.node_id < (1 << 17):
+        if not 0 <= self.node_id < (1 << 17):
             raise ValueError(f"player_inbox node_id invalid: {self.node_id}")
         if not 0 <= self.grpc_port <= 65535:
             raise ValueError(f"player_inbox grpc_port invalid: {self.grpc_port}")
@@ -176,6 +174,8 @@ class PlayerInboxConfig:
             raise ValueError("player_inbox MySQL pool bounds invalid")
         if self.sql_timeout_sec <= 0 or self.request_budget_sec <= 0:
             raise ValueError("player_inbox timeout/budget must be > 0")
+        if not 0 <= self.terminal_payload_retention_days <= 3650:
+            raise ValueError("player_inbox terminal_payload_retention_days must be 0 (off) or 1..3650")
         if self.kafka_generation < 1 or self.kafka_partitions < 1:
             raise ValueError("player_inbox kafka generation/partitions must be >= 1")
         if self.admin_token and len(self.admin_token.encode("utf-8")) < MIN_ADMIN_TOKEN_BYTES:
@@ -190,6 +190,8 @@ class PlayerInboxConfig:
             raise ValueError(f"{ROLE_FENCE_SECRET_ENV} must be at least {MIN_HMAC_SECRET_BYTES} bytes")
         if not self.data_service:
             raise ValueError("player_inbox requires data_service gRPC endpoint")
+        if not self.redis:
+            raise ValueError("player_inbox requires redis for player locations and leader election")
         if settings is not None and not settings.etcd:
             raise ValueError("player_inbox requires etcd endpoint")
 

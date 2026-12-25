@@ -25,6 +25,7 @@ from .errors import (
     InvalidRoleFenceStateError,
     rejection_tip_id,
 )
+from .metrics import ADMIN_UNAPPROVED
 from .model import (
     MAIL_KIND_GUILD,
     MAIL_KIND_PERSONAL,
@@ -256,6 +257,7 @@ class MailService:
             )
             await context.abort(CODE.PERMISSION_DENIED, str(exc))
         if not approved:
+            ADMIN_UNAPPROVED.inc(caller=caller, method=path.rsplit("/", 1)[-1])
             logger.error(
                 "[mail] %s accepted without a dual-control approval record caller=%s request_id=%d (AdminAllowUnapproved is on)",
                 path,
@@ -348,8 +350,15 @@ class MailService:
 
     async def purge_removed_role(self, request: Message, context, path: str) -> Message:
         await self._admit_coordinator(context, request, path)
+
+        async def _purge_all() -> None:
+            while await self.store.purge_removed_role(request.state):
+                pass
+
         try:
-            return await self._with_budget(self.store.purge_removed_role(request.state))
+            # 预算内删不完就回 retry，协调者下一轮接着删；已提交的批不会重来。
+            await self._with_budget(_purge_all())
+            return self.protocol.message("rolefence.PurgeRemovedRoleResponse")
         except InvalidRoleFenceStateError as exc:
             await context.abort(CODE.INVALID_ARGUMENT, str(exc))
         except Exception:

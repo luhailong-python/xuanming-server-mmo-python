@@ -34,6 +34,8 @@ TEXT_VERDICT_REJECT = 3
 # 官方商城交付与付款撤销常量（与 Go official_reversal.go 对齐）
 STAGE_OFFICIAL_DELIVER = "official_deliver"
 STAGE_OFFICIAL_REVERSED = "official_reversed"
+STAGE_OFFICIAL_REFUND = "official_refund"            # 没到账，等商城退款；已终局（Cancelled），不再推进
+STAGE_OFFICIAL_WRITTEN_OFF = "official_written_off"  # 钱已被撤、货没扣回，人工按现状结案
 OFFICIAL_CREDIT_ROLE = "official_credit"
 OFFICIAL_REVERSE_PREFIX = "official_reverse_"
 OFFICIAL_REGRANT_PREFIX = "official_regrant_"
@@ -183,7 +185,7 @@ OP_ROLE_CLEAR_STATUSES = frozenset((
 
 # 资产通道背压与调度常量（与 Go assetop.DefaultLimits 对齐）
 ASSET_OP_MAX_PENDING = 16
-ASSET_OP_MAX_SPAN = 1024
+ASSET_OP_MAX_SPAN = 128  # 账本窗口 256 位的一半，另一半留给 scene 从未见过就被终结的号
 FRESH_ATTEMPT_LIMIT = 3
 MAX_NEW_LEGS_PER_STEP = 8
 
@@ -290,7 +292,6 @@ class TradePolicy:
     """交易写面资产白名单策略（与 Go commerce.Policy 对齐）。"""
 
     items: tuple[int, ...] = ()
-    item_titles: dict[int, str] = field(default_factory=dict)
     pets: tuple[int, ...] = ()
     currencies: tuple[int, ...] = (CURRENCY_GOLD,)
     allow_instances: bool = False
@@ -380,11 +381,13 @@ class MergedZones:
 
 @dataclass(frozen=True, slots=True)
 class RoleOriginal:
-    """Gate Ed25519 验签后的在线角色原身份。"""
+    """Gate Ed25519 验签后的在线角色原身份，附带会话来源（公网地址与设备摘要，只供卖家信用用，不进日志）。"""
 
     player_id: int
     account: str
     owner_revision: int
+    client_ip: str = field(default="", repr=False, compare=False)
+    client_device_digest: str = field(default="", repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -647,17 +650,13 @@ def to_listing_summary(
 # -- 角色护栏纯校验函数（与 Go shared/rolefence 一致） ------------------------------------------------
 
 def valid_role_fence_state(state: Message | None) -> bool:
-    if state is None:
+    if state is None or not (state.player_id and state.owner_revision and state.version and state.home_zone):
         return False
-    if int(state.player_id) == 0 or int(state.version) == 0:
+    if state.freeze_final and state.freeze_token == 0:
         return False
-    if state.account == "":
-        return int(state.owner_revision) == 0 and int(state.freeze_token) == 0 and not state.freeze_final
-    if not valid_account(state.account) or int(state.owner_revision) == 0:
-        return False
-    if state.freeze_final and int(state.freeze_token) == 0:
-        return False
-    return True
+    if state.account == "":  # 墓碑：账号为空，归属修订号照样有
+        return state.freeze_token == 0
+    return valid_account(state.account)
 
 
 def check_role_fence(
@@ -693,6 +692,45 @@ def on_book(record: Message, workflow: Message | None) -> bool:
         int(record.kind) == COMMERCE_KIND_MARKET_MATCH
         and int(record.side) != 0
         and str(workflow.stage) == "market_open"
+    )
+
+
+def owner_changed(owned: RoleFenceRow | Message, identity: Message) -> bool:
+    """角色是否已不可逆地不归合同里的原身份：修订号更大，或相同而账号不同（修订号只增不减，不会再变回来）。
+
+    owned 是角色现状：本地护栏副本行，或目录给的 RoleFenceState。
+    """
+    return owned.owner_revision > identity.owner_revision or (
+        owned.owner_revision == identity.owner_revision and owned.account != identity.account
+    )
+
+
+def fill_settled_ms(rec: Message, status: int, at_ms: int) -> int:
+    """撮合子单结案的时刻，参考价按它取近期成交；其余合同恒为 0，不进那条索引的范围。"""
+    settled_fill = (
+        int(rec.kind) == COMMERCE_KIND_MARKET_MATCH and int(rec.side) == 0 and int(status) == COMMERCE_SETTLED
+    )
+    return int(at_ms) if settled_fill else 0
+
+
+def party_history_ms(player_id: int, created_ms: int) -> int:
+    """「我的交易」按它翻页：等于建单时刻，没有这一方时为 0。"""
+    return int(created_ms) if int(player_id) else 0
+
+
+def ops_consumed_stage(stage: str) -> bool:
+    """合同存成这个阶段时，名下的资产指令行是否算业务已消费（从此可以进清理）。
+
+    官方合同的几个终局都会被付款修订拉回推进，那时发的是新腿、新指令行，不依赖旧行，所以结案这一次就要标：
+    终局存盘之后引擎不再碰它，不在这一次标就再没有人标。
+    """
+    return stage in (
+        "done",
+        STAGE_OFFICIAL_REVERSED,
+        STAGE_OFFICIAL_REFUND,
+        STAGE_OFFICIAL_WRITTEN_OFF,
+        "rmb_delivered",
+        "rmb_returned",
     )
 
 
@@ -902,19 +940,10 @@ def wanted_phase(rec: Message, w: Message) -> int:
     return WANTED_PHASE_UNSPECIFIED
 
 
-@dataclass(frozen=True, slots=True)
-class WantedSkillInfo:
-    """技能在配表中的展示信息（卷宗号、技能名、卷宗名）。"""
-
-    scroll_id: int = 0
-    skill_name: str = ""
-    scroll_name: str = ""
-
-
 class WantedSkillCatalog(TypingProtocol):
-    """查询某门技能是否允许发榜求购及其配表展示信息。"""
+    """查询某门技能所属的卷宗号，以及它能不能发榜求购。技能名与卷宗名由客户端按 ID 查自己的配表。"""
 
-    def wanted_skill(self, skill_table_id: int) -> tuple[WantedSkillInfo, bool]: ...
+    def wanted_skill_scroll(self, skill_table_id: int) -> tuple[int, bool]: ...
 
 
 class TableWantedSkillCatalog:
@@ -928,17 +957,14 @@ class TableWantedSkillCatalog:
         self._skills = tables["Skill"]
         self._scrolls = tables["SkillScrollCraft"]
 
-    def wanted_skill(self, skill_table_id: int) -> tuple[WantedSkillInfo, bool]:
+    def wanted_skill_scroll(self, skill_table_id: int) -> tuple[int, bool]:
         skill = self._skills.get(int(skill_table_id))
         if skill is None:
-            return WantedSkillInfo(), False
+            return 0, False
         scroll_id = int(getattr(skill, "scroll_id", 0))
-        skill_name = str(getattr(skill, "name", "") or "")
         scroll = self._scrolls.get(scroll_id)
         if scroll is None:
-            return WantedSkillInfo(scroll_id=scroll_id, skill_name=skill_name), False
-        scroll_name = str(getattr(scroll, "name", "") or "")
-        info = WantedSkillInfo(scroll_id=scroll_id, skill_name=skill_name, scroll_name=scroll_name)
+            return scroll_id, False
         eligible = (
             int(getattr(skill, "season_id", 0)) == 0
             and int(getattr(skill, "battle_model", 0)) == 1
@@ -946,7 +972,7 @@ class TableWantedSkillCatalog:
             and int(getattr(scroll, "enabled", 0)) != 0
             and int(getattr(scroll, "rarity_tier", 0)) == 0
         )
-        return info, eligible
+        return scroll_id, eligible
 
 
 @dataclass(frozen=True, slots=True)

@@ -23,6 +23,7 @@ DEFAULT_CHANNEL_BUSY_PERCENT = 60
 DEFAULT_CHANNEL_DIRECTORY_REFRESH_SEC = 2.0
 DEFAULT_CHANNEL_DIRECTORY_TTL_ROUNDS = 3
 DEFAULT_LEADER_CAMPAIGN_INTERVAL_SEC = 2
+DEFAULT_LEADER_LOCK_TTL_SEC = 30
 DEFAULT_INSTANCE_IDLE_TIMEOUT_SEC = 300
 DEFAULT_MIRROR_IDLE_TIMEOUT_SEC = 30
 DEFAULT_INSTANCE_CHECK_INTERVAL_SEC = 30.0
@@ -33,22 +34,44 @@ DEFAULT_DEAD_NODE_SWEEP_INTERVAL_SEC = 5.0
 DEFAULT_DEAD_NODE_GIVE_UP_SEC = 600
 DEFAULT_LEAVE_RELEASE_WAIT_SEC = 600
 DEFAULT_REENTRY_BARRIER_SEC = 20
+# 无资格持有者撤销的宽限：下界（不含）= C++ 入场登记截止 15 秒 + 交接冻结硬上限 70 秒，上界（含）只防配错。
+DEFAULT_UNQUALIFIED_HOLDER_REVOKE_GRACE_SEC = 120
+MIN_UNQUALIFIED_HOLDER_REVOKE_GRACE_SEC = 85
+MAX_UNQUALIFIED_HOLDER_REVOKE_GRACE_SEC = 600
 DEFAULT_HOME_ZONE_TIMEOUT_SEC = 1.5
 DEFAULT_ROLE_DIRECTORY_TIMEOUT_SEC = 1.5
 DEFAULT_SCENE_NODE_RPC_TIMEOUT_SEC = 5.0
 DEFAULT_KAFKA_WRITE_TIMEOUT_SEC = 5.0
 DEFAULT_NODE_SYNC_INTERVAL_SEC = 5.0
+DEFAULT_MEMBER_RECONCILE_INTERVAL_SEC = 10.0
+DEFAULT_MEMBER_RECONCILE_MEMBERS_PER_ROUND = 2000
+DEFAULT_MEMBER_RECONCILE_SCANS_PER_ROUND = 512
+DEFAULT_WORLD_CHANNEL_SOFT_FILL = 200
+DEFAULT_WORLD_AUTOSCALE_INTERVAL_SEC = 30.0
+DEFAULT_WORLD_AUTOSCALE_COOLDOWN_SEC = 120
+DEFAULT_WORLD_AUTOSCALE_DRAIN_TTL_SEC = 300
 
 HANDOFF_TTL_SEC = 300
 REDIRECT_TOKEN_TTL_SEC = 300
 ENTER_SCENE_DEDUPE_TTL_SEC = 60
 SCENE_REGISTRATION_RECORD_TTL_SEC = 600
 WORLD_INIT_LOCK_TTL_SEC = 60
+NODE_HOLDER_TTL_SEC = 24 * 3600
+MEMBER_SCAN_COUNT = 64  # 一条 SSCAN 的 COUNT，也是一次读 location 的批量
 
 ROLE_DIRECTORY_SECRET_ENV = "MMORPG_ACCOUNT_DIRECTORY_SECRET_SCENE_MANAGER"
 GATE_TOKEN_SECRET_ENV = "GATE_TOKEN_SECRET"
 
 DEFAULT_WORLD_JSON_PATH = Path(__file__).resolve().parent.parent / "data" / "tables" / "world.json"
+
+
+_WORLD_MAINTENANCE_FIELDS = (
+    "member_reconcile_interval_sec", "member_reconcile_members_per_round", "member_reconcile_scans_per_round",
+    "world_channel_soft_fill", "max_rebalance_migrations_per_round", "cleanup_orphan_channels",
+    "world_autoscale_enabled", "world_autoscale_interval_sec", "world_autoscale_scale_out_players",
+    "world_autoscale_scale_in_players", "world_autoscale_min_channels", "world_autoscale_max_channels",
+    "world_autoscale_cooldown_sec", "world_autoscale_drain_ttl_sec",
+)
 
 
 def parse_release_track(raw: str) -> str | None:
@@ -84,7 +107,7 @@ def load_world_conf_ids(path: Path | None = None) -> tuple[int, ...]:
 class SceneManagerConfig:
     """scene_manager 进程配置，字段语义与 Go config.Config 对齐。"""
 
-    node_id: int = 104
+    node_id: int = 0  # 0 = 登记到 etcd 时自动占号
     host: str = "0.0.0.0"
     grpc_port: int = DEFAULT_GRPC_PORT
     advertise_host: str = "127.0.0.1"
@@ -113,6 +136,9 @@ class SceneManagerConfig:
     channel_directory_refresh_sec: float = DEFAULT_CHANNEL_DIRECTORY_REFRESH_SEC
     channel_directory_ttl_rounds: int = DEFAULT_CHANNEL_DIRECTORY_TTL_ROUNDS
     leader_campaign_interval_sec: int = DEFAULT_LEADER_CAMPAIGN_INTERVAL_SEC
+    leader_lock_ttl_sec: int = DEFAULT_LEADER_LOCK_TTL_SEC
+    # 金丝雀副本必须设 false：它只接 RPC 流量，新版本的编排逻辑不能作用于整个 zone。同一 zone 全设 false 则无人编排。
+    leader_eligible: bool = True
     instance_idle_timeout_sec: int = DEFAULT_INSTANCE_IDLE_TIMEOUT_SEC
     mirror_idle_timeout_sec: int = DEFAULT_MIRROR_IDLE_TIMEOUT_SEC
     instance_check_interval_sec: float = DEFAULT_INSTANCE_CHECK_INTERVAL_SEC
@@ -124,6 +150,26 @@ class SceneManagerConfig:
     enable_dead_holder_release: bool = True
     leave_holder_release_wait_sec: int = DEFAULT_LEAVE_RELEASE_WAIT_SEC
     reentry_barrier_sec: int = DEFAULT_REENTRY_BARRIER_SEC
+    unqualified_holder_revoke_grace_sec: int = 0
+    # 成员集合对账：每轮最多读多少名成员的 location、最多发多少条 SSCAN；间隔 <= 0 不对账。
+    member_reconcile_interval_sec: float = DEFAULT_MEMBER_RECONCILE_INTERVAL_SEC
+    member_reconcile_members_per_round: int = DEFAULT_MEMBER_RECONCILE_MEMBERS_PER_ROUND
+    member_reconcile_scans_per_round: int = DEFAULT_MEMBER_RECONCILE_SCANS_PER_ROUND
+    # 自动选线先把人凑到一起：按线号取第一条不到这个人数的，全都到了才取最空的。0 = 只取最空的（压测用）。
+    world_channel_soft_fill: int = DEFAULT_WORLD_CHANNEL_SOFT_FILL
+    # 每轮最多迁多少条世界频道；0 = 不主动迁（计划下线的节点照迁）。
+    max_rebalance_migrations_per_round: int = 10
+    # 只有 World 表不同的几个版本共用一套控制 Redis 时才关：关掉后，已下架地图的频道没人清。
+    cleanup_orphan_channels: bool = True
+    # 世界频道按人数自动扩缩，缺省关，与 Go 一致。
+    world_autoscale_enabled: bool = False
+    world_autoscale_interval_sec: float = DEFAULT_WORLD_AUTOSCALE_INTERVAL_SEC
+    world_autoscale_scale_out_players: int = 2000
+    world_autoscale_scale_in_players: int = 100
+    world_autoscale_min_channels: int = 1
+    world_autoscale_max_channels: int = 16
+    world_autoscale_cooldown_sec: int = DEFAULT_WORLD_AUTOSCALE_COOLDOWN_SEC
+    world_autoscale_drain_ttl_sec: int = DEFAULT_WORLD_AUTOSCALE_DRAIN_TTL_SEC
     world_table_path: Path = DEFAULT_WORLD_JSON_PATH
     world_conf_ids: tuple[int, ...] = ()
     owner_authority: OwnerAuthorityConfig = OwnerAuthorityConfig()
@@ -181,8 +227,14 @@ class SceneManagerConfig:
     def effective_leave_release_wait_sec(self) -> int:
         return self.leave_holder_release_wait_sec if self.leave_holder_release_wait_sec > 0 else DEFAULT_LEAVE_RELEASE_WAIT_SEC
 
+    def effective_leader_lock_ttl_sec(self) -> int:
+        return self.leader_lock_ttl_sec if self.leader_lock_ttl_sec > 0 else DEFAULT_LEADER_LOCK_TTL_SEC
+
+    def effective_unqualified_holder_revoke_grace_sec(self) -> int:
+        return self.unqualified_holder_revoke_grace_sec or DEFAULT_UNQUALIFIED_HOLDER_REVOKE_GRACE_SEC
+
     def validate(self) -> None:
-        if not 0 < self.node_id < (1 << 17):
+        if not 0 <= self.node_id < (1 << 17):
             raise ValueError(f"scene_manager node_id 无效: {self.node_id}")
         if not 0 <= self.grpc_port <= 65535:
             raise ValueError(f"scene_manager grpc_port 无效: {self.grpc_port}")
@@ -200,6 +252,28 @@ class SceneManagerConfig:
             raise ValueError("scene_manager 下游 RPC/Kafka 超时配置必须 > 0")
         if self.reentry_barrier_sec < 0:
             raise ValueError("scene_manager reentry_barrier_sec 不能为负数")
+        if self.member_reconcile_members_per_round < 1 or self.member_reconcile_scans_per_round < 1:
+            raise ValueError("scene_manager member_reconcile_*_per_round 必须 >= 1")
+        if self.world_channel_soft_fill < 0 or self.max_rebalance_migrations_per_round < 0:
+            raise ValueError("scene_manager world_channel_soft_fill 与 max_rebalance_migrations_per_round 不能为负数")
+        if self.world_autoscale_enabled:
+            scale_in, scale_out = self.world_autoscale_scale_in_players, self.world_autoscale_scale_out_players
+            minimum, maximum = self.world_autoscale_min_channels, self.world_autoscale_max_channels
+            if (min(self.world_autoscale_interval_sec, self.world_autoscale_cooldown_sec, self.world_autoscale_drain_ttl_sec) <= 0
+                    or scale_out < 1 or not 1 <= minimum or maximum and maximum < minimum):
+                raise ValueError("scene_manager world_autoscale_* 配置无效（最少 1 个频道；上限 0 = 不限）")
+            # 凑人的软上限要离两条线都远：太低刚凑起来的线就被缩掉，太高还没凑满就触发扩容，来回抖。
+            if self.world_channel_soft_fill and not 2 * scale_in <= self.world_channel_soft_fill < scale_out:
+                raise ValueError(
+                    "scene_manager world_channel_soft_fill 必须 >= 2 倍缩容线且 < 扩容线："
+                    f"{self.world_channel_soft_fill}（缩容 {scale_in}，扩容 {scale_out}）"
+                )
+        grace = self.unqualified_holder_revoke_grace_sec
+        if grace != 0 and not MIN_UNQUALIFIED_HOLDER_REVOKE_GRACE_SEC < grace <= MAX_UNQUALIFIED_HOLDER_REVOKE_GRACE_SEC:
+            raise ValueError(
+                f"scene_manager unqualified_holder_revoke_grace_sec 必须在 ({MIN_UNQUALIFIED_HOLDER_REVOKE_GRACE_SEC}, "
+                f"{MAX_UNQUALIFIED_HOLDER_REVOKE_GRACE_SEC}] 内（0 = 缺省 {DEFAULT_UNQUALIFIED_HOLDER_REVOKE_GRACE_SEC}）: {grace}"
+            )
         if self.owner_authority.enabled():
             if self.owner_authority.mode not in ("", "shadow", "enforce"):
                 raise ValueError(
@@ -239,7 +313,7 @@ class SceneManagerConfig:
         )
         world_path = Path(raw["world_table_path"]) if raw.get("world_table_path") else DEFAULT_WORLD_JSON_PATH
         cfg = cls(
-            node_id=int(raw.get("node_id", 104)),
+            node_id=int(raw.get("node_id", 0)),
             host=str(raw.get("host", "0.0.0.0")),
             grpc_port=int(raw.get("grpc_port", DEFAULT_GRPC_PORT)),
             advertise_host=str(advertise),
@@ -277,6 +351,10 @@ class SceneManagerConfig:
             enable_dead_holder_release=bool(raw.get("enable_dead_holder_release", True)),
             leave_holder_release_wait_sec=int(raw.get("leave_holder_release_wait_sec", DEFAULT_LEAVE_RELEASE_WAIT_SEC)),
             reentry_barrier_sec=int(raw.get("reentry_barrier_sec", DEFAULT_REENTRY_BARRIER_SEC)),
+            unqualified_holder_revoke_grace_sec=int(raw.get("unqualified_holder_revoke_grace_sec", 0)),
+            leader_lock_ttl_sec=int(raw.get("leader_lock_ttl_sec", DEFAULT_LEADER_LOCK_TTL_SEC)),
+            leader_eligible=bool(raw.get("leader_eligible", True)),
+            **{name: raw[name] for name in _WORLD_MAINTENANCE_FIELDS if name in raw},
             world_table_path=world_path,
             owner_authority=owner_authority_cfg,
         )

@@ -8,11 +8,14 @@ import signal
 import time
 import uuid
 from contextlib import AsyncExitStack
+from functools import partial
 
-from ..cluster import EtcdDirectory, KafkaCommands
+from ..cluster import EtcdDirectory, KafkaCommands, owned_work_shards
 from ..grpc_runtime import GrpcClient, serve_grpc
 from ..kill_switch import EtcdKillSwitch, KillSwitch
 from ..login.caller_auth import CallerVerifier
+from ..ops.schemamigrate import require_schema
+from ..player_locator.store import open_player_redis
 from ..protocol import Protocol
 from ..settings import Settings
 from .config import FriendConfig
@@ -27,6 +30,7 @@ from .redis_client import (
 from .service import FriendService
 from .sql_store import SqlFriendStore, open_pool
 from .store import GrpcFriendDataServiceClient
+from .sweep import SWEEP_KIND, FriendSweeper
 
 logger = logging.getLogger(__name__)
 
@@ -62,18 +66,14 @@ async def open_service(
     control_redis = None
     player_redis = None
     if config.control_redis:
-        from redis.asyncio import Redis
-
-        control_redis = Redis.from_url(config.control_redis, decode_responses=False)
+        control_redis = open_player_redis(config.control_redis, cluster=config.redis_cluster)
         stack.push_async_callback(control_redis.aclose)
     effective_player_url = config.effective_player_redis
     if effective_player_url:
         if effective_player_url == config.control_redis and control_redis is not None:
             player_redis = control_redis
         else:
-            from redis.asyncio import Redis
-
-            player_redis = Redis.from_url(effective_player_url, decode_responses=False)
+            player_redis = open_player_redis(effective_player_url, cluster=config.redis_cluster)
             stack.push_async_callback(player_redis.aclose)
 
     sessions = (
@@ -105,9 +105,7 @@ async def open_service(
         config.to_rules(),
         cache_invalidator=cache_invalidator,
     )
-    if config.bootstrap_schema:
-        await store.bootstrap()
-    await store.verify_schema()
+    await require_schema(pool, "friend")
 
     gate_verifier = verifier if verifier is not None else CallerVerifier.from_env(allowed_callers=("gate",))
     return FriendService(
@@ -123,8 +121,13 @@ async def open_service(
     )
 
 
+async def _stop_task(task: asyncio.Task) -> None:
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+
 async def run(settings: Settings) -> None:
-    """运行 friend 节点直至收到 SIGTERM 或 etcd 租约失效。"""
+    """运行 friend 节点直至收到 SIGTERM，或节点号被别的进程接走。"""
     protocol = Protocol()
     config = FriendConfig.from_settings(settings)
     loop = asyncio.get_running_loop()
@@ -170,10 +173,24 @@ async def run(settings: Settings) -> None:
             await directory.register(info)
             keepalive = asyncio.create_task(directory.maintain(info), name="friend-etcd-lease")
             stack.callback(keepalive.cancel)
+            background = {keepalive}
+            if config.release_track == "stable":  # 全局的后台活只由 stable 副本承担
+                sweeper = FriendSweeper(
+                    service.store,
+                    mode=config.sweep_mode,
+                    interval_sec=config.sweep_interval_sec,
+                    retention_days=config.sweep_retention_days,
+                    batch_limit=config.sweep_batch_limit,
+                    owned=partial(owned_work_shards, directory, FRIEND_NODE_TYPE, info.node_uuid, SWEEP_KIND),
+                    clock_ms=lambda: time.time_ns() // 1_000_000,
+                )
+                sweep = asyncio.create_task(sweeper.run(), name="friend-sweep")
+                stack.push_async_callback(_stop_task, sweep)
+                background.add(sweep)
 
             logger.info(
                 "friend ready node_id=%d zone=%d grpc=%s:%d ttl=%d kafka=%s",
-                config.node_id,
+                info.node_id,
                 config.zone_id,
                 config.advertise_host,
                 port,
@@ -181,10 +198,10 @@ async def run(settings: Settings) -> None:
                 bool(config.kafka),
             )
             done, _ = await asyncio.wait(
-                {keepalive, asyncio.ensure_future(stop.wait())},
+                {*background, asyncio.ensure_future(stop.wait())},
                 return_when=asyncio.FIRST_COMPLETED,
             )
-            if keepalive in done:
-                keepalive.result()
+            for task in done & background:
+                task.result()
     finally:
         signal.signal(signal.SIGTERM, previous)

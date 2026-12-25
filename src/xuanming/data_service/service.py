@@ -8,8 +8,7 @@ import time
 import grpc
 
 from ..grpc_runtime import service_digest, verify_service_call
-from . import names
-from .sql_store import PLAYER_STORE_KIND_PROFILE, extract_chat_showcase_skins
+from . import metrics, names
 from .errors import (
     Conflict,
     Full,
@@ -100,6 +99,7 @@ logger = logging.getLogger(__name__)
 
 SERVICE = "data_service.DataService"
 RELEASE_WINDOW_MS = 600_000  # config.PlayerName.ReleaseWindow 默认 10 分钟
+MAINTAIN_INTERVAL_SEC = 60.0  # 没做完的删角、改名、寄售准备，每分钟接着做一轮
 ADMIN_TOKEN_KEY = "x-admin-token"
 CODE = grpc.StatusCode
 
@@ -171,18 +171,12 @@ class DataService:
         self.id_tags, self.zone_refresh, self.clock_ms = frozenset(id_tags), zone_refresh, clock_ms
         self.admin_token = admin_token
         self.admin_allow_unapproved = bool(admin_allow_unapproved)
-        self.unapproved_admin_commands: dict[str, int] = {
-            "BatchRecallItems": 0,
-            "CancelRecallBatch": 0,
-            "ResolveRecallOp": 0,
-            "RegisterRecallReviewHandled": 0,
-        }
         self.deletion_cooling_off_ms = deletion_cooling_off_ms
         self.recall_enabled = recall_enabled
         self._merged_zone_source = merged_zone_source
         self._known_currencies = _known_currencies(protocol)
         self.zones: MergedZones | None = None
-        self._refresher: asyncio.Task | None = None
+        self._tasks: list[asyncio.Task] = []
 
     # -- lifecycle -----------------------------------------------------------------------------------
     async def _read_merged_zones(self) -> dict[int, int]:
@@ -193,19 +187,30 @@ class DataService:
     async def start(self) -> None:
         """首次合服映射读取失败直接拒启；后续刷新失败保留旧快照。"""
         self.zones = MergedZones(await self._read_merged_zones())
-        self._refresher = asyncio.create_task(self._refresh_zones(), name="merged-zones")
+        self._tasks = [asyncio.create_task(self._refresh_zones(), name="merged-zones"),
+                       asyncio.create_task(self._maintain_directory(), name="directory-maintain")]
 
     async def close(self) -> None:
-        if self._refresher is not None:
-            self._refresher.cancel()
-            await asyncio.gather(self._refresher, return_exceptions=True)
+        for task in self._tasks:
+            task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+        await self.store.close()
+
+    async def _maintain_directory(self) -> None:
+        for count in ("role_ref_held", "deletion_overdue"):
+            metrics.BACKLOG_COUNTED_AT.mark(count=count)
+        while True:
+            await asyncio.sleep(MAINTAIN_INTERVAL_SEC)
+            await self.store.maintain()
 
     async def _refresh_zones(self) -> None:
         while True:
             await asyncio.sleep(self.zone_refresh)
             try:
                 self.zones = MergedZones(await self._read_merged_zones())
+                metrics.MERGED_ZONE_REFRESH.inc(result="ok")
             except Exception:
+                metrics.MERGED_ZONE_REFRESH.inc(result="error")
                 logger.warning("merged zone refresh failed, keeping previous snapshot", exc_info=True)
 
     def services(self) -> dict:
@@ -277,7 +282,8 @@ class DataService:
     # -- plumbing ------------------------------------------------------------------------------------
     async def _admit(self, context, request, path: str, callers: tuple[str, ...]) -> None:
         caller = request.auth.caller
-        secret = self.secrets.get(caller)
+        fence_read = path.rpartition("/")[2] in ("GetRoleFenceState", "VerifyRoleAdmission")
+        secret = self.secrets.get("trade_role_fence" if caller == "trade" and fence_read else caller)
         if (caller not in callers or secret is None
                 or not verify_service_call(path, request, caller, self.clock_ms(), secret)):
             await context.abort(CODE.PERMISSION_DENIED, "账号目录调用证明无效")
@@ -316,7 +322,7 @@ class DataService:
         if kind is None:
             return
         if kind == "missing" and self.admin_allow_unapproved:
-            self.unapproved_admin_commands[method] = self.unapproved_admin_commands.get(method, 0) + 1
+            metrics.ADMIN_UNAPPROVED.inc(method=method)
             logger.error(
                 "[admin] %s accepted without a dual-control approval record request_operator=%r "
                 "(admin_allow_unapproved is on) peer=%s",
@@ -459,36 +465,23 @@ class DataService:
         return self._empty()
 
     async def get_player_channel_identity(self, request, context, path):
-        if not request.player_id:
-            await context.abort(CODE.INVALID_ARGUMENT, "player_id=0")
+        """应答里有账号与平台 openid，只给 content_guard 与 chat；存档资料只替 chat 读。"""
+        await self._admit(context, request, path, ("chat", "content_guard"))
+        if not request.player_id and not request.account:
+            await context.abort(CODE.INVALID_ARGUMENT, "player_id or account required")
         try:
-            info = await self.store.player_channel_identity(request.player_id)
+            if request.player_id:
+                info = await self.store.player_channel_identity(request.player_id, request.auth.caller == "chat")
+            else:
+                info = await self.store.account_channel_identity(request.account)
+        except Invalid as error:
+            await context.abort(*_directory_status(error))
         except Exception as error:
             logger.error("GetPlayerChannelIdentity failed player=%d", request.player_id, exc_info=error)
             return self.protocol.message("data_service.GetPlayerChannelIdentityResponse", retry=True)
         if info is None:
             return self.protocol.message("data_service.GetPlayerChannelIdentityResponse", found=False)
-        out = dict(info)
-        if "chat_bubble_skin_id" not in out or "share_card_skin_id" not in out:
-            bubble_skin, share_card_skin = 0, 0
-            try:
-                reader = getattr(self.store, "read_player_chat_showcase_skins", None)
-                if callable(reader):
-                    bubble_skin, share_card_skin = await reader(request.player_id)
-                else:
-                    row_reader = getattr(self.store, "read_store_row", None)
-                    if callable(row_reader):
-                        found_row, raw_row = await row_reader(request.player_id, PLAYER_STORE_KIND_PROFILE)
-                        if found_row and raw_row:
-                            bubble_skin, share_card_skin = extract_chat_showcase_skins(
-                                self.protocol.message_class("player_database"), raw_row
-                            )
-            except Exception as error:
-                logger.warning("GetPlayerChannelIdentity showcase skins fallback failed player=%d error=%s",
-                               request.player_id, error)
-            out.setdefault("chat_bubble_skin_id", bubble_skin)
-            out.setdefault("share_card_skin_id", share_card_skin)
-        return self.protocol.message("data_service.GetPlayerChannelIdentityResponse", found=True, **out)
+        return self.protocol.message("data_service.GetPlayerChannelIdentityResponse", found=True, **info)
 
     # -- role trade & transfer -----------------------------------------------------------------------
     async def begin_account_role_trade(self, request, context, path):
@@ -556,11 +549,20 @@ class DataService:
             "data_service.RegisterRoleAdmissionResponse", identity=identity, closed_through=closed,
         )
 
+    @staticmethod
+    def _closing_identity_matches(request) -> bool:
+        """关闭时带的原件必须就是要关的那一代。"""
+        identity = request.identity
+        return (valid_admission(identity) and identity.ByteSize() <= 1024
+                and (identity.player_id, identity.scene_instance_id, identity.generation, identity.owner_revision)
+                == (request.player_id, request.scene_instance_id, request.through_generation, request.owner_revision))
+
     async def close_role_admissions(self, request, context, path):
         await self._admit(context, request, path, ("scene",))
         if (not request.player_id or not valid_instance(request.scene_instance_id) or not request.owner_revision
                 or not request.through_generation
-                or not valid_save_floor(request.required_owner_epoch, request.required_save_seq)):
+                or not valid_save_floor(request.required_owner_epoch, request.required_save_seq)
+                or (request.HasField("identity") and not self._closing_identity_matches(request))):
             await context.abort(*_directory_status(Invalid()))
         digest = bytes.fromhex(service_digest(request))
         closed = await self._run(context, self.store.close_admissions(request, digest))
@@ -634,27 +636,32 @@ class DataService:
     async def register_player_zone(self, request, context, path):
         pid, home, storage = request.player_id, request.home_zone_id, request.storage_id
         if not pid or not 1 <= home <= ROUTE_HOME_ZONE_MAX or storage < FIRST_STORAGE_ID:
+            metrics.ROUTE_REGISTER.inc(outcome="invalid")
             logger.error("RegisterPlayerZone refused invalid registration: player=%d zone=%d storage=%d",
                          pid, home, storage)
             await context.abort(CODE.UNAVAILABLE, f"error_code={ERR_INVALID_REQUEST}: invalid registration")
 
         def mapper(error):
             if isinstance(error, ZoneConflict):
+                metrics.ROUTE_REGISTER.inc(outcome="conflict")
                 logger.error("RegisterPlayerZone refused overwrite: player=%d existing=%d requested=%d",
                              pid, error.existing, home)
                 return CODE.ALREADY_EXISTS, f"error_code={ERR_ZONE_CONFLICT}: {error}"
+            metrics.ROUTE_REGISTER.inc(outcome="store_error")
             logger.error("RegisterPlayerZone route store failure: player=%d", pid, exc_info=error)
             return CODE.UNAVAILABLE, f"error_code={ERR_ROUTE_STORE}: {error}"
 
-        await self._run(context, self.store.register_zone(pid, home, storage), mapper)
+        metrics.ROUTE_REGISTER.inc(outcome=await self._run(context, self.store.register_zone(pid, home, storage), mapper))
         return self._empty()
 
     async def batch_get_player_home_zone(self, request, context, path):
         def mapper(error):
+            metrics.ROUTE_READ.inc(path="batch", result="error")
             logger.error("BatchGetPlayerHomeZone ids=%d failed", len(request.player_ids), exc_info=error)
             return CODE.UNAVAILABLE, f"error_code={ERR_ROUTE_STORE}: {error}"
 
         homes = await self._run(context, self.store.routes(list(request.player_ids)), mapper)
+        metrics.ROUTE_READ.inc(path="batch", result="ok")
         if self.zones is None:
             await context.abort(CODE.UNAVAILABLE, f"error_code={ERR_ROUTE_STORE}: merged zone cache not assembled")
         return self.protocol.message("data_service.BatchGetPlayerHomeZoneResponse", player_zone_map={
@@ -668,8 +675,10 @@ class DataService:
         try:
             detail = await self.store.route_detail(request.player_id)
         except Exception as error:
+            metrics.ROUTE_READ.inc(path="home", result="error")
             logger.error("GetPlayerHomeZone failed player=%d", request.player_id, exc_info=error)
             await context.abort(CODE.UNAVAILABLE, f"error_code={ERR_ROUTE_STORE}: {error}")
+        metrics.ROUTE_READ.inc(path="home", result="ok" if detail else "not_found")
         if detail is None:
             await context.abort(CODE.NOT_FOUND, "no home zone mapping")
         return self.protocol.message("data_service.GetPlayerHomeZoneResponse", home_zone_id=self.zones.final(detail[0]))
@@ -1155,7 +1164,7 @@ class DataService:
         try:
             resolved = await self.store.resolve_recall_op_manually(
                 request.op_id, int(request.final_status), request.operator, request.reason,
-                op_state["lease_until_ms"], op_state["last_send_ms"], now_ms,
+                (op_state["lease_until_ms"], op_state["last_send_ms"], op_state["attempts"]), now_ms,
             )
         except Exception as error:
             logger.error("ResolveRecallOp commit failed op_id=%d", request.op_id, exc_info=error)
@@ -1412,7 +1421,7 @@ class DataService:
         )
 
     async def update_role_appearance(self, request, context, path):
-        await self._admit(context, request, path, ("scene",))
+        await self._admit(context, request, path, ("scene", "login"))  # login 对账删除名单里的外观副本
         appearance_id = request.appearance_id.strip()
         if not request.player_id or not appearance_id or len(appearance_id.encode("utf-8")) > MAX_APPEARANCE_ID_BYTES:
             await context.abort(CODE.INVALID_ARGUMENT, "player_id and appearance_id must be valid")

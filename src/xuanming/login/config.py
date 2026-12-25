@@ -7,6 +7,11 @@ from ..settings import secret
 from .cellroute import CellRouteConfig
 
 
+def is_production(environ) -> bool:
+    """只有显式写了 ``LOGIN_RUN_MODE=dev`` / ``test`` 才算开发环境；没写或认不出都按生产（fail-closed）。"""
+    return environ.get("LOGIN_RUN_MODE", "").strip().lower() not in ("dev", "test")
+
+
 @dataclass(frozen=True, slots=True)
 class LoginConfig:
     zone_id: int
@@ -23,7 +28,7 @@ class LoginConfig:
     placement_region: int = 0
     storage_shards: int = 1
     enter_chain_budget: float = 300
-    preload_pool_size: int = 256
+    enter_chain_pool_size: int = 512  # 同时在跑的入场链；停着等待的不算（ServiceContext.pause_chain）
     gate_token_ttl: int = 600
     # 运维面鉴权口令（空串表示停用 LoginAdmin，fail-closed）
     admin_token: str = ""
@@ -56,15 +61,21 @@ class LoginConfig:
         environ = os.environ if environ is None else environ
         if zone_id < 1:
             raise ValueError("Login 需要非零 zone_id")
-        return cls(
+        config = cls(
             zone_id=zone_id, gate_token_secret=secret("MMORPG_GATE_TOKEN_SECRET"),
             directory_secret=secret("MMORPG_ACCOUNT_DIRECTORY_SECRET_LOGIN"),
+            # 新号落哪个存档库，写进目录后不再变；上线后改不了（docs/design/launch-irreversible-parameters.md 1.1、1.2）。
+            # 算出来的编号都要列在 data_service 的 storage_ids 里，漏了就建不了角。
+            placement_region=int(environ.get("LOGIN_PLACEMENT_REGION") or 0),
+            storage_shards=int(environ.get("LOGIN_STORAGE_SHARDS") or 1),
             dev_password_secret=environ.get("LOGIN_DEV_PASSWORD_SHARED_SECRET", ""),
             admin_token=environ.get("MMORPG_LOGIN_ADMIN_TOKEN", ""),
             admin_allow_unapproved=environ.get("LOGIN_ADMIN_ALLOW_UNAPPROVED", "").lower() in ("1", "true", "yes"),
             queue_enabled=environ.get("LOGIN_QUEUE_ENABLED", "").lower() in ("1", "true", "yes"),
             gate_drain_migrate_enabled=environ.get("LOGIN_GATE_DRAIN_MIGRATE_ENABLED", "").lower() in ("1", "true", "yes"),
         )
+        config.storage_id_for(1)  # 地域或库数不合法就拒绝启动，不等到建角才报
+        return config
 
     def storage_id_for(self, player_id: int) -> int:
         # placement.RegionStorageIDForPlayer: FirstStorageID + region * stride + player_id % shards.

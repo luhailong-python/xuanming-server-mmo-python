@@ -3,29 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
-from contextlib import asynccontextmanager
 from itertools import count
 from types import SimpleNamespace
 
 import pytest
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from tournament_harness import tournament_harness
 from xuanming.data import ConfigTables, PlayerRowCodec, SqlitePlayerStore
-from xuanming.grpc_runtime import GrpcClient, serve_grpc, session_metadata
-from xuanming.login.caller_auth import CallerVerifier
-from xuanming.match import (
-    GatherPipeline,
-    GrpcEndpointPool,
-    MatchConfig,
-    MatchGrpcService,
-    MemoryMatchStore,
-    MemoryPresenceProvider,
-    SpectateManager,
-    StaticBattleNodeResolver,
-    TournamentCatalog,
-    TournamentManager,
-)
+from xuanming.grpc_runtime import verify_service_call
 from xuanming.match.errors import (
     ERR_MATCH_TOURNAMENT_ALREADY_CHEERED,
     ERR_MATCH_TOURNAMENT_ALREADY_IN_SQUAD,
@@ -38,12 +25,11 @@ from xuanming.match.errors import (
     ERR_MATCH_TOURNAMENT_SQUAD_NAME_INVALID,
     ERR_MATCH_TOURNAMENT_STAGE_CLOSED,
 )
-from xuanming.match.tournament import (
+from xuanming.match.tournament_rules import (
     DELIVERY_CLAIMED,
     MATCH_IN_BATTLE,
     MATCH_WAITING_OPPONENT,
     MILLIS_PER_DAY,
-    OUTCOME_SIDE_A_WIN,
     SQUAD_CHAMPION,
     SQUAD_REGISTERED,
     STAGE_KNOCKOUT,
@@ -72,11 +58,16 @@ from xuanming.nodes.scene_festival_beast import (
     FESTIVAL_BEAST_CONFIG_REVISION_MISMATCH,
     FESTIVAL_BEAST_LAUNCH_IN_FLIGHT,
     FESTIVAL_BEAST_NOT_ELIGIBLE,
+    FESTIVAL_BEAST_NOT_OPEN,
     FESTIVAL_BEAST_PET_DEAD,
     FESTIVAL_BEAST_PET_REQUIRED,
     FESTIVAL_BEAST_REQUEST_CONFLICT,
+    FESTIVAL_BEAST_SERVICE_UNAVAILABLE,
     FestivalBeastActivitySpec,
     LAUNCH_ADMITTED,
+    LAUNCH_LAUNCHING,
+    LAUNCH_REJECTED,
+    LAUNCH_UNKNOWN,
     PHASE_HISTORY,
     PHASE_OPEN,
     PHASE_UPCOMING,
@@ -148,71 +139,13 @@ def test_seven_new_config_tables_json_and_pb_parity():
 # ── 2. 全服赛季战队锦标赛《群仙问道赛》11 条 RPC 端到端测试 ────────────────────────────────────────────
 
 
-@asynccontextmanager
-async def _tournament_harness(clock_ref: list[int]):
-    protocol = Protocol()
-    tables = ConfigTables()
-    key = Ed25519PrivateKey.generate()
-    verifier = CallerVerifier([key.public_key()], allowed_callers=("gate",))
-    store = MemoryMatchStore(protocol)
-    config = MatchConfig(require_network_probe=False)
-    presence = MemoryPresenceProvider()
-    nodes = StaticBattleNodeResolver()
-    rpc_pool = GrpcEndpointPool()
-    gather = GatherPipeline(protocol, store, config, rpc_pool, presence, nodes)
-    spectate = SpectateManager(protocol, store, config, rpc_pool, presence)
-    tournament = TournamentManager(
-        protocol,
-        catalog=TournamentCatalog.from_tables(tables),
-        clock_ms=lambda: clock_ref[0],
-    )
-    match_svc = MatchGrpcService(
-        protocol,
-        store,
-        config,
-        gate_verifier=verifier,
-        presence=presence,
-        battle_nodes=nodes,
-        gather=gather,
-        spectate=spectate,
-        tournament=tournament,
-        clock_ms=lambda: clock_ref[0],
-    )
-    server, port = await serve_grpc(protocol, "127.0.0.1:0", match_svc.services(), pass_context=True)
-    client = GrpcClient(f"127.0.0.1:{port}", timeout=5.0)
-    try:
-        async def call(player_id: int, method: str, **fields):
-            path = f"/match.MatchService/{method}"
-            req_name = f"match.{method}Request"
-            res_name = f"match.{method}Response"
-            req = protocol.message(req_name, **fields)
-            details = protocol.message(
-                "SessionDetails",
-                session_id=(1 << 17) | player_id,
-                player_id=player_id,
-                gate_node_id=1,
-                gate_instance_id="gate-uuid-1",
-                session_incarnation=100 + player_id,
-                owner_revision=1,
-                authenticated_account=f"Hero{player_id}",
-            )
-            meta = session_metadata(details.SerializeToString(deterministic=True), path, key)
-            raw = await client.call(path, req.SerializeToString(deterministic=True), metadata=meta)
-            return protocol.parse(res_name, raw)
-
-        yield tournament, call
-    finally:
-        await client.close()
-        await match_svc.close()
-        await server.stop(0)
-        await rpc_pool.close()
-
-
 def test_tournament_all_eleven_rpcs_full_season_lifecycle():
     async def exercise():
         base_ms = 1_760_000_000_000
         clock = [base_ms]
-        async with _tournament_harness(clock) as (tm, call):
+        async with tournament_harness(clock) as h:
+            call = h.call
+            h.online(1, 2, 3, 4, 11, 12, 13)
             # 1. GetTournamentOverview：初始报名期 + 7 档奖励展示。
             ov0 = await call(1, "GetTournamentOverview")
             assert not ov0.error_message.id
@@ -300,15 +233,18 @@ def test_tournament_all_eleven_rpcs_full_season_lifecycle():
 
             # 8. 推进至海选阶段并打两场海选：A 胜 B -> A 积 6 分排第 1，B 积 0 分排第 2。
             clock[0] = base_ms + 42 * MILLIS_PER_DAY
-            assert tm.advance_season() == STAGE_QUALIFIER
+            await h.manager.run_tick()
+            assert await h.stage() == STAGE_QUALIFIER
 
             for _ in range(2):
                 m1 = await call(1, "StartTournamentMatch")
                 assert not m1.error_message.id and m1.battle_id == 0 and m1.match.state == MATCH_WAITING_OPPONENT
+                clock[0] += 1000  # 先挂单的一方坐 A 位
                 m2 = await call(11, "StartTournamentMatch")
                 assert not m2.error_message.id and m2.battle_id > 0 and m2.match.state == MATCH_IN_BATTLE
-                assert tm.apply_battle_result(m2.battle_id, OUTCOME_SIDE_A_WIN)
-                assert not tm.apply_battle_result(m2.battle_id, OUTCOME_SIDE_A_WIN)  # 幂等去重
+                await h.finish(m2.battle_id)
+                event = h.protocol.message("contracts.kafka.BattleResultEvent", battle_id=m2.battle_id, outcome=1)
+                assert not await h.manager.apply_battle_result(event)  # 幂等去重
 
             # 9. ListTournamentStandings：按积分排序，A 在前 B 在后。
             st = await call(1, "ListTournamentStandings", page=1, page_size=10)
@@ -319,7 +255,8 @@ def test_tournament_all_eleven_rpcs_full_season_lifecycle():
 
             # 10. 推进至淘汰赛阶段（2 强决赛）：双方就绪开打并产生冠军 A，再结算。
             clock[0] = base_ms + 49 * MILLIS_PER_DAY
-            assert tm.advance_season() == STAGE_KNOCKOUT
+            await h.manager.run_tick()
+            assert await h.stage() == STAGE_KNOCKOUT
             st_ko = await call(1, "ListTournamentStandings")
             assert len(st_ko.knockout_bracket) == 1
             final_match_id = st_ko.knockout_bracket[0].match_id
@@ -332,14 +269,16 @@ def test_tournament_all_eleven_rpcs_full_season_lifecycle():
             ov_live = await call(99, "GetTournamentOverview")
             assert len(ov_live.featured_matches) == 1 and ov_live.featured_matches[0].battle_id == ko2.battle_id
 
-            assert tm.apply_battle_result(ko2.battle_id, OUTCOME_SIDE_A_WIN)
+            await h.finish(ko2.battle_id)
             # 现行配表启用 4 强 BO3（2 胜决出冠军）：局间 60s 冷却后自动推进至第 2 局并完成夺冠。
-            if tm.advance_season() != STAGE_SETTLED:
-                clock[0] += 61_000
-                launched = tm.take_due_intermission_launches()
-                assert len(launched) == 1
-                assert tm.apply_battle_result(launched[0][1], OUTCOME_SIDE_A_WIN)
-            assert tm.advance_season() == STAGE_SETTLED
+            clock[0] += 61_000
+            await h.manager.run_tick()
+            assert await h.stage() == STAGE_KNOCKOUT
+            second = h.rpc.create_reqs[-1]
+            assert second.tournament_context.game_index == 2
+            await h.finish(int(second.battle_id))
+            await h.manager.run_tick()
+            assert await h.stage() == STAGE_SETTLED
 
             # 11. ClaimTournamentReward：冠军队员 1 领冠军奖、观众 99 领助威命中奖、重复领取报错，冠军殿堂可见。
             c1 = await call(1, "ClaimTournamentReward")
@@ -362,7 +301,9 @@ def test_tournament_all_eleven_rpcs_full_season_lifecycle():
 # ── 3. 技能制书与主城宗师代打摊位 6 条 RPC 测试 ────────────────────────────────────────────────────────
 
 
-async def _make_multi_player_scene(tmp_path, players_spec: list[dict], *, clock_ref=None, fb_activities=None, roll_fn=None):
+async def _make_multi_player_scene(
+    tmp_path, players_spec: list[dict], *, clock_ref=None, fb_activities=None, fb_match_call=None, roll_fn=None,
+):
     protocol = Protocol()
     tables = ConfigTables()
     store = SqlitePlayerStore(tmp_path / "scene_sync.sqlite3")
@@ -382,7 +323,7 @@ async def _make_multi_player_scene(tmp_path, players_spec: list[dict], *, clock_
         data.craft_component.forge_mastery_exp = spec.get("forge_exp", 0)
         data.craft_component.scroll_mastery_exp = spec.get("scroll_exp", 0)
         data.festival_beast_component.SetInParent()
-        data.pet_component.SetInParent()
+        data.pet_component.starter_pet_granted = True  # 老角色:首宠早已发过
         for pet_spec in spec.get("pets", ()):
             p = data.pet_component.pets.add(
                 pet_id=pet_spec["pet_id"],
@@ -440,7 +381,9 @@ async def _make_multi_player_scene(tmp_path, players_spec: list[dict], *, clock_
     equip_craft = SceneEquipCraft(scene, tables, assets, clock=clock)
     scene.equip_craft = equip_craft
     skill_craft = SceneSkillCraft(scene, tables, assets, clock=clock, roll_fn=roll_fn)
-    festival_beast = SceneFestivalBeast(scene, tables, assets, clock=clock, activities=fb_activities)
+    festival_beast = SceneFestivalBeast(
+        scene, tables, assets, clock=clock, activities=fb_activities, match_call=fb_match_call, match_secret=b"s" * 32,
+    )
     assets.register_client_handlers()
     equip_craft.register()
     skill_craft.register()
@@ -541,7 +484,7 @@ def test_skill_craft_six_rpcs_and_proxy_stall(tmp_path):
             c1 = await rpc(
                 1, "SceneSkillClientPlayer", "CraftSkillBook",
                 mode=CRAFT_MODE_RANDOM_REGULAR, scroll_id=1, target_skill_table_id=0,
-                expected_revision=0, client_request_id=801, proxy_master_player_id=2,
+                expected_revision=0, client_request_id=801, proxy_master_player_id=2, max_proxy_fee_gold=80,
             )
             assert not c1.error_message.id and not c1.replayed
             assert c1.crafted_book.book_id == 1 and c1.crafted_book.crafter_player_id == 2
@@ -566,7 +509,7 @@ def test_skill_craft_six_rpcs_and_proxy_stall(tmp_path):
             c1_rep = await rpc(
                 1, "SceneSkillClientPlayer", "CraftSkillBook",
                 mode=CRAFT_MODE_RANDOM_REGULAR, scroll_id=1, target_skill_table_id=0,
-                expected_revision=0, client_request_id=801, proxy_master_player_id=2,
+                expected_revision=0, client_request_id=801, proxy_master_player_id=2, max_proxy_fee_gold=80,
             )
             assert not c1_rep.error_message.id and c1_rep.replayed and c1_rep.crafted_book.book_id == 1
 
@@ -678,6 +621,18 @@ def test_festival_beast_three_rpcs_and_permanent_reward_claim(tmp_path):
             reward_definition_version=1,
             reward_pet_table_id=101,
         )
+        protocol, sent, replies = Protocol(), [], []
+
+        async def match_call(path, body):
+            request = protocol.parse("match.StartActivityBattleRequest", body)
+            assert verify_service_call(path, request, "scene", time.time_ns() // 1_000_000, b"s" * 32)
+            request.ClearField("auth")
+            sent.append(request)
+            reply = replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return protocol.message("match.StartActivityBattleResponse", **reply).SerializeToString()
+
         scene, _, fb, rpc = await _make_multi_player_scene(
             tmp_path,
             [
@@ -689,7 +644,18 @@ def test_festival_beast_three_rpcs_and_permanent_reward_claim(tmp_path):
             ],
             clock_ref=clock,
             fb_activities=(spec,),
+            fb_match_call=match_call,
         )
+
+        async def settled():
+            """等在途的开局请求有结论并写回存档，返回详情里的在途开局。"""
+            for _ in range(200):
+                await asyncio.sleep(0.005)
+                launch = (await rpc(1, "SceneActivityClientPlayer", "GetFestivalBeastDetail")).pending_launch
+                if launch.launch_state != LAUNCH_LAUNCHING:
+                    return launch
+            raise AssertionError("launch never settled")
+
         try:
             # 1. 预告期：GetFestivalBeastDetail 返回 UPCOMING 且不可开打。
             d_up = await rpc(1, "SceneActivityClientPlayer", "GetFestivalBeastDetail")
@@ -733,19 +699,30 @@ def test_festival_beast_three_rpcs_and_permanent_reward_claim(tmp_path):
                 )
             ).error_message.id == FESTIVAL_BEAST_CONFIG_REVISION_MISMATCH
 
-            # 3. 发起挑战成功 + 同 UUID 重放 + 参数冲突拒绝 + 异 UUID 并发在途拒绝。
-            s1 = await rpc(
-                1, "SceneActivityClientPlayer", "StartFestivalBeastChallenge",
-                client_request_id=req1, activity_instance_id=202601, config_revision=2,
-            )
-            assert not s1.error_message.id and not s1.replayed
-            assert s1.launch_state == LAUNCH_ADMITTED and s1.battle_id > 0 and s1.locked_pet_id == 9001
+            # 3. 发起挑战：先落在途意图再问 Match；没有回音记未知，同 UUID 重投；准入后重放原结论，不再另起新局。
+            async def start(request_id=req1):
+                return await rpc(
+                    1, "SceneActivityClientPlayer", "StartFestivalBeastChallenge",
+                    client_request_id=request_id, activity_instance_id=202601, config_revision=2,
+                )
 
-            s1_rep = await rpc(
-                1, "SceneActivityClientPlayer", "StartFestivalBeastChallenge",
-                client_request_id=req1, activity_instance_id=202601, config_revision=2,
-            )
-            assert not s1_rep.error_message.id and s1_rep.replayed and s1_rep.battle_id == s1.battle_id
+            replies[:] = [OSError("lost reply"), {"battle_id": 770_001, "admitted_at_ms": 5}]
+            s1 = await start()
+            assert not s1.error_message.id and not s1.replayed
+            assert s1.launch_state == LAUNCH_LAUNCHING and s1.locked_pet_id == 9001 and not s1.battle_id
+            assert (await settled()).launch_state == LAUNCH_UNKNOWN
+            again = await start()
+            assert again.replayed and again.launch_state == LAUNCH_LAUNCHING
+            launch = await settled()
+            assert (launch.launch_state, launch.battle_id, launch.admitted_at_ms) == (LAUNCH_ADMITTED, 770_001, 5)
+            s1_rep = await start()
+            assert not s1_rep.error_message.id and s1_rep.replayed and s1_rep.battle_id == 770_001
+            # 两次投给 Match 的是同一个请求：同一个 UUID、锁定的宝宝与等级档，首领名只发令牌。
+            assert len(sent) == 2 and sent[0] == sent[1]
+            beast = sent[0].activity_context.festival_beast
+            assert (sent[0].request_high << 64 | sent[0].request_low) == uuid.UUID(req1).int
+            assert (beast.locked_pet_id, beast.locked_owner_level, beast.tier_id, beast.boss_health) == (9001, 30, 3, 26000)
+            assert beast.boss_name == "@@i18n:tbl:FestivalBeastActivity:202601:boss_name"
 
             assert (
                 await rpc(
@@ -770,7 +747,7 @@ def test_festival_beast_three_rpcs_and_permanent_reward_claim(tmp_path):
 
             # 4. 结算 1 败 + 3 胜 -> 清理在途开局、累加胜场至 3/3 并生成永久资格。
             data = scene.rows.assemble(player.snapshot)
-            r_lose = fb.record_battle_result(data, activity_instance_id=202601, won=False, battle_id=s1.battle_id)
+            r_lose = fb.record_battle_result(data, activity_instance_id=202601, won=False, battle_id=770_001)
             assert r_lose["wins_after"] == 0 and not r_lose["newly_eligible"]
             assert not data.festival_beast_component.HasField("pending_launch")
             for idx in range(1, 4):
@@ -778,6 +755,15 @@ def test_festival_beast_three_rpcs_and_permanent_reward_claim(tmp_path):
                 assert r_win["wins_after"] == idx
                 assert r_win["newly_eligible"] is (idx == 3)
             await scene.commit_player_data(player, data)
+
+            # Match 明确拒绝：记下提示码与原因令牌，重放给同一个答案，也不占着在途名额。
+            replies[:] = [{"reject": 6}, {"reject": 5}]
+            for tip, text in ((FESTIVAL_BEAST_NOT_OPEN, "@@i18n:202150"), (FESTIVAL_BEAST_SERVICE_UNAVAILABLE, "@@i18n:202154")):
+                refused = str(uuid.uuid4())
+                assert (await start(refused)).launch_state == LAUNCH_LAUNCHING
+                assert (await settled()).launch_state == LAUNCH_REJECTED
+                replayed = await start(refused)
+                assert replayed.error_message.id == tip and replayed.reject_reason == text
 
             # 5. 推进到活动结束并超过 7 天展示期进入 HISTORY：永久资格依然永远可领！
             clock[0] = end_ms + 10 * DAY_MS
@@ -885,19 +871,29 @@ def test_offline_proxy_craft_equip_and_skill_outbox_payout(tmp_path):
             assert not created.error_message.id and created.outcome == 2
             weapon_id = created.item_id
 
+            install = scene.protocol.message(
+                "EquipmentCraftChoice", operation=2, item_id=weapon_id, affix_slot=1, affix_id=103, proxy_master_player_id=2,
+            )
+            # 预览报出此刻的宗师与每手代打费；买家愿付的上限低于报价就不成交，什么都不扣。
+            quoted = (await rpc(1, "SceneBagClientPlayer", "PreviewEquipmentCraft", choice=install)).preview
+            assert (quoted.proxy_master_player_id, quoted.proxy_master_name, quoted.proxy_fee_gold) == (2, "陆大师", 100)
+            assert quoted.available and not quoted.team_free_proxy_applied
+            before = scene.rows.assemble(scene.locations[1].players[1].snapshot)
+            refused = await rpc(
+                1, "SceneBagClientPlayer", "CommitEquipmentCraft",
+                choice=install, rules_fingerprint=rules.rules_fingerprint, expected_forge_revision=1,
+                client_request_id=904, max_proxy_fee_gold=99,
+            )
+            assert refused.error_message.id == 28039 and refused.outcome == 1
+            assert scene.rows.assemble(scene.locations[1].players[1].snapshot) == before
+
             installed = await rpc(
                 1, "SceneBagClientPlayer", "CommitEquipmentCraft",
-                choice=scene.protocol.message(
-                    "EquipmentCraftChoice",
-                    operation=2,
-                    item_id=weapon_id,
-                    affix_slot=1,
-                    affix_id=103,
-                    proxy_master_player_id=2,
-                ),
+                choice=install,
                 rules_fingerprint=rules.rules_fingerprint,
                 expected_forge_revision=1,
                 client_request_id=902,
+                max_proxy_fee_gold=100,
             )
             assert not installed.error_message.id and installed.outcome == 2
             weapon_info = next(it for it in installed.bag.items if it.item_id == weapon_id)
@@ -912,6 +908,7 @@ def test_offline_proxy_craft_equip_and_skill_outbox_payout(tmp_path):
                 expected_revision=0,
                 client_request_id=903,
                 proxy_master_player_id=2,
+                max_proxy_fee_gold=80,
             )
             assert not c_book.error_message.id and c_book.crafted_book.crafter_player_id == 2
             assert c_book.crafted_book.crafter_name == "陆大师"
@@ -934,7 +931,7 @@ def test_offline_proxy_craft_equip_and_skill_outbox_payout(tmp_path):
             assert not scene.rows.assemble(scene.locations[1].players[1].snapshot).mail_outbox.entries
 
             # 6. 节点重启清空内存目录后，宗师重新登录载入存档会自动把持久化营业摊位同步回共享目录。
-            scene.craft_proxy_directory._stalls.clear()
+            scene.craft_proxy_directory = None
             assert len((await rpc(1, "SceneSkillClientPlayer", "ListCraftProxyStalls")).stalls) == 0
             await scene.enter(
                 scene.protocol.message(
@@ -1175,6 +1172,7 @@ def test_offline_proxy_reputation_title_unlock_digest_ack_and_hot_rank_top3(tmp_
             r1 = await rpc(
                 1, "SceneBagClientPlayer", "CommitEquipmentCraft",
                 client_request_id=9111,
+                max_proxy_fee_gold=100,
                 rules_fingerprint=rules.rules_fingerprint,
                 expected_forge_revision=forge_rev,
                 choice=scene.protocol.message(
@@ -1197,6 +1195,7 @@ def test_offline_proxy_reputation_title_unlock_digest_ack_and_hot_rank_top3(tmp_
                 expected_revision=0,
                 client_request_id=9112,
                 proxy_master_player_id=2,
+                max_proxy_fee_gold=100,
             )
             assert not r_rare.error_message.id
 
@@ -1205,6 +1204,7 @@ def test_offline_proxy_reputation_title_unlock_digest_ack_and_hot_rank_top3(tmp_
             r2 = await rpc(
                 1, "SceneBagClientPlayer", "CommitEquipmentCraft",
                 client_request_id=9113,
+                max_proxy_fee_gold=100,
                 rules_fingerprint=rules.rules_fingerprint,
                 expected_forge_revision=forge_rev,
                 choice=scene.protocol.message(
@@ -1223,6 +1223,7 @@ def test_offline_proxy_reputation_title_unlock_digest_ack_and_hot_rank_top3(tmp_
             r3 = await rpc(
                 1, "SceneBagClientPlayer", "CommitEquipmentCraft",
                 client_request_id=9114,
+                max_proxy_fee_gold=100,
                 rules_fingerprint=rules.rules_fingerprint,
                 expected_forge_revision=forge_rev,
                 choice=scene.protocol.message(

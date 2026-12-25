@@ -1,28 +1,44 @@
-"""死持有者存档写权复核与释放（严格对齐 Go dead_holder_release.go 三步协议）。
+"""LeaveScene 判出持有节点已死之后、删 location 之前，释放判死持有者的存档写权（对齐 Go dead_holder_release.go）。
 
 三步顺序不可颠倒：
-1. 调用 DataService.ReadPlayerStoreHolder 读出 (owner_epoch, holder_instance, claim_seq)；
-   若无行或 owner_epoch > location_epoch，说明无需释放，直接放行。
-2. 若 holder_instance 非空，对注册表执行新鲜读取复核其不在册；
-   仍在册则拒绝释放（FAILED_PRECONDITION），读注册表失败则 fail-closed（UNAVAILABLE）。
-3. 调用 DataService.ReleaseDeadPlayerStoreHolder 携带 seen 三列 CAS 释放写权行；
-   若期间被重新认领（FAILED_PRECONDITION），保留位置待下次重试。
+1. 普通读写权行，记下 (owner_epoch, holder_instance, claim_seq)。没有行，或代次已比 location 这一代新：没有东西要释放。
+2. 行里还登记着实例时，向 etcd 做一次线性一致读，看它在不在册、占着哪个节点号：
+   - 不在册：走第 3 步；
+   - 在册，占着判死的那个节点号（或认不出占哪个号）：判死已经过时，持有进程失租后按原号原实例登记回来了，不释放；
+   - 在册，占着别的节点号：写权行停在仍然活着的上一任上（典型是交接源）。等这份 location 的等待走过宽限，再同一刻读到
+     location 原文没变、也没有比它旧的交接标记，才走第 3 步。交接源只有凭那份标记的回滚才会重新按更新的代次存盘；
+     标记没了、location 没变，那次回滚就再也做不成，围掉它不会丢进度（论证见 Go 文件头与 location-release-binding.md §18.5）。
+3. 带第 1 步读到的三列比较并写：抬代次、清持有者。期间被重新认领过就什么都不做。
+第 1 步排在第 2 步前面，才保证第 2 步看到「不在册」之后的任何一次认领都会让第 3 步落空。
 """
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import Enum
 from typing import Protocol as TypingProtocol
 
 import grpc
 
+from . import keys
 from .errors import SceneManagerError
+from .metrics import SceneManagerMetrics
+from .store import PlayerPlacementStore
 
 logger = logging.getLogger(__name__)
 
-_HOLDER_RELEASE_PENDING_PREFIX = "holder_release_pending"
+HOLDER_RELEASE_PENDING_PREFIX = "holder_release_pending"
+
+# 「等持有者释放」时建议调用方多久之后再来：由本服务给、不由调用方猜，只有这里知道这份 location 已经等了多久。
+# 下限 = 刚请持有节点释放，通常几十毫秒落地；上限与 player_locator 认领清理任务的超时同长，更长没有意义。
+_HOLDER_RELEASE_RETRY_MIN_SEC = 2.0
+_HOLDER_RELEASE_RETRY_MAX_SEC = 30.0
+
+
+def clamp_holder_release_retry_sec(delay_sec: float) -> float:
+    return min(max(delay_sec, _HOLDER_RELEASE_RETRY_MIN_SEC), _HOLDER_RELEASE_RETRY_MAX_SEC)
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,145 +64,172 @@ class PlayerStoreHolderClient(TypingProtocol):
     ) -> None: ...
 
 
-class DeadHolderReleaseOutcome(str, Enum):
-    """单次死持有者写权释放的结果分类。"""
+@dataclass(frozen=True, slots=True)
+class JudgedDeadLocation:
+    """判出 owner_dead 时读到的那一份 location。"""
 
+    epoch: int
+    node_id: str
+    raw: bytes
+    # 登记或读取这份 location 的等待计时，返回已等多少秒；只在持有实例占着别的节点号时才调，其余路径不碰计时键。
+    waited_sec: Callable[[], Awaitable[float]]
+
+
+class DeadHolderReleaseOutcome(str, Enum):
+    """一次判死释放的结果，取值同时是 dead_holder_release_total 的 result 标签。"""
+
+    RELEASED = "released"
+    RELEASED_HOLDER_ELSEWHERE = "released_holder_elsewhere"
     NO_ROW = "no_row"
     NEWER_OWNER = "newer_owner"
-    RELEASED = "released"
-    HOLDER_REGISTERED = "holder_registered"
+    HOLDER_ON_JUDGED_NODE = "holder_on_judged_node"
+    HOLDER_ELSEWHERE_WAITING = "holder_elsewhere_waiting"
+    HANDOFF_MARKER_PRESENT = "handoff_marker_present"
+    LOCATION_CHANGED = "location_changed"
     ROW_CHANGED = "row_changed"
     REGISTRY_UNAVAILABLE = "registry_unavailable"
     ERROR = "error"
 
 
 class DeadHolderReleaseBlockedError(SceneManagerError):
-    """死持有者写权当前不能释放（在册、行已变更或依赖不可用），调用方须保留 location 稍后重试。"""
+    """现在不能释放，调用方须保留 location 稍后重试。FAILED_PRECONDITION 是正常等待，其余是故障。"""
 
     def __init__(
-        self,
-        outcome: DeadHolderReleaseOutcome,
-        grpc_code: grpc.StatusCode,
-        detail: str,
+        self, outcome: DeadHolderReleaseOutcome, grpc_code: grpc.StatusCode, detail: str, *, retry_after_sec: float = 0.0,
     ) -> None:
         super().__init__(detail)
         self.outcome = outcome
         self.grpc_code = grpc_code
         self.detail = detail
+        self.retry_after_sec = retry_after_sec
 
     @property
     def keeps_location(self) -> bool:
-        """FAILED_PRECONDITION 为正常等待（持有实例在册或写权行已变），其余为故障。"""
         return self.grpc_code == grpc.StatusCode.FAILED_PRECONDITION
 
 
-class DeadHolderReleaser:
-    """死持有者存档写权释放器：先读行、再复核注册表、最后带 seen 三列 CAS 释放。"""
+def _pending(outcome: DeadHolderReleaseOutcome, detail: str, retry_after_sec: float = 0.0) -> DeadHolderReleaseBlockedError:
+    return DeadHolderReleaseBlockedError(
+        outcome, grpc.StatusCode.FAILED_PRECONDITION, f"{HOLDER_RELEASE_PENDING_PREFIX}: {detail}",
+        retry_after_sec=retry_after_sec,
+    )
 
-    def __init__(self, holder_client: PlayerStoreHolderClient, node_registry, *, zone_id: int) -> None:
+
+def _unavailable(outcome: DeadHolderReleaseOutcome, detail: str) -> DeadHolderReleaseBlockedError:
+    return DeadHolderReleaseBlockedError(outcome, grpc.StatusCode.UNAVAILABLE, detail)
+
+
+class DeadHolderReleaser:
+    def __init__(
+        self,
+        holder_client: PlayerStoreHolderClient,
+        node_registry,
+        player_store: PlayerPlacementStore,
+        *,
+        elsewhere_grace_sec: float,
+        metrics: SceneManagerMetrics,
+    ) -> None:
         self.holder_client = holder_client
         self.node_registry = node_registry
-        self.zone_id = zone_id
+        self.player_store = player_store
+        self.elsewhere_grace_sec = elsewhere_grace_sec
+        self.metrics = metrics
 
-    async def _fresh_registered_instances(self, zone_id: int) -> set[str]:
-        fresh = getattr(self.node_registry, "fresh_scene_instance_uuids", None)
-        if callable(fresh):
-            return set(await fresh(zone_id))
-        nodes = await self.node_registry.list_scene_nodes(zone_id)
-        return {str(n.node_uuid) for n in nodes if getattr(n, "node_uuid", "")}
+    async def release_dead_holder(self, player_id: int, judged: JudgedDeadLocation) -> DeadHolderReleaseOutcome:
+        """正常返回 = 已释放或没有东西要释放，调用方接着删 location；抛 DeadHolderReleaseBlockedError = 保留 location。"""
+        try:
+            outcome = await self._release(player_id, judged)
+        except DeadHolderReleaseBlockedError as exc:
+            self.metrics.inc("dead_holder_release_total", result=exc.outcome.value)
+            raise
+        self.metrics.inc("dead_holder_release_total", result=outcome.value)
+        return outcome
 
-    async def release_dead_holder(
-        self,
-        player_id: int,
-        location_epoch: int,
-        *,
-        zone_id: int | None = None,
-    ) -> DeadHolderReleaseOutcome:
-        if location_epoch <= 0:
-            return DeadHolderReleaseOutcome.NO_ROW
-        target_zone = self.zone_id if zone_id is None or zone_id <= 0 else zone_id
-
-        # 1. 读取写权行三列 (owner_epoch, holder_instance, claim_seq)
+    async def _release(self, player_id: int, judged: JudgedDeadLocation) -> DeadHolderReleaseOutcome:
+        Outcome = DeadHolderReleaseOutcome
         try:
             seen = await self.holder_client.read_player_store_holder(player_id)
         except Exception as exc:
-            logger.error(
-                "read player store holder failed player=%d location_epoch=%d error=%s",
-                player_id, location_epoch, exc,
-            )
-            raise DeadHolderReleaseBlockedError(
-                DeadHolderReleaseOutcome.ERROR,
-                grpc.StatusCode.UNAVAILABLE,
-                f"read player store holder failed for player {player_id}: {exc}",
-            ) from exc
-
+            raise _unavailable(Outcome.ERROR, f"read player store holder failed for player {player_id}: {exc}") from exc
         if seen is None:
-            return DeadHolderReleaseOutcome.NO_ROW
-        if seen.owner_epoch > location_epoch:
-            return DeadHolderReleaseOutcome.NEWER_OWNER
+            return Outcome.NO_ROW
+        if seen.owner_epoch > judged.epoch:
+            return Outcome.NEWER_OWNER
 
-        # 2. 若写权行仍登记了持有实例 UUID，做一次新鲜注册表复核（防镜像滞后误踢重注册活进程）
-        if seen.holder_instance:
-            holder_uuid = seen.holder_instance.decode("utf-8", errors="replace")
+        released = Outcome.RELEASED
+        holder = seen.holder_instance.decode("utf-8", errors="replace")
+        if holder:
             try:
-                live_instances = await self._fresh_registered_instances(target_zone)
+                instances = await self.node_registry.read_instances()
             except Exception as exc:
-                logger.error(
-                    "fresh registry check failed player=%d holder=%s zone=%d error=%s",
-                    player_id, holder_uuid, target_zone, exc,
-                )
-                raise DeadHolderReleaseBlockedError(
-                    DeadHolderReleaseOutcome.REGISTRY_UNAVAILABLE,
-                    grpc.StatusCode.UNAVAILABLE,
-                    f"re-checking holder instance {holder_uuid} of player {player_id} failed: {exc}",
+                raise _unavailable(
+                    Outcome.REGISTRY_UNAVAILABLE,
+                    f"re-checking holder instance {holder} of player {player_id} in etcd failed; not releasing: {exc!r}",
                 ) from exc
-            if holder_uuid in live_instances:
-                detail = (
-                    f"{_HOLDER_RELEASE_PENDING_PREFIX}: player={player_id} holder instance {holder_uuid} "
-                    f"is registered in etcd; not releasing its player store claim "
-                    f"(owner_epoch={seen.owner_epoch} location_epoch={location_epoch})"
-                )
-                logger.info("dead holder release kept location: %s", detail)
-                raise DeadHolderReleaseBlockedError(
-                    DeadHolderReleaseOutcome.HOLDER_REGISTERED,
-                    grpc.StatusCode.FAILED_PRECONDITION,
-                    detail,
-                )
+            if holder in instances:
+                # 它在册：本副本对它的消失记录已经过时，作废，之后再消失时屏障重新起算。
+                self.node_registry.observations.instance_gone_at_ms.pop(holder, None)
+                holder_node = instances[holder]
+                if holder_node in ("", judged.node_id):
+                    raise _pending(
+                        Outcome.HOLDER_ON_JUDGED_NODE,
+                        f"player={player_id} holder instance {holder} is registered on node {holder_node!r}, judged-dead node "
+                        f"is {judged.node_id}; not releasing its player store claim (owner_epoch={seen.owner_epoch} "
+                        f"location_epoch={judged.epoch})",
+                    )
+                await self._require_elsewhere_releasable(player_id, judged, holder, holder_node)
+                released = Outcome.RELEASED_HOLDER_ELSEWHERE
 
-        # 3. 带 seen 三列条件释放写权行（期间若被重新认领则返回 FAILED_PRECONDITION）
         try:
-            await self.holder_client.release_dead_player_store_holder(player_id, location_epoch, seen=seen)
-        except grpc.aio.AioRpcError as exc:
-            if exc.code() == grpc.StatusCode.FAILED_PRECONDITION:
-                detail = exc.details() or f"player {player_id} store holder row changed before release"
-                logger.info("dead holder release row changed player=%d epoch=%d detail=%s", player_id, location_epoch, detail)
-                raise DeadHolderReleaseBlockedError(
-                    DeadHolderReleaseOutcome.ROW_CHANGED,
-                    grpc.StatusCode.FAILED_PRECONDITION,
-                    detail,
-                ) from exc
-            logger.error(
-                "release dead player store holder rpc failed player=%d epoch=%d code=%s error=%s",
-                player_id, location_epoch, exc.code().name, exc.details(),
-            )
-            raise DeadHolderReleaseBlockedError(
-                DeadHolderReleaseOutcome.ERROR,
-                grpc.StatusCode.UNAVAILABLE,
-                f"release dead player store holder failed for player {player_id}: {exc.details() or exc}",
-            ) from exc
+            await self.holder_client.release_dead_player_store_holder(player_id, judged.epoch, seen=seen)
         except Exception as exc:
-            logger.error(
-                "release dead player store holder failed player=%d epoch=%d error=%s",
-                player_id, location_epoch, exc,
-            )
-            raise DeadHolderReleaseBlockedError(
-                DeadHolderReleaseOutcome.ERROR,
-                grpc.StatusCode.UNAVAILABLE,
-                f"release dead player store holder failed for player {player_id}: {exc}",
-            ) from exc
-
+            if isinstance(exc, grpc.aio.AioRpcError) and exc.code() == grpc.StatusCode.FAILED_PRECONDITION:
+                raise DeadHolderReleaseBlockedError(
+                    Outcome.ROW_CHANGED, grpc.StatusCode.FAILED_PRECONDITION,
+                    exc.details() or f"player {player_id} store holder row changed before release",
+                ) from exc
+            raise _unavailable(Outcome.ERROR, f"release dead player store holder failed for player {player_id}: {exc}") from exc
         logger.info(
-            "dead player store holder released player=%d location_epoch=%d prev_holder=%s",
-            player_id, location_epoch, seen.holder_instance.decode("utf-8", errors="replace"),
+            "dead player store holder released player=%d location_epoch=%d prev_holder=%s outcome=%s",
+            player_id, judged.epoch, holder, released.value,
         )
-        return DeadHolderReleaseOutcome.RELEASED
+        return released
+
+    async def _require_elsewhere_releasable(
+        self, player_id: int, judged: JudgedDeadLocation, holder: str, holder_node: str,
+    ) -> None:
+        waited = await judged.waited_sec()
+        if waited < self.elsewhere_grace_sec:
+            raise _pending(
+                DeadHolderReleaseOutcome.HOLDER_ELSEWHERE_WAITING,
+                f"player={player_id} holder instance {holder} is registered on node {holder_node}, not on the judged-dead node "
+                f"{judged.node_id}; its player store claim is released only after the {self.elsewhere_grace_sec:.0f}s grace "
+                f"(waited {waited:.0f}s, location_epoch={judged.epoch})",
+                clamp_holder_release_retry_sec(self.elsewhere_grace_sec - waited),
+            )
+        try:
+            location_raw, marker_raw = await self.player_store.read_location_and_handoff(player_id)
+        except Exception as exc:
+            raise _unavailable(
+                DeadHolderReleaseOutcome.ERROR,
+                f"re-reading the location and handoff marker of player {player_id} before releasing holder instance {holder} "
+                f"failed; not releasing: {exc}",
+            ) from exc
+        if location_raw != judged.raw:
+            raise _pending(
+                DeadHolderReleaseOutcome.LOCATION_CHANGED,
+                f"player={player_id} location changed after the grace; not releasing the player store claim of holder instance "
+                f"{holder} on node {holder_node} (location_epoch={judged.epoch})",
+            )
+        if marker_raw:
+            try:
+                marker_epoch = keys.parse_handoff(marker_raw).epoch
+            except ValueError:
+                marker_epoch = 0  # 写坏的标记按还在算
+            if marker_epoch < judged.epoch:
+                raise _pending(
+                    DeadHolderReleaseOutcome.HANDOFF_MARKER_PRESENT,
+                    f"player={player_id} handoff marker {marker_raw!r} is older than location_epoch={judged.epoch} or malformed; "
+                    f"the handoff may still be rolled back and adopted by holder instance {holder} on node {holder_node}, "
+                    "not releasing its player store claim",
+                )

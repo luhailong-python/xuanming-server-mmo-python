@@ -1,10 +1,10 @@
 """mall_game HTTP 路由层（aiohttp.web.Application 工厂）。
 
-完整暴露与 Java ``mall_game`` 全部控制器逐字一致的 46 个业务路由与健康探针端点：
+完整暴露与 Java ``mall_game`` 全部控制器逐字一致的 47 个业务路由与健康探针端点：
 - Commerce（7）：订单创建/查询/列表/取消 + 支付回执入账
 - Payment Query & Revision（3）：内部订单视图、商品目录、付款修订
 - Delivery / Refund / Reversal / SKU（9）：公开 SKU、交付/退款/扣回轮询与回执、退款转人工
-- Catalog & Manual Admin（9）：SKU 增改调库存、订单视图、人工单查询与三类人工单受控处置
+- Catalog & Manual Admin（10）：SKU 增改调库存、订单视图、人工单查询、三类人工单受控处置、卖家收入争议冻结
 - RMB Consignment（14）：寄售登记/列表/查询/下架/购买/订单管理/交付与退回轮询回执/收益/提现
 - Mock Payment & Payout（4）：仅 dev/test 且显式启用时放行的本地 mock 支付/出款与对账
 - Health：``/actuator/health``、``/actuator/health/liveness``、``/actuator/health/readiness``
@@ -13,14 +13,23 @@
 from __future__ import annotations
 
 import json
+import logging
+from types import SimpleNamespace
 from typing import Any
 
 from aiohttp import web
 
+from ..dualcontrol import DualControlError, validate_admin_approval
+from ..metrics import Counter
 from .auth import REQ_BODY_KEY, REQ_ROLE_KEY, REQ_SUBJECT_KEY, build_hmac_middleware
 from .config import MallGameConfig
-from .models import CommerceError, SkuTerms
+from .models import AdminCaller, CommerceError, SkuTerms
 from .store import MallStore
+
+logger = logging.getLogger(__name__)
+_ADMIN_UNAPPROVED = Counter(
+    "mall_admin_unapproved_command_total",
+    "Mall admin write commands accepted without a dual-control approval record (only while admin_allow_unapproved is on).")
 
 
 def _no_dup_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -411,7 +420,46 @@ def create_mall_app(store: MallStore, config: MallGameConfig) -> web.Application
         )
         return web.Response(status=200)
 
-    # -- Catalog & Manual Admin (9 routes) ---------------------------------------------------------------------
+    # -- Catalog & Manual Admin (10 routes) --------------------------------------------------------------------
+
+    def _admin_command(
+        request: web.Request, *required: str, optional: tuple[str, ...] = ()
+    ) -> tuple[AdminCaller, dict[str, Any]]:
+        """管理写命令的准入：认调用方、核字段、核双人复核批准记录，都过了才碰库。
+
+        请求里没有操作人字段，所以规则是「请求号就是批准号」：一次批准只能执行一次。
+        """
+        subject = _require_role(request, "admin")
+        data = _parse_json_object(
+            request[REQ_BODY_KEY],
+            allowed_keys=frozenset(("requestId", "approval", *required, *optional)),
+            required_keys=frozenset(("requestId", *required)),
+        )
+        approval = data.get("approval")
+        if approval is None:
+            if not config.admin_allow_unapproved:
+                raise CommerceError(403, "APPROVAL_REQUIRED", "dual-control approval record is missing")
+            _ADMIN_UNAPPROVED.inc()
+            logger.error(
+                "mall admin write command accepted without a dual-control approval record: route=%s request_id=%s "
+                "(admin_allow_unapproved is on)", request.path, data["requestId"],
+            )
+            return AdminCaller(subject), data
+        if not isinstance(approval, dict) or set(approval) != {"approvalId", "proposer", "approver", "approvedAtMs"}:
+            raise CommerceError(400, "INVALID_FIELDS", "请求字段集合非法")
+        record = SimpleNamespace(
+            approval_id=_req_str(approval, "approvalId"),
+            proposer=_req_str(approval, "proposer"),
+            approver=_req_str(approval, "approver"),
+            approved_at_ms=_req_int(approval, "approvedAtMs"),
+        )
+        try:
+            validate_admin_approval(record)
+        except DualControlError as exc:
+            raise CommerceError(403, "APPROVAL_INVALID", str(exc)) from None
+        if record.approval_id != data["requestId"]:
+            raise CommerceError(403, "APPROVAL_INVALID", "dual-control requestId must be the approval id")
+        return AdminCaller(subject, approval), data
 
     async def admin_order_view(request: web.Request) -> web.Response:
         _require_role(request, "admin")
@@ -439,12 +487,7 @@ def create_mall_app(store: MallStore, config: MallGameConfig) -> web.Application
         )
 
     async def admin_resolve_order(request: web.Request) -> web.Response:
-        actor = _require_role(request, "admin")
-        data = _parse_json_object(
-            request[REQ_BODY_KEY],
-            allowed_keys=frozenset(("requestId", "orderId", "action", "reason")),
-            required_keys=frozenset(("requestId", "orderId", "action", "reason")),
-        )
+        actor, data = _admin_command(request, "orderId", "action", "reason")
         res = await store.admin_resolve_order(
             actor,
             _req_str(data, "requestId"),
@@ -455,12 +498,7 @@ def create_mall_app(store: MallStore, config: MallGameConfig) -> web.Application
         return _json_resp(res)
 
     async def admin_resolve_refund(request: web.Request) -> web.Response:
-        actor = _require_role(request, "admin")
-        data = _parse_json_object(
-            request[REQ_BODY_KEY],
-            allowed_keys=frozenset(("requestId", "orderId", "channel", "paymentTransactionId", "action", "externalRefundId", "reason")),
-            required_keys=frozenset(("requestId", "orderId", "channel", "paymentTransactionId", "action", "reason")),
-        )
+        actor, data = _admin_command(request, "orderId", "channel", "paymentTransactionId", "action", "reason", optional=("externalRefundId",))
         res = await store.admin_resolve_refund(
             actor,
             _req_str(data, "requestId"),
@@ -474,17 +512,25 @@ def create_mall_app(store: MallStore, config: MallGameConfig) -> web.Application
         return _json_resp(res)
 
     async def admin_resolve_consignment(request: web.Request) -> web.Response:
-        actor = _require_role(request, "admin")
-        data = _parse_json_object(
-            request[REQ_BODY_KEY],
-            allowed_keys=frozenset(("requestId", "listingId", "action", "reason")),
-            required_keys=frozenset(("requestId", "listingId", "action", "reason")),
-        )
+        actor, data = _admin_command(request, "listingId", "action", "reason")
         res = await store.admin_resolve_consignment(
             actor,
             _req_str(data, "requestId"),
             _req_str(data, "listingId"),
             _req_str(data, "action"),
+            _req_str(data, "reason"),
+        )
+        return _json_resp(res)
+
+    async def admin_resolve_income_dispute(request: web.Request) -> web.Response:
+        actor, data = _admin_command(request, "orderId", "action", "amountFen", "caseId", "reason")
+        res = await store.admin_resolve_income_dispute(
+            actor,
+            _req_str(data, "requestId"),
+            _req_str(data, "orderId"),
+            _req_str(data, "action"),
+            _req_int(data, "amountFen"),
+            _req_str(data, "caseId"),
             _req_str(data, "reason"),
         )
         return _json_resp(res)
@@ -499,12 +545,7 @@ def create_mall_app(store: MallStore, config: MallGameConfig) -> web.Application
         return _json_resp(await store.admin_list_skus(_req_int(data, "afterSkuId", default=0), _req_int(data, "limit")))
 
     async def admin_skus_create(request: web.Request) -> web.Response:
-        actor = _require_role(request, "admin")
-        data = _parse_json_object(
-            request[REQ_BODY_KEY],
-            allowed_keys=frozenset(("requestId", "skuId", "terms", "stock")),
-            required_keys=frozenset(("requestId", "skuId", "terms", "stock")),
-        )
+        actor, data = _admin_command(request, "skuId", "terms", "stock")
         res = await store.admin_create_sku(
             actor,
             _req_str(data, "requestId"),
@@ -515,12 +556,7 @@ def create_mall_app(store: MallStore, config: MallGameConfig) -> web.Application
         return _json_resp(res)
 
     async def admin_skus_update(request: web.Request) -> web.Response:
-        actor = _require_role(request, "admin")
-        data = _parse_json_object(
-            request[REQ_BODY_KEY],
-            allowed_keys=frozenset(("requestId", "skuId", "expectedRevision", "terms")),
-            required_keys=frozenset(("requestId", "skuId", "expectedRevision", "terms")),
-        )
+        actor, data = _admin_command(request, "skuId", "expectedRevision", "terms")
         res = await store.admin_update_sku(
             actor,
             _req_str(data, "requestId"),
@@ -531,12 +567,7 @@ def create_mall_app(store: MallStore, config: MallGameConfig) -> web.Application
         return _json_resp(res)
 
     async def admin_skus_stock(request: web.Request) -> web.Response:
-        actor = _require_role(request, "admin")
-        data = _parse_json_object(
-            request[REQ_BODY_KEY],
-            allowed_keys=frozenset(("requestId", "skuId", "expectedRevision", "delta")),
-            required_keys=frozenset(("requestId", "skuId", "expectedRevision", "delta")),
-        )
+        actor, data = _admin_command(request, "skuId", "expectedRevision", "delta")
         res = await store.admin_adjust_stock(
             actor,
             _req_str(data, "requestId"),
@@ -555,6 +586,7 @@ def create_mall_app(store: MallStore, config: MallGameConfig) -> web.Application
             allowed_keys=frozenset((
                 "listingId", "sellerPlayerId", "sellerAccount", "marketZone",
                 "assetKind", "assetCurrencyType", "escrowReference", "escrowProof", "priceFen", "title",
+                "designatedBuyerAccount",
             )),
             required_keys=frozenset((
                 "listingId", "sellerPlayerId", "sellerAccount", "marketZone",
@@ -572,6 +604,7 @@ def create_mall_app(store: MallStore, config: MallGameConfig) -> web.Application
             _req_str(data, "escrowProof"),
             _req_int(data, "priceFen"),
             _req_str(data, "title"),
+            _opt_str(data, "designatedBuyerAccount"),
         )
         return _json_resp(res)
 
@@ -788,6 +821,7 @@ def create_mall_app(store: MallStore, config: MallGameConfig) -> web.Application
     r.add_post("/internal/admin/manual/orders/resolve", admin_resolve_order)
     r.add_post("/internal/admin/manual/refunds/resolve", admin_resolve_refund)
     r.add_post("/internal/admin/manual/consignments/resolve", admin_resolve_consignment)
+    r.add_post("/internal/admin/manual/incomes/dispute", admin_resolve_income_dispute)
     r.add_post("/internal/admin/skus/list", admin_skus_list)
     r.add_post("/internal/admin/skus/create", admin_skus_create)
     r.add_post("/internal/admin/skus/update", admin_skus_update)

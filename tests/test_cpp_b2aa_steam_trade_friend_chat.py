@@ -2,7 +2,7 @@
 1. Steam DLC 权益核验与 M-8 发行渠道门禁矩阵；
 2. Trade 仙途轻享卡集市挂单上限扩容（10 -> 20）与 SQL 行锁计数；
 3. Friend BatchCheckSocialRelations 双向好友最低结交时长 min_friend_duration_ms；
-4. DataService ReadPlayerChatShowcaseSkins 与 GetPlayerChannelIdentity 排面外观字段；
+4. DataService 聊天存档资料（等级、气泡、底纹）与展示资料的等级：读不到要留空，不能当成 0 级；
 5. Chat 服务端权威覆写 bubble_skin_id / share_card_skin_id 与 fail-open 容错。
 """
 
@@ -11,8 +11,10 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import time
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -20,6 +22,7 @@ import pytest
 from xuanming.chat import (
     ActorIdentity as ChatActorIdentity,
     ChatRules,
+    ERR_LEVEL_TOO_LOW,
     GrpcProfileReader,
     MemoryChatStore,
     PlayerProfile,
@@ -28,6 +31,7 @@ from xuanming.chat import (
 from xuanming.chat.model import CHANNEL_PRIVATE, CHANNEL_WORLD
 from xuanming.data_service.service import DataService
 from xuanming.data_service.sql_store import (
+    PLAYER_STORE_KIND_CHARACTER,
     PLAYER_STORE_KIND_PROFILE,
     SqlStore as DataServiceSqlStore,
     extract_chat_showcase_skins,
@@ -39,6 +43,7 @@ from xuanming.friend import (
     MemoryFriendStore,
     SqlFriendStore,
 )
+from xuanming.grpc_runtime import sign_service_call
 from xuanming.payment import (
     CHANNEL_STEAM_DLC,
     ChannelCallError,
@@ -622,8 +627,11 @@ async def test_friend_sql_pair_mutual_friends_plain_checks_both_since_ms() -> No
 
 
 # ===========================================================================
-# 4. DataService ReadPlayerChatShowcaseSkins 与 GetPlayerChannelIdentity
+# 4. DataService 聊天存档资料、GetPlayerChannelIdentity 与展示资料的等级
 # ===========================================================================
+
+
+CHAT_SECRET = b"chat-role-fence-secret-0123456789"
 
 
 def _build_profile_payload(*, owned_bits: bytes, equipped: dict[int, int]) -> bytes:
@@ -653,72 +661,116 @@ def test_extract_chat_showcase_skins_rules() -> None:
     assert extract_chat_showcase_skins(db_cls, partial_payload) == (12, 0)
 
 
+def _build_character_payload(level: int) -> bytes:
+    msg = PROTOCOL.message("player_database")
+    msg.level_component.level = level
+    return msg.SerializeToString(deterministic=True)
+
+
 @_async_test
-async def test_data_service_read_player_chat_showcase_skins_and_channel_identity() -> None:
-    payload_ok = _build_profile_payload(owned_bits=b"\x08", equipped={3: 11, 4: 15})
-    fake_storage_pool = object()
+async def test_channel_identity_leaves_the_level_out_when_the_storage_is_unreadable() -> None:
+    """等级读到才填；没读到留空，别的字段照给（C++ 仓 docs/design/rename-and-content-safety.md §7.6）。"""
+    rows_of = {
+        7001: {
+            PLAYER_STORE_KIND_CHARACTER: _build_character_payload(42),
+            PLAYER_STORE_KIND_PROFILE: _build_profile_payload(owned_bits=b"\x08", equipped={3: 11, 4: 15}),
+        },
+        7002: {PLAYER_STORE_KIND_PROFILE: _build_profile_payload(owned_bits=b"", equipped={})},  # 还没存过盘的新角色
+        7004: {PLAYER_STORE_KIND_CHARACTER: b"\xff\xff\xff\x01corrupt"},
+    }
 
     class StubSqlStore(DataServiceSqlStore):
-        def __init__(self) -> None:
-            super().__init__(pool=object(), protocol=PROTOCOL, storage_pools={1: fake_storage_pool})
-            self.payloads: dict[tuple[int, int], bytes] = {(7001, PLAYER_STORE_KIND_PROFILE): payload_ok}
-            self.fail_skins = False
+        storage = "ok"
 
         async def route_detail(self, player_id: int):
-            if player_id in (7001, 7002):
-                return (1, 1, 1, 1, "test", 0, 0)
             if player_id == 7003:
-                return (1, 99, 1, 1, "test", 0, 0)  # storage_id=99 不在白名单
-            return None
+                return 1, 99  # 这个落点没有配置
+            return (1, 1) if player_id < 9000 else None
 
-        async def _one(self, sql, args=(), *, pool=None):
+        async def _one(self, pool, sql, args=()):
             if "FROM player_store" in sql:
-                if self.fail_skins:
-                    raise RuntimeError("player_store read timeout")
-                pid, kind = int(args[0]), int(args[1])
-                raw = self.payloads.get((pid, kind))
-                return (1, [(raw,)]) if raw is not None else (0, [])
+                if self.storage == "down":
+                    raise RuntimeError("player_store read failed")
+                if self.storage == "stuck":
+                    await asyncio.sleep(60)
+                found = rows_of.get(int(args[0]), {})
+                return len(found), list(found.items())
             if "FROM account_directory" in sql:
                 return 1, [(1_700_000_000_000,)]
             if "FROM account_channel_identity" in sql:
                 return 1, [("steam_pc", "76561198012345678")]
-            return 0, []
+            raise AssertionError(sql)
 
         async def _read_owner(self, player_id: int):
             return SimpleNamespace(account="acct-7001")
 
-        async def player_displays(self, player_ids: list[int]) -> dict[int, dict]:
-            return {pid: {"level": 42} for pid in player_ids}
+    store = StubSqlStore([object()], object(), PROTOCOL, storage_pools={1: object()})
+    svc = DataService(PROTOCOL, store, secrets={"chat": CHAT_SECRET})
 
-    store = StubSqlStore()
-    assert await store.read_player_chat_showcase_skins(0) == (0, 0)
-    assert await store.read_player_chat_showcase_skins(9999) == (0, 0)  # 无路由
-    assert await store.read_player_chat_showcase_skins(7003) == (0, 0)  # 存储库未注册
-    assert await store.read_player_chat_showcase_skins(7002) == (0, 0)  # 无 PROFILE 行
-    assert await store.read_player_chat_showcase_skins(7001) == (11, 15)
+    async def identity(player_id: int):
+        path = "/data_service.DataService/GetPlayerChannelIdentity"
+        request = PROTOCOL.message("data_service.GetPlayerChannelIdentityRequest", player_id=player_id)
+        sign_service_call(path, request, "chat", time.time_ns() // 1_000_000, CHAT_SECRET)
+        return await svc.get_player_channel_identity(request, None, path)
 
-    # GetPlayerChannelIdentity 带出 chat_bubble_skin_id / share_card_skin_id
-    svc = DataService(PROTOCOL, store, secrets={})
-    resp = await svc.get_player_channel_identity(
-        PROTOCOL.message("data_service.GetPlayerChannelIdentityRequest", player_id=7001),
-        None,
-        "/data_service.DataService/GetPlayerChannelIdentity",
-    )
-    assert resp.found is True
-    assert resp.player_level == 42
-    assert resp.chat_bubble_skin_id == 11
-    assert resp.share_card_skin_id == 15
+    def assert_level_left_out(resp) -> None:
+        assert resp.found and not resp.HasField("player_level")
+        assert (resp.account, resp.channel, resp.account_created_ms) == ("acct-7001", "steam_pc", 1_700_000_000_000)
+        assert (resp.chat_bubble_skin_id, resp.share_card_skin_id) == (0, 0)
 
-    # fail-open：读取 player_store 抛错不阻断 GetPlayerChannelIdentity，回落 (0, 0)
-    store.fail_skins = True
-    resp_degraded = await svc.get_player_channel_identity(
-        PROTOCOL.message("data_service.GetPlayerChannelIdentityRequest", player_id=7001),
-        None,
-        "/data_service.DataService/GetPlayerChannelIdentity",
-    )
-    assert resp_degraded.found is True
-    assert resp_degraded.chat_bubble_skin_id == 0
-    assert resp_degraded.share_card_skin_id == 0
+    saved = await identity(7001)
+    assert saved.HasField("player_level")
+    assert (saved.player_level, saved.chat_bubble_skin_id, saved.share_card_skin_id) == (42, 11, 15)
+
+    fresh = await identity(7002)
+    assert fresh.HasField("player_level") and fresh.player_level == 0
+
+    # 落点没配置、等级行解不开、一行存档都没有、没有路由：都算没读到
+    for player_id in (7003, 7004, 7005, 9001):
+        assert_level_left_out(await identity(player_id))
+
+    store.storage = "down"
+    assert_level_left_out(await identity(7001))
+
+    # 存档库卡住：到时限就放手，不拖到聊天那边整次超时
+    store.storage = "stuck"
+    with patch("xuanming.data_service.sql_store.CHAT_PROFILE_READ_TIMEOUT_SEC", 0.01):
+        assert_level_left_out(await asyncio.wait_for(identity(7001), 5))
+
+
+@_async_test
+async def test_player_displays_carry_the_saved_level_and_skip_unreadable_players() -> None:
+    """展示资料的等级来自存档库；读不到的玩家整个不给，不拿 0 级顶替。"""
+    good_pool, down_pool = object(), object()
+    storage_of = {7101: 1, 7102: 1, 7103: 1, 7104: 2, 7105: 99}
+    payloads = {7101: _build_character_payload(42), 7103: b"\xff\xff\xff\x01corrupt"}
+
+    class StubSqlStore(DataServiceSqlStore):
+        async def _one(self, pool, sql, args=()):
+            if "FROM account_role" in sql:
+                rows = [
+                    (pid, b"acct-7101", PROTOCOL.message(
+                        "AccountSimplePlayer", player_id=pid, name=f"道友{pid}", class_id=2,
+                    ).SerializeToString(), 1, 0, 0)
+                    for pid in args if pid in storage_of
+                ]
+            elif "FROM player_route" in sql:
+                rows = [
+                    (shard, pid, 1, storage_of[pid], 1, 1, "test", 0, 0)
+                    for shard, pid in zip(args[::2], args[1::2], strict=True)
+                ]
+            elif pool is good_pool:
+                rows = [(pid, payloads[pid]) for pid in args[1:] if pid in payloads]
+            else:
+                raise RuntimeError("storage is down")
+            return len(rows), rows
+
+    store = StubSqlStore([object()], object(), PROTOCOL, storage_pools={1: good_pool, 2: down_pool})
+    displays = await store.player_displays([*storage_of, 9999])
+    # 7102 还没存过盘；7103 的等级行坏了；7104 的落点连不上；7105 的落点没配置；9999 不存在
+    assert {pid: item["level"] for pid, item in displays.items()} == {7101: 42, 7102: 0}
+    assert (displays[7101]["name"], displays[7101]["class_id"]) == ("道友7101", 2)
+    assert await store.routes([7101, 7105]) == {7101: 1, 7105: 1}
 
 
 # ===========================================================================
@@ -748,7 +800,7 @@ async def test_chat_authoritative_showcase_skins_override_and_fail_open() -> Non
         )
         return resp.SerializeToString()
 
-    reader = GrpcProfileReader(PROTOCOL, fake_ds_call)
+    reader = GrpcProfileReader(PROTOCOL, fake_ds_call, CHAT_SECRET)
     prof = await reader.get_player_profile(1001)
     assert prof == PlayerProfile(level=50, account_created_ms=1_600_000_000_000, bubble_skin_id=11, share_card_skin_id=14)
 
@@ -838,3 +890,45 @@ async def test_chat_authoritative_showcase_skins_override_and_fail_open() -> Non
                 message={"channel": CHANNEL_WORLD, "content": "测试等级门禁"},
             ),
         )
+
+
+@_async_test
+async def test_world_level_gate_tells_unreadable_from_too_low() -> None:
+    """等级没读到让玩家稍后重发，不能说成「等级不足」；私聊不看等级，照常能发。"""
+    level: list[int | None] = [None]
+    lookups: list[int] = []
+    now = [100.0]
+
+    async def fake_ds_call(path: str, payload: bytes, timeout: float = 0.0) -> bytes:
+        lookups.append(PROTOCOL.parse("data_service.GetPlayerChannelIdentityRequest", payload).player_id)
+        resp = PROTOCOL.message(
+            "data_service.GetPlayerChannelIdentityResponse",
+            found=True, account="acct-a", account_created_ms=1_600_000_000_000,
+        )
+        if level[0] is not None:
+            resp.player_level = level[0]
+        return resp.SerializeToString()
+
+    store = MemoryChatStore(
+        PROTOCOL,
+        _StaticChatActorVerifier(),
+        ChatRules(world_channel_cooldown_ms=0, world_history_cache_ms=0, world_min_level=10),
+        profile_reader=GrpcProfileReader(PROTOCOL, fake_ds_call, CHAT_SECRET, monotonic_clock=lambda: now[0]),
+        clock_ms=lambda: 1_700_000_000_000 + int(now[0] * 1000),
+    )
+    actor = ChatActorIdentity(player_id=1001, account="acct-a", owner_revision=1)
+
+    async def send(request_id: str, **message) -> int:
+        result = await store.send(
+            actor, PROTOCOL.message("chatpb.SendChatRequest", request_id=request_id, message=message))
+        return result.tip
+
+    with pytest.raises(ChatStoreUnavailableError):
+        await send("gate-unread", channel=CHANNEL_WORLD, content="大家好")
+    assert await send("gate-private", channel=CHANNEL_PRIVATE, target_player_id=2002, content="在吗") == 0
+    assert lookups == [1001]  # 没带等级的档案也缓存一小会儿，故障期间不逐条消息去查
+
+    level[0], now[0] = 5, now[0] + 2  # 存档库恢复
+    assert await send("gate-low", channel=CHANNEL_WORLD, content="大家好") == ERR_LEVEL_TOO_LOW
+    level[0], now[0] = 50, now[0] + 30
+    assert await send("gate-ok", channel=CHANNEL_WORLD, content="大家好") == 0

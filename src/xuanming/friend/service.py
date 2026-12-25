@@ -140,9 +140,12 @@ class FriendService:
 
     # -- 公共工具与入口鉴权门禁 ----------------------------------------------------------------------
 
-    def _tip(self, code: int, message: str = ""):
-        if message:
-            return self._protocol.message("TipInfoMessage", id=code, parameters=[message])
+    @property
+    def store(self):
+        return self._store
+
+    def _tip(self, code: int):
+        """只回提示码，文字由客户端按码查表。"""
         return self._protocol.message("TipInfoMessage", id=code)
 
     async def _with_budget(self, coro):
@@ -204,9 +207,9 @@ class FriendService:
     def _storage_failure_tip(self, method: str, exc: Exception):
         if isinstance(exc, (OriginalRoleError, RoleFenceUnavailableError)):
             logger.info("friend %s role not verified reason=%s", method, exc)
-            return self._tip(ERR_ROLE_NOT_VERIFIED, "role not verified, retry later")
+            return self._tip(ERR_ROLE_NOT_VERIFIED)
         logger.error("friend %s dependency failure error=%s", method, exc)
-        return self._tip(ERR_STORAGE, "storage unavailable")
+        return self._tip(ERR_STORAGE)
 
     async def _bump_digest(self, player_ids: list[int], *domains: int) -> None:
         if self._sync_digest is None or not player_ids or not domains:
@@ -234,17 +237,17 @@ class FriendService:
         side_b = [int(pid) for pid in request.side_b_player_ids] if request is not None else []
         min_duration_ms = int(request.min_friend_duration_ms) if request is not None else 0
         if not side_a or not side_b or len(side_a) > 5 or len(side_b) > 5 or min_duration_ms < 0:
-            return fail(self._tip(ERR_INVALID_PARAMETER, "invalid side player list"))
+            return fail(self._tip(ERR_INVALID_PARAMETER))
         set_a: set[int] = set()
         for pid in side_a:
             if pid <= 0:
-                return fail(self._tip(ERR_INVALID_PARAMETER, "zero player id"))
+                return fail(self._tip(ERR_INVALID_PARAMETER))
             set_a.add(pid)
         for pid in side_b:
             if pid <= 0:
-                return fail(self._tip(ERR_INVALID_PARAMETER, "zero player id"))
+                return fail(self._tip(ERR_INVALID_PARAMETER))
             if pid in set_a:
-                return fail(self._tip(ERR_INVALID_PARAMETER, "overlapping player id across sides"))
+                return fail(self._tip(ERR_INVALID_PARAMETER))
 
         try:
             has_any_block, all_are_friends = await self._with_budget(
@@ -267,15 +270,15 @@ class FriendService:
 
         target = int(request.target_player_id)
         if target == 0:
-            return fail(self._tip(ERR_INVALID_PARAMETER, "target_player_id required"))
+            return fail(self._tip(ERR_INVALID_PARAMETER))
         if target == actor.player_id:
-            return fail(self._tip(ERR_CANNOT_ADD_SELF, "cannot add yourself"))
+            return fail(self._tip(ERR_CANNOT_ADD_SELF))
 
         rules = self._store.rules
         if self._quota is not None and not await self._quota.allow_friend_request(
             actor.player_id, rules.request_quota_per_minute
         ):
-            return fail(self._tip(ERR_RATE_LIMITED, "too many friend requests, retry later"))
+            return fail(self._tip(ERR_RATE_LIMITED))
 
         limits = AddFriendLimits(
             max_friends=rules.max_friends,
@@ -285,20 +288,20 @@ class FriendService:
         try:
             change = await self._with_budget(self._store.create_request(actor, target, limits))
         except BlockedError:
-            return fail(self._tip(ERR_BLOCKED, "cannot send friend request"))
+            return fail(self._tip(ERR_BLOCKED))
         except AlreadyFriendsError:
-            return fail(self._tip(ERR_ALREADY_FRIENDS, "already friends"))
+            return fail(self._tip(ERR_ALREADY_FRIENDS))
         except RequestAlreadySentError:
-            return fail(self._tip(ERR_REQUEST_ALREADY_SENT, "request already sent"))
+            return fail(self._tip(ERR_REQUEST_ALREADY_SENT))
         except TooManyPendingError:
-            return fail(self._tip(ERR_TOO_MANY_PENDING, "too many pending friend requests"))
+            return fail(self._tip(ERR_TOO_MANY_PENDING))
         except TargetInboxFullError:
-            return fail(self._tip(ERR_TARGET_INBOX_FULL, "target inbox full"))
+            return fail(self._tip(ERR_TARGET_INBOX_FULL))
         # AddFriend 中调用者是 Sender、目标是 Acceptor
         except SenderFriendsFullError:
-            return fail(self._tip(ERR_FRIEND_LIST_FULL, "your friend list full"))
+            return fail(self._tip(ERR_FRIEND_LIST_FULL))
         except AcceptorFriendsFullError:
-            return fail(self._tip(ERR_TARGET_FRIEND_LIST_FULL, "target's friend list full"))
+            return fail(self._tip(ERR_TARGET_FRIEND_LIST_FULL))
         except Exception as exc:
             return fail(self._storage_failure_tip("AddFriend", exc))
 
@@ -316,21 +319,21 @@ class FriendService:
 
         request_id = int(request.request_id)
         if request_id == 0:
-            return fail(self._tip(ERR_INVALID_PARAMETER, "request_id required"))
+            return fail(self._tip(ERR_INVALID_PARAMETER))
 
         try:
             change = await self._with_budget(
                 self._store.accept_request(actor, request_id, self._store.rules.max_friends)
             )
         except BlockedError:
-            return fail(self._tip(ERR_BLOCKED, "cannot accept friend request"))
+            return fail(self._tip(ERR_BLOCKED))
         except RequestNotFoundError:
-            return fail(self._tip(ERR_NO_PENDING_REQUEST, "no pending friend request"))
+            return fail(self._tip(ERR_NO_PENDING_REQUEST))
         # AcceptFriend 中调用者是 Acceptor、原申请人是 Sender（与 AddFriend 映射正好相反）
         except SenderFriendsFullError:
-            return fail(self._tip(ERR_TARGET_FRIEND_LIST_FULL, "sender's friend list full"))
+            return fail(self._tip(ERR_TARGET_FRIEND_LIST_FULL))
         except AcceptorFriendsFullError:
-            return fail(self._tip(ERR_FRIEND_LIST_FULL, "your friend list full"))
+            return fail(self._tip(ERR_FRIEND_LIST_FULL))
         except Exception as exc:
             return fail(self._storage_failure_tip("AcceptFriend", exc))
 
@@ -351,12 +354,12 @@ class FriendService:
 
         request_id = int(request.request_id)
         if request_id == 0:
-            return fail(self._tip(ERR_INVALID_PARAMETER, "request_id required"))
+            return fail(self._tip(ERR_INVALID_PARAMETER))
 
         try:
             change = await self._with_budget(self._store.reject_request(actor, request_id))
         except RequestNotFoundError:
-            return fail(self._tip(ERR_NO_PENDING_REQUEST, "no pending friend request"))
+            return fail(self._tip(ERR_NO_PENDING_REQUEST))
         except Exception as exc:
             return fail(self._storage_failure_tip("RejectFriend", exc))
 
@@ -373,7 +376,7 @@ class FriendService:
 
         target = int(request.target_player_id)
         if target == 0:
-            return fail(self._tip(ERR_INVALID_PARAMETER, "target_player_id required"))
+            return fail(self._tip(ERR_INVALID_PARAMETER))
 
         try:
             removed = await self._with_budget(self._store.remove_friend(actor, target))
@@ -487,12 +490,12 @@ class FriendService:
 
         target = int(request.target_player_id)
         if target == 0 or target == actor.player_id:
-            return fail(self._tip(ERR_INVALID_PARAMETER, "target_player_id invalid"))
+            return fail(self._tip(ERR_INVALID_PARAMETER))
 
         try:
             effect = await self._with_budget(self._store.block(actor, target, self._store.rules.max_blocks))
         except BlockListFullError:
-            return fail(self._tip(ERR_BLOCK_LIST_FULL, "block list full"))
+            return fail(self._tip(ERR_BLOCK_LIST_FULL))
         except Exception as exc:
             return fail(self._storage_failure_tip("Block", exc))
 
@@ -520,7 +523,7 @@ class FriendService:
 
         target = int(request.target_player_id)
         if target == 0 or target == actor.player_id:
-            return fail(self._tip(ERR_INVALID_PARAMETER, "target_player_id invalid"))
+            return fail(self._tip(ERR_INVALID_PARAMETER))
 
         try:
             await self._with_budget(self._store.unblock(actor, target))
@@ -560,7 +563,7 @@ class FriendService:
             )
 
         if len(request.exclude_player_ids) > rules.recommend_max_exclude:
-            return fail(self._tip(ERR_INVALID_PARAMETER, "too many exclude_player_ids"))
+            return fail(self._tip(ERR_INVALID_PARAMETER))
 
         limit = recommend_limit(request.limit, rules.recommend_default_limit, rules.recommend_max_limit)
         if request.online_only:
@@ -608,11 +611,12 @@ class FriendService:
     async def _list_online_players(self, actor: ActorIdentity, request: Message, limit: int) -> Message:
         """在线组队目录：直读 PlayerRedis 会话 + data_service 同区过滤 + ControlRedis 分页限流。"""
 
-        def fail(code: int, msg: str):
+        def fail(code: int, reason: str):
+            logger.info("friend online directory rejected player=%d code=%d reason=%s", actor.player_id, code, reason)
             return self._protocol.message(
                 "friendpb.RecommendFriendsResponse",
                 online_directory=True,
-                error_message=self._tip(code, msg),
+                error_message=self._tip(code),
             )
 
         try:

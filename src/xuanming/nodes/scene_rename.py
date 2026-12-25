@@ -237,9 +237,17 @@ class SceneRename:
             ),
         )
         problem = rule_problem(rule)
+        if problem is None and self.tables["Item"].get(rule.rename_item_id) is None:
+            problem = "rename_item_id does not exist in Item table"
         if problem is not None:
             return None, problem
         return rule, None
+
+    def validate_tables(self) -> bool:
+        _, problem = self.current_rule()
+        if problem is not None:
+            logger.error("Player rename table check failed: %s", problem)
+        return problem is None
 
     def _check_mutability(self, player) -> int:
         if self.scene.mutable(player):
@@ -390,7 +398,6 @@ class SceneRename:
         op.hold_id = hold_id
         op.card_item_id = rule.rename_item_id
         op.card_count = rule.rename_item_count
-        op.started_ms = now_val
 
         try:
             await self.scene.commit_player_data(player, data)

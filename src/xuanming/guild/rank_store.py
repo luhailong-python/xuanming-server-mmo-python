@@ -26,7 +26,8 @@ RANK_WRITE_APPLIED = 1
 RANK_WRITE_STALE = 0
 RANK_WRITE_DISBANDED = -1
 
-CLEANUP_WATERMARK_KEY = "guild:asset_op:cleanup_watermark_ms"
+# 早于它的终态资产指令可能已经被清掉。键名与 Go 版一致，换版接手同一套 Redis 时水位不会丢。
+CLEANUP_WATERMARK_KEY = "guild:asset_op:terminal_cleanup_watermark_ms"
 
 
 def guild_rank_tag(final_zone: int) -> str:
@@ -76,6 +77,16 @@ redis.call("HDEL", KEYS[2], ARGV[1])
 return 1
 """
 
+# 只增不减：各副本各自清理，墙钟略有先后。
+CLEANUP_WATERMARK_LUA = """
+local cur = tonumber(redis.call("GET", KEYS[1]) or "0") or 0
+if tonumber(ARGV[1]) > cur then
+  redis.call("SET", KEYS[1], ARGV[1])
+  return 1
+end
+return 0
+"""
+
 GUILD_RANK_PAGE_LUA = """
 local total = redis.call("ZCARD", KEYS[1])
 local size = tonumber(ARGV[2])
@@ -114,6 +125,10 @@ class GuildRankStore(TypingProtocol):
     async def rebuild_ranks(self, rows: Sequence[tuple[int, int, int, int]]) -> None: ...
 
     async def terminal_cleanup_watermark_ms(self) -> int: ...
+
+    async def advance_terminal_cleanup_watermark(self, cutoff_ms: int) -> None:
+        """删终态资产指令之前先记下「早于这一刻的可能没了」；写不进就抛错，调用方不得删。"""
+        ...
 
 
 class MemoryGuildRankStore:
@@ -215,6 +230,11 @@ class MemoryGuildRankStore:
             raise self.watermark_error
         return self.cleanup_watermark_ms
 
+    async def advance_terminal_cleanup_watermark(self, cutoff_ms: int) -> None:
+        if self.watermark_error is not None:
+            raise self.watermark_error
+        self.cleanup_watermark_ms = max(self.cleanup_watermark_ms, cutoff_ms)
+
 
 class RedisGuildRankStore:
     """生产 Redis 分区榜实现（同 tag 三键原子脚本，与 Go guild_repo.go 同构）。"""
@@ -314,3 +334,6 @@ class RedisGuildRankStore:
             return 0
         text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
         return int(text)
+
+    async def advance_terminal_cleanup_watermark(self, cutoff_ms: int) -> None:
+        await self._rdb.eval(CLEANUP_WATERMARK_LUA, 1, CLEANUP_WATERMARK_KEY, cutoff_ms)

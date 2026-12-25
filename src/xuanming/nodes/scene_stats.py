@@ -5,7 +5,8 @@ from collections import Counter
 from dataclasses import dataclass
 from enum import IntEnum
 
-from .scene_mission import effective_level
+from ..localization import encode, has_reserved_prefix
+from .scene_mission import effective_level, now_ms
 from .scene_player import _fill_item
 
 STATS = ("max_health", "max_mana", "physical_attack", "magic_attack", "speed", "defense")
@@ -40,7 +41,9 @@ LOADOUT_RENT_MAX_REMAINING_DAYS = 0
 LOADOUT_RENT_MAX_REMAINING_SECONDS = 0
 LOADOUT_RENT_MAX_PERIODS_PER_CALL = 1
 
-_LOADOUT_DEFAULT_NAMES = ("方案一", "方案二", "方案三", "方案四", "方案五", "方案六", "方案七")
+# 服务端文本号：默认方案名「方案一」..「方案九」连号，再往后用「方案{0}」。
+_TEXT_SCHEME_DEFAULT_1 = 202076
+_TEXT_SCHEME_DEFAULT_FMT = 202085
 _LOADOUT_BLOCKED_TERMS = ("官方", "客服", "管理员", "系统消息", "外挂", "代充", "私服", "gm", "admin")
 _LOADOUT_INVISIBLE_CPS = frozenset({
     0x20, 0xA0, 0x2028, 0x2029, 0x202F, 0x205F, 0x2060, 0x3000, 0xFEFF,
@@ -101,15 +104,15 @@ def unlocked_skill_schemes(
 
 
 def default_loadout_scheme_name(scheme_id: int) -> str:
-    """返回方案默认中文名（方案一..七）。"""
-    if 1 <= scheme_id <= len(_LOADOUT_DEFAULT_NAMES):
-        return _LOADOUT_DEFAULT_NAMES[scheme_id - 1]
-    return f"方案{scheme_id}"
+    """方案默认名的多语言令牌，装备、战法、加点方案共用。"""
+    if 1 <= scheme_id <= 9:
+        return encode(_TEXT_SCHEME_DEFAULT_1 + scheme_id - 1)
+    return encode(_TEXT_SCHEME_DEFAULT_FMT, scheme_id)
 
 
-def validate_loadout_scheme_name(name: str, sensitive_word_filter=None) -> bool:
-    """校验流派方案名：1..12 字符、非全空白、无控制字符/富文本尖括号、过敏感词检查。"""
-    if not name or len(name) > LOADOUT_MAX_NAME_CODE_POINTS:
+def validate_loadout_scheme_name(name: str, max_code_points: int = LOADOUT_MAX_NAME_CODE_POINTS) -> bool:
+    """玩家写的方案名、收藏标题：不超长、不全空白、无控制字符与尖括号、不冒充系统令牌、不含底线词。"""
+    if not name or len(name) > max_code_points or has_reserved_prefix(name):
         return False
     has_visible = False
     for ch in name:
@@ -120,8 +123,6 @@ def validate_loadout_scheme_name(name: str, sensitive_word_filter=None) -> bool:
             has_visible = True
     if not has_visible:
         return False
-    if sensitive_word_filter is not None:
-        return bool(sensitive_word_filter(name))
     lowered = name.lower()
     return not any(term in lowered for term in _LOADOUT_BLOCKED_TERMS)
 
@@ -165,11 +166,6 @@ def class_id(data) -> int:
     return getattr(data.uint32_pb_component, "class")
 
 
-def is_class_skill(row) -> bool:
-    """需要等级与现代规则判定的技能（含 legacy 职业技与 battle_model=1 自由战法）。"""
-    return bool(row.class_id or getattr(row, "battle_model", 0) == 1)
-
-
 def is_free_skill_for(row, caster_mask: int) -> bool:
     """判断是否为指定施法者掩码（1=人物, 2=宝宝）可用的自由战法。"""
     return getattr(row, "battle_model", 0) == 1 and bool(getattr(row, "caster_mask", 0) & caster_mask)
@@ -190,27 +186,25 @@ def is_turn_battle_castable(row) -> bool:
     return not is_passive_skill(row) and not {0, 2, 3}.intersection(row.skill_type)
 
 
-def is_skill_active_for(row, cls: int, class_has_class_skills: bool) -> bool:
-    """判断技能行对当前角色是否生效（与 C++ IsActiveFor 一致）。"""
+def is_skill_active_for(row, cls: int) -> bool:
+    """判断技能行对当前角色是否生效（与 C++ IsActiveFor 一致）。
+
+    旧占位技能（1～14，class_id 与 battle_model 都是 0）是调试数值，对任何职业都不生效；存档里已有的条目原样留着。
+    """
     if getattr(row, "battle_model", 0) != 0:
         return is_free_skill_for(row, 1)
-    if is_class_skill(row):
-        return row.class_id == cls
-    return not class_has_class_skills
+    return row.class_id != 0 and row.class_id == cls
 
 
-def is_skill_usable(row, entry, cls: int, class_has_class_skills: bool, level: int) -> bool:
-    """判断角色已持有的技能条目当前是否可用（与 C++ IsUsable 一致）。"""
-    if not is_skill_active_for(row, cls, class_has_class_skills):
-        return False
-    return not is_class_skill(row) or min(entry.rank, rank_limit(level, row)) > 0
+def is_skill_usable(row, entry, cls: int, level: int) -> bool:
+    """判断角色已持有的技能条目当前是否可用：对本职业生效，且生效等级大于 0（与 C++ IsUsable 一致）。"""
+    return is_skill_active_for(row, cls) and min(entry.rank, rank_limit(level, row)) > 0
 
 
 def collect_equipped_non_active_skills(
     tables,
     skill_list_comp,
     cls: int,
-    class_has_class_skills: bool,
     level: int,
 ) -> set[int]:
     """计算当前生效的非主动战法集合（被动/追击/开场），对齐 C++ CollectEquippedNonActiveSkills。"""
@@ -230,7 +224,7 @@ def collect_equipped_non_active_skills(
         ):
             return None
         entry = by_id.get(skill_id)
-        if entry is None or not is_skill_usable(row, entry, cls, class_has_class_skills, level):
+        if entry is None or not is_skill_usable(row, entry, cls, level):
             return None
         return row
 
@@ -324,15 +318,14 @@ def try_auto_slot_newly_learned(tables, skill_list_comp, row) -> None:
 def battle_skills(tables, data, snapshot, *, active_season_id: int = 0) -> None:
     """向 BattlePlayerSnapshot 填充生效技能与等级（过滤未装配的非主动战法）。"""
     level, cls = effective_level(data), class_id(data)
-    has_class = any(row.class_id == cls for row in tables["Skill"].rows()) if cls else False
-    equipped_non_active = collect_equipped_non_active_skills(tables, data.skill_list, cls, has_class, level)
+    equipped_non_active = collect_equipped_non_active_skills(tables, data.skill_list, cls, level)
     if hasattr(snapshot, "active_season_id"):
         snapshot.active_season_id = active_season_id
     for item in data.skill_list.skill_list:
         row = tables["Skill"].get(item.skill_table_id)
         if row is None or getattr(row, "season_id", 0) != 0:
             continue
-        if not is_skill_usable(row, item, cls, has_class, level):
+        if not is_skill_usable(row, item, cls, level):
             continue
         if (
             getattr(row, "battle_model", 0) == 1
@@ -340,8 +333,7 @@ def battle_skills(tables, data, snapshot, *, active_season_id: int = 0) -> None:
             and row.id not in equipped_non_active
         ):
             continue
-        if is_class_skill(row):
-            snapshot.skill_ranks[row.id] = min(item.rank, rank_limit(level, row))
+        snapshot.skill_ranks[row.id] = min(item.rank, rank_limit(level, row))
         if is_turn_battle_castable(row):
             snapshot.skill_table_ids.append(row.id)
     if active_season_id:
@@ -385,13 +377,9 @@ def _equipment(protocol, tables, data):
     for entry in data.bag_component.items:
         if entry.bag_type != 2:
             continue
-        instance = entry.instance if entry.HasField("instance") else None
-        config = instance.config_id if instance is not None else entry.config_id
-        equip = (instance.equip if instance.HasField("equip") else None) if instance is not None else (
-            entry.equip if entry.HasField("equip") else None
-        )
-        info = protocol.message("BagItemInfo", config_id=config)
-        _fill_item(tables, info, equip)
+        instance = entry.instance
+        info = protocol.message("BagItemInfo", config_id=instance.config_id)
+        _fill_item(tables, info, instance.equip if instance.HasField("equip") else None)
         lines = [*info.base_attrs, *info.affixes, *(socket.attr for socket in info.gem_sockets if socket.HasField("attr"))]
         for line in lines:
             row = tables["EquipAttribute"].get(line.attr_id)
@@ -451,13 +439,12 @@ def player_stats(protocol, tables, data):
                     values[key] += standard[key] * max(0, getattr(ratio, key)) * factor
     passives = Counter()
     cls = class_id(data)
-    has_class = any(r.class_id == cls for r in tables["Skill"].rows()) if cls else False
-    equipped_non_active = collect_equipped_non_active_skills(tables, data.skill_list, cls, has_class, level)
+    equipped_non_active = collect_equipped_non_active_skills(tables, data.skill_list, cls, level)
     for item in data.skill_list.skill_list:
         skill = tables["Skill"].get(item.skill_table_id)
         if skill is None or getattr(skill, "season_id", 0) != 0 or not skill.passive_stat:
             continue
-        if not is_skill_usable(skill, item, cls, has_class, level):
+        if not is_skill_usable(skill, item, cls, level):
             continue
         if (
             getattr(skill, "battle_model", 0) == 1
@@ -468,8 +455,18 @@ def player_stats(protocol, tables, data):
         rank = min(item.rank, rank_limit(level, skill))
         if rank:
             passives[skill.passive_stat] += skill.passive_percent * (1 + .05 * (rank - 1))
+    from .scene_equip_craft import collect_equip_effects  # 打造模块也要用本模块，放顶层会循环导入
+
+    effects = protocol.message("EquipmentEffects")
+    collect_equip_effects(tables, data, effects, now_ms())
+    bps = {
+        "max_health": effects.max_health_bps + effects.season_max_health_bps,
+        "physical_attack": effects.physical_attack_bps, "magic_attack": effects.magic_attack_bps,
+        "speed": effects.speed_bps, "defense": effects.season_defense_bps,
+    }
+    # 被动、装备词条、赛季印三处加成先相加，只在这里乘一次；战斗快照带的是乘完的值，引擎不再乘。
     for passive, key in PASSIVE_NAMES.items():
-        values[key] = (values[key] + min(UINT64_MAX, flat[key])) * (1 + passives[passive])
+        values[key] = (values[key] + min(UINT64_MAX, flat[key])) * (1 + passives[passive] + bps.get(key, 0) / 10000)
     crit = max(0, math.floor(passives["crit"] * 100 + 1e-9))
     combat[1] += crit
     combat[2] += crit

@@ -25,6 +25,7 @@ from types import SimpleNamespace
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from tournament_harness import FakeRedis
 from xuanming.content_guard.engine import Engine as ContentGuardEngine
 from xuanming.content_guard.wordlist import Category, Entry, Lexicon, Mode
 from xuanming.data import PlayerSnapshot, StoreRejected
@@ -32,24 +33,22 @@ from xuanming.grpc_runtime import session_metadata, sign_service_call
 from xuanming.login.caller_auth import CallerVerifier
 from xuanming.match import (
     BattleNodeEntry,
-    CallerIdentity,
     GatherPipeline,
     MatchConfig,
     MatchGrpcService,
     MemoryMatchStore,
     MemoryPresenceProvider,
+    MemorySpectateChatHub,
     PlayerPresence,
     RankedFeaturedBuildRow,
     SpectateChatConfig,
     SpectateChatGuardResult,
     SpectateChatGuardVerdict,
-    SpectateChatHub,
     SpectateChatManager,
     SpectateChatModeRule,
     SpectateChatRoomInfo,
     SpectateManager,
     StaticBattleNodeResolver,
-    TournamentManager,
     adapt_content_guard_engine,
     evaluate_scene_eligibility_response,
     featured_build_key_hash,
@@ -61,8 +60,8 @@ from xuanming.match.errors import (
     ERR_INVALID_PARAMETER,
     ERR_JIANGHU_DUEL_SILVER_FEE_PENDING,
     ERR_JIANGHU_INSUFFICIENT_WRIT_OR_SILVER,
-    ERR_MAIL_RECIPIENT_BOX_FULL,
     ERR_MATCH_BATTLE_NOT_WATCHABLE,
+    ERR_MATCH_INTERNAL,
     ERR_MATCH_SPECTATE_CHAT_CHECK_UNAVAILABLE,
     ERR_MATCH_SPECTATE_CHAT_CONTENT_REJECTED,
     ERR_MATCH_SPECTATE_CHAT_COOLDOWN,
@@ -90,8 +89,10 @@ from xuanming.match.spectate_chat import (
     SPECTATE_CHAT_PREF_UNSPECIFIED,
     SPECTATE_CHAT_ROLE_PARTICIPANT,
     SPECTATE_CHAT_ROLE_SPECTATOR,
+    RedisSpectateChatHub,
+    SpectateChatFeed,
 )
-from xuanming.match.tournament import DELIVERY_CLAIMABLE, DELIVERY_CLAIMED, _RewardRecord
+from xuanming.match.spectate_cheer import SpectateRoomCache
 from xuanming.node_link import SceneLinkNotReady
 from xuanming.nodes.gate import (
     GATE_BROADCAST_METHODS,
@@ -174,7 +175,7 @@ class _DummyRpc:
         if path == "/BattleNode/QueryBattleCreation":
             req = self.protocol.parse("QueryBattleCreationRequest", data)
             resp = self.protocol.message(
-                "QueryBattleCreationResponse",
+                "QueryBattleCreationResponse", state=2,
                 target_instance_id=req.target_instance_id,
                 supported_outcome_protocol_version=1,
                 rejects_new_battles=False,
@@ -385,6 +386,7 @@ def test_spectate_chat_587_588_full_lifecycle_guard_rate_limit_ring_and_cleanup(
             display_name_lookup=lambda pid: _lookup_name(presence, pid),
             clock_ms=clock,
         )
+        chat_mgr._feeds = SpectateRoomCache(0.0)  # 近况缓存 1 秒，用例里不等它过期
         svc = MatchGrpcService(
             p,
             store,
@@ -404,7 +406,6 @@ def test_spectate_chat_587_588_full_lifecycle_guard_rate_limit_ring_and_cleanup(
             p.message(
                 "match.ChallengePlayerRequest",
                 target_player_id=1002,
-                battle_config_id=1,
                 custom_rules=p.message("CustomDuelRules", allow_public_spectate=True),
             ),
             _signed_ctx(p, key, "ChallengePlayer", 1001),
@@ -430,7 +431,6 @@ def test_spectate_chat_587_588_full_lifecycle_guard_rate_limit_ring_and_cleanup(
             p.message(
                 "match.ChallengePlayerRequest",
                 target_player_id=1003,
-                battle_config_id=1,
                 custom_rules=p.message("CustomDuelRules", allow_public_spectate=True),
             ),
             _signed_ctx(p, key, "ChallengePlayer", 1004),
@@ -551,7 +551,7 @@ def test_spectate_chat_587_588_full_lifecycle_guard_rate_limit_ring_and_cleanup(
         )
         assert r_exc.error_message.id == ERR_MATCH_SPECTATE_CHAT_CHECK_UNAVAILABLE
 
-        # 5. 同秒第 3 条（2002，空昵称兜底为“观战道友”）成功，第 4 条（2003）命中单房总流速 16076
+        # 5. 同秒第 3 条（2002，查不到昵称就下发空串，由客户端按 role 显示占位）成功，第 4 条（2003）命中单房总流速 16076
         r3 = await svc.send_battle_spectate_chat(
             p.message("match.SendBattleSpectateChatRequest", battle_id=open_bid, content="稳住阵脚"),
             _signed_ctx(p, key, "SendBattleSpectateChat", 2002),
@@ -559,7 +559,7 @@ def test_spectate_chat_587_588_full_lifecycle_guard_rate_limit_ring_and_cleanup(
         )
         assert r3.error_message.id == 0
         assert r3.message.seq == 3
-        assert r3.message.sender_name == "观战道友"
+        assert r3.message.sender_name == ""
 
         r_busy = await svc.send_battle_spectate_chat(
             p.message("match.SendBattleSpectateChatRequest", battle_id=open_bid, content="挤一挤"),
@@ -577,14 +577,19 @@ def test_spectate_chat_587_588_full_lifecycle_guard_rate_limit_ring_and_cleanup(
         assert pull.error_message.id == 0
         assert pull.enabled is True and pull.battle_ended is False
         assert pull.latest_seq == 3
-        assert pull.cooldown_until_ms == clock.now + 4000
         assert [m.seq for m in pull.messages] == [2, 3]
+        # 本人的冷却只在首次拉取时给，之后以每次发言的应答为准
+        entered = await svc.pull_battle_spectate_chat(
+            p.message("match.PullBattleSpectateChatRequest", battle_id=open_bid),
+            _signed_ctx(p, key, "PullBattleSpectateChat", 2001),
+            "/match.MatchService/PullBattleSpectateChat",
+        )
+        assert (pull.cooldown_until_ms, entered.cooldown_until_ms) == (0, clock.now + 4000)
 
         # 7. 终局 CommitBattleOutcome 自动联动关闭观战交流室：禁发 16074，尾帧仍可拉取且 battle_ended=True
         result_ev = p.message(
             "contracts.kafka.BattleResultEvent",
             battle_id=open_bid,
-            battle_config_id=1,
             match_mode=MODE_PVP_CHALLENGE,
             settlement_format_version=1,
             outcome=1,
@@ -596,7 +601,6 @@ def test_spectate_chat_587_588_full_lifecycle_guard_rate_limit_ring_and_cleanup(
         result_ev.settlements.add(
             player_id=1001,
             battle_id=open_bid,
-            battle_config_id=1,
             outcome=1,
             total_rounds=1,
             player_team_index=0,
@@ -605,7 +609,6 @@ def test_spectate_chat_587_588_full_lifecycle_guard_rate_limit_ring_and_cleanup(
         result_ev.settlements.add(
             player_id=1002,
             battle_id=open_bid,
-            battle_config_id=1,
             outcome=1,
             total_rounds=1,
             player_team_index=1,
@@ -625,6 +628,7 @@ def test_spectate_chat_587_588_full_lifecycle_guard_rate_limit_ring_and_cleanup(
             "/match.MatchInternal/CommitBattleOutcome",
         )
         assert co_resp.decision == OUTCOME_DECISION_COMPLETE
+        await asyncio.gather(*svc._bg_tasks)  # 封房在独立任务里做，不拖慢终局回执
 
         r_ended = await svc.send_battle_spectate_chat(
             p.message("match.SendBattleSpectateChatRequest", battle_id=open_bid, content="赛后聊天"),
@@ -650,39 +654,108 @@ async def _lookup_name(presence: MemoryPresenceProvider, pid: int) -> str:
     return (await presence.get_presence(pid)).name
 
 
-def test_spectate_chat_hub_ring_buffer_eviction_and_cursor_pagination():
-    hub = SpectateChatHub()
-    base_ms = 1_700_000_000_000
-    for idx in range(75):
-        res = hub.send(
-            battle_id=5001,
-            player_id=100 + idx,
-            sender_name=f"道友{idx}",
-            role=SPECTATE_CHAT_ROLE_SPECTATOR,
-            content=f"msg-{idx + 1}",
-            now_ms=base_ms + idx * 1000,
-            cooldown_ms=4000,
-            room_rate_limit=8,
+@pytest.mark.parametrize("backend", ["memory", "redis"])
+def test_spectate_chat_hub_ring_cursor_limits_and_closing(backend):
+    async def run():
+        p, clock = Protocol(), [1_700_000_000_000]
+        redis = FakeRedis(clock)
+        # 两个副本共用一份：交替着说、互相看得见，冷却与总流速也绕不过去
+        hubs = [MemorySpectateChatHub()] * 2 if backend == "memory" else [RedisSpectateChatHub(redis, p) for _ in range(2)]
+
+        async def say(hub, player_id: int, content: str, room_rate_limit: int = 8):
+            message = p.message(
+                "match.BattleSpectateChatMessage", sender_player_id=player_id, content=content, created_ms=clock[0],
+                role=SPECTATE_CHAT_ROLE_SPECTATOR,
+            )
+            return await hub.send(5001, message, ttl_sec=600, cooldown_ms=4000, room_rate_limit=room_rate_limit)
+
+        assert await hubs[0].feed(5001) == SpectateChatFeed()
+        for idx in range(75):
+            res = await say(hubs[idx % 2], 100 + idx, f"msg-{idx + 1}")
+            assert res.message.seq == idx + 1 and res.cooldown_until_ms == clock[0] + 4000
+            clock[0] += 1000
+        feed = await hubs[0].feed(5001)
+        assert feed == await hubs[1].feed(5001) and feed.latest_seq == 75 and not feed.closed
+        assert feed.messages[-1].content == "msg-75" and feed.messages[-1].sender_player_id == 174
+
+        def seqs(after_seq: int, limit: int) -> list[int]:
+            return [message.seq for message in feed.after(after_seq, limit)]
+
+        assert seqs(0, 0) == list(range(56, 76))  # 首次拉取缺省给最近 20 条
+        assert seqs(0, 100) == list(range(16, 76)) and len(feed.messages) == RING_LIMIT
+        assert seqs(70, 0) == [71, 72, 73, 74, 75] and seqs(70, 2) == [74, 75] and seqs(75, 0) == []
+
+        assert (await say(hubs[0], 7, "第一句")).message.seq == 76
+        again = await say(hubs[1], 7, "第二句")
+        assert again.hit_cooldown and again.cooldown_until_ms == clock[0] + 4000 and again.message is None
+        assert await hubs[1].cooldown(5001, 7, clock[0]) == clock[0] + 4000 and not await hubs[1].cooldown(5001, 8, clock[0])
+        assert (await say(hubs[1], 8, "挤一挤", room_rate_limit=1)).hit_room_busy
+        clock[0] += 4000
+        assert not await hubs[0].cooldown(5001, 7, clock[0])
+        await hubs[0].mark_ended(5001)
+        assert (await say(hubs[1], 9, "赛后")).room_closed
+        closed = await hubs[1].feed(5001)
+        assert closed.closed and closed.latest_seq == 76  # 尾帧还拉得到
+
+    asyncio.run(run())
+
+    # 查不到名字下发空串，占位文字由客户端按 role 本地化
+    assert sanitize_sender_name("   ") == "" and sanitize_sender_name(" 青云子 ") == "青云子"
+    assert sanitize_sender_name("道" * 20) == "道" * 16
+
+
+def test_spectate_chat_storage_failures_answer_an_internal_error():
+    class _Broken(MemorySpectateChatHub):
+        async def send(self, *args, **kwargs):
+            raise ConnectionError("redis down")
+
+        feed = mark_ended = send
+
+    async def run():
+        p = Protocol()
+
+        async def load(battle_id, now_ms):
+            return SpectateChatRoomInfo(
+                battle_id=9, visibility=SPECTATE_VISIBILITY_PUBLIC, chat_enabled=True, ended=False, deadline_ms=0,
+                participants=frozenset(),
+            )
+
+        manager = SpectateChatManager(p, MemoryMatchStore(p), hub=_Broken(), room_loader=load)
+        viewer = SimpleNamespace(player_id=5)
+        sent = await manager.send_chat(viewer, p.message("match.SendBattleSpectateChatRequest", battle_id=9, content="加油"))
+        pulled = await manager.pull_chat(viewer, p.message("match.PullBattleSpectateChatRequest", battle_id=9))
+        assert sent.error_message.id == pulled.error_message.id == ERR_MATCH_INTERNAL
+        await manager.mark_battle_ended(9)  # 封房尽力而为，不往外抛
+
+    asyncio.run(run())
+
+
+def test_spectate_rooms_are_read_once_per_period_and_rechecked_against_the_deadline():
+    async def run():
+        reads, broken = [], [True]
+        room = SpectateChatRoomInfo(
+            battle_id=9, visibility=SPECTATE_VISIBILITY_PUBLIC, chat_enabled=True, ended=False, deadline_ms=2_000,
+            participants=frozenset({1}), tournament=True,
         )
-        assert res.message is not None and res.message.seq == idx + 1
 
-    # 默认 after_seq=0 返回最近 20 条（56..75）
-    first = hub.pull(5001, 999, 0, 0, base_ms + 80_000)
-    assert first.latest_seq == 75
-    assert len(first.messages) == 20
-    assert first.messages[0].seq == 56 and first.messages[-1].seq == 75
+        async def load(battle_id, now_ms):
+            reads.append(battle_id)
+            await asyncio.sleep(0.01)
+            if broken[0]:
+                raise ConnectionError("db down")
+            return room
 
-    # 全量拉取（limit=100 封顶 60 条）：仅保留 16..75
-    full = hub.pull(5001, 999, 0, 100, base_ms + 80_000)
-    assert len(full.messages) == RING_LIMIT
-    assert full.messages[0].seq == 16 and full.messages[-1].seq == 75
+        p = Protocol()
+        manager = SpectateChatManager(p, MemoryMatchStore(p), room_loader=load)
+        failed = await asyncio.gather(*(manager.load_room(9, 1_000) for _ in range(5)), return_exceptions=True)
+        assert len(reads) == 1 and all(isinstance(r, ConnectionError) for r in failed)
+        broken[0] = False
+        found = await asyncio.gather(*(manager.load_room(9, 1_000) for _ in range(5)))
+        assert len(reads) == 2 and all(r is room for r in found)  # 回源失败不缓存；同一时刻只有一个请求回源
+        late = await manager.load_room(9, 2_001)
+        assert late.ended and not room.ended and len(reads) == 2  # 缓存里没结束，但按本次时刻已过截止
 
-    # 游标分页 after_seq=70 仅返回 71..75
-    inc = hub.pull(5001, 999, 70, 0, base_ms + 80_000)
-    assert [m.seq for m in inc.messages] == [71, 72, 73, 74, 75]
-
-    assert sanitize_sender_name("   ", SPECTATE_CHAT_ROLE_PARTICIPANT) == "参战道友"
-    assert sanitize_sender_name("   ", SPECTATE_CHAT_ROLE_SPECTATOR) == "观战道友"
+    asyncio.run(run())
 
 
 # -- 2. Scene 589/590 个人开关 + LocalServiceHub 587/588 端到端真 TCP 测试 ----------------------------
@@ -797,10 +870,10 @@ def test_scene_589_590_spectate_chat_setting_persistence_and_local_hub_587_588(t
     asyncio.run(run())
 
 
-# -- 3. Match 增量加固（Ranked D-14 哈希 / Jianghu 40014 / Tournament 满箱 17002）----------------------
+# -- 3. Match 增量加固（Ranked D-14 哈希 / Jianghu 40014）------------------------------------------
 
 
-def test_match_ranked_jianghu_and_tournament_da97_hardening():
+def test_match_ranked_and_jianghu_da97_hardening():
     p = Protocol()
 
     # 3.1 Ranked featured_build_key_hash（与 Go SHA-256 BigEndian uint64 逐比特一致）
@@ -825,8 +898,12 @@ def test_match_ranked_jianghu_and_tournament_da97_hardening():
         featured_team_size=1,
         featured_total_rounds=7,
         updated_ms=1000,
+        build_key_high=exp_high,
+        build_key_low=exp_low,
     )
-    assert (row.build_key_high, row.build_key_low) == (exp_high, exp_low)
+    store = MemoryMatchStore(p)
+    asyncio.run(store.run_row_tx(lambda tx: tx.put(row)))
+    assert asyncio.run(store.run_row_tx(lambda tx: tx.get(RankedFeaturedBuildRow, 1, exp_high, exp_low))) == row
 
     # 3.2 Jianghu CheckJianghuDuelEligibilityResponse 优先拦截 payer_silver_fee_pending -> 40014
     pending_resp = p.message(
@@ -834,7 +911,7 @@ def test_match_ranked_jianghu_and_tournament_da97_hardening():
         payer_has_sufficient_fee=False,
         payer_silver_fee_pending=True,
     )
-    code, _ = evaluate_scene_eligibility_response(pending_resp, payer_player_id=1001, side_a_ids=[1001])
+    code = evaluate_scene_eligibility_response(pending_resp, payer_player_id=1001, side_a_ids=[1001])
     assert code == ERR_JIANGHU_DUEL_SILVER_FEE_PENDING
 
     insufficient_resp = p.message(
@@ -842,54 +919,8 @@ def test_match_ranked_jianghu_and_tournament_da97_hardening():
         payer_has_sufficient_fee=False,
         payer_silver_fee_pending=False,
     )
-    code2, _ = evaluate_scene_eligibility_response(insufficient_resp, payer_player_id=1001, side_a_ids=[1001])
+    code2 = evaluate_scene_eligibility_response(insufficient_resp, payer_player_id=1001, side_a_ids=[1001])
     assert code2 == ERR_JIANGHU_INSUFFICIENT_WRIT_OR_SILVER
-
-    # 3.3 Tournament 领奖遇收件箱满（17002）：透传 17002 且保留可领状态，清空后重试成功
-    async def run_tourn():
-        box_full = [True]
-
-        async def mail_sender(player_id: int, reward: _RewardRecord) -> tuple[int, int]:
-            if box_full[0]:
-                return 0, ERR_MAIL_RECIPIENT_BOX_FULL
-            return 77_001, 0
-
-        mgr = TournamentManager(p, reward_mail_sender=mail_sender)
-        mgr._rewards[(1, 1001, 1)] = _RewardRecord(
-            reward_id=501,
-            season_id=1,
-            player_id=1001,
-            tier_kind=1,
-            squad_id=10,
-            final_rank=1,
-            tier_id=1,
-            gold_amount=5000,
-            delivery_state=DELIVERY_CLAIMABLE,
-        )
-        caller = CallerIdentity(
-            player_id=1001,
-            session_id=1,
-            session_incarnation=1,
-            gate_node_id=1,
-            gate_instance_id="g1",
-            account="a1",
-            owner_revision=1,
-        )
-        req = p.message("match.ClaimTournamentRewardRequest", season_id=1)
-
-        r_full = await mgr.claim_tournament_reward(caller, req)
-        assert r_full.error_message.id == ERR_MAIL_RECIPIENT_BOX_FULL
-        assert not r_full.claimed_rewards
-        assert mgr._rewards[(1, 1001, 1)].delivery_state == DELIVERY_CLAIMABLE
-
-        box_full[0] = False
-        r_ok = await mgr.claim_tournament_reward(caller, req)
-        assert r_ok.error_message.id == 0
-        assert len(r_ok.claimed_rewards) == 1
-        assert r_ok.claimed_rewards[0].mail_id == 77_001
-        assert mgr._rewards[(1, 1001, 1)].delivery_state == DELIVERY_CLAIMED
-
-    asyncio.run(run_tourn())
 
 
 # -- 4. Scene 生命周期围栏/save_seq 与 Gate 通道加固测试 ----------------------------------------------

@@ -15,9 +15,10 @@ from ..kill_switch import EtcdKillSwitch, KillSwitch
 from ..protocol import Protocol
 from ..settings import Settings
 from .config import PLAYER_LOCATOR_NODE_TYPE, PlayerLocatorConfig
-from .gate_sweep import DirectoryLiveGateView, GateSweeper
+from .gate_sweep import DirectoryLiveGateView, GateSweeper, SessionIndexAuditor
 from .lease_monitor import KafkaGatePublisher, LeaseMonitor, RoutingSceneManagerClient
 from .service import PlayerLocatorService
+from .slot_share import SlotShare
 from .store import RedisSessionStore, open_player_redis
 
 logger = logging.getLogger(__name__)
@@ -64,10 +65,14 @@ async def run(settings: Settings) -> None:
             await redis_client.ping()
             store = RedisSessionStore(redis_client)
 
+            # 排空请求、收尾在途租约时还要靠它找 scene_manager，所以最后才关。
+            directory = EtcdDirectory(protocol, settings.etcd, ttl=config.etcd_lease_ttl_sec)
+            stack.push_async_callback(directory.close)
             scene_manager = RoutingSceneManagerClient(
                 protocol,
                 default_endpoint=settings.scene_manager,
                 zone_endpoints=config.scene_manager_endpoint_map(),
+                directory=directory,
                 timeout_sec=config.scene_manager_timeout_sec,
             )
             stack.push_async_callback(scene_manager.close)
@@ -87,12 +92,14 @@ async def run(settings: Settings) -> None:
             etcd_ks.start()
             stack.push_async_callback(etcd_ks.close)
 
+            lease_share = SlotShare(store, "lease_monitor", node_uuid)
             monitor = LeaseMonitor(
                 protocol,
                 store,
                 config,
                 scene_manager=scene_manager,
                 gate_publisher=gate_publisher,
+                slot_owner=lease_share.slots,
             )
             service = PlayerLocatorService(
                 protocol,
@@ -104,6 +111,10 @@ async def run(settings: Settings) -> None:
 
             monitor_task = asyncio.create_task(monitor.run(stop), name="player-locator-lease-monitor")
             stack.callback(monitor_task.cancel)
+            lease_share_task = asyncio.create_task(
+                lease_share.run(stop, monitor.scan_fresh), name="player-locator-lease-share",
+            )
+            stack.callback(lease_share_task.cancel)
 
             server, port = await serve_grpc(
                 protocol,
@@ -116,22 +127,30 @@ async def run(settings: Settings) -> None:
 
             info.grpc_endpoint.ip = info.endpoint.ip = config.advertise_host
             info.grpc_endpoint.port = info.endpoint.port = port
-            directory = EtcdDirectory(protocol, settings.etcd, ttl=config.etcd_lease_ttl_sec)
-            scene_manager.directory = directory
-            # 先注销 etcd 再排空在途 RPC 与租约监控（AsyncExitStack 按 LIFO 逆序回收）
-            stack.push_async_callback(directory.close)
+            stack.push_async_callback(directory.withdraw)  # 停机先撤登记，再停 gRPC、收尾租约监控
             await directory.register(info)
             keepalive = asyncio.create_task(directory.maintain(info), name="player-locator-etcd-lease")
             stack.callback(keepalive.cancel)
 
             if config.reconcile_interval_sec > 0:
-                sweeper = GateSweeper(protocol, store, DirectoryLiveGateView(directory), config)
+                sweep_share = SlotShare(store, "gate_sweep", node_uuid)
+                sweeper = GateSweeper(
+                    protocol, store, DirectoryLiveGateView(directory), config, slot_owner=sweep_share.slots,
+                )
+                sweep_share_task = asyncio.create_task(
+                    sweep_share.run(stop, sweeper.sees_clearly), name="player-locator-sweep-share",
+                )
+                stack.callback(sweep_share_task.cancel)
                 sweeper_task = asyncio.create_task(sweeper.run(stop), name="player-locator-gate-sweeper")
                 stack.callback(sweeper_task.cancel)
+                auditor_task = asyncio.create_task(
+                    SessionIndexAuditor(sweeper).run(stop), name="player-locator-session-index-auditor",
+                )
+                stack.callback(auditor_task.cancel)
 
             logger.info(
                 "player_locator ready node_id=%d zone=%d track=%s grpc=%s:%d",
-                config.node_id, config.zone_id, config.release_track, config.advertise_host, port,
+                info.node_id, config.zone_id, config.release_track, config.advertise_host, port,
             )
             done, _ = await asyncio.wait(
                 {keepalive, asyncio.ensure_future(stop.wait())},

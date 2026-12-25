@@ -9,10 +9,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-import re
 import time
 from collections.abc import Awaitable, Callable
-from pathlib import Path
 from typing import TypeVar
 
 import aiomysql
@@ -22,14 +20,22 @@ from google.protobuf.message import Message
 from .. import portal_sql
 from ..protocol import Protocol
 from .errors import InboxError, StoreUnavailableError
+from .gifts import InboxGifts
 from .model import (
     AuditRow,
     DOMAIN_UNSPECIFIED,
     DIRECTIVE_VOID,
     FINALIZER_ADMIN,
+    FINALIZER_CONSUMER,
+    FINALIZER_ROLE_REMOVAL,
     ItemRow,
+    REAL_OUTCOME_DOMAINS,
+    ROLE_BLOCKER_GIFT_REFUND,
+    ROLE_BLOCKER_ITEM,
     RoleFenceRow,
+    STATE_APPLIED,
     STATE_PENDING,
+    STATE_REJECTED,
     STATE_UNSPECIFIED,
     STATE_VOIDED,
     StreamRow,
@@ -43,7 +49,6 @@ from .store import DataServiceDirectory, InboxStoreCore, _TxRollbackReturn
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_FILE = Path(__file__).resolve().parents[3] / "config" / "player_inbox_schema.sql"
 DB_NOW_MS = "CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS UNSIGNED)"
 LOCK_ERRORS = (1205, 1213, 9007)  # 锁等待超时、死锁、TiDB 写冲突
 DUP_ENTRY = 1062
@@ -67,11 +72,16 @@ _ITEM_COLUMNS = (
 )
 _AUDIT_COLUMNS = (
     "`shard`,`player_id`,`domain`,`seq`,`action`,`operator`,`peer_addr`,`reason`,"
-    "`created_ms`,`msg_type`,`request_id`,`issued_at_ms`,`content_sha256`,`payload`,`void_reason`"
+    "`created_ms`,`msg_type`,`request_id`,`issued_at_ms`,`content_sha256`,`payload`,`void_reason`,"
+    "`approval_id`,`approver`"
 )
 _STREAM_PK = "`shard` = %s AND `player_id` = %s AND `domain` = %s"
 _ITEM_PK = "`shard` = %s AND `player_id` = %s AND `domain` = %s AND `seq` = %s"
 _TERMINAL_STATES_SQL = "(" + ",".join(str(s) for s in sorted(TERMINAL_STATES)) + ")"
+# 满保留期后清载荷的终态；SETTLED_UNKNOWN 要人工核对，载荷留着。
+_CLEARABLE_STATES = (STATE_APPLIED, STATE_REJECTED, STATE_VOIDED)
+# 注销准备放行、注销收尾作废的条目，两处只认这一份：一处放行、另一处不收尾，条目就会在墓碑之后永远挂着。
+_REMOVAL_VOIDED_SQL = f"(`state`={STATE_PENDING} AND `domain` IN ({','.join(map(str, REAL_OUTCOME_DOMAINS))}))"
 
 _APPLY_ROLE_FENCE_SQL = (
     "INSERT INTO role_fence(player_id,account,owner_revision,freeze_token,freeze_final,version,home_zone,updated_ms) "
@@ -217,14 +227,30 @@ class _SqlTx:
         )
         return self._cur.rowcount != 0
 
-    async def has_pending_item_any_domain(self, shard: int, player_id: int) -> bool:
-        await self._cur.execute(
+    async def query(self, sql: str, args: tuple = ()):
+        await self._cur.execute(sql, args)
+        return await self._cur.fetchall()
+
+    async def execute(self, sql: str, args: tuple = ()) -> int:
+        await self._cur.execute(sql, args)
+        return self._cur.rowcount
+
+    async def role_blocker(self, shard: int, player_id: int, *, removal: bool) -> str:
+        """挡住冻结的是什么，空串 = 干净。注销不等还没终结的结算与赠礼，也不等欠他的退款：都由注销收尾处理。"""
+        items = (
             f"SELECT `player_id` FROM {_ITEM_TABLE} "
-            f"WHERE `shard`=%s AND `player_id`=%s AND (`state` IS NULL OR `state` NOT IN {_TERMINAL_STATES_SQL}) "
-            "LIMIT 1 FOR UPDATE",
-            (shard, player_id),
+            f"WHERE `shard`=%s AND `player_id`=%s AND (`state` IS NULL OR `state` NOT IN {_TERMINAL_STATES_SQL})"
         )
-        return await self._cur.fetchone() is not None
+        if removal:
+            items += f" AND (`state` IS NULL OR `domain` IS NULL OR NOT {_REMOVAL_VOIDED_SQL})"
+        if await self.query(items + " LIMIT 1 FOR UPDATE", (shard, player_id)):
+            return ROLE_BLOCKER_ITEM
+        if not removal and await self.query(
+            "SELECT `gift_id` FROM `player_inbox_gift_refund` WHERE `shard`=%s AND `sender_player_id`=%s LIMIT 1 FOR UPDATE",
+            (shard, player_id),
+        ):
+            return ROLE_BLOCKER_GIFT_REFUND
+        return ""
 
     async def has_mismatched_pending_original(
         self, shard: int, player_id: int, account: str, owner_revision: int
@@ -336,6 +362,15 @@ class _SqlTx:
             (shard, player_id, domain, STATE_PENDING, limit),
         )
         return [_scan_item(row) for row in await self._cur.fetchall()]
+
+    async def acked_seqs_above(self, shard: int, player_id: int, domain: int, seq: int, limit: int) -> list[int]:
+        """水位之上、消费方确认过结局的条目号。平时水位之上只有还没执行的和运维作废的，读多少与历史长度无关。"""
+        await self._cur.execute(
+            f"SELECT `seq` FROM {_ITEM_TABLE} WHERE `shard`=%s AND `player_id`=%s AND `domain`=%s AND `seq`>%s "
+            "AND `finalized_by`=%s ORDER BY `seq` LIMIT %s",
+            (shard, player_id, domain, seq, FINALIZER_CONSUMER, limit),
+        )
+        return [int(row[0]) for row in await self._cur.fetchall()]
 
     async def insert_item(self, row: ItemRow) -> None:
         try:
@@ -451,7 +486,7 @@ class _SqlTx:
     async def insert_audit(self, row: AuditRow) -> None:
         await self._cur.execute(
             f"INSERT IGNORE INTO {_AUDIT_TABLE} ({_AUDIT_COLUMNS}) VALUES ("
-            "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,UNHEX(%s),UNHEX(%s),%s)",
+            "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,UNHEX(%s),UNHEX(%s),%s,%s,%s)",
             (
                 row.shard,
                 row.player_id,
@@ -468,15 +503,36 @@ class _SqlTx:
                 (row.content_sha256 or b"").hex(),
                 (row.payload or b"").hex(),
                 row.void_reason,
+                row.approval_id,
+                row.approver,
             ),
         )
 
-    async def purge_player_rows(self, shard: int, player_id: int) -> None:
-        for table in (_STREAM_TABLE, _ITEM_TABLE):
-            await self._cur.execute(
-                f"DELETE FROM {table} WHERE `shard`=%s AND `player_id`=%s",
-                (shard, player_id),
-            )
+    async def delete_streams(self, shard: int, player_id: int) -> None:
+        await self.execute(f"DELETE FROM {_STREAM_TABLE} WHERE `shard`=%s AND `player_id`=%s", (shard, player_id))
+
+    async def items_to_void_on_removal(self, shard: int, player_id: int, limit: int) -> list[ItemRow]:
+        rows = await self.query(
+            f"SELECT {_ITEM_COLUMNS} FROM {_ITEM_TABLE} "
+            f"WHERE `shard`=%s AND `player_id`=%s AND {_REMOVAL_VOIDED_SQL} LIMIT %s",
+            (shard, player_id, limit),
+        )
+        return [_scan_item(row) for row in rows]
+
+    async def void_item_on_removal(self, row: ItemRow, now_ms: int) -> None:
+        _require_one_row(await self.execute(
+            f"UPDATE {_ITEM_TABLE} SET `state`=%s,`finalized_by`=%s,`updated_ms`=%s WHERE {_ITEM_PK} AND `state`=%s",
+            (STATE_VOIDED, FINALIZER_ROLE_REMOVAL, now_ms, row.shard, row.player_id, row.domain, row.seq, STATE_PENDING),
+        ), "void item of removed role")
+
+    async def deidentify_items(self, shard: int, player_id: int, limit: int) -> int:
+        """去掉条目里的载荷与身份；``updated_ms`` 不动，它是终结时刻。"""
+        return await self.execute(
+            f"UPDATE {_ITEM_TABLE} SET `payload`='',`operator_name`='',`note`='',`owner_account`='' "
+            "WHERE `shard`=%s AND `player_id`=%s "
+            "AND (`payload`<>'' OR `operator_name`<>'' OR `note`<>'' OR `owner_account`<>'') LIMIT %s",
+            (shard, player_id, limit),
+        )
 
 
 class _SqlDriver:
@@ -519,6 +575,16 @@ class _SqlDriver:
         assert business_error is not None
         raise business_error
 
+    async def query(self, sql: str, args: tuple = ()):
+        async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:
+            await cursor.execute(sql, args)
+            return await cursor.fetchall()
+
+    async def execute(self, sql: str, args: tuple = ()) -> int:
+        async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:
+            await cursor.execute(sql, args)
+            return cursor.rowcount
+
     async def apply_role_fence_direct(self, state: Message, _now_ms: int) -> bool:
         async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:
             await cursor.execute(
@@ -543,6 +609,64 @@ class _SqlDriver:
                 (shard, player_id, domain, expect_next_seq),
             )
             return cursor.rowcount == 1
+
+    async def due_notifications(self, shard: int, due_before_ms: int, limit: int):
+        """到期还没提醒成的流：(player_id, domain, next_seq, 最近一次入箱的时刻)。"""
+        return await self.query(
+            f"SELECT `player_id`,`domain`,`next_seq`,`updated_ms` FROM {_STREAM_TABLE} "
+            "WHERE `shard`=%s AND `notify_due_ms` BETWEEN 1 AND %s LIMIT %s",
+            (shard, due_before_ms, limit),
+        )
+
+    async def defer_notify_due(self, shard: int, player_id: int, domain: int, expect_next_seq: int, due_ms: int) -> None:
+        await self.execute(
+            f"UPDATE {_STREAM_TABLE} SET `notify_due_ms`=%s WHERE {_STREAM_PK} AND `next_seq`=%s AND `notify_due_ms`<>0",
+            (due_ms, shard, player_id, domain, expect_next_seq),
+        )
+
+    async def oldest_terminal_ms(self, shard: int) -> int:
+        """这一片最早的终结时刻，0 = 还没有。逐个状态各取一行，才走得了 (shard, state, updated_ms) 索引。"""
+        found = []
+        for state in _CLEARABLE_STATES:
+            found += await self.query(
+                f"SELECT `updated_ms` FROM {_ITEM_TABLE} WHERE `shard`=%s AND `state`=%s ORDER BY `updated_ms` LIMIT 1",
+                (shard, state),
+            )
+        return min((int(row[0]) for row in found), default=0)
+
+    async def clear_terminal_payloads(self, shard: int, from_ms: int, to_ms: int, limit: int) -> int:
+        return await self.execute(
+            f"UPDATE {_ITEM_TABLE} SET `payload`='' WHERE `shard`=%s AND `state` IN (%s,%s,%s) "
+            "AND `updated_ms`>=%s AND `updated_ms`<%s AND `payload`<>'' LIMIT %s",
+            (shard, *_CLEARABLE_STATES, from_ms, to_ms, limit),
+        )
+
+    async def scan_gauges(self, shard: int, now_ms: int, limit: int = 1000) -> dict[str, int]:
+        """巡检读数，三条语句各读至多 limit 行：近期投递过还没确认的、搁得最久的、提醒迟迟没成的。"""
+        stale_ms, overdue_ms = now_ms - 86_400_000, now_ms - 300_000
+        ((unacked, max_deliveries, min_delivered),) = await self.query(
+            "SELECT COUNT(*),COALESCE(MAX(`delivery_count`),0),COALESCE(MIN(`last_delivered_ms`),0) FROM ("
+            f"SELECT `delivery_count`,`last_delivered_ms` FROM {_ITEM_TABLE} "
+            "WHERE `shard`=%s AND `state`=%s AND `updated_ms`>=%s AND `delivery_count`>0 AND `last_delivered_ms`>=%s "
+            "ORDER BY `updated_ms` LIMIT %s) AS recently_delivered",
+            (shard, STATE_PENDING, stale_ms, stale_ms, limit),
+        )
+        ((open_items, unacked_stale, min_created),) = await self.query(
+            "SELECT COUNT(*),COALESCE(SUM(CASE WHEN `delivery_count`>0 AND `last_delivered_ms`<%s THEN 1 ELSE 0 END),0),"
+            f"COALESCE(MIN(`created_ms`),0) FROM (SELECT `delivery_count`,`last_delivered_ms`,`created_ms` FROM {_ITEM_TABLE} "
+            "WHERE `shard`=%s AND `state`=%s ORDER BY `updated_ms` LIMIT %s) AS longest_idle",
+            (stale_ms, shard, STATE_PENDING, limit),
+        )
+        ((backlog,),) = await self.query(
+            f"SELECT COUNT(*) FROM (SELECT 1 FROM {_STREAM_TABLE} "
+            "WHERE `shard`=%s AND `notify_due_ms`>=1 AND `updated_ms`<=%s LIMIT %s) AS overdue",
+            (shard, overdue_ms, limit),
+        )
+        return {
+            "open_items": int(open_items), "delivered_unacked": int(unacked), "delivered_unacked_stale": int(unacked_stale),
+            "notify_backlog": int(backlog), "max_delivery_count": int(max_deliveries),
+            "min_created_ms": int(min_created), "min_delivered_ms": int(min_delivered),
+        }
 
     async def read_streams_for_player(self, shard: int, player_id: int) -> list[StreamRow]:
         async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:
@@ -626,8 +750,8 @@ class _SqlDriver:
             return [_scan_item(row) for row in await cursor.fetchall()]
 
 
-class SqlInboxStore(InboxStoreCore):
-    """基于 MySQL/TiDB 的收件箱存储，带建表自检、挂起索引核对与分片布局核对。"""
+class SqlInboxStore(InboxGifts, InboxStoreCore):
+    """基于 MySQL/TiDB 的收件箱存储。"""
 
     def __init__(
         self,
@@ -638,6 +762,7 @@ class SqlInboxStore(InboxStoreCore):
         *,
         allowed_types: frozenset[int] = frozenset(),
         notifier: InboxNotifier | None = None,
+        owner_epoch: Callable[[int], Awaitable[int]] | None = None,
         clock_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000,
     ) -> None:
         self._pool = pool
@@ -648,57 +773,9 @@ class SqlInboxStore(InboxStoreCore):
             _SqlDriver(pool),
             allowed_types=allowed_types,
             notifier=notifier,
+            owner_epoch=owner_epoch,
             clock_ms=clock_ms,
         )
-
-    async def bootstrap(self, schema: Path = SCHEMA_FILE) -> None:
-        """幂等执行 config/player_inbox_schema.sql 中的全部建表语句。"""
-        text = "\n".join(line for line in schema.read_text("utf-8").splitlines() if not line.startswith("--"))
-        async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:
-            for statement in re.split(r";\s*\n", text):
-                sql = statement.strip().rstrip(";")
-                if sql:
-                    await cursor.execute(sql)
-
-    async def verify_schema(self) -> None:
-        """启动前核对核心表与 role_fence 副本结构（fail-closed）。"""
-        async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:
-            await cursor.execute(f"SELECT {_STREAM_COLUMNS} FROM {_STREAM_TABLE} LIMIT 0")
-            await cursor.execute(f"SELECT {_ITEM_COLUMNS} FROM {_ITEM_TABLE} LIMIT 0")
-            await cursor.execute(f"SELECT {_AUDIT_COLUMNS} FROM {_AUDIT_TABLE} LIMIT 0")
-            await cursor.execute(
-                f"SELECT player_id,account,owner_revision,freeze_token,freeze_final,version,home_zone,updated_ms "
-                f"FROM {_FENCE_TABLE} LIMIT 0"
-            )
-            await cursor.execute(
-                "SELECT DATA_TYPE, CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS "
-                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='role_fence' AND COLUMN_NAME='account'"
-            )
-            col = await cursor.fetchone()
-            if col is None or str(col[0]).lower() != "varbinary" or int(col[1] or 0) != 191:
-                raise RuntimeError("role_fence.account must be VARBINARY(191)")
-
-    async def check_authority_indexes(self) -> None:
-        """核对 player_inbox_item 具备 (shard, player_id, state) 挂起核验索引。"""
-        async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:
-            await cursor.execute(
-                "SELECT index_name, column_name FROM information_schema.statistics "
-                "WHERE table_schema=DATABASE() AND table_name='player_inbox_item' "
-                "ORDER BY index_name, seq_in_index"
-            )
-            indexes: dict[str, list[str]] = {}
-            for name, column in await cursor.fetchall():
-                indexes.setdefault(str(name), []).append(str(column))
-            if not any(cols == ["shard", "player_id", "state"] for cols in indexes.values()):
-                raise RuntimeError("player_inbox_item missing (shard, player_id, state) index")
-
-    async def check_row_shards(self) -> None:
-        """逐表核对 (shard, player_id) 与 splitmix64(player_id) % 64 一致性。"""
-        async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:
-            for table in (_STREAM_TABLE, _ITEM_TABLE, _AUDIT_TABLE):
-                await cursor.execute(f"SELECT DISTINCT `shard`, `player_id` FROM {table}")
-                for shard, player_id in await cursor.fetchall():
-                    _check_row_shard(int(shard), int(player_id))
 
 
 async def open_pool(
@@ -712,7 +789,7 @@ async def open_pool(
     minsize: int = 1,
 ):
     """创建 READ-COMMITTED / autocommit / utf8mb4 连接池。"""
-    return await aiomysql.create_pool(
+    return portal_sql.track_pool("player_inbox", await aiomysql.create_pool(
         host=host,
         port=port,
         user=user,
@@ -723,5 +800,5 @@ async def open_pool(
         connect_timeout=3,
         autocommit=True,
         charset="utf8mb4",
-        init_command="SET SESSION transaction_isolation='READ-COMMITTED'",
-    )
+        init_command=f"SET SESSION transaction_isolation='READ-COMMITTED', {portal_sql.STRICT_MODE}",
+    ))

@@ -1,6 +1,7 @@
 {
   "_说明": [
     "纯 Python 多节点集群档：并行拉起全部 24 个微服务与核心节点，端口与 config/cluster.example.toml 及 config/portal.example.toml 对齐且互不冲突。",
+    "常驻服务不建表也不建 topic。新环境第一次启动前先各跑一次：python -m xuanming schemamigrate --host <MySQL 地址> --user <建表账号> --password <口令> --config config/cluster.example.toml --config config/portal.example.toml；python -m xuanming kafka-topics --config config/cluster.example.toml。",
     "requires 仅做启动前外部基础设施（MySQL/Redis/etcd/Kafka）TCP 连通性体检，不负责拉起基础设施进程。",
     "同机联调时请确保 portal.example.toml 的 management_port 与 gm_admin_node.port 不冲突（示例仅探测 portal 主端口 8080）。"
   ],

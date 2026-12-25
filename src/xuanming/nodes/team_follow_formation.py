@@ -1,4 +1,9 @@
-"""按队长实际走过的轨迹推进队形。坐标、里程和速度均使用米制。"""
+"""按队长实际走过的轨迹推进队形。坐标、里程和速度均使用米制。
+
+侧翼（雁行、五行）的槽位在路的左右两侧，方向取前后各半米的轨迹，所以拐弯时槽位一两步就甩到弯的另一侧。人不跟着甩：
+从自己站的地方朝槽位走，每步实际挪动和沿路走同一个上限；槽位甩到了身后就原地等它过来；走不通就沿来时验过的直线退回路上，
+路宽了再从路上走出去。
+"""
 
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Sequence
@@ -11,7 +16,7 @@ from sys import float_info
 FollowPoint = tuple[float, float, float]
 WalkableCheck = Callable[[FollowPoint, FollowPoint], bool]
 
-SPACING = 1.4
+SPACING = 3.0  # 与 C++、Java 版相同；要改先过 scene_team.py 里归队距离那条 assert
 MAX_MEMBERS = 4
 CATCH_UP_SPEED = 10.8
 MAX_LAG = 24.0
@@ -20,13 +25,30 @@ TRAIL_MIN_STEP = 0.05
 TRAIL_REWIND_RADIUS = 0.6
 TRAIL_REWIND_MIN_GAIN = 0.05
 TRAIL_REWIND_SEARCH_LENGTH = 4.0
-TRAIL_KEEP_BEHIND_HEAD = (MAX_MEMBERS + 1) * SPACING
+TANGENT_HALF_WINDOW = 0.5  # 行进方向按前后各这么长（米）的一段轨迹来定
+LATERAL_TOLERANCE = 1e-4  # 横移或挪动不到这么多（米）就当没有
 BROADCAST_INTERVAL_FRAMES = 5
 TURN_BROADCAST_COS = 0.94
 SPEED_CHANGE_RATIO = 0.15
 
 _NO_PROTECTION = -float_info.max
 _ZERO = (0.0, 0.0, 0.0)
+
+
+class TeamFollowStyle(IntEnum):
+    """跑图阵型，取值与 proto 的 TeamFollowFormationStyle 相同。"""
+
+    COLUMN = 0  # 长蛇纵队
+    ECHELON = 1  # 雁行两翼
+    WUXING = 2  # 五行聚阵
+
+
+# 各阵型按名次排的槽位：落后队长几个间距、向右横移几米（负数向左）。数值与 C++、Java 版相同。
+_SLOTS = {
+    TeamFollowStyle.COLUMN: ((1, 0.0), (2, 0.0), (3, 0.0), (4, 0.0)),
+    TeamFollowStyle.ECHELON: ((1, -2.0), (1, 2.0), (2, -3.6), (2, 3.6)),
+    TeamFollowStyle.WUXING: ((0.85, -2.4), (0.85, 2.4), (1.7, 0.0), (2.55, 0.0)),
+}
 
 
 class FeedResult(IntEnum):
@@ -38,6 +60,16 @@ class FeedResult(IntEnum):
 def horizontal_distance(a: FollowPoint, b: FollowPoint) -> float:
     dx, dy = a[0] - b[0], a[1] - b[1]
     return sqrt(dx * dx + dy * dy)
+
+
+def _step_toward(start: FollowPoint, end: FollowPoint, max_step: float) -> FollowPoint:
+    """从 start 朝 end 走一步，水平距离不超过 max_step；够得着就到 end。"""
+    distance = horizontal_distance(start, end)
+    if distance <= max_step:
+        return end
+    t = max_step / distance
+    (ax, ay, az), (bx, by, bz) = start, end
+    return ax + (bx - ax) * t, ay + (by - ay) * t, az + (bz - az) * t
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,7 +226,10 @@ class TeamFollowTrail:
 class TeamFollowMember:
     player_id: int
     join_seq: int
-    cursor_odo: float = 0.0
+    cursor_odo: float = 0.0  # 自己站在轨迹上的里程；站到侧翼时是对应的路上那一点
+    # 离开队长走过的路时人实际站的点，None 就是站在 cursor_odo 处（长蛇、窄道里）。
+    # 从 cursor_odo 处直着走到这一点走得通，所以随时能沿这条线退回路上。
+    off_trail_position: FollowPoint | None = None
     suspended: bool = False
     needs_placement: bool = False
 
@@ -209,8 +244,8 @@ class TeamFollowStep:
 
 
 class TeamFollowFormation:
-    def __init__(self, leader: FollowPoint, spacing: float = SPACING) -> None:
-        self.trail, self.spacing = TeamFollowTrail(leader), spacing
+    def __init__(self, leader: FollowPoint, spacing: float = SPACING, style: int = TeamFollowStyle.COLUMN) -> None:
+        self.trail, self.spacing, self.style = TeamFollowTrail(leader), spacing, style
         self._members: list[TeamFollowMember] = []
 
     @property
@@ -245,11 +280,46 @@ class TeamFollowFormation:
         if (member := self.find(player_id)) is not None:
             member.suspended = suspended
 
+    def _slot(self, rank: int) -> tuple[float, float]:
+        return _SLOTS.get(self.style, _SLOTS[TeamFollowStyle.COLUMN])[rank]  # 不认识的取值按长蛇纵队走
+
     def _ideal_slot(self, rank: int) -> float:
-        return self.trail.head_odo - (rank + 1) * self.spacing
+        return self.trail.head_odo - self._slot(rank)[0] * self.spacing
 
     def slot_odo(self, rank: int) -> float:
         return max(self.trail.tail_odo, self._ideal_slot(rank))
+
+    def resolve_slot_point(self, odo: float, lateral: float, walkable: WalkableCheck | None = None) -> FollowPoint:
+        """里程 odo 处向右横移 lateral 米的落点。
+
+        横着走不过去就减半再试，还不行就留在队长走过的路上，所以不会穿墙，也不会卡在窄道外面。
+        """
+        center = self.trail.point_at(odo)
+        if abs(lateral) < LATERAL_TOLERANCE or self.trail.length < TRAIL_MIN_STEP:
+            return center
+        back, front = self.trail.point_at(odo - TANGENT_HALF_WINDOW), self.trail.point_at(odo + TANGENT_HALF_WINDOW)
+        dx, dy = front[0] - back[0], front[1] - back[1]
+        length = hypot(dx, dy)
+        if length < 1e-3:  # 队长原路折返的那一点前后重合，分不出左右
+            return center
+        for offset in (lateral, lateral / 2):
+            point = center[0] + dy / length * offset, center[1] - dx / length * offset, center[2]
+            if walkable is None or walkable(center, point):
+                return point
+        return center
+
+    def _stand_at(self, member: TeamFollowMember, odo: float, position: FollowPoint) -> None:
+        """记下队员对应的里程和实际站的点；就站在路上时不另记点。"""
+        member.cursor_odo = odo
+        member.off_trail_position = None if position == self.trail.point_at(odo) else position
+
+    def place_in_slot(self, member: TeamFollowMember, rank: int, walkable: WalkableCheck | None = None) -> FollowPoint:
+        """把 member 直接放进第 rank 名的槽位，返回槽位点；调用方按瞬移处理。"""
+        slot = self.slot_odo(rank)
+        position = self.resolve_slot_point(slot, self._slot(rank)[1], walkable)
+        self._stand_at(member, slot, position)
+        member.needs_placement = False
+        return position
 
     def protect_odo(self) -> float:
         return max((member.cursor_odo for member in self._members if not member.needs_placement), default=_NO_PROTECTION)
@@ -261,10 +331,45 @@ class TeamFollowFormation:
         return odo
 
     def keep_odo(self) -> float:
-        return self._keep_from(self.trail.head_odo - TRAIL_KEEP_BEHIND_HEAD)
+        return self._keep_from(self.trail.head_odo - (MAX_MEMBERS + 1) * self.spacing)
 
     def trim_tail_for_newcomer(self, rank: int) -> None:
         self.trail.trim_tail_to(self._keep_from(self._ideal_slot(rank)))
+
+    def _walk(
+        self, member: TeamFollowMember, rank: int, max_step: float, walkable: WalkableCheck | None,
+    ) -> TeamFollowStep:
+        """一名能动的队员走一步，水平挪动不超过 max_step。"""
+        # 槽位回退时游标不退，原地等队长继续走。
+        prior = member.cursor_odo
+        odo = max(prior, min(self.slot_odo(rank), prior + max_step))
+        trail_now, trail_next = self.trail.point_at(prior), self.trail.point_at(odo)
+        slot_point = self.resolve_slot_point(odo, self._slot(rank)[1], walkable)
+        if member.off_trail_position is None and slot_point == trail_next:
+            # 人在路上，槽位也在路上（长蛇、窄道里）：沿路走，移动距离按里程算。
+            member.cursor_odo = odo
+            return TeamFollowStep(member.player_id, trail_next, odo - prior)
+
+        start = trail_now if member.off_trail_position is None else member.off_trail_position
+        # 队长拐弯会把弯内侧的槽位甩到队员身后：原地等它过来，不倒着走。里程没推进时（队长停了）不等，直接走到位。
+        slot_behind = ((slot_point[0] - start[0]) * (trail_next[0] - trail_now[0])
+                       + (slot_point[1] - start[1]) * (trail_next[1] - trail_now[1])) < 0
+        position = start if slot_behind else _step_toward(start, slot_point, max_step)
+
+        def clear(a: FollowPoint, b: FollowPoint) -> bool:
+            return walkable is None or walkable(a, b)
+
+        # 两条线都要走得通：这一步本身，以及从路上到新位置那条线（下一步退回路上要靠它；到槽位点的已经验过）。
+        if ((position == start or clear(start, position))
+                and (position == slot_point or clear(trail_next, position))):
+            self._stand_at(member, odo, position)
+        elif member.off_trail_position is None:
+            member.cursor_odo, position = odo, trail_next  # 本来就在路上：继续沿路走
+        else:
+            position = _step_toward(start, trail_now, max_step)  # 沿验过的那条线退回路上，里程先不动
+            self._stand_at(member, prior, position)
+        moved = horizontal_distance(start, position)
+        return TeamFollowStep(member.player_id, position, moved if moved > LATERAL_TOLERANCE else 0.0)
 
     def tick(
         self, leader: FollowPoint, delta_seconds: float, walkable: WalkableCheck | None = None,
@@ -275,21 +380,15 @@ class TeamFollowFormation:
         max_step = max(advance, CATCH_UP_SPEED * max(0.0, delta_seconds))
         steps = []
         for rank, member in enumerate(self._members):
-            slot = self.slot_odo(rank)
-            lag = slot - member.cursor_odo
+            lag = self.slot_odo(rank) - member.cursor_odo
             if member.suspended:
                 if lag > MAX_LAG:
                     member.needs_placement = True
                 steps.append(TeamFollowStep(member.player_id, suspended=True))
             elif member.needs_placement or lag > MAX_LAG:
-                member.cursor_odo, member.needs_placement = slot, False
-                steps.append(TeamFollowStep(member.player_id, self.trail.point_at(slot), placed=True))
+                steps.append(TeamFollowStep(member.player_id, self.place_in_slot(member, rank, walkable), placed=True))
             else:
-                # 槽位回退时游标不退，原地等队长继续走。
-                prior = member.cursor_odo
-                if lag > 0:
-                    member.cursor_odo = min(slot, prior + max_step)
-                steps.append(TeamFollowStep(member.player_id, self.trail.point_at(member.cursor_odo), member.cursor_odo - prior))
+                steps.append(self._walk(member, rank, max_step, walkable))
         self.trail.prune_before(self.keep_odo())
         return tuple(steps)
 
@@ -314,152 +413,3 @@ def should_broadcast(last: TeamFollowBroadcastState, now: TeamFollowBroadcastSta
         return True
     direction = (last.velocity_x * now.velocity_x + last.velocity_y * now.velocity_y) / (old_speed * speed)
     return direction < TURN_BROADCAST_COS or abs(speed - old_speed) > SPEED_CHANGE_RATIO * old_speed
-
-
-class TeamFollowSkipReason(IntEnum):
-    """跟随检查中止原因（对齐 C++ team_follow_stats::SkipReason）。"""
-
-    IN_BATTLE = 0
-    OWNERSHIP_IN_FLIGHT = 1
-    SCENE_CHANGE_IN_FLIGHT = 2
-    REDIS_ERROR = 3
-    BATTLE_LOCK = 4
-    CROSS_ZONE = 5
-    SESSION_NOT_LIVE = 6
-    FORMATION_FULL = 7
-
-
-TEAM_FOLLOW_SKIP_REASON_NAMES: tuple[str, ...] = (
-    "in_battle",
-    "ownership_in_flight",
-    "scene_change_in_flight",
-    "redis_error",
-    "battle_lock",
-    "cross_zone",
-    "session_not_live",
-    "formation_full",
-)
-assert len(TEAM_FOLLOW_SKIP_REASON_NAMES) == len(TeamFollowSkipReason)
-
-
-class TeamFollowRecheckReason(IntEnum):
-    """未接上队员重新检查跟随的原因（对齐 C++ team_follow_stats::RecheckReason）。"""
-
-    HOSTING_HEARTBEAT = 0
-    LEADER_SETTLED = 1
-
-
-TEAM_FOLLOW_RECHECK_REASON_NAMES: tuple[str, ...] = ("hosting_heartbeat", "leader_settled")
-assert len(TEAM_FOLLOW_RECHECK_REASON_NAMES) == len(TeamFollowRecheckReason)
-
-
-class TeamFollowIntentChange(IntEnum):
-    """跟随意图设置或清除来源（对齐 C++ team_follow_stats::IntentChange）。"""
-
-    CLIENT_FOLLOW = 0
-    CLIENT_LEAVE = 1
-    OFFLINE_HOSTING = 2
-
-
-TEAM_FOLLOW_INTENT_CHANGE_NAMES: tuple[str, ...] = ("client_follow", "client_leave", "offline_hosting")
-assert len(TEAM_FOLLOW_INTENT_CHANGE_NAMES) == len(TeamFollowIntentChange)
-
-
-class TeamFollowAttachPlacement(IntEnum):
-    """接入队长身后轨迹的落位方式（对齐 C++ team_follow_system::AttachPlacement）。"""
-
-    SNAP = 0
-    WALK = 1
-    TELEPORT = 2
-
-
-TEAM_FOLLOW_PLACEMENT_NAMES: tuple[str, ...] = ("snap", "walk", "teleport")
-assert len(TEAM_FOLLOW_PLACEMENT_NAMES) == len(TeamFollowAttachPlacement)
-
-
-TEAM_FOLLOW_STOP_REASON_NAMES: tuple[str, ...] = (
-    "TEAM_FOLLOW_STOP_REASON_UNSPECIFIED",
-    "TEAM_FOLLOW_STOP_REASON_LEFT_FOLLOW",
-    "TEAM_FOLLOW_STOP_REASON_TEAM_CHANGED",
-    "TEAM_FOLLOW_STOP_REASON_LEADER_CHANGED",
-    "TEAM_FOLLOW_STOP_REASON_BECAME_LEADER",
-    "TEAM_FOLLOW_STOP_REASON_SCENE_CHANGED",
-    "TEAM_FOLLOW_STOP_REASON_LEADER_GONE",
-    "TEAM_FOLLOW_STOP_REASON_LEAVING",
-)
-
-
-class TeamFollowMetrics:
-    """Scene 侧队伍跟随 Prometheus 指标累计器（对齐 C++ TeamFollowSystem::WriteMetrics）。"""
-
-    def __init__(self) -> None:
-        self._skipped: list[int] = [0] * len(TEAM_FOLLOW_SKIP_REASON_NAMES)
-        self._rechecks: list[int] = [0] * len(TEAM_FOLLOW_RECHECK_REASON_NAMES)
-        self._intents: list[int] = [0] * len(TEAM_FOLLOW_INTENT_CHANGE_NAMES)
-        self._attached: list[int] = [0] * len(TEAM_FOLLOW_PLACEMENT_NAMES)
-        self._detached: list[int] = [0] * len(TEAM_FOLLOW_STOP_REASON_NAMES)
-        self._dissolved: list[int] = [0] * len(TEAM_FOLLOW_STOP_REASON_NAMES)
-        self.placed_fell_behind: int = 0
-        self.restarted: int = 0
-        self.await_leader_expired: int = 0
-
-    def count_skipped(self, reason: TeamFollowSkipReason) -> None:
-        self._skipped[int(reason)] += 1
-
-    def count_recheck(self, reason: TeamFollowRecheckReason) -> None:
-        self._rechecks[int(reason)] += 1
-
-    def count_intent(self, change: TeamFollowIntentChange) -> None:
-        self._intents[int(change)] += 1
-
-    def count_attached(self, placement: TeamFollowAttachPlacement) -> None:
-        self._attached[int(placement)] += 1
-
-    def count_detached(self, stop_reason: int) -> None:
-        idx = int(stop_reason) if 0 <= int(stop_reason) < len(self._detached) else 0
-        self._detached[idx] += 1
-
-    def count_dissolved(self, stop_reason: int) -> None:
-        idx = int(stop_reason) if 0 <= int(stop_reason) < len(self._dissolved) else 0
-        self._dissolved[idx] += 1
-
-    def count_placed_fell_behind(self) -> None:
-        self.placed_fell_behind += 1
-
-    def count_restarted(self) -> None:
-        self.restarted += 1
-
-    def count_await_leader_expired(self) -> None:
-        self.await_leader_expired += 1
-
-    def skipped_count(self, reason: TeamFollowSkipReason) -> int:
-        return self._skipped[int(reason)]
-
-    def attached_count(self, placement: TeamFollowAttachPlacement) -> int:
-        return self._attached[int(placement)]
-
-    def render_metrics(self) -> str:
-        """导出 Prometheus 文本格式 scene_team_follow_events_total 与 scene_team_follow_attached_total。"""
-        lines = [
-            "# HELP scene_team_follow_events_total Team follow events on this scene node since process start.",
-            "# TYPE scene_team_follow_events_total counter",
-        ]
-        for idx, name in enumerate(TEAM_FOLLOW_SKIP_REASON_NAMES):
-            lines.append(f'scene_team_follow_events_total{{event="skipped",reason="{name}"}} {self._skipped[idx]}')
-        for idx, name in enumerate(TEAM_FOLLOW_RECHECK_REASON_NAMES):
-            lines.append(f'scene_team_follow_events_total{{event="recheck",reason="{name}"}} {self._rechecks[idx]}')
-        for idx, name in enumerate(TEAM_FOLLOW_INTENT_CHANGE_NAMES):
-            lines.append(f'scene_team_follow_events_total{{event="intent",reason="{name}"}} {self._intents[idx]}')
-        for idx, name in enumerate(TEAM_FOLLOW_STOP_REASON_NAMES):
-            lines.append(f'scene_team_follow_events_total{{event="detached",reason="{name}"}} {self._detached[idx]}')
-            lines.append(f'scene_team_follow_events_total{{event="dissolved",reason="{name}"}} {self._dissolved[idx]}')
-        lines.append(f'scene_team_follow_events_total{{event="placed",reason="fell_behind"}} {self.placed_fell_behind}')
-        lines.append(f'scene_team_follow_events_total{{event="restarted"}} {self.restarted}')
-        lines.append(f'scene_team_follow_events_total{{event="await_leader_expired"}} {self.await_leader_expired}')
-        lines.extend([
-            "# HELP scene_team_follow_attached_total Members attached behind their leader on this scene node since process start, by placement.",
-            "# TYPE scene_team_follow_attached_total counter",
-        ])
-        for idx, name in enumerate(TEAM_FOLLOW_PLACEMENT_NAMES):
-            lines.append(f'scene_team_follow_attached_total{{placement="{name}"}} {self._attached[idx]}')
-        return "\n".join(lines) + "\n"

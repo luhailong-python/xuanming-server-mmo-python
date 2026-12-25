@@ -4,6 +4,8 @@ from types import SimpleNamespace
 import pytest
 
 from test_scene_assets import _scene
+from xuanming.data import StoreUnavailable
+from xuanming import metrics
 from xuanming.nodes.scene import _may_retry_handoff, _replayable_on_another_scene
 from xuanming.nodes.scene_travel import SceneTravel
 from xuanming.protocol import Protocol
@@ -80,6 +82,49 @@ def test_scene_handoff_verdict_and_old_route_fences(tmp_path):
             assert not accepted.message_content.error_message.id
         finally:
             scene.travel = None
+            await scene.close()
+            await assets.close()
+
+    asyncio.run(exercise())
+
+
+def test_fault_tips_sent_to_players_are_logged_and_counted_by_method_and_code(tmp_path, caplog):
+    async def exercise():
+        p, scene, assets, _ = await _scene(tmp_path)
+        bag, message_id = "SceneBagClientPlayer/GetBag", p.message_ids["SceneBagClientPlayerGetBag"]
+        outcome = StoreUnavailable("down")
+
+        def get_bag(_world, _player, route, _request):
+            if isinstance(outcome, Exception):
+                raise outcome
+            return p.message(route.response_type, error_message={"id": outcome})
+
+        scene._handlers["SceneBagClientPlayer"] = {"GetBag": get_bag}
+
+        async def call():
+            await scene.process(p.message("ProcessClientPlayerMessageRequest", session_id=9, player_id=1,
+                                          message_content=p.content(message_id, 1)), "gate")
+
+        try:
+            await call()  # 读库出错，应答信封里是 1003
+            for outcome in (1003, 1004, 1005, 6014, 0):  # 处理函数自己写的码；1005、6014 是业务拒绝
+                await call()
+            scene.kill_switch = SimpleNamespace(check_id=lambda _: True)
+            await call()  # 热关停回的 1003 是运维主动关的，不算
+            scene.kill_switch = None
+            actor = scene.locations[1].players[1]
+            for code in (3023, 3029):
+                scene._push(actor, "SceneClientPlayerCommonSendTipToClient", p.message("TipInfoMessage", id=code))
+            pushed = "SceneClientPlayerCommon/SendTipToClient"
+            assert [line for line in metrics.render().splitlines() if line.startswith("rpc_inband_fault_total{")] == [
+                f'rpc_inband_fault_total{{method="{bag}",source="tip_info",code="1003"}} 2',
+                f'rpc_inband_fault_total{{method="{bag}",source="tip_info",code="1004"}} 1',
+                f'rpc_inband_fault_total{{method="{pushed}",source="tip_info",code="3023"}} 1']
+            assert [record.getMessage() for record in caplog.records if "rpc_inband_fault" in record.getMessage()] == [
+                f"rpc_inband_fault method={bag} code=1003", f"rpc_inband_fault method={bag} code=1003",
+                f"rpc_inband_fault method={bag} code=1004", f"rpc_inband_fault method={pushed} code=3023",
+            ]
+        finally:
             await scene.close()
             await assets.close()
 

@@ -263,8 +263,8 @@ class SceneMerchant:
             return None
         return self.protocol.message(
             "MysteryMerchantGoodsInfo", goods_id=goods.id, item_config_id=goods.item_id,
-            item_count=goods.item_count, name=goods.name or item.name, description=item.description,
-            icon_key=item.icon_key, currency_type=goods.currency_type, original_price=goods.price,
+            item_count=goods.item_count, icon_key=item.icon_key,
+            currency_type=goods.currency_type, original_price=goods.price,
             price=(goods.price * entry.discount_percent + 99) // 100,
             discount_percent=entry.discount_percent, limit_count=goods.limit_count,
         )

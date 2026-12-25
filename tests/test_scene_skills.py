@@ -6,7 +6,9 @@ import pytest
 from test_scene_assets import _scene
 from xuanming.data import ConfigTables, PlayerRowCodec, StoreUnavailable
 from xuanming.nodes.scene_assets import SceneAssets
+from xuanming.nodes.scene_buffs import ACTOR_COMBAT, USE_SKILL
 from xuanming.nodes.scene_skills import SceneSkills, initialize_skill_list
+from xuanming.nodes.scene_stats import battle_skills
 from xuanming.protocol import Protocol
 
 
@@ -86,7 +88,52 @@ def test_scene_skill_catalog_and_partial_upgrade_commit_together(tmp_path, skill
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("race", (None, "save_timeout", "caster_relocates", "target_relocates"))
+def test_combat_state_ends_only_after_cast_and_engagement_end():
+    player = SimpleNamespace(player_id=1, entity=100, disconnect_at=None)
+    world = SimpleNamespace(players={1: player})
+    engaged, pushed = set(), []
+    scene = SimpleNamespace(protocol=Protocol(), mutable=lambda _: True, battle=None, worlds={1: world}, locations={1: world},
+                            combat_engagement=SimpleNamespace(engaged=lambda actor: actor.entity in engaged),
+                            _push=lambda _player, _name, message: pushed.append(message.action_state_mask))
+    casts = SceneSkills(scene, ConfigTables()).casts
+    assert casts.buffs.perform_action(player, USE_SKILL, ACTOR_COMBAT) == 0
+
+    casts.casts[player.entity] = object()  # 施法在途
+    casts.leave_finished_combat()
+    del casts.casts[player.entity]
+    engaged.add(player.entity)  # 施法结束，还在交手
+    casts.leave_finished_combat()
+    assert pushed == [1 << ACTOR_COMBAT]
+
+    engaged.clear()  # 脱战
+    casts.leave_finished_combat()
+    assert pushed == [1 << ACTOR_COMBAT, 0]
+
+
+@pytest.mark.parametrize("cls,granted", ((0, []), (1, [1101, 1106]), (5, [])))
+def test_legacy_placeholder_skills_are_inactive_for_every_class(cls, granted):
+    """旧占位技能是调试数值（1 号固定伤害 100 × 等级）：以前没有职业技能的职业会启用它们，建一个没开放的职业就能拿来打人。"""
+    p, tables = Protocol(), ConfigTables()
+    data = p.message("player_database", player_id=1, uint32_pb_component={"class": cls}, level_component={"level": 30},
+                     skill_list={"skill_list": [{"skill_table_id": 1, "rank": 7}]})
+    initialize_skill_list(tables, data)
+    assert [(entry.skill_table_id, entry.rank) for entry in data.skill_list.skill_list] == [
+        (1, 7), *((skill_id, 1) for skill_id in granted),  # 存档里已有的条目原样留着
+    ]
+
+    service = SceneSkills(SimpleNamespace(protocol=p, rows=SimpleNamespace(assemble=lambda data: data),
+                                          mutable=lambda _: True, battle=None), tables)
+    player = SimpleNamespace(player_id=1, snapshot=data)
+    book = service.list_skills(None, player, None, None)
+    assert not book.error_message.id and book.catalog
+    assert [entry.skill_table_id for entry in book.skill_list.skill_list] == granted
+    assert not service.is_skill_equipped(player, 1)
+    snapshot = p.message("BattlePlayerSnapshot")
+    battle_skills(tables, data, snapshot)
+    assert 1 not in snapshot.skill_ranks and 1 not in snapshot.skill_table_ids
+
+
+@pytest.mark.parametrize("race", (None, "save_timeout", "relocates_before_save", "relocates_during_save"))
 def test_realtime_release_resolves_opaque_target_and_commits_guarded_damage(race):
     p = Protocol()
     tables = ConfigTables()
@@ -96,6 +143,7 @@ def test_realtime_release_resolves_opaque_target_and_commits_guarded_damage(race
         data = p.message("player_database", player_id=player_id, uint32_pb_component={"class": 1},
                          level_component={"level": 5}, derived_attributes_component={"health": 150, "mana": 200})
         initialize_skill_list(tables, data)
+        data.skill_list.skill_list.add(skill_table_id=10002, rank=1)
         snapshot = SimpleNamespace(player_id=player_id, schema_gen=1, rows=codec.project(data))
         players[player_id] = SimpleNamespace(player_id=player_id, entity=entity, snapshot=snapshot, disconnect_at=None,
                                              transform=SimpleNamespace(position=position, rotation=(0.0, 0.0, 0.0)))
@@ -113,13 +161,13 @@ def test_realtime_release_resolves_opaque_target_and_commits_guarded_damage(race
         on_committed(player.snapshot)
 
     async def commit(player, data, *, on_committed):
-        if race in ("save_timeout", "target_relocates"):
+        if race in ("save_timeout", "relocates_during_save"):
             pending.append((player, data, on_committed))
             raise StoreUnavailable("save acknowledgment unavailable")
         complete(player, data, on_committed)
 
     async def flush(_):
-        if race == "caster_relocates":
+        if race == "relocates_before_save":
             locations[1] = SimpleNamespace(players={1: players[1]})
 
     scene = SimpleNamespace(protocol=p, rows=codec, mutable=lambda _: True, battle=None, worlds={1: world},
@@ -134,32 +182,38 @@ def test_realtime_release_resolves_opaque_target_and_commits_guarded_damage(race
     service.skills[1101].effect.append(15)
 
     async def exercise():
-        request = p.message("ReleaseSkillRequest", skill_table_id=1101, target_id=2)
-        assert service.casts.release(world, players[1], None, request).error_message.id == 7001
-        request.target_id = 101
-        assert not service.casts.release(world, players[1], None, request).error_message.id
+        def release(skill_id, target_id):
+            return service.casts.release(world, players[1], None, p.message(
+                "ReleaseSkillRequest", skill_table_id=skill_id, target_id=target_id, position={"y": 40},
+            )).error_message.id
+
+        assert release(1101, 2) == 7001  # 玩家编号不是实体号
+        assert release(1101, 101) == 7002  # 别的玩家：玩家之间只在回合制里交手
+        assert release(10002, 100) == 7004  # 回合模型的技能只能在战斗里出手
+        assert not pushes and not service.casts.casts
+        assert not release(1101, 100)
         await asyncio.gather(*tuple(service.casts._tasks))
-        if race in ("save_timeout", "target_relocates"):
-            assert not writes and not service.casts.buffs.entries(players[2])
-            if race == "target_relocates":
-                locations[2] = SimpleNamespace(players={2: players[2]})
+        if race in ("save_timeout", "relocates_during_save"):
+            assert not writes and not service.casts.buffs.entries(players[1])
+            if race == "relocates_during_save":
+                locations[1] = SimpleNamespace(players={1: players[1]})
             complete(*pending.pop())
-        if race == "caster_relocates":
+        if race == "relocates_before_save":
             assert not writes
         else:
-            assert len(writes) == 1 and writes[0][0] == 2 and writes[0][1] < 150
-        buffs = [entry.row.id for entry in service.casts.buffs.entries(players[2])]
-        assert buffs == ([] if race in ("caster_relocates", "target_relocates") else [15])
+            assert len(writes) == 1 and writes[0][0] == 1 and writes[0][1] < 150
+        buffs = [entry.row.id for entry in service.casts.buffs.entries(players[1])]
+        assert buffs == ([] if race in ("relocates_before_save", "relocates_during_save") else [15])
         assert pushes[0][0:2] == (1, "SceneClientPlayerCommonNotifySelfActorStateFlags")
         assert (pushes[0][2].action_state_mask, pushes[0][2].combat_state_mask, pushes[0][2].state_seq) == (1, 0, 1)
         skill_used = next(msg for pid, name, msg in pushes if pid == 2 and name == "SceneSkillClientPlayerNotifySkillUsed")
-        assert list(skill_used.target_entity) == [101]
+        assert list(skill_used.target_entity) == [100]
         assert players[1].transform.rotation == (0.0, 0.0, 90.0)
         assert (100, ("transform",)) in dirty
-        if race in ("caster_relocates", "target_relocates"):
+        if race in ("relocates_before_save", "relocates_during_save"):
             assert not engagements
         else:
-            assert engagements == [(100, 101)] + ([("death", 101)] if writes[0][1] == 0 else [])
+            assert engagements == [(100, 100)] + ([("death", 100)] if writes[0][1] == 0 else [])
         await service.close()
 
     asyncio.run(exercise())

@@ -20,6 +20,8 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Callable, Mapping
 
+from .errors import ERR_FEATURE_UNAVAILABLE, ERR_INVALID_PARAMETER, ERR_TEAM_INTERNAL
+
 logger = logging.getLogger(__name__)
 
 PLATFORM_UNSPECIFIED = 0
@@ -36,7 +38,16 @@ VOLC_PRIV_SUBSCRIBE_STREAM = 4
 DEFAULT_TOKEN_TTL_SECONDS = 600
 MIN_TOKEN_TTL_SECONDS = 60
 MAX_TOKEN_TTL_SECONDS = 3600
-HTTP_TIMEOUT_SECONDS = 2.0
+MIN_ROOM_SALT_BYTES = 16
+HTTP_TIMEOUT_SECONDS = 2.5
+WECHAT_REPLY_MAX_BYTES = 16 * 1024
+WECHAT_CODE_ERRORS = (40029, 40163)  # code 无效、code 已用过：客户端重新 wx.login 就能好
+
+_ROOM_PREFIX_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+
+
+class WechatCodeRejectedError(Exception):
+    """客户端交来的登录 code 不能用；其余换取失败都算我们这边的故障。"""
 
 
 def derive_livekit_http_base(ws_url: str) -> str:
@@ -65,7 +76,8 @@ class TeamVoiceConfig:
     douyin_app_key: str = ""
 
     @classmethod
-    def from_env(cls, env: Mapping[str, str] | None = None) -> TeamVoiceConfig:
+    def from_env(cls, env: Mapping[str, str] | None = None, *, production: bool = False) -> TeamVoiceConfig:
+        """配了一半的渠道、线上档的弱配置当场报错，不带病起服。"""
         source = os.environ if env is None else env
         enabled_raw = (source.get("TEAM_VOICE_ENABLED") or "").strip().lower()
         if enabled_raw not in ("1", "true", "yes", "on"):
@@ -76,7 +88,7 @@ class TeamVoiceConfig:
             raise ValueError(
                 f"TEAM_VOICE_TOKEN_TTL_SECONDS must be in [{MIN_TOKEN_TTL_SECONDS}, {MAX_TOKEN_TTL_SECONDS}], got {ttl}"
             )
-        return cls(
+        config = cls(
             enabled=True,
             token_ttl_seconds=ttl,
             room_prefix=(source.get("TEAM_VOICE_ROOM_PREFIX") or "tv").strip() or "tv",
@@ -92,6 +104,25 @@ class TeamVoiceConfig:
             douyin_app_id=(source.get("TEAM_VOICE_DOUYIN_RTC_APP_ID") or "").strip(),
             douyin_app_key=(source.get("TEAM_VOICE_DOUYIN_RTC_APP_KEY") or "").strip(),
         )
+        config._validate(production)
+        return config
+
+    def _validate(self, production: bool) -> None:
+        livekit = (self.livekit_server_url, self.livekit_api_key, self.livekit_api_secret)
+        wechat = (self.wechat_app_id, self.wechat_app_secret)
+        douyin = (self.douyin_app_id, self.douyin_app_key)
+        for name, parts in (("LiveKit", livekit), ("Wechat", wechat), ("Douyin", douyin)):
+            if any(parts) and not all(parts):
+                raise ValueError(f"team voice {name} is only partly configured")
+        if self.douyin_app_id and len(self.douyin_app_id) != VOLC_RTC_APP_ID_LEN:
+            raise ValueError(f"TEAM_VOICE_DOUYIN_RTC_APP_ID must be {VOLC_RTC_APP_ID_LEN} characters")
+        schemes = ("wss://",) if production else ("wss://", "ws://")
+        if self.livekit_server_url and not self.livekit_server_url.startswith(schemes):
+            raise ValueError(f"TEAM_VOICE_LIVEKIT_SERVER_URL must start with {' or '.join(schemes)}")
+        if production and len(self.room_salt.encode("utf-8")) < MIN_ROOM_SALT_BYTES:
+            raise ValueError(f"TEAM_VOICE_ROOM_SALT must be at least {MIN_ROOM_SALT_BYTES} bytes")
+        if production and not self.any_provider_usable:
+            raise ValueError("TEAM_VOICE_ENABLED needs at least one configured voice provider")
 
     @property
     def livekit_usable(self) -> bool:
@@ -116,7 +147,7 @@ class TeamVoiceConfig:
 
 
 def derive_voice_room_name(prefix: str, salt: str, team_id: int) -> str:
-    clean_prefix = "".join(ch for ch in (prefix or "").strip() if ch.isalnum() or ch in "_-")[:16] or "tv"
+    clean_prefix = "".join(ch for ch in prefix or "" if ch in _ROOM_PREFIX_CHARS)[:16] or "tv"
     base = f"{clean_prefix}_{team_id}"
     trimmed_salt = (salt or "").strip()
     if not trimmed_salt:
@@ -204,6 +235,7 @@ def sign_wechat_voip_chat(app_id: str, group_id: str, nonce_str: str, time_stamp
 
 
 def _default_exchange_wechat_session_key(api_base: str, app_id: str, app_secret: str, code: str) -> str:
+    """用小游戏登录 code 换 session_key；换不到返回空串，code 本身不能用抛 ``WechatCodeRejectedError``。"""
     base = (api_base or "https://api.weixin.qq.com").strip().rstrip("/")
     query = urllib.parse.urlencode(
         {
@@ -219,14 +251,17 @@ def _default_exchange_wechat_session_key(api_base: str, app_id: str, app_secret:
             if resp.status != 200:
                 logger.warning("wechat jscode2session failed status=%s", resp.status)
                 return ""
-            data = json.loads(resp.read(8192).decode("utf-8"))
-            if int(data.get("errcode") or 0) != 0:
-                logger.warning("wechat jscode2session rejected errcode=%s", data.get("errcode"))
-                return ""
-            return str(data.get("session_key") or "").strip()
+            data = json.loads(resp.read(WECHAT_REPLY_MAX_BYTES).decode("utf-8"))
     except Exception as exc:
         logger.warning("wechat jscode2session error=%s", type(exc).__name__)
         return ""
+    errcode = int(data.get("errcode") or 0)
+    if errcode != 0:
+        logger.warning("wechat jscode2session rejected errcode=%s", errcode)
+        if errcode in WECHAT_CODE_ERRORS:
+            raise WechatCodeRejectedError(errcode)
+        return ""
+    return str(data.get("session_key") or "").strip()
 
 
 def _pack_volc_bytes(data: bytes) -> bytes:
@@ -278,6 +313,15 @@ class TeamVoiceIssuer:
     def can_revoke_livekit(self) -> bool:
         return self.config.enabled and self.config.livekit_usable and bool(self.config.effective_livekit_http_url)
 
+    def offers(self, platform: int) -> bool:
+        """这个渠道开没开；查队伍之前就要答得出来。"""
+        usable = {
+            PLATFORM_LIVEKIT: self.config.livekit_usable,
+            PLATFORM_WECHAT_MINIGAME: self.config.wechat_usable,
+            PLATFORM_DOUYIN_MINIGAME: self.config.douyin_usable,
+        }
+        return self.config.enabled and usable.get(platform, False)
+
     def room_name(self, team_id: int) -> str:
         return derive_voice_room_name(self.config.room_prefix, self.config.room_salt, team_id)
 
@@ -290,8 +334,8 @@ class TeamVoiceIssuer:
         display_name: str,
         minigame_login_code: str,
     ) -> tuple[dict[str, object] | None, int]:
-        if not self.supported:
-            return None, 1006  # kFeatureUnavailable
+        if not self.offers(platform):
+            return None, ERR_FEATURE_UNAVAILABLE
         now_sec = int(self.clock())
         ttl_sec = self.config.token_ttl_seconds if self.config.token_ttl_seconds > 0 else DEFAULT_TOKEN_TTL_SECONDS
         expire_at_ms = (now_sec + ttl_sec) * 1000
@@ -300,8 +344,6 @@ class TeamVoiceIssuer:
         name = (display_name or "").strip() or identity
 
         if platform == PLATFORM_LIVEKIT:
-            if not self.config.livekit_usable:
-                return None, 1006
             token = sign_livekit_hs256_jwt(
                 api_key=self.config.livekit_api_key.strip(),
                 api_secret=self.config.livekit_api_secret.strip(),
@@ -322,20 +364,21 @@ class TeamVoiceIssuer:
             }, 0
 
         if platform == PLATFORM_WECHAT_MINIGAME:
-            if not self.config.wechat_usable:
-                return None, 1006
             code = (minigame_login_code or "").strip()
-            if not code or len(code) > 256:
-                return None, 1005  # kInvalidParameter
+            if not code or len(code.encode("utf-8")) > 256:
+                return None, ERR_INVALID_PARAMETER
             resolver = self.wechat_session_resolver or _default_exchange_wechat_session_key
-            session_key = resolver(
-                self.config.wechat_api_base,
-                self.config.wechat_app_id.strip(),
-                self.config.wechat_app_secret.strip(),
-                code,
-            )
+            try:
+                session_key = resolver(
+                    self.config.wechat_api_base,
+                    self.config.wechat_app_id.strip(),
+                    self.config.wechat_app_secret.strip(),
+                    code,
+                )
+            except WechatCodeRejectedError:
+                return None, ERR_INVALID_PARAMETER
             if not session_key:
-                return None, 1005
+                return None, ERR_TEAM_INTERNAL
             nonce = secrets.token_hex(16)
             sig = sign_wechat_voip_chat(self.config.wechat_app_id.strip(), room, nonce, now_sec, session_key)
             return {
@@ -348,30 +391,25 @@ class TeamVoiceIssuer:
                 },
             }, 0
 
-        if platform == PLATFORM_DOUYIN_MINIGAME:
-            if not self.config.douyin_usable:
-                return None, 1006
-            nonce = int.from_bytes(os.urandom(4), "little")
-            token = sign_volc_rtc_token_001(
-                app_id=self.config.douyin_app_id.strip(),
-                app_key=self.config.douyin_app_key.strip(),
-                room_id=room,
-                user_id=identity,
-                nonce=nonce,
-                issued_at=now_sec,
-                expire_at=now_sec + ttl_sec,
-            )
-            return {
-                "expire_at_ms": expire_at_ms,
-                "douyin": {
-                    "app_id": self.config.douyin_app_id.strip(),
-                    "channel_id": room,
-                    "user_id": identity,
-                    "token": token,
-                },
-            }, 0
-
-        return None, 1005
+        nonce = int.from_bytes(os.urandom(4), "little")
+        token = sign_volc_rtc_token_001(
+            app_id=self.config.douyin_app_id.strip(),
+            app_key=self.config.douyin_app_key.strip(),
+            room_id=room,
+            user_id=identity,
+            nonce=nonce,
+            issued_at=now_sec,
+            expire_at=now_sec + ttl_sec,
+        )
+        return {
+            "expire_at_ms": expire_at_ms,
+            "douyin": {
+                "app_id": self.config.douyin_app_id.strip(),
+                "channel_id": room,
+                "user_id": identity,
+                "token": token,
+            },
+        }, 0
 
     def revoke_livekit_participant(self, team_id: int, player_id: int) -> bool:
         if not self.can_revoke_livekit or not team_id or not player_id:

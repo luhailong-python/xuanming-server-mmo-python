@@ -132,11 +132,18 @@ class PlayerLocatorService:
         )
 
     async def set_session(self, request, context, _path: str = ""):
+        """写入会话。login 按状态码决定下一步，两个码各只有一种含义：
+
+        - ABORTED：记录在它读写之间变了，重读重判就能成；
+        - FAILED_PRECONDITION：上一条会话的清理还没做完，重读还是同一个结果，要等清理做完再重做。
+
+        其余拒绝重做也不会合法，按登录失败处理，不许用上面两个码。
+        """
         if not request.HasField("session"):
-            await _abort(context, grpc.StatusCode.FAILED_PRECONDITION, "session is required")
+            await _abort(context, grpc.StatusCode.INVALID_ARGUMENT, "session is required")
         incoming = request.session
         if incoming.player_id == 0:
-            await _abort(context, grpc.StatusCode.FAILED_PRECONDITION, "session player_id is required")
+            await _abort(context, grpc.StatusCode.INVALID_ARGUMENT, "session player_id is required")
 
         session = type(incoming)()
         session.CopyFrom(incoming)
@@ -167,7 +174,7 @@ class PlayerLocatorService:
             elif not login_generation_advances(current.login_generation, session.login_generation):
                 await _abort(
                     context,
-                    grpc.StatusCode.FAILED_PRECONDITION,
+                    grpc.StatusCode.UNKNOWN,
                     f"stale session update for player {player_id}: "
                     f"current login_generation={current.login_generation} incoming={session.login_generation}",
                 )
@@ -185,7 +192,7 @@ class PlayerLocatorService:
             await _abort(
                 context,
                 grpc.StatusCode.FAILED_PRECONDITION,
-                f"previous session cleanup is still pending for player {player_id}",
+                "previous session cleanup is still pending",
             )
         if result != ReplaceSessionResult.APPLIED:
             await _abort(
@@ -259,13 +266,16 @@ class PlayerLocatorService:
         return self._empty()
 
     async def reconnect(self, request, context, _path: str = ""):
+        """把断线中的会话接回 ONLINE。
+
+        记录已经不是调用方读到的那条断线会话（没有记录、已不在断线态、读写之间被改过）回 ABORTED：什么都没写，调用方重读
+        会话、重走登录决策再写。这条重连链自己不该成功的（同幂等键不同代次、账号对不上、代次不前进）回 success=False。
+        """
         player_id = int(request.player_id)
         raw = await self.store.get_session_bytes(player_id)
         if raw is None:
-            return self.protocol.message(
-                "playerlocator.ReconnectResponse",
-                success=False,
-                error_message="no session found for player",
+            await _abort(
+                context, grpc.StatusCode.ABORTED, f"reconnect rejected for player {player_id}: no session record",
             )
 
         session = self.protocol.parse("playerlocator.PlayerSession", raw)
@@ -292,10 +302,11 @@ class PlayerLocatorService:
             return self.protocol.message("playerlocator.ReconnectResponse", success=True, session=session)
 
         if session.state != keys.SESSION_STATE_DISCONNECTING:
-            return self.protocol.message(
-                "playerlocator.ReconnectResponse",
-                success=False,
-                error_message="session is no longer disconnecting",
+            await _abort(
+                context,
+                grpc.StatusCode.ABORTED,
+                f"reconnect rejected for player {player_id}: session {session.session_id} is no longer disconnecting "
+                f"(state={session.state})",
             )
         if request.account and session.account and request.account != session.account:
             return self.protocol.message(
@@ -324,6 +335,7 @@ class PlayerLocatorService:
         session.token_expiry_ms = request.token_expiry_ms
         session.request_id = request.request_id
         session.login_generation = request.login_generation
+        session.minor_play_deadline_ms = request.minor_play_deadline_ms
         session.session_version += 1
         session.state = keys.SESSION_STATE_ONLINE
         session.last_active_ts = int(self.clock() * 1000)
@@ -338,10 +350,11 @@ class PlayerLocatorService:
             keys.indexed_gate(session),
         )
         if result != ReplaceSessionResult.APPLIED:
-            return self.protocol.message(
-                "playerlocator.ReconnectResponse",
-                success=False,
-                error_message="session changed concurrently",
+            # 不在这里重放读改写：走不走重连是调用方按它读到的记录定的，记录变了就由它重读重判。
+            await _abort(
+                context,
+                grpc.StatusCode.ABORTED,
+                f"reconnect rejected for player {player_id}: session changed concurrently",
             )
 
         logger.info(
@@ -405,10 +418,11 @@ class PlayerLocatorService:
             await notify_scene_manager_leave(self.protocol, self.store, self.scene_manager, session)
             return
         except HolderReleasePendingError as exc:
-            ready_at = self.clock() + HOLDER_RELEASE_FIRST_RETRY_DELAY_SEC
+            delay_sec = exc.retry_after_sec or HOLDER_RELEASE_FIRST_RETRY_DELAY_SEC
+            ready_at = self.clock() + delay_sec
             logger.info(
                 "MarkOffline holder release pending player=%d retry_delay_sec=%.1f detail=%s",
-                player_id, HOLDER_RELEASE_FIRST_RETRY_DELAY_SEC, exc,
+                player_id, delay_sec, exc,
             )
         except Exception as exc:
             ready_at = self.clock()

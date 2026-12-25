@@ -246,7 +246,6 @@ def test_trial_journal_v4_match_multi_season_and_scene_rotation():
         self_cast_season_skill=True,
         self_triggered_season_resonance=True,
         self_season_resonance_mask=1 << 3,
-        achieved_at_ms=t_s2,
     )
     assert d_wrong["newly_lit_seal_ids"] == [30231]
 
@@ -259,7 +258,6 @@ def test_trial_journal_v4_match_multi_season_and_scene_rotation():
         total_rounds=5,
         self_triggered_season_resonance=True,
         self_season_resonance_mask=1 << 5,
-        achieved_at_ms=t_s2,
     )
     assert d_hit["newly_lit_seal_ids"] == [30232]
     assert data.trial_journal_component.lit_seal_bits == b""

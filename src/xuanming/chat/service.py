@@ -51,6 +51,8 @@ logger = logging.getLogger(__name__)
 
 CHAT_SERVICE = "chatpb.ClientPlayerChat"
 _ASYNC_RECHECK_TIMEOUT_SEC = 4.0
+_RECHECK_RETRACT_TIMEOUT_SEC = 3.0
+_RECHECK_INTERVAL_SEC = 1.0
 _PLATFORM_REJECT_REASON = "platform_async_reject"
 
 
@@ -196,7 +198,9 @@ class ChatService:
     async def _retract_platform_rejected(self, sender_id: int, send_time_ms: int) -> int:
         """撤回平台判违规的世界消息并广播撤回通知；返回结局码（0 表示需下一轮重试）。"""
         try:
-            retracted, tip = await self._store.retract_world(sender_id, send_time_ms, _PLATFORM_REJECT_REASON)
+            # 撤回另起一个时限：送检可能已经把它那个时限耗得差不多了
+            async with asyncio.timeout(_RECHECK_RETRACT_TIMEOUT_SEC):
+                retracted, tip = await self._store.retract_world(sender_id, send_time_ms, _PLATFORM_REJECT_REASON)
         except Exception as exc:
             logger.error(
                 "[chat] world platform reject not retracted sender=%d send_time_ms=%d err=%s",
@@ -265,53 +269,43 @@ class ChatService:
         return RECHECK_PASSED
 
     async def run_platform_recheck_once(self, limit: int = 16) -> list[tuple[int, int, int]]:
-        """认领并执行一批持久化的世界频道平台补审待办（对应 Go ``svc/platform_recheck.go``）。"""
+        """认领一批世界频道平台补审待办，同时做、都做完才返回（对应 Go ``svc/platform_recheck.go``）。
+
+        租期从认领那一刻算：排着队一条一条做的话，平台慢的时候后面的还没轮到租期就过了，别的副本再认领一次，一次尝试就白用掉了。
+        """
         tasks = await self._store.claim_platform_rechecks(limit)
-        results: list[tuple[int, int, int]] = []
-        for task in tasks:
-            outcome = await self._decide_platform_recheck(task)
-            if outcome != 0:
-                await self._store.finish_platform_recheck(task.sender_player_id, task.accepted_ms, outcome)
-            results.append((task.sender_player_id, task.accepted_ms, outcome))
-        return results
+        return list(await asyncio.gather(*(self._recheck_one(task) for task in tasks)))
 
-    def _schedule_async_world_platform_recheck(self, message: Message, account: str, raw_content: str) -> None:
-        reviewer = self._platform_reviewer
-        if reviewer is None or not raw_content:
-            return
-        sender_id = int(message.sender_player_id)
-        send_time_ms = int(message.send_time_ms)
-
-        async def _recheck() -> None:
+    async def _recheck_one(self, task: PlatformRecheckTask) -> tuple[int, int, int]:
+        outcome = await self._decide_platform_recheck(task)
+        if outcome != 0:
             try:
-                async with asyncio.timeout(_ASYNC_RECHECK_TIMEOUT_SEC):
-                    res = await reviewer.check_platform_text(
-                        TEXT_SCENE_CHAT_WORLD, sender_id, raw_content, account=account
-                    )
-                    if res.verdict == REVIEW_UNAVAILABLE:
-                        logger.error(
-                            "async platform moderation unavailable sender=%d send_time_ms=%d",
-                            sender_id,
-                            send_time_ms,
-                        )
-                        return
-                    if res.verdict != REVIEW_REJECT:
-                        await self._store.finish_platform_recheck(sender_id, send_time_ms, RECHECK_PASSED)
-                        return
-                    outcome = await self._retract_platform_rejected(sender_id, send_time_ms)
-                    if outcome != 0:
-                        await self._store.finish_platform_recheck(sender_id, send_time_ms, outcome)
+                await self._store.finish_platform_recheck(task.sender_player_id, task.accepted_ms, outcome)
             except Exception as exc:
+                # 结局没记上：下一次认领时会再判一次。撤回是幂等的，不会撤两次、推两次。
                 logger.error(
-                    "async world chat platform recheck failed sender=%d send_time_ms=%d error=%s",
-                    sender_id,
-                    send_time_ms,
+                    "[chat] world platform recheck outcome not recorded sender=%d send_time_ms=%d err=%s",
+                    task.sender_player_id,
+                    task.accepted_ms,
                     exc,
                 )
+        return task.sender_player_id, task.accepted_ms, outcome
 
-        task = asyncio.create_task(_recheck(), name="chat-world-platform-recheck")
-        self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
+    async def run_platform_recheck_loop(self) -> None:
+        """补审循环，每个副本都跑，直到被取消。待办按行认领，平台的调用量不随副本数翻倍；副本崩了，租期过后别的副本接着做。"""
+        while True:
+            await asyncio.sleep(_RECHECK_INTERVAL_SEC)
+            # 循环被取消时手上这一批照常做完，close() 等它
+            batch = asyncio.create_task(self._recheck_batch(), name="chat-world-platform-recheck")
+            self._bg_tasks.add(batch)
+            batch.add_done_callback(self._bg_tasks.discard)
+            await asyncio.shield(batch)
+
+    async def _recheck_batch(self) -> None:
+        try:
+            await self.run_platform_recheck_once()
+        except Exception as exc:
+            logger.error("[chat] world platform recheck claim failed: %s", exc)
 
     async def send_chat(self, request, context, path: str):
         """发送世界或私聊消息，所有业务与存储错误均通过 in-band TipInfoMessage 返回。"""
@@ -349,10 +343,6 @@ class ChatService:
             return fail(result.tip)
 
         await self._publish_world(result.message)
-        if result.pending_platform_review and result.message is not None:
-            self._schedule_async_world_platform_recheck(
-                result.message, identity.account, result.platform_review_content
-            )
         return self._protocol.message("chatpb.SendChatResponse")
 
     async def pull_chat_history(self, request, context, path: str):

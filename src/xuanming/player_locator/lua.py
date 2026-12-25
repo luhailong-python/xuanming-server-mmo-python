@@ -208,6 +208,26 @@ end
 return redis.call("SREM", KEYS[2], ARGV[3])
 """
 
+# 给漏进索引的 ONLINE 会话补成员（逐字同步自 Go gate_session_index.go repairGateIndexMemberScript）：
+# 会话已不是扫描时那一版返回 -1、不补，新版本的写入已经按新会话维护过索引；1 = 原先缺失、已补；0 = 本来就在。
+REPAIR_GATE_INDEX_MEMBER_LUA = """
+local current = redis.call("GET", KEYS[1])
+if (not current) or current ~= ARGV[1] then return -1 end
+local added = redis.call("SADD", KEYS[2], ARGV[2])
+redis.call("SADD", KEYS[3], ARGV[3])
+return added
+"""
+
+# 登记「还在扫」并回此刻在册的全部副本。到期按 Redis 的钟算：谁的钟走快了，也不会把别人当成已退出。
+JOIN_SCAN_LUA = """
+local t = redis.call("TIME")
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+redis.call("ZREMRANGEBYSCORE", KEYS[1], "-inf", now)
+redis.call("ZADD", KEYS[1], now + tonumber(ARGV[2]), ARGV[1])
+redis.call("PEXPIRE", KEYS[1], ARGV[2])
+return redis.call("ZRANGE", KEYS[1], 0, -1)
+"""
+
 # 死 gate 索引空集释放（逐字同步自 Go gate_session_index.go releaseGateIndexIfEmptyScript）
 RELEASE_GATE_INDEX_IF_EMPTY_LUA = """
 if redis.call("SCARD", KEYS[1]) > 0 then return 0 end

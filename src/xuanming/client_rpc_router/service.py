@@ -5,10 +5,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import time
 from collections import Counter
+from contextvars import ContextVar
 
 import grpc
 
+from ..metrics import Counter as MetricCounter
+from ..metrics import Histogram
 from ..protocol import Protocol
 from .breaker import EndpointCircuitBreaker
 from .config import RouterConfig, parse_release_track
@@ -21,6 +25,15 @@ TIP_SERVICE_UNAVAILABLE = 1003
 TIP_INVALID_PARAMETER = 1005
 _SESSION_DETAIL_KEY = "x-session-detail-bin"
 _LOG_SAMPLE_MASK = 1023
+
+_FORWARDS = MetricCounter(
+    "client_rpc_router_forward_by_track_total",
+    "Forward calls by the session release track reported by the gate (stable|canary|unknown) and outcome.", ("release_track", "outcome"))
+_FORWARD_SECONDS = Histogram(
+    "client_rpc_router_forward_by_track_seconds",
+    "End-to-end Forward latency by the session release track reported by the gate (stable|canary|unknown).", ("release_track",),
+    (0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5))
+_OUTCOME: ContextVar[str] = ContextVar("forward_outcome")  # 这次转发的结局，由深处记、外层计数
 
 
 class ClientRpcRouterService:
@@ -70,6 +83,7 @@ class ClientRpcRouterService:
         return {"client_rpc_router.ClientRpcRouter": {"Forward": self.forward}}
 
     def _record_failure(self, outcome: str, message_id: int, endpoint: str = "") -> None:
+        _OUTCOME.set(outcome)
         self._outcome_counts[outcome] += 1
         if (self._outcome_counts[outcome] - 1) & _LOG_SAMPLE_MASK == 0:
             logger.warning("router forward failed outcome=%s message_id=%d endpoint=%s", outcome, message_id, endpoint)
@@ -78,6 +92,18 @@ class ClientRpcRouterService:
         return self.protocol.content(message_id, call_id, error=tip_code)
 
     async def forward(self, request, context, _path: str = ""):
+        started, track = time.monotonic(), parse_release_track(request.release_track) or "unknown"
+        _OUTCOME.set("error")
+        try:
+            return await self._forward(request, context)
+        except asyncio.CancelledError:
+            _OUTCOME.set("canceled")
+            raise
+        finally:
+            _FORWARDS.inc(release_track=track, outcome=_OUTCOME.get())
+            _FORWARD_SECONDS.observe(time.monotonic() - started, release_track=track)
+
+    async def _forward(self, request, context):
         # Step 0: 解析 release_track（非法时延迟到 Step 3a 拒绝，保持与 Go 完全一致的顺序）
         session_track = parse_release_track(request.release_track)
 
@@ -189,5 +215,5 @@ class ClientRpcRouterService:
 
         # Step 5: 成功返回原始响应字节（允许 b""）
         self.breaker.record_success(endpoint)
-        self._outcome_counts["ok"] += 1
+        _OUTCOME.set("ok")
         return self.protocol.content(msg_id, call_id, body=bytes(response_bytes))

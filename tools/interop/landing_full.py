@@ -5,16 +5,20 @@ import asyncio
 from redis.asyncio import Redis
 
 from smoke_original import endpoint
+from xuanming.asset_redelivery import wake_channel
+from xuanming.data.id_segments import WORK_SHARDS, work_shard
 
 
 async def subscribe(stack):
     redis = Redis.from_url(f"redis://{endpoint('redis')}/0")
     stack.push_async_callback(redis.aclose)
     pubsub = await stack.enter_async_context(redis.pubsub())
-    await pubsub.subscribe("assetop:wake")
+    channels = {wake_channel(shard).encode() for shard in range(WORK_SHARDS)}
+    await pubsub.ssubscribe(*channels)
     async with asyncio.timeout(4):
-        while not (event := await pubsub.get_message(timeout=0.2)) or event["type"] != "subscribe":
-            pass
+        while channels:
+            if (event := await pubsub.get_message(timeout=0.2)) and event["type"] == "ssubscribe":
+                channels.discard(event["channel"])
     return redis, pubsub
 
 
@@ -25,7 +29,7 @@ async def verify_landing(session, peers):
         while True:
             wake = await pubsub.get_message(ignore_subscribe_messages=True, timeout=0.2)
             if wake and wake["data"] == str(player_id).encode():
-                assert wake["channel"] == b"assetop:wake"
+                assert wake["channel"] == wake_channel(work_shard(player_id)).encode()
                 break
 
     client, key = session.client, f"player:{{{player_id}}}:sync_digest"

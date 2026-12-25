@@ -6,31 +6,46 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import struct
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import lru_cache
 
-from google.protobuf.message import DecodeError, Message
+from google.protobuf.message import Message
 
 from ..data.config_tables import ConfigTableError, ConfigTables
+from ..data.ranked_presets import (
+    ROLE_KIND_CHARACTER,
+    ROLE_KIND_PET,
+    config_fingerprint,
+    offered_for_pvp_team_size,
+)
 from ..protocol import Protocol
 from .errors import (
-    ERR_INVALID_PARAMETER,
-    ERR_MATCH_BATTLE_REPORT_NOT_FOUND,
     ERR_MATCH_INTERNAL,
     ERR_MATCH_RANKED_PRESET_INVALID,
     ERR_MATCH_RANKED_RULE_VERSION_MISMATCH,
     ERR_MATCH_RANKED_SEASON_SETTLING,
-    ERR_TEAM_RANKED_PRESET_INVALID,
-    TeamBusinessError,
+    MatchBusinessError,
     set_tip,
 )
 from .model import MODE_PVP_TEAM, CallerIdentity
 from .rating import DEFAULT_RATING_CENTI
+from .rows import (
+    MatchTx,
+    RankedBattleRow,
+    RankedFeaturedBuildRow,
+    RankedPlayerPrefsRow,
+    RankedPlayerSeasonRow,
+    RankedRewardRow,
+    RankedRivalryRow,
+    RankedSeasonRow,
+    RatingRow,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +63,18 @@ RANKED_SEASON_ACTIVE = 1
 RANKED_SEASON_SETTLING = 2
 RANKED_SEASON_CLOSED = 3
 
+# 换季做到哪一步，记在赛季行上；从 NEXT_SEASON_OPENED 起新赛季已经开着
+ROLLOVER_NONE = 0
+ROLLOVER_ADMISSION_STOPPED = 1
+ROLLOVER_BATTLES_SETTLED = 2
+ROLLOVER_RANK_STOPPED = 3
+ROLLOVER_RANK_DRAINED = 4
+ROLLOVER_BOARD_SEALED = 5
+ROLLOVER_NEXT_SEASON_OPENED = 6
+ROLLOVER_STANDINGS_KEYED = 7
+ROLLOVER_HONORS_GRANTED = 8
+ROLLOVER_DONE = 9
+
 RANKED_REWARD_UNSPECIFIED = 0
 RANKED_REWARD_AVATAR_PATTERN = 1
 RANKED_REWARD_CARD_BACKGROUND = 2
@@ -63,9 +90,6 @@ RANKED_MATCH_RATING_CONFIRMED = 2
 RANKED_MATCH_RATING_VOID = 3
 RANKED_MATCH_RATING_ZERO_ROUND = 4
 
-ROLE_KIND_CHARACTER = 1
-ROLE_KIND_PET = 2
-
 # 里程碑与荣誉位图（与 match_authority.proto 注释一致，纯布尔状态用 bit 存储）
 MILESTONE_BIT_AVATAR = 1 << 0
 MILESTONE_BIT_CARD = 1 << 1
@@ -77,8 +101,8 @@ HONOR_BIT_TIER_TITLE = 1 << 1
 HONOR_BIT_CHAMPION = 1 << 2
 
 DEFAULT_CHARACTER_PRESET_ID = 101
-DEFAULT_PET_PRESET_ID = 203
-DEFAULT_RULE_VERSION = 2
+DEFAULT_PET_PRESET_ID = 201
+DEFAULT_RULE_VERSION = 4
 DEFAULT_BATTLE_CONFIG_ID = 5
 DEFAULT_SEASON_DURATION_DAYS = 56
 DAY_MS = 24 * 3_600_000
@@ -102,6 +126,15 @@ def _default_config_tables() -> ConfigTables | None:
         return None
 
 
+def dungeon_boss_trial_kind(battle_config_id: int) -> int:
+    """读取 Dungeon 表的 boss_trial_kind，找不到配置表或行时返回 0。"""
+    tables = _default_config_tables()
+    if tables is None or "Dungeon" not in tables.tables:
+        return 0
+    row = tables["Dungeon"].get(int(battle_config_id))
+    return int(getattr(row, "boss_trial_kind", 0)) if row is not None else 0
+
+
 @dataclass(frozen=True, slots=True)
 class RankedPresetSpec:
     """单套官方排位预设规格（与 RankedPreset.xlsx / rankedpreset.json 逐项对齐）。"""
@@ -109,15 +142,13 @@ class RankedPresetSpec:
     preset_id: int
     role_kind: int
     code: str
-    name: str
-    role_tag: str
     pet_table_id: int
     weights: tuple[int, int, int, int]  # [体质, 灵力, 力量, 敏捷]
     skill_ids: tuple[int, ...]
     pet_entry_ids: tuple[int, ...] = ()
     pet_entry_points: tuple[int, ...] = ()
     sort: int = 0
-    desc: str = ""
+    min_pvp_team_size: int = 0  # 对人局每侧至少几人才提供；0/1 = 不限，打怪不受限
 
     @classmethod
     def from_row(cls, row: Message) -> RankedPresetSpec:
@@ -126,15 +157,13 @@ class RankedPresetSpec:
             preset_id=int(row.id),
             role_kind=int(row.role_kind),
             code=str(row.code),
-            name=str(row.name),
-            role_tag=str(row.role_tag),
             pet_table_id=int(row.pet_table_id),
             weights=(int(row.weight_con), int(row.weight_spi), int(row.weight_str), int(row.weight_agi)),
             skill_ids=tuple(int(x) for x in row.skill_ids),
             pet_entry_ids=tuple(int(x) for x in row.pet_entry_ids),
             pet_entry_points=tuple(int(x) for x in row.pet_entry_points),
             sort=int(row.sort),
-            desc=str(row.desc),
+            min_pvp_team_size=int(getattr(row, "min_pvp_team_size", 0)),
         )
 
     @classmethod
@@ -234,189 +263,71 @@ OFFICIAL_RANKED_PRESETS: tuple[RankedPresetSpec, ...] = (
         preset_id=101,
         role_kind=ROLE_KIND_CHARACTER,
         code="pozhen",
-        name="破阵",
-        role_tag="爆发破疗",
         pet_table_id=0,
         weights=(1, 0, 3, 1),
         skill_ids=(10002, 10039, 10025, 10035),
         sort=1,
-        desc="偏物理群体与爆发输出，附带断脉咒压制治疗反制龟阵",
     ),
     RankedPresetSpec(
         preset_id=102,
         role_kind=ROLE_KIND_CHARACTER,
         code="kongchang",
-        name="控场",
-        role_tag="全封映法",
         pet_table_id=0,
-        weights=(1, 2, 0, 2),
-        skill_ids=(10006, 10020, 10034, 10041),
+        weights=(2, 1, 0, 2),
+        skill_ids=(10006, 10023, 10034, 10030),
         sort=2,
-        desc="偏速度与法术控场，封灵咒通封物法奶并以玄镜映法反制对手招式",
     ),
     RankedPresetSpec(
         preset_id=103,
         role_kind=ROLE_KIND_CHARACTER,
         code="shouxin",
-        name="守心",
-        role_tag="奶盾复苏",
         pet_table_id=0,
         weights=(2, 2, 0, 1),
-        skill_ids=(10010, 10033, 10040, 10026),
+        skill_ids=(10010, 10033, 10040, 10034),
         sort=3,
-        desc="偏生存、治疗、净化、独立护盾与生生不息复活印，攻防拉扯扎实",
+        min_pvp_team_size=3,
     ),
     RankedPresetSpec(
         preset_id=201,
         role_kind=ROLE_KIND_PET,
         code="pojia",
-        name="破甲",
-        role_tag="破甲提速",
         pet_table_id=18,
         weights=(1, 0, 3, 1),
         skill_ids=(10002, 10018, 10016, 13005),
         pet_entry_ids=(501,),
         pet_entry_points=(20,),
         sort=1,
-        desc="绯耳灵破防物理宝宝，碎甲击破防、青羽催行抢先手、裂甲追击稳补破甲",
     ),
     RankedPresetSpec(
         preset_id=202,
         role_kind=ROLE_KIND_PET,
         code="lingzhou",
-        name="灵咒",
-        role_tag="毒法回响",
         pet_table_id=6,
         weights=(1, 2, 0, 2),
         skill_ids=(10006, 10019, 10034, 13006),
         pet_entry_ids=(502, 531),
         pet_entry_points=(10, 10),
         sort=2,
-        desc="绛铃群法施毒宝宝，持续压血、驱散增益并以灵术回响法术追击",
     ),
     RankedPresetSpec(
         preset_id=203,
         role_kind=ROLE_KIND_PET,
         code="huzhu",
-        name="护主",
-        role_tag="双罩护主",
         pet_table_id=12,
-        weights=(2, 2, 0, 1),
-        skill_ids=(10014, 10010, 11006, 11005),
-        pet_entry_ids=(503, 504),
-        pet_entry_points=(10, 10),
+        weights=(1, 2, 0, 2),
+        skill_ids=(10006, 13006, 10010, 11005),
+        pet_entry_ids=(502,),
+        pet_entry_points=(20,),
         sort=3,
-        desc="苍嶂麟护主治疗宝宝，双防治疗配物理神龙护体与法术如意灵环无偏科",
+        min_pvp_team_size=3,
     ),
 )
-
-
-@dataclass(frozen=True, slots=True)
-class RankedSeasonRow:
-    """``match_ranked_season`` 表行模型。"""
-
-    season_id: int
-    season_key: str
-    season_name: str
-    rank_generation: int
-    source_epoch: int
-    rule_version: int
-    state: int
-    rollover_stage: int
-    start_ms: int
-    end_ms: int
-    rank_board_id: int = 0
-    expected_rank_cursor: int = 0
-    champion_player_id: int = 0
-    champion_name: str = ""
-    champion_rating_centi: int = 0
-    updated_ms: int = 0
-
-
-@dataclass(frozen=True, slots=True)
-class RankedPlayerPrefsRow:
-    """``match_ranked_player_prefs`` 表行模型。"""
-
-    player_id: int
-    character_preset_id: int
-    pet_preset_id: int
-    rule_version: int
-    cosmetic_loadout: bytes
-    updated_ms: int
-
-
-@dataclass(frozen=True, slots=True)
-class RankedPlayerSeasonRow:
-    """``match_ranked_player_season`` 表行模型。"""
-
-    season_id: int
-    player_id: int
-    qualified: bool
-    qualified_at_ms: int
-    rating_centi: int
-    peak_rating_centi: int
-    peak_tier: int
-    valid_matches: int
-    wins: int
-    losses: int
-    draws: int
-    milestone_bits: int
-    honor_bits: int
-    final_rank: int
-    updated_ms: int
-    current_win_streak: int = 0
-    best_win_streak: int = 0
-
-
-@dataclass(frozen=True, slots=True)
-class RankedRivalryRow:
-    """``match_ranked_rivalry`` 表行模型（论剑 V6 赛季宿敌交手账本）。"""
-
-    season_id: int
-    player_id: int
-    opponent_id: int
-    opponent_name: str
-    wins: int
-    losses: int
-    draws: int
-    last_outcome: int  # 1=win, 2=loss, 3=draw
-    last_battle_id: int
-    updated_ms: int
 
 
 def featured_build_key_hash(build_key: str) -> tuple[int, int]:
     """计算 build_key 的 SHA-256 前 128 位大端拆分为 (build_key_high, build_key_low)（对齐 Go featuredBuildKeyHash）。"""
     digest = hashlib.sha256(build_key.encode("utf-8")).digest()
     return struct.unpack(">QQ", digest[:16])
-
-
-@dataclass(frozen=True, slots=True)
-class RankedFeaturedBuildRow:
-    """``match_ranked_featured_build`` 表行模型（论剑 V6 问道名局热门流派聚合，含 D-14 整数复合主键哈希）。"""
-
-    season_id: int
-    build_key: str
-    season_seal_id: int
-    starter_pet_table_id: int
-    core_skill_ids: str
-    appearances: int
-    wins: int
-    high_tier_wins: int
-    featured_battle_id: int
-    featured_player_id: int
-    featured_player_name: str
-    featured_rating_centi: int
-    featured_team_size: int
-    featured_total_rounds: int
-    updated_ms: int
-    build_key_high: int = 0
-    build_key_low: int = 0
-
-    def __post_init__(self) -> None:
-        if self.build_key and self.build_key_high == 0 and self.build_key_low == 0:
-            high, low = featured_build_key_hash(self.build_key)
-            object.__setattr__(self, "build_key_high", high)
-            object.__setattr__(self, "build_key_low", low)
 
 
 def is_rivalry_revenge_target(rec: RankedRivalryRow | None) -> bool:
@@ -463,6 +374,7 @@ def next_rivalry_row(
         last_outcome=last_outcome,
         last_battle_id=battle_id,
         updated_ms=stamp,
+        decided_battles=wins + losses,
     )
 
 
@@ -484,18 +396,6 @@ def parse_core_skill_ids(csv: str) -> list[int]:
         if t.isdigit() and int(t) > 0:
             out.append(int(t))
     return out
-
-
-@dataclass(frozen=True, slots=True)
-class RankedRewardRow:
-    """``match_ranked_reward`` 表行模型。"""
-
-    player_id: int
-    season_id: int
-    reward_kind: int
-    tier_value: int
-    item_code: str
-    granted_at_ms: int
 
 
 # -- 纯规则函数 ---------------------------------------------------------------------------------------
@@ -586,6 +486,97 @@ def evaluate_ranked_participation(fact, settlement, total_rounds: int, player_wo
     )
 
 
+# -- 赛季 -----------------------------------------------------------------------------------------------
+
+
+def open_season(season_id: int, start_ms: int, rule: RankedRuleConfig, stamp: int) -> RankedSeasonRow:
+    return RankedSeasonRow(
+        season_id=season_id,
+        season_key=f"s{season_id}",
+        rank_generation=season_id,
+        source_epoch=season_id,
+        rule_version=rule.rule_version,
+        state=RANKED_SEASON_ACTIVE,
+        start_ms=start_ms,
+        end_ms=start_ms + rule.season_duration_days * DAY_MS,
+        updated_ms=stamp,
+    )
+
+
+async def newest_season(tx: MatchTx, *, lock: bool = False) -> RankedSeasonRow | None:
+    rows = await tx.select(RankedSeasonRow, order=("-season_id",), limit=1, lock=lock)
+    return rows[0] if rows else None
+
+
+async def ensure_current_season(tx: MatchTx, rule: RankedRuleConfig) -> RankedSeasonRow:
+    """当前赛季就是编号最大的那一季；一季都没有时建第一季。"""
+    season = await newest_season(tx)
+    if season is not None:
+        return season
+    stamp = await tx.now_ms()
+    return await tx.lock_row(open_season(1, stamp, rule, stamp))
+
+
+def admission_open(season: RankedSeasonRow, stamp: int) -> bool:
+    return season.state == RANKED_SEASON_ACTIVE and (season.end_ms == 0 or stamp < season.end_ms)
+
+
+async def require_admission_open(tx: MatchTx, rule: RankedRuleConfig) -> RankedSeasonRow:
+    """赛季还在接纳新的报名、成局与预设保存；到期或结算中抛「赛季结算中」。"""
+    season = await ensure_current_season(tx, rule)
+    if not admission_open(season, await tx.now_ms()):
+        raise MatchBusinessError(ERR_MATCH_RANKED_SEASON_SETTLING)
+    return season
+
+
+# -- 公平局对局上下文 ---------------------------------------------------------------------------------
+
+
+def fair_ranked_context(
+    protocol: Protocol,
+    presets_by_player: dict[int, tuple[int, int]],
+    *,
+    team_size: int,
+    skill_clone_rule: int = 0,
+    tables: ConfigTables | None = None,
+) -> Message:
+    """公平局的对局上下文：不计分，冻结本地规则版本、配表指纹和每个人的 (人物, 宝宝) 预设。
+
+    场景拿版本和指纹确认两边配表一致，再按成员预设组快照；三样少一样，场景都会拒绝备战。
+    """
+    snapshot = _default_config_tables() if tables is None else tables
+    context = protocol.message(
+        "RankedMatchContext",
+        season_id=0,
+        rule_version=RankedRuleConfig.from_config_tables(snapshot).rule_version,
+        team_size=team_size,
+        config_fingerprint=config_fingerprint(snapshot),
+        use_free_preset=True,
+        skill_clone_rule=skill_clone_rule,
+    )
+    for player_id, (character_preset_id, pet_preset_id) in presets_by_player.items():
+        member = context.members.add(player_id=player_id)
+        member.presets.character_preset_id = character_preset_id
+        member.presets.pet_preset_id = pet_preset_id
+    return context
+
+
+def skill_clone_ranked_context(
+    protocol: Protocol,
+    player_ids,
+    *,
+    team_size: int,
+    skill_clone_rule: int,
+    tables: ConfigTables | None = None,
+) -> Message:
+    """技能克隆局：全员同一套默认人物、不带宝宝，只比投票选出来的技能。"""
+    character_preset_id = RankedRuleConfig.from_config_tables(tables).default_character_preset_id
+    return fair_ranked_context(
+        protocol, {player_id: (character_preset_id, 0) for player_id in sorted(player_ids)},
+        team_size=team_size, skill_clone_rule=skill_clone_rule, tables=tables,
+    )
+
+
 # -- 论剑排位业务服务 ---------------------------------------------------------------------------------
 
 
@@ -603,6 +594,18 @@ class RankedFeaturedCache:
         self._fetched_at: float = 0.0
         self._filled: bool = False
         self._items: list[RankedFeaturedBuildRow] = []
+        self._loading = asyncio.Lock()
+
+    async def load(
+        self, season_id: int, limit: int, fetch: Callable[[], Awaitable[list[RankedFeaturedBuildRow]]]
+    ) -> list[RankedFeaturedBuildRow]:
+        """缓存过期时同一时刻只查一次库，其余的人等它的结果。"""
+        if (items := self.get(season_id, limit)) is None:
+            async with self._loading:
+                if (items := self.get(season_id, limit)) is None:
+                    items = await fetch()
+                    self.put(season_id, limit, items)
+        return items
 
     def get(self, season_id: int, limit: int) -> list[RankedFeaturedBuildRow] | None:
         if (
@@ -644,6 +647,7 @@ class RankedManager:
     ) -> None:
         self.protocol = protocol
         self.store = store
+        self.tables = tables
         self.rule = rule if rule is not None else RankedRuleConfig.from_config_tables(tables)
         loaded_presets = (
             tuple(presets) if presets is not None else RankedPresetSpec.load_from_config_tables(tables)
@@ -651,6 +655,12 @@ class RankedManager:
         self.presets = loaded_presets
         self._char_preset_ids = frozenset(p.preset_id for p in self.presets if p.role_kind == ROLE_KIND_CHARACTER)
         self._pet_preset_ids = frozenset(p.preset_id for p in self.presets if p.role_kind == ROLE_KIND_PET)
+        self._presets_by_id = {p.preset_id: p for p in self.presets}
+        for preset_id in (self.rule.default_character_preset_id, self.rule.default_pet_preset_id):
+            preset = self._presets_by_id.get(preset_id)
+            if preset is not None and not offered_for_pvp_team_size(preset, 1):
+                # 默认预设是预设偏好与各入口兜底的值，1V1 也得能用。
+                raise ConfigTableError(f"ranked default preset {preset_id} is not offered in 1V1")
         self._clock_ms = clock_ms or (lambda: time.time_ns() // 1_000_000)
         self.featured_cache = RankedFeaturedCache()
 
@@ -658,74 +668,65 @@ class RankedManager:
         """换季或热门构筑更新后主动清空单副本「问道名局」缓存。"""
         self.featured_cache.invalidate()
 
-    async def release_season_featured_replays(self, season_id: int) -> int:
-        """换季封季时释放本季「问道名局」代表战报护航 ref_count 并失效缓存（对齐 Go releaseSeasonFeaturedReplaysTx）。"""
-        released = 0
-        state = getattr(self.store, "_state", None)
-        if state is not None:
-            for key, row in list(state.ranked_featured_builds.items()):
-                if key[0] != int(season_id) or not row.featured_battle_id:
-                    continue
-                bid = int(row.featured_battle_id)
-                rep = state.reports.get(bid)
-                if rep is not None:
-                    rep.ref_count = max(0, rep.ref_count - 1)
-                    if rep.ref_count == 0:
-                        state.reports.pop(bid, None)
-                state.ranked_featured_builds[key] = RankedFeaturedBuildRow(
-                    season_id=row.season_id,
-                    build_key=row.build_key,
-                    season_seal_id=row.season_seal_id,
-                    starter_pet_table_id=row.starter_pet_table_id,
-                    core_skill_ids=row.core_skill_ids,
-                    appearances=row.appearances,
-                    wins=row.wins,
-                    high_tier_wins=row.high_tier_wins,
-                    featured_battle_id=0,
-                    featured_player_id=row.featured_player_id,
-                    featured_player_name=row.featured_player_name,
-                    featured_rating_centi=row.featured_rating_centi,
-                    featured_team_size=row.featured_team_size,
-                    featured_total_rounds=row.featured_total_rounds,
-                    updated_ms=row.updated_ms,
-                )
-                released += 1
-        self.featured_cache.invalidate()
-        return released
-
     def is_valid_preset_pair(self, char_preset_id: int, pet_preset_id: int) -> bool:
         return int(char_preset_id) in self._char_preset_ids and int(pet_preset_id) in self._pet_preset_ids
 
-    async def ensure_current_season(self) -> RankedSeasonRow:
-        """获取当前赛季；若库内尚未初始化则幂等创建默认 S1 活动赛季。"""
-        season = await self.store.get_active_ranked_season()
-        if season is not None:
-            return season
-        seasons = await self.store.list_ranked_seasons()
-        if seasons:
-            return seasons[0]
-        now_ms = await self.store.now_ms()
-        default_season = RankedSeasonRow(
-            season_id=1,
-            season_key="s1",
-            season_name="论剑第一赛季",
-            rank_generation=1,
-            source_epoch=1,
-            rule_version=self.rule.rule_version,
-            state=RANKED_SEASON_ACTIVE,
-            rollover_stage=0,
-            start_ms=now_ms,
-            end_ms=now_ms + self.rule.season_duration_days * DAY_MS,
-            updated_ms=now_ms,
+    def is_available_for_pvp_team_size(self, preset_id: int, pvp_team_size: int) -> bool:
+        """预设能否用在每侧 ``pvp_team_size`` 人的对人局；0 表示打怪，不受限。"""
+        preset = self._presets_by_id.get(int(preset_id))
+        return preset is not None and offered_for_pvp_team_size(preset, pvp_team_size)
+
+    def is_valid_duel_preset_pair(self, char_preset_id: int, pet_preset_id: int) -> bool:
+        """切磋坊每侧 1 人：组合有效，且两个预设都在 1V1 提供（支援预设守心、护主不提供）。"""
+        return self.is_valid_preset_pair(char_preset_id, pet_preset_id) and all(
+            self.is_available_for_pvp_team_size(preset_id, 1) for preset_id in (char_preset_id, pet_preset_id)
         )
-        return await self.store.upsert_ranked_season(default_season)
+
+    def preset_carries_skill(self, preset_id: int, skill_id: int) -> bool:
+        """人物或宝宝预设是否带着某个技能；预设不存在为假。"""
+        preset = self._presets_by_id.get(int(preset_id))
+        return preset is not None and int(skill_id) in preset.skill_ids
+
+    def with_default_presets(self, char_preset_id: int, pet_preset_id: int) -> tuple[int, int]:
+        """没选的预设换成规则表里的默认值。"""
+        return (
+            int(char_preset_id) or self.rule.default_character_preset_id,
+            int(pet_preset_id) or self.rule.default_pet_preset_id,
+        )
+
+    def custom_duel_ranked_context(self, invitation: Message, responder_presets: tuple[int, int]) -> bytes:
+        """应战成局时冻结公平切磋的对局上下文；不是公平切磋返回空串，预设用不了 1V1 就整单拒绝。"""
+        rules = self.protocol.parse("CustomDuelRules", bytes(invitation.custom_rules_payload))
+        if not rules.use_free_preset:
+            return b""
+        challenger_id, responder_id = int(invitation.challenger_player_id), int(invitation.target_player_id)
+        if rules.skill_clone_rule:
+            context = skill_clone_ranked_context(
+                self.protocol, (challenger_id, responder_id), team_size=1,
+                skill_clone_rule=rules.skill_clone_rule, tables=self.tables,
+            )
+        else:
+            presets = {
+                challenger_id: self.with_default_presets(
+                    rules.challenger_character_preset_id, rules.challenger_pet_preset_id
+                ),
+                responder_id: self.with_default_presets(*responder_presets),
+            }
+            if not all(self.is_valid_duel_preset_pair(*pair) for pair in presets.values()):
+                raise MatchBusinessError(ERR_MATCH_RANKED_PRESET_INVALID)
+            context = fair_ranked_context(self.protocol, presets, team_size=1, tables=self.tables)
+        return context.SerializeToString(deterministic=True)
+
+    async def ensure_current_season(self) -> RankedSeasonRow:
+        return await self.store.run_row_tx(lambda tx: ensure_current_season(tx, self.rule))
 
     def _season_info_proto(self, season: RankedSeasonRow) -> Message:
+        from .play_modes import open_team_sizes  # 它用着本模块的默认配表，放到文件头会循环导入
+
         return self.protocol.message(
             "match.RankedSeasonInfo",
             season_id=season.season_id,
             season_key=season.season_key,
-            season_name=season.season_name,
             rank_generation=season.rank_generation,
             rule_version=season.rule_version,
             state=season.state,
@@ -741,8 +742,8 @@ class RankedManager:
             champion_player_id=season.champion_player_id,
             champion_name=season.champion_name,
             champion_rating_centi=season.champion_rating_centi,
-            rank_board_sealed=(season.state == RANKED_SEASON_CLOSED or season.rollover_stage >= 6),
-            allowed_team_sizes=[1, 2, 3, 4, 5],
+            rank_board_sealed=season.state == RANKED_SEASON_CLOSED or season.rollover_stage >= ROLLOVER_BOARD_SEALED,
+            allowed_team_sizes=open_team_sizes(MODE_PVP_TEAM, self.rule.battle_config_id) or (1, 3),
             uses_own_progression=True,
             primary_team_sizes=[1, 3, 5],
             special_team_sizes=[2, 4],
@@ -753,32 +754,17 @@ class RankedManager:
             milestone_win_matches=self.rule.milestone_win_matches,
         )
 
-    def _player_season_proto(
-        self,
-        season: RankedSeasonRow,
-        row: RankedPlayerSeasonRow | None,
-        fallback_rating_centi: int,
-    ) -> Message:
-        if row is None:
-            return self.protocol.message(
-                "match.RankedPlayerSeasonSummary",
-                season_id=season.season_id,
-                season_key=season.season_key,
-                qualified=False,
-                rating_centi=fallback_rating_centi,
-                current_tier=RANKED_TIER_UNSPECIFIED,
-                peak_rating_centi=0,
-                peak_tier=RANKED_TIER_UNSPECIFIED,
-            )
+    def _player_season_proto(self, season_key: str, row: RankedPlayerSeasonRow) -> Message:
+        tier = tier_for_rating(row.rating_centi, qualified=row.qualified, rule=self.rule)
         return self.protocol.message(
             "match.RankedPlayerSeasonSummary",
             season_id=row.season_id,
-            season_key=season.season_key,
+            season_key=season_key,
             qualified=row.qualified,
             rating_centi=row.rating_centi,
-            current_tier=tier_for_rating(row.rating_centi, qualified=row.qualified, rule=self.rule),
+            current_tier=tier,
             peak_rating_centi=row.peak_rating_centi,
-            peak_tier=row.peak_tier,
+            peak_tier=row.peak_tier or tier_for_rating(row.peak_rating_centi, qualified=row.qualified, rule=self.rule),
             valid_matches=row.valid_matches,
             wins=row.wins,
             losses=row.losses,
@@ -797,249 +783,204 @@ class RankedManager:
                 preset_id=spec.preset_id,
                 role_kind=spec.role_kind,
                 code=spec.code,
-                name=spec.name,
-                role_tag=spec.role_tag,
                 pet_table_id=spec.pet_table_id,
                 weights=list(spec.weights),
                 skill_ids=list(spec.skill_ids),
                 pet_entry_ids=list(spec.pet_entry_ids),
                 pet_entry_points=list(spec.pet_entry_points),
                 sort=spec.sort,
-                desc=spec.desc,
             )
 
-    def _decode_cosmetic(self, raw: bytes) -> Message:
-        if not raw:
-            return self.protocol.message("match.RankedCosmeticLoadout")
-        try:
-            return self.protocol.parse("match.RankedCosmeticLoadout", raw)
-        except DecodeError:
-            return self.protocol.message("match.RankedCosmeticLoadout")
+    async def _prefs_of(self, tx: MatchTx, player_id: int) -> RankedPlayerPrefsRow:
+        return await tx.get(RankedPlayerPrefsRow, player_id) or RankedPlayerPrefsRow(
+            player_id=player_id,
+            character_preset_id=self.rule.default_character_preset_id,
+            pet_preset_id=self.rule.default_pet_preset_id,
+            rule_version=self.rule.rule_version,
+        )
 
-    # -- 组队预设确认校验（供 TeamGrpcService.confirm_ranked_preset 调用）-------------------------------
+    @staticmethod
+    async def _rewards_of(tx: MatchTx, player_id: int) -> list[RankedRewardRow]:
+        return await tx.select(RankedRewardRow, order=("season_id", "reward_kind", "tier_value"), player_id=player_id)
 
-    async def validate_team_preset_confirm(
-        self,
-        char_preset_id: int,
-        pet_preset_id: int,
-        rule_version: int,
-    ) -> RankedSeasonRow:
-        """核验排位赛季状态、预设组合与规则版本；不合法抛 ``TeamBusinessError``。"""
-        season = await self.ensure_current_season()
-        if season.state != RANKED_SEASON_ACTIVE:
-            raise TeamBusinessError(ERR_MATCH_RANKED_SEASON_SETTLING)
-        if not self.is_valid_preset_pair(char_preset_id, pet_preset_id):
-            raise TeamBusinessError(ERR_TEAM_RANKED_PRESET_INVALID)
-        if rule_version != season.rule_version:
-            raise TeamBusinessError(ERR_TEAM_RANKED_PRESET_INVALID)
-        return season
+    def _effective_cosmetic(self, prefs: RankedPlayerPrefsRow, owned: list[RankedRewardRow]) -> Message:
+        """实际生效的佩戴：没选法宝又没隐藏时，用最近一季得的那件。"""
+        loadout = self.protocol.parse("match.RankedCosmeticLoadout", prefs.cosmetic_loadout)
+        if loadout.hide_talisman:
+            loadout.equipped_talisman_code = ""
+        elif not loadout.equipped_talisman_code:
+            talismans = [reward.item_code for reward in owned if reward.reward_kind == RANKED_REWARD_TALISMAN]
+            loadout.equipped_talisman_code = talismans[-1] if talismans else ""
+        return loadout
 
     # -- MatchService 客户端 RPC 实现 -----------------------------------------------------------------
 
     async def get_ranked_profile(self, caller: CallerIdentity, request: Message) -> Message:
-        resp = self.protocol.message("match.GetRankedProfileResponse")
-        try:
-            now_ms = await self.store.now_ms()
-            season = await self.ensure_current_season()
-            rating_centi, _, _ = await self.store.get_rating(caller.player_id, MODE_PVP_TEAM)
-            cur_prog = await self.store.get_ranked_player_season(season.season_id, caller.player_id)
-            prefs = await self.store.get_ranked_player_prefs(caller.player_id)
-            entitlements = await self.store.list_ranked_rewards(caller.player_id)
+        player_id = caller.player_id
 
-            resp.current_season.CopyFrom(self._season_info_proto(season))
-            resp.current_progress.CopyFrom(self._player_season_proto(season, cur_prog, rating_centi))
-            if prefs is not None and self.is_valid_preset_pair(prefs.character_preset_id, prefs.pet_preset_id):
-                resp.selected_presets.character_preset_id = prefs.character_preset_id
-                resp.selected_presets.pet_preset_id = prefs.pet_preset_id
-                resp.cosmetic_loadout.CopyFrom(self._decode_cosmetic(prefs.cosmetic_loadout))
-            else:
-                resp.selected_presets.character_preset_id = self.rule.default_character_preset_id
-                resp.selected_presets.pet_preset_id = self.rule.default_pet_preset_id
-
-            self._fill_presets(resp.presets)
-            for ent in entitlements:
-                resp.entitlements.add(
-                    season_id=ent.season_id,
-                    kind=ent.reward_kind,
-                    tier_value=ent.tier_value,
-                    item_code=ent.item_code,
-                    granted_at_ms=ent.granted_at_ms,
-                )
-
+        async def work(tx: MatchTx) -> tuple:
+            season = await ensure_current_season(tx, self.rule)
+            rating = await tx.get(RatingRow, player_id, MODE_PVP_TEAM)
+            progress = await tx.get(RankedPlayerSeasonRow, season.season_id, player_id) or RankedPlayerSeasonRow(
+                season_id=season.season_id, player_id=player_id,
+                rating_centi=rating.rating_centi if rating else DEFAULT_RATING_CENTI,
+            )
+            past = history = ()
             if request.include_history:
-                all_seasons = {s.season_id: s for s in await self.store.list_ranked_seasons()}
-                for s in sorted(all_seasons.values(), key=lambda x: x.season_id, reverse=True):
-                    if s.season_id != season.season_id:
-                        resp.past_seasons.add().CopyFrom(self._season_info_proto(s))
-                for hist in await self.store.list_ranked_player_seasons(caller.player_id):
-                    if hist.season_id == season.season_id:
-                        continue
-                    s_meta = all_seasons.get(hist.season_id)
-                    if s_meta is None:
-                        s_meta = RankedSeasonRow(
-                            season_id=hist.season_id,
-                            season_key=f"s{hist.season_id}",
-                            season_name=f"S{hist.season_id}",
-                            rank_generation=hist.season_id,
-                            source_epoch=hist.season_id,
-                            rule_version=self.rule.rule_version,
-                            state=RANKED_SEASON_CLOSED,
-                            rollover_stage=8,
-                            start_ms=0,
-                            end_ms=0,
-                        )
-                    resp.history.add().CopyFrom(self._player_season_proto(s_meta, hist, hist.rating_centi))
-
-            featured_rows = self.featured_cache.get(season.season_id, 5)
-            if featured_rows is None:
-                featured_rows = await self.store.list_ranked_featured_builds(season.season_id, limit=5)
-                self.featured_cache.put(season.season_id, 5, featured_rows)
-            for fb in featured_rows:
-                entry = resp.featured_builds.add(
-                    build_key=fb.build_key,
-                    season_seal_id=fb.season_seal_id,
-                    starter_pet_table_id=fb.starter_pet_table_id,
-                    appearances=fb.appearances,
-                    wins=fb.wins,
-                    high_tier_wins=fb.high_tier_wins,
-                    featured_battle_id=fb.featured_battle_id,
-                    featured_player_id=fb.featured_player_id,
-                    featured_player_name=fb.featured_player_name,
-                    featured_rating_centi=fb.featured_rating_centi,
-                    featured_team_size=fb.featured_team_size,
-                    featured_total_rounds=fb.featured_total_rounds,
-                    updated_ms=fb.updated_ms,
+                past = await tx.select(RankedSeasonRow, order=("-season_id",), season_id__lt=season.season_id)
+                history = await tx.select(
+                    RankedPlayerSeasonRow, order=("-season_id",), player_id=player_id, season_id__lt=season.season_id
                 )
-                entry.core_skill_ids.extend(parse_core_skill_ids(fb.core_skill_ids))
+            rivals = await tx.select(
+                RankedRivalryRow, order=("-decided_battles", "-updated_ms"), limit=8,
+                season_id=season.season_id, player_id=player_id,
+            )
+            return (
+                await tx.now_ms(), season, progress, await self._prefs_of(tx, player_id),
+                await self._rewards_of(tx, player_id), past, history, rivals,
+            )
 
-            for rv in await self.store.list_ranked_top_rivals(season.season_id, caller.player_id, limit=8):
-                resp.top_rivals.add(
-                    opponent_id=rv.opponent_id,
-                    opponent_name=rv.opponent_name,
-                    wins=rv.wins,
-                    losses=rv.losses,
-                    draws=rv.draws,
-                    last_outcome=rv.last_outcome,
-                    last_battle_id=rv.last_battle_id,
-                    updated_ms=rv.updated_ms,
-                )
-
-            resp.server_time_ms = now_ms
-            return resp
+        try:
+            now_ms, season, progress, prefs, owned, past, history, rivals = await self.store.run_row_tx(work)
+            featured = await self.featured_cache.load(
+                season.season_id, 5,
+                lambda: self.store.run_row_tx(
+                    lambda tx: tx.select(
+                        RankedFeaturedBuildRow, order=("-high_tier_wins", "-wins", "-featured_rating_centi"), limit=5,
+                        season_id=season.season_id, wins__gt=0,
+                    )
+                ),
+            )
         except Exception:
-            logger.error("ranked GetRankedProfile failed player=%d", caller.player_id, exc_info=True)
+            logger.error("ranked GetRankedProfile failed player=%d", player_id, exc_info=True)
             return set_tip(self.protocol.message("match.GetRankedProfileResponse"), ERR_MATCH_INTERNAL)
 
-    async def save_ranked_preset(self, caller: CallerIdentity, request: Message) -> Message:
-        resp = self.protocol.message("match.SaveRankedPresetResponse")
-        try:
-            season = await self.ensure_current_season()
-            if season.state != RANKED_SEASON_ACTIVE:
-                return set_tip(resp, ERR_MATCH_RANKED_SEASON_SETTLING)
-            req_rule_ver = int(request.rule_version)
-            if req_rule_ver != 0 and req_rule_ver != season.rule_version:
-                return set_tip(resp, ERR_MATCH_RANKED_RULE_VERSION_MISMATCH)
-            char_id = int(request.character_preset_id)
-            pet_id = int(request.pet_preset_id)
-            if not self.is_valid_preset_pair(char_id, pet_id):
-                return set_tip(resp, ERR_MATCH_RANKED_PRESET_INVALID)
-
-            existing = await self.store.get_ranked_player_prefs(caller.player_id)
-            cosmetic_bytes = existing.cosmetic_loadout if existing is not None else b""
-            saved = await self.store.save_ranked_player_prefs(
-                caller,
-                char_preset_id=char_id,
-                pet_preset_id=pet_id,
-                rule_version=season.rule_version,
-                cosmetic_loadout=cosmetic_bytes,
+        resp = self.protocol.message("match.GetRankedProfileResponse", server_time_ms=now_ms)
+        resp.current_season.CopyFrom(self._season_info_proto(season))
+        resp.current_progress.CopyFrom(self._player_season_proto(season.season_key, progress))
+        character_preset_id, pet_preset_id = self.with_default_presets(prefs.character_preset_id, prefs.pet_preset_id)
+        resp.selected_presets.character_preset_id = character_preset_id
+        resp.selected_presets.pet_preset_id = pet_preset_id
+        resp.cosmetic_loadout.CopyFrom(self._effective_cosmetic(prefs, owned))
+        self._fill_presets(resp.presets)
+        for reward in owned:
+            resp.entitlements.add(
+                season_id=reward.season_id,
+                kind=reward.reward_kind,
+                tier_value=reward.tier_value,
+                item_code=reward.item_code,
+                granted_at_ms=reward.granted_at_ms,
             )
-            resp.selected_presets.character_preset_id = saved.character_preset_id
-            resp.selected_presets.pet_preset_id = saved.pet_preset_id
-            resp.rule_version = saved.rule_version
-            return resp
+        keys = {row.season_id: row.season_key for row in past}
+        for row in past:
+            resp.past_seasons.add().CopyFrom(self._season_info_proto(row))
+        for row in history:
+            resp.history.add().CopyFrom(self._player_season_proto(keys.get(row.season_id) or f"s{row.season_id}", row))
+        for build in featured:
+            resp.featured_builds.add(
+                build_key=build.build_key,
+                season_seal_id=build.season_seal_id,
+                starter_pet_table_id=build.starter_pet_table_id,
+                core_skill_ids=parse_core_skill_ids(build.core_skill_ids),
+                appearances=build.appearances,
+                wins=build.wins,
+                high_tier_wins=build.high_tier_wins,
+                featured_battle_id=build.featured_battle_id,
+                featured_player_id=build.featured_player_id,
+                featured_player_name=build.featured_player_name,
+                featured_rating_centi=build.featured_rating_centi,
+                featured_team_size=build.featured_team_size,
+                featured_total_rounds=build.featured_total_rounds,
+                updated_ms=build.updated_ms,
+            )
+        for rival in rivals:
+            resp.top_rivals.add(
+                opponent_id=rival.opponent_id,
+                opponent_name=rival.opponent_name,
+                wins=rival.wins,
+                losses=rival.losses,
+                draws=rival.draws,
+                last_outcome=rival.last_outcome,
+                last_battle_id=rival.last_battle_id,
+                updated_ms=rival.updated_ms,
+            )
+        return resp
+
+    async def save_ranked_preset(self, caller: CallerIdentity, request: Message) -> Message:
+        resp = self.protocol.message("match.SaveRankedPresetResponse", rule_version=self.rule.rule_version)
+        if request.rule_version not in (0, self.rule.rule_version):
+            return set_tip(resp, ERR_MATCH_RANKED_RULE_VERSION_MISMATCH)
+        if not self.is_valid_preset_pair(request.character_preset_id, request.pet_preset_id):
+            return set_tip(resp, ERR_MATCH_RANKED_PRESET_INVALID)
+
+        async def work(tx: MatchTx) -> None:
+            await tx.check_owner(caller.player_id, caller.account, caller.owner_revision)
+            await require_admission_open(tx, self.rule)
+            prefs = await self._prefs_of(tx, caller.player_id)
+            prefs.character_preset_id = int(request.character_preset_id)
+            prefs.pet_preset_id = int(request.pet_preset_id)
+            prefs.rule_version, prefs.updated_ms = self.rule.rule_version, await tx.now_ms()
+            await tx.put(prefs)
+
+        try:
+            await self.store.run_row_tx(work)
+        except MatchBusinessError as exc:
+            return set_tip(resp, exc.code)
         except Exception:
             logger.error("ranked SaveRankedPreset failed player=%d", caller.player_id, exc_info=True)
             return set_tip(resp, ERR_MATCH_INTERNAL)
+        resp.selected_presets.character_preset_id = request.character_preset_id
+        resp.selected_presets.pet_preset_id = request.pet_preset_id
+        return resp
 
     async def update_ranked_cosmetic(self, caller: CallerIdentity, request: Message) -> Message:
+        """换佩戴：每一项都得是本人已有的权益，空着的不查。"""
         resp = self.protocol.message("match.UpdateRankedCosmeticResponse")
         if not request.HasField("loadout"):
-            return set_tip(resp, ERR_INVALID_PARAMETER)
+            return set_tip(resp, ERR_MATCH_RANKED_PRESET_INVALID)
         loadout = request.loadout
+
+        async def work(tx: MatchTx) -> Message:
+            await tx.check_owner(caller.player_id, caller.account, caller.owner_revision)
+            owned = await self._rewards_of(tx, caller.player_id)
+            for code, kinds in (
+                (loadout.equipped_talisman_code, (RANKED_REWARD_TALISMAN,)),
+                (loadout.equipped_avatar_pattern_code, (RANKED_REWARD_AVATAR_PATTERN,)),
+                (loadout.equipped_card_bg_code, (RANKED_REWARD_CARD_BACKGROUND,)),
+                (loadout.equipped_title_code, (RANKED_REWARD_TIER_TITLE, RANKED_REWARD_WIN_MILESTONE)),
+            ):
+                if code and not any(r.item_code == code and r.reward_kind in kinds for r in owned):
+                    raise MatchBusinessError(ERR_MATCH_RANKED_PRESET_INVALID)
+            prefs = await self._prefs_of(tx, caller.player_id)
+            prefs.cosmetic_loadout = loadout.SerializeToString(deterministic=True)
+            prefs.updated_ms = await tx.now_ms()
+            await tx.put(prefs)
+            return self._effective_cosmetic(prefs, owned)
+
         try:
-            entitlements = await self.store.list_ranked_rewards(caller.player_id)
-            owned_by_kind: dict[int, set[str]] = {}
-            for ent in entitlements:
-                owned_by_kind.setdefault(ent.reward_kind, set()).add(ent.item_code)
-
-            # 校验每项佩戴代号确实归属本人且类型匹配
-            if loadout.equipped_talisman_code and loadout.equipped_talisman_code not in owned_by_kind.get(
-                RANKED_REWARD_TALISMAN, set()
-            ):
-                return set_tip(resp, ERR_INVALID_PARAMETER)
-            if loadout.equipped_avatar_pattern_code and loadout.equipped_avatar_pattern_code not in owned_by_kind.get(
-                RANKED_REWARD_AVATAR_PATTERN, set()
-            ):
-                return set_tip(resp, ERR_INVALID_PARAMETER)
-            if loadout.equipped_card_bg_code and loadout.equipped_card_bg_code not in owned_by_kind.get(
-                RANKED_REWARD_CARD_BACKGROUND, set()
-            ):
-                return set_tip(resp, ERR_INVALID_PARAMETER)
-            title_owned = (
-                owned_by_kind.get(RANKED_REWARD_TIER_TITLE, set())
-                | owned_by_kind.get(RANKED_REWARD_CHAMPION_INSCRIPTION, set())
-                | owned_by_kind.get(RANKED_REWARD_WIN_MILESTONE, set())
-            )
-            if loadout.equipped_title_code and loadout.equipped_title_code not in title_owned:
-                return set_tip(resp, ERR_INVALID_PARAMETER)
-
-            normalized = self.protocol.message(
-                "match.RankedCosmeticLoadout",
-                equipped_talisman_code="" if loadout.hide_talisman else loadout.equipped_talisman_code,
-                equipped_avatar_pattern_code=loadout.equipped_avatar_pattern_code,
-                equipped_card_bg_code=loadout.equipped_card_bg_code,
-                equipped_title_code=loadout.equipped_title_code,
-                hide_talisman=bool(loadout.hide_talisman),
-            )
-            existing = await self.store.get_ranked_player_prefs(caller.player_id)
-            season = await self.ensure_current_season()
-            char_id = existing.character_preset_id if existing else self.rule.default_character_preset_id
-            pet_id = existing.pet_preset_id if existing else self.rule.default_pet_preset_id
-            rule_ver = existing.rule_version if existing else season.rule_version
-            await self.store.save_ranked_player_prefs(
-                caller,
-                char_preset_id=char_id,
-                pet_preset_id=pet_id,
-                rule_version=rule_ver,
-                cosmetic_loadout=normalized.SerializeToString(deterministic=True),
-            )
-            resp.loadout.CopyFrom(normalized)
-            return resp
+            resp.loadout.CopyFrom(await self.store.run_row_tx(work))
+        except MatchBusinessError as exc:
+            return set_tip(resp, exc.code)
         except Exception:
             logger.error("ranked UpdateRankedCosmetic failed player=%d", caller.player_id, exc_info=True)
             return set_tip(resp, ERR_MATCH_INTERNAL)
+        return resp
 
     async def get_ranked_battle_result(self, caller: CallerIdentity, request: Message) -> Message:
+        """本人指定一局或最近一局的结算摘要；指定的局还没入账回 PENDING，一局都没有就不带结果。"""
         resp = self.protocol.message("match.GetRankedBattleResultResponse")
         battle_id = int(request.battle_id)
+
+        async def work(tx: MatchTx) -> RankedBattleRow | None:
+            if battle_id:
+                return await tx.get(RankedBattleRow, battle_id, caller.player_id)
+            rows = await tx.select(
+                RankedBattleRow, order=("-settled_at_ms", "-battle_id"), limit=1, player_id=caller.player_id
+            )
+            return rows[0] if rows else None
+
         try:
-            raw = await self.store.get_ranked_battle_result(caller.player_id, battle_id)
-            if raw is not None:
-                resp.result.CopyFrom(self.protocol.parse("match.RankedBattleSettlementView", raw))
-                return resp
-            # 若指定了 battle_id 且该玩家仍在对应排位成局中尚未落账，返回 PENDING 态
-            if battle_id != 0:
-                formation = await self.store.get_formation(battle_id)
-                if (
-                    formation is not None
-                    and int(formation.ranked_season_id) > 0
-                    and any(int(m.player_id) == caller.player_id for m in formation.members)
-                ):
-                    resp.result.battle_id = battle_id
-                    resp.result.season_id = int(formation.ranked_season_id)
-                    resp.result.status = RANKED_MATCH_RATING_PENDING
-                    return resp
-            return set_tip(resp, ERR_MATCH_BATTLE_REPORT_NOT_FOUND)
+            row = await self.store.run_row_tx(work)
         except Exception:
             logger.error(
                 "ranked GetRankedBattleResult failed player=%d battle_id=%d",
@@ -1048,151 +989,8 @@ class RankedManager:
                 exc_info=True,
             )
             return set_tip(resp, ERR_MATCH_INTERNAL)
-
-    async def record_battle_settlement(
-        self,
-        *,
-        battle_id: int,
-        player_id: int,
-        season_id: int,
-        team_size: int,
-        status: int,
-        outcome: int,
-        player_team_index: int,
-        total_rounds: int,
-        participated: bool,
-        fled: bool,
-        rating_before_centi: int,
-        rating_after_centi: int,
-        character_preset_id: int = DEFAULT_CHARACTER_PRESET_ID,
-        pet_preset_id: int = DEFAULT_PET_PRESET_ID,
-        settled_at_ms: int | None = None,
-        ended_opponent_streak: int = 0,
-        opponents: list[tuple[int, str]] | None = None,
-        settlement_data: Message | None = None,
-    ) -> Message:
-        """幂等落账单名玩家单局排位进度、连胜、宿敌复仇、热门构筑、里程碑展示权益与结算摘要视图。"""
-        now_ms = int(settled_at_ms if settled_at_ms is not None else await self.store.now_ms())
-        season = await self.ensure_current_season()
-        season_key = season.season_key if season.season_id == season_id else f"s{season_id}"
-        milestones = milestone_specs(season_key, self.rule)
-        win_milestone = win_milestone_spec(season_key, self.rule)
-
-        # outcome_kind: 1 win / 2 loss / 3 draw / 0 none
-        outcome_kind = 0
-        if status == RANKED_MATCH_RATING_CONFIRMED and participated and total_rounds >= 1:
-            if outcome == 3:
-                outcome_kind = 3
-            elif (outcome == 1 and player_team_index == 0) or (outcome == 2 and player_team_index == 1):
-                outcome_kind = 1
-            elif outcome in (1, 2):
-                outcome_kind = 2
-
-        prev = await self.store.get_ranked_player_season(season_id, player_id)
-        was_qualified = bool(prev and prev.qualified)
-        tier_before = tier_for_rating(rating_before_centi, qualified=was_qualified, rule=self.rule)
-        will_qualify = was_qualified or (status == RANKED_MATCH_RATING_CONFIRMED and participated and total_rounds >= 1)
-        tier_after = tier_for_rating(rating_after_centi, qualified=will_qualify, rule=self.rule)
-        newly_qualified = (not was_qualified) and will_qualify
-
-        revenged_rival = False
-        revenged_opponent_name = ""
-        revenged_wins_after = 0
-        revenged_losses_after = 0
-        if status == RANKED_MATCH_RATING_CONFIRMED and total_rounds >= 1 and opponents:
-            is_draw = outcome_kind == 3
-            player_won = outcome_kind == 1
-            best_revenge: RankedRivalryRow | None = None
-            for opp_id, opp_name in opponents:
-                if opp_id <= 0 or opp_id == player_id:
-                    continue
-                prior = await self.store.get_ranked_rivalry(season_id, player_id, opp_id)
-                if player_won and is_rivalry_revenge_target(prior):
-                    assert prior is not None
-                    if best_revenge is None or (prior.losses, prior.wins, -prior.opponent_id) > (
-                        best_revenge.losses, best_revenge.wins, -best_revenge.opponent_id,
-                    ):
-                        best_revenge = prior
-                nxt = next_rivalry_row(
-                    season_id, player_id, opp_id, opp_name, prior,
-                    is_draw=is_draw, player_won=player_won, battle_id=battle_id, stamp=now_ms,
-                )
-                await self.store.upsert_ranked_rivalry(nxt)
-            if best_revenge is not None:
-                revenged_rival = True
-                revenged_opponent_name = best_revenge.opponent_name or next(
-                    (n for oid, n in opponents if oid == best_revenge.opponent_id and n), ""
-                )
-                revenged_wins_after = best_revenge.wins + 1
-                revenged_losses_after = best_revenge.losses
-
-        if (
-            status == RANKED_MATCH_RATING_CONFIRMED
-            and total_rounds >= 1
-            and settlement_data is not None
-            and not bool(getattr(settlement_data, "use_free_preset", False))
-        ):
-            seal_id = int(getattr(settlement_data, "final_season_seal_id", 0))
-            pet_tid = int(getattr(settlement_data, "starter_pet_table_id", 0))
-            core_skills = [int(x) for x in getattr(settlement_data, "core_skill_ids", ())]
-            build_key, csv, _ = canonical_build_key(seal_id, pet_tid, core_skills)
-            if build_key:
-                await self.store.upsert_ranked_featured_build(
-                    season_id=season_id,
-                    build_key=build_key,
-                    season_seal_id=seal_id,
-                    starter_pet_table_id=pet_tid,
-                    core_skill_ids_csv=csv,
-                    tier_qingfeng_centi=self.rule.tier_qingfeng_centi,
-                    battle_id=battle_id,
-                    player_id=player_id,
-                    player_name=str(getattr(settlement_data, "player_display_name", "")),
-                    after_rating_centi=rating_after_centi,
-                    team_size=team_size,
-                    total_rounds=total_rounds,
-                    player_won=(outcome_kind == 1),
-                    settled_at_ms=now_ms,
-                )
-                self.featured_cache.invalidate()
-
-        summary = self.protocol.message(
-            "match.RankedBattleSettlementView",
-            battle_id=battle_id,
-            season_id=season_id,
-            team_size=team_size,
-            status=status,
-            outcome=outcome,
-            player_team_index=player_team_index,
-            total_rounds=total_rounds,
-            participated=participated,
-            fled=fled,
-            rating_before_centi=rating_before_centi,
-            rating_after_centi=rating_after_centi,
-            rating_delta_centi=rating_after_centi - rating_before_centi,
-            tier_before=tier_before,
-            tier_after=tier_after,
-            newly_qualified=newly_qualified,
-            settled_at_ms=now_ms,
-            character_preset_id=character_preset_id,
-            pet_preset_id=pet_preset_id,
-            ended_opponent_streak=ended_opponent_streak,
-            revenged_rival=revenged_rival,
-            revenged_opponent_name=revenged_opponent_name,
-            revenged_wins_after=revenged_wins_after,
-            revenged_losses_after=revenged_losses_after,
-        )
-
-        updated_row, unlocked_rewards, final_bytes = await self.store.save_ranked_battle_settlement(
-            season_id=season_id,
-            battle_id=battle_id,
-            player_id=player_id,
-            summary_template=summary,
-            rating_centi=rating_after_centi,
-            tier_after=tier_after,
-            outcome_kind=outcome_kind,
-            participated=(status == RANKED_MATCH_RATING_CONFIRMED and participated and total_rounds >= 1),
-            settled_at_ms=now_ms,
-            milestones=milestones,
-            win_milestone=win_milestone,
-        )
-        return self.protocol.parse("match.RankedBattleSettlementView", final_bytes)
+        if row is not None:
+            resp.result.CopyFrom(self.protocol.parse("match.RankedBattleSettlementView", row.summary))
+        elif battle_id:
+            resp.result.battle_id, resp.result.status = battle_id, RANKED_MATCH_RATING_PENDING
+        return resp

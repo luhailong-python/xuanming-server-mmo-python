@@ -237,11 +237,12 @@ def test_wuxing_expansion_pure_rules_match_cpp_header():
     for atk, defn in ((1, 2), (2, 3), (3, 4), (4, 5), (5, 1)):
         assert formation_counter_bonus_pct(atk, defn) == 5
         assert formation_counter_bonus_pct(defn, atk) == 0
-    assert formation_of(1).damage_bonus_pct == 5 and formation_of(1).speed_bonus_pct == 2
-    assert formation_of(2).damage_taken_reduce_pct == 6 and formation_of(2).opening_shield_pct == 4
-    assert formation_of(3).speed_bonus_pct == 6 and formation_of(3).heal_shield_bonus_pct == 4
+    assert formation_of(1).damage_bonus_pct == 5 and formation_of(1).speed_bonus_pct == 1
+    assert formation_of(2).damage_taken_reduce_pct == 7 and formation_of(2).opening_shield_pct == 4
+    assert formation_of(3).speed_bonus_pct == 2 and formation_of(3).heal_shield_bonus_pct == 4
+    assert formation_of(4).damage_taken_reduce_pct == 7
     assert formation_of(4).control_resist_pct == 8 and formation_of(4).round_mana_regen_pct == 3
-    assert formation_of(5).crit_bonus_pct == 4 and formation_of(5).pet_damage_bonus_pct == 8
+    assert formation_of(5).crit_bonus_pct == 4 and formation_of(5).pet_damage_bonus_pct == 12
 
     # 15 枚幻境符印与层数缩放（含第 5/10 层首领额外强化）
     assert len(WUXING_TOWER_SIGILS) == 15
@@ -759,7 +760,7 @@ def test_tournament_v3_mvp_metrics_and_replay_actor_builds():
 def test_wuxing_formations_counter_ring_and_human_pet_synergy_event_23():
     protocol = Protocol()
 
-    # 1) 阵法 1(天覆 +5%直伤 +2%速, 克2 +5%) vs 阵法 2(地载 -6%受击 +4%开局护盾) vs 无阵
+    # 1) 阵法 1(天覆 +5%直伤 +1%速, 克2 +5%) vs 阵法 2(地载 -7%受击 +4%开局护盾) vs 无阵
     def duel_first_hit(form_a: int, form_b: int) -> tuple[int, int, int]:
         p_a = _make_player(protocol, 101, 0, hp=10_000, phys=2000, speed=200, formation_id=form_a)
         p_b = _make_player(protocol, 201, 1, hp=10_000, phys=100, speed=100, formation_id=form_b)
@@ -778,7 +779,7 @@ def test_wuxing_formations_counter_ring_and_human_pet_synergy_event_23():
     f0_vs_f2_total, _, _ = duel_first_hit(0, 2)
     assert f1_total > base_total
     assert f1_spd > base_spd
-    assert f0_vs_f2_total < base_total  # 地载阵 -6% 减伤
+    assert f0_vs_f2_total < base_total  # 地载阵 -7% 减伤
     assert f1_vs_f2_total > f0_vs_f2_total  # 天覆阵直伤 + 克地载阵 +5%
     assert 0 <= f2_shield_after < 400  # 地载阵 4% 护盾(400)参与了吸收
 
@@ -912,7 +913,6 @@ def test_custom_duel_rules_round_limit_polarity_ban_control_and_free_preset():
     assert eng.max_rounds == 8 and snap1.round_limit == 8
     assert snap1.custom_duel_rules.ban_control_skills is True
     assert snap1.custom_duel_rules.allow_public_spectate is True
-    assert snap1.active_polarity in (1, 2)
     initial_pol = snap1.active_polarity
 
     # 禁控校验：提交控制技能被 7004 拒绝
@@ -926,4 +926,4 @@ def test_custom_duel_rules_round_limit_polarity_ban_control_and_free_preset():
         eng.resolve()
     snap3 = eng.snapshot(0)
     assert snap3.round_index == 3
-    assert snap3.active_polarity != initial_pol
+    assert {initial_pol, snap3.active_polarity} == {1, 2}  # 1 物势、2 法势，两回合换一次

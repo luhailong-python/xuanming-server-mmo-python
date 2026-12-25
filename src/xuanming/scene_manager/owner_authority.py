@@ -11,12 +11,17 @@ import logging
 import os
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Protocol as TypingProtocol
+from typing import Protocol as TypingProtocol, TypeVar
+
+import pymysql
 
 logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
+_DUP_ENTRY = 1062
 
 # ── 常量与 DDL（与 Go ownerauthority.go 逐值对齐） ─────────────────────────────
 
@@ -61,11 +66,12 @@ CREATE TABLE IF NOT EXISTS owner_transition_log (
     detail        VARCHAR(512)    NOT NULL DEFAULT '',
     created_at_ms BIGINT          NOT NULL,
     PRIMARY KEY (id),
-    KEY idx_player_epoch (player_id, owner_epoch),
-    KEY idx_created_at (created_at_ms)
+    KEY idx_player_epoch (player_id, owner_epoch)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 """
 
+# 这份由运维重放，不经 schemamigrate 那条钉了会话变量的连接，所以三张表都显式写聚簇。owner_transition_log 每次归属切换写一行，
+# 保留 90 天由库的 TTL 按主键分段删，不需要时间索引（纯时间索引会让全服写入挤在它的末尾）；created_at 由库写缺省值。
 DDL_TIDB = """
 CREATE TABLE IF NOT EXISTS owner_record (
     player_id          BIGINT UNSIGNED NOT NULL,
@@ -81,9 +87,8 @@ CREATE TABLE IF NOT EXISTS owner_record (
     admit_not_before_ms BIGINT         NOT NULL DEFAULT 0,
     source_revision    BIGINT UNSIGNED NOT NULL DEFAULT 0,
     updated_at_ms      BIGINT          NOT NULL DEFAULT 0,
-    PRIMARY KEY (player_id) /*T![clustered_index] NONCLUSTERED */
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
-  SHARD_ROW_ID_BITS = 4 PRE_SPLIT_REGIONS = 4;
+    PRIMARY KEY (player_id) /*T![clustered_index] CLUSTERED */
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE IF NOT EXISTS owner_instance_lease (
     pod_name          VARCHAR(128) NOT NULL,
@@ -91,7 +96,7 @@ CREATE TABLE IF NOT EXISTS owner_instance_lease (
     instance_epoch    INT UNSIGNED NOT NULL,
     lease_deadline_ms BIGINT       NOT NULL,
     updated_at_ms     BIGINT       NOT NULL,
-    PRIMARY KEY (pod_name)
+    PRIMARY KEY (pod_name) /*T![clustered_index] CLUSTERED */
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE IF NOT EXISTS owner_transition_log (
@@ -102,10 +107,11 @@ CREATE TABLE IF NOT EXISTS owner_transition_log (
     action        VARCHAR(32)     NOT NULL,
     detail        VARCHAR(512)    NOT NULL DEFAULT '',
     created_at_ms BIGINT          NOT NULL,
-    PRIMARY KEY (id),
-    KEY idx_player_epoch (player_id, owner_epoch),
-    KEY idx_created_at (created_at_ms)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+    created_at    DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    PRIMARY KEY (id) /*T![clustered_index] CLUSTERED */,
+    KEY idx_player_epoch (player_id, owner_epoch)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+/*T![ttl] TTL=created_at + INTERVAL 90 DAY */ /*T![ttl] TTL_ENABLE='ON' */ /*T![ttl] TTL_JOB_INTERVAL='24h' */;
 """
 
 
@@ -679,6 +685,20 @@ class MemoryOwnerAuthorityStore:
             return released, True
 
 
+async def _retry_if_inserted_by_other(transaction: Callable[[], Awaitable[T]]) -> T:
+    """跑一笔「有行就改、没有行就只插」的事务，撞主键就整笔重来一遍。
+
+    读已提交下 FOR UPDATE 锁不住还不存在的行：两个副本会都看到「没有」。所以没有行时只插不改，后插的那个撞主键、重来一遍，
+    这回锁得住，按先插的那条判代次；若用 ON DUPLICATE KEY UPDATE，后插的会把先插的归属静默盖掉。
+    """
+    try:
+        return await transaction()
+    except pymysql.err.IntegrityError as exc:
+        if exc.args[0] != _DUP_ENTRY:
+            raise
+        return await transaction()
+
+
 class SqlOwnerAuthorityStore:
     """基于异步 SQL 连接池（如 aiomysql.Pool）的强一致归属权威存储。
 
@@ -739,7 +759,9 @@ class SqlOwnerAuthorityStore:
             raise InvalidOperationError("ownerauthority: invalid operation or target")
         op_id = req.operation_id.strip()
         op_id = self._new_uuid() if not op_id else _parse_uuid4(op_id)
+        return await _retry_if_inserted_by_other(lambda: self._begin_transition_once(req, op_id))
 
+    async def _begin_transition_once(self, req: BeginRequest, op_id: str) -> OwnerRecord:
         async with self._pool.acquire() as conn:
             await conn.begin()
             try:
@@ -812,18 +834,24 @@ class SqlOwnerAuthorityStore:
                         source_revision=max(prev_source_rev, req.source_revision),
                         updated_at_ms=now_ms,
                     )
-                    await cursor.execute(
+                    write = (
                         "INSERT INTO owner_record ("
                         "player_id, owner_epoch, owner_type, phase, pod_name, instance_uid, instance_epoch, "
                         "assignment_id, release_track, operation_id, admit_not_before_ms, source_revision, updated_at_ms"
-                        ") VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
-                        "ON DUPLICATE KEY UPDATE "
-                        "owner_epoch=VALUES(owner_epoch), owner_type=VALUES(owner_type), phase=VALUES(phase), "
-                        "pod_name=VALUES(pod_name), instance_uid=VALUES(instance_uid), "
-                        "instance_epoch=VALUES(instance_epoch), assignment_id=VALUES(assignment_id), "
-                        "release_track=VALUES(release_track), operation_id=VALUES(operation_id), "
-                        "admit_not_before_ms=VALUES(admit_not_before_ms), "
-                        "source_revision=VALUES(source_revision), updated_at_ms=VALUES(updated_at_ms)",
+                        ") VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
+                    )
+                    if cur_rec is not None:
+                        write += (
+                            " ON DUPLICATE KEY UPDATE "
+                            "owner_epoch=VALUES(owner_epoch), owner_type=VALUES(owner_type), phase=VALUES(phase), "
+                            "pod_name=VALUES(pod_name), instance_uid=VALUES(instance_uid), "
+                            "instance_epoch=VALUES(instance_epoch), assignment_id=VALUES(assignment_id), "
+                            "release_track=VALUES(release_track), operation_id=VALUES(operation_id), "
+                            "admit_not_before_ms=VALUES(admit_not_before_ms), "
+                            "source_revision=VALUES(source_revision), updated_at_ms=VALUES(updated_at_ms)"
+                        )
+                    await cursor.execute(
+                        write,
                         (
                             next_rec.player_id, next_rec.owner_epoch, int(next_rec.owner_type), int(next_rec.phase),
                             next_rec.target.pod_name, next_rec.target.instance_uid, next_rec.target.instance_epoch,
@@ -910,6 +938,9 @@ class SqlOwnerAuthorityStore:
     async def renew_instance_lease(self, req: RenewLeaseRequest) -> int:
         if not req.pod_name or not req.instance_uid or req.instance_epoch <= 0 or req.lease_seconds <= 0:
             raise InvalidOperationError("ownerauthority: invalid lease renew request")
+        return await _retry_if_inserted_by_other(lambda: self._renew_instance_lease_once(req))
+
+    async def _renew_instance_lease_once(self, req: RenewLeaseRequest) -> int:
         lease_sec = min(req.lease_seconds, MAX_LEASE_SECONDS)
         now_ms = int(self._clock_ms())
         new_deadline = now_ms + lease_sec * 1000
@@ -933,14 +964,19 @@ class SqlOwnerAuthorityStore:
                                 raise LeaseRegressedError("ownerauthority: instance lease regressed")
                         elif req.instance_epoch <= cur_epoch:
                             raise LeaseRegressedError("ownerauthority: instance lease regressed")
-                    await cursor.execute(
+                    write = (
                         "INSERT INTO owner_instance_lease "
                         "(pod_name, instance_uid, instance_epoch, lease_deadline_ms, updated_at_ms) "
-                        "VALUES (%s,%s,%s,%s,%s) "
-                        "ON DUPLICATE KEY UPDATE "
-                        "instance_uid=VALUES(instance_uid), instance_epoch=VALUES(instance_epoch), "
-                        "lease_deadline_ms=VALUES(lease_deadline_ms), updated_at_ms=VALUES(updated_at_ms)",
-                        (req.pod_name, req.instance_uid, req.instance_epoch, new_deadline, now_ms),
+                        "VALUES (%s,%s,%s,%s,%s)"
+                    )
+                    if row is not None:
+                        write += (
+                            " ON DUPLICATE KEY UPDATE "
+                            "instance_uid=VALUES(instance_uid), instance_epoch=VALUES(instance_epoch), "
+                            "lease_deadline_ms=VALUES(lease_deadline_ms), updated_at_ms=VALUES(updated_at_ms)"
+                        )
+                    await cursor.execute(
+                        write, (req.pod_name, req.instance_uid, req.instance_epoch, new_deadline, now_ms),
                     )
                 await conn.commit()
                 return new_deadline

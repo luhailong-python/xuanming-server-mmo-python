@@ -6,8 +6,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Protocol as TypingProtocol, runtime_checkable
 
@@ -79,6 +81,8 @@ SCRIPT_SIDE_MONSTER = 2
 SCRIPT_ORIGIN_UNSPECIFIED = 0
 SCRIPT_ORIGIN_OFFICIAL = 1
 SCRIPT_ORIGIN_PLAYER = 2
+
+SCRIPT_RESOLVE_BUDGET_SEC = 0.5  # 建房时读一方的选用最多用这么久
 
 REVIEW_STATE_UNSPECIFIED = 0
 REVIEW_STATE_PENDING = 1
@@ -748,6 +752,11 @@ def check_battle_script_side(script: Message, side: int, tables: BattleScriptTab
 # -- 官方剧本目录 -------------------------------------------------------------------------------------
 
 
+def _lookup_keys(match_mode: int, battle_config_id: int) -> tuple[tuple[int, int], ...]:
+    """绑定与选用的查找次序：从具体到通用，0 是任意。"""
+    return (match_mode, battle_config_id), (match_mode, 0), (0, battle_config_id), (0, 0)
+
+
 class BattleScriptCatalog:
     """只读官方剧本目录（整份配置校验通过后构造，支持并发读）。"""
 
@@ -809,12 +818,7 @@ class BattleScriptCatalog:
         return tuple(self._scripts[sid] for sid in self._ids)
 
     def bound(self, match_mode: int, battle_config_id: int, side: int) -> Message | None:
-        for mode, cfg_id in (
-            (match_mode, battle_config_id),
-            (match_mode, 0),
-            (0, battle_config_id),
-            (0, 0),
-        ):
+        for mode, cfg_id in _lookup_keys(match_mode, battle_config_id):
             found = self._bindings.get((mode, cfg_id, side))
             if found is not None:
                 return found
@@ -871,6 +875,66 @@ class BattleScriptManager:
             raise BattleScriptValidationError("battle script content undecodable") from exc
         normalized = normalize_battle_script(script, self.tables)
         check_battle_script_side(normalized, SCRIPT_SIDE_PLAYER, self.tables)
+
+    # -- 建房时定剧本 --------------------------------------------------------------------------------
+
+    async def resolve_team_scripts(self, formation: Message, guards: Iterable[int]) -> list[Message]:
+        """这一局每一方用哪份剧本，随建房原件冻结（对照 Go ``battlescript/resolve.go``）。
+
+        怪物方用官方绑定；玩家方按队长（没有队长按阵位第一）的选用，没有选用再用官方绑定。``guards`` 是帮战守旗阵的守方，
+        按置顶的那位选。选用失效、读不到都退回官方绑定：剧本只影响挂机、超时与怪物的出招，不值得让整局开不起来。
+        """
+        mode, config_id = int(formation.mode), int(formation.config_id)
+        sides: tuple[list[tuple[int, bool]], ...] = ([], [])
+        for member in formation.members:
+            sides[int(member.team_index)].append((int(member.player_id), bool(member.captain)))
+        sides[1].extend((player_id, index == 0) for index, player_id in enumerate(guards))
+        scripts = []
+        for team_index, members in enumerate(sides):
+            chosen = None
+            if members:
+                chooser = next((player_id for player_id, captain in members if captain), members[0][0])
+                try:
+                    async with asyncio.timeout(SCRIPT_RESOLVE_BUDGET_SEC):
+                        chosen = await self._chosen_script(chooser, mode, config_id)
+                except Exception:
+                    logger.error("battle script choice not used, fell back battle_id=%d player_id=%d",
+                                 int(formation.battle_id), chooser, exc_info=True)
+            elif team_index == 0 or not is_pve_match_mode(mode):
+                continue
+            if chosen is None:
+                bound = self.catalog.bound(mode, config_id, SCRIPT_SIDE_PLAYER if members else SCRIPT_SIDE_MONSTER)
+                if bound is None:
+                    continue
+                chosen = self.protocol.message("BattleTeamScript", script=bound, origin=SCRIPT_ORIGIN_OFFICIAL)
+            chosen.team_index = team_index
+            scripts.append(chosen)
+        return scripts
+
+    async def _chosen_script(self, chooser: int, mode: int, config_id: int) -> Message | None:
+        """他为这种对局选的剧本，没选返回空。选用保存时校验过，这里按当前配表再校验一遍，失效的抛错。"""
+        choices = {
+            (int(row.match_mode), int(row.battle_config_id)): row
+            for row in await self.store.list_battle_script_loadout(chooser)
+            if int(row.origin) == SCRIPT_ORIGIN_OFFICIAL or mode not in _RATED_MODES  # 评分局只开官方剧本
+        }
+        pick = next((choices[key] for key in _lookup_keys(mode, config_id) if key in choices), None)
+        if pick is None:
+            return None
+        if int(pick.origin) == SCRIPT_ORIGIN_OFFICIAL:
+            script = self.catalog.official(pick.official_script_id)
+            if script is None:
+                raise BattleScriptValidationError(f"official script {int(pick.official_script_id)} no longer exists")
+            revision = 0
+        else:
+            revision, content = await self.store.get_approved_battle_script(int(pick.player_script_id), chooser)
+            script = normalize_battle_script(self.protocol.parse("BattleScript", content), self.tables)
+            script.script_id = 0  # 玩家剧本的身份是 player_script_id
+        check_battle_script_side(script, SCRIPT_SIDE_PLAYER, self.tables)
+        return self.protocol.message(
+            "BattleTeamScript", script=script, origin=pick.origin, player_script_id=pick.player_script_id,
+            player_script_revision=revision, chooser_player_id=chooser,
+        )
 
     # -- 客户端 RPC 实现 ------------------------------------------------------------------------------
 

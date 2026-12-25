@@ -23,9 +23,23 @@ from google.protobuf import json_format
 from google.protobuf.message import DecodeError, Message
 
 from ..grpc_runtime import sign_service_call
+from ..metrics import Counter
 from .player_rows import PlayerRowKind
 
 logger = logging.getLogger(__name__)
+# 与 C++ 一样只数这几种：写权、序号、数据世代被拒是换手或版本先后，由 db 那边的指标看
+_REFUSALS = {"SAVE_PLAYER_TOO_LARGE": "too_large", "SAVE_PLAYER_INVALID": "invalid", "SAVE_PLAYER_RESULT_UNSPECIFIED": "other"}
+_SAVE_REFUSED = Counter(
+    "scene_player_store_save_refused_total",
+    "Player saves finally refused by a deterministic player store verdict on this scene node, by result; every one should stay 0.",
+    {"result": ("too_large", "invalid", "other")})
+_CLAIM_FLOOR_IGNORED = Counter(
+    "scene_player_store_claim_save_seq_floor_ignored_total",
+    "Successful player store claims where the store did not raise the save sequence to the requested floor (store older than scene).")
+_AUDIT_STORE_TOO_OLD = Counter(
+    "scene_audit_outbox_store_too_old_total",
+    "Saves carrying audit records that committed without the store writing them to the audit outbox (the store is older than this "
+    "scene). Should stay 0.")
 
 _MAX_UINT64 = (1 << 64) - 1
 _MAX_WIRE_BYTES = (4 * 1024 - 64) * 1024
@@ -40,10 +54,11 @@ _DETACHED_SETTLED = {
 
 
 class StoreRejected(RuntimeError):
-    """服务明确拒绝了认领或存盘。"""
+    """服务明确拒绝了认领或存盘。row_owner_epoch 是认领被拒时写权行现在的归属代次，不知道为 0。"""
 
-    def __init__(self, result: str) -> None:
+    def __init__(self, result: str, *, row_owner_epoch: int = 0) -> None:
         self.result = result
+        self.row_owner_epoch = row_owner_epoch
         super().__init__(result)
 
 
@@ -736,6 +751,9 @@ class DataServicePlayerStore(_SnapshotStore):
         self._retry_budget = retry_budget
         self._unsettled: dict[int, bytes] = {}
         self._issued_seq = 0
+        # 发出去、还没确认提交的最大存盘序号：它之后仍可能落库（哪怕重试先拿到了「被拒」，或空行释放没有回音），
+        # 和重新认领之后的新实体拼在一起。下一次认领把它带给存档节点作废。
+        self._unconfirmed_seq: dict[int, int] = {}
 
     async def load_and_claim(
         self, player_id: int, owner: bytes, owner_epoch: int = 0
@@ -744,15 +762,25 @@ class DataServicePlayerStore(_SnapshotStore):
         async with self._lock(player_id):
             if player_id in self._unsettled:
                 raise SaveInDoubt("玩家仍有结果未明的存盘")
+            floor = self._unconfirmed_seq.get(player_id, 0)
             request = self._protocol.message(
                 "playerstore.LoadAndClaimRequest",
                 player_id=player_id,
                 owner_epoch=owner_epoch,
                 instance_id=owner,
                 binary_schema_gen=self._schema_gen,
+                save_seq_floor=floor,
             )
             result = await self._request("LoadAndClaim", request)
+            self._row_seq_reached(player_id, result.save_seq)
             self._check_result(result, {"LOAD_AND_CLAIM_CLAIMED"})
+            if result.save_seq < floor:
+                _CLAIM_FLOOR_IGNORED.inc()
+                logger.error(
+                    "[player_store] metric=player_store_claim_save_seq_floor_ignored player_id=%s floor=%s row_save_seq=%s "
+                    "(store older than scene?); an earlier unconfirmed save of this process may still land",
+                    player_id, floor, result.save_seq,
+                )
             if (
                 result.owner_epoch != owner_epoch or result.storage_id == 0
                 or not 1 <= result.schema_gen <= self._schema_gen
@@ -778,6 +806,7 @@ class DataServicePlayerStore(_SnapshotStore):
                 "playerstore.SavePlayerRequest", player_id=player_id, owner_epoch=owner_epoch,
                 instance_id=owner, save_seq=self._issued_seq, schema_gen=self._schema_gen, release=True,
             )
+            self._note_unconfirmed(player_id, request.save_seq)
             path = f"{_STORE}/SavePlayer"
             try:
                 # 无实体释放由下一次 LeaveScene 重试，本调用只发送一遍。
@@ -793,6 +822,7 @@ class DataServicePlayerStore(_SnapshotStore):
                 raise
             enum = result.DESCRIPTOR.fields_by_name["result"].enum_type
             value = enum.values_by_number.get(result.result)
+            self._save_answered(request, result, value)
             return value is not None and value.name in _DETACHED_SETTLED
 
     async def commit(
@@ -803,6 +833,7 @@ class DataServicePlayerStore(_SnapshotStore):
         release: bool = False,
         force: bool = False,
         periodic: bool = False,
+        audit_snapshots: tuple[Message, ...] = (),
     ) -> PlayerSnapshot:
         rows = _validate_rows(rows)
         _check_owner(snapshot.player_id, snapshot.owner, snapshot.owner_epoch)
@@ -826,6 +857,7 @@ class DataServicePlayerStore(_SnapshotStore):
             )
             for kind, payload in changes.items():
                 request.rows.add(kind=kind, payload=payload)
+            request.audit_snapshots.extend(audit_snapshots)
             if previous is None:
                 request.save_seq = max(
                     time.time_ns() // 1000, _next(snapshot.save_seq), _next(self._issued_seq)
@@ -837,8 +869,10 @@ class DataServicePlayerStore(_SnapshotStore):
                 if request != sent:
                     raise SaveInDoubt("请先用相同的快照和提交选项重试上一笔存盘")
             if request.ByteSize() > _MAX_WIRE_BYTES:
+                _SAVE_REFUSED.inc(result="too_large")
                 raise StoreRejected("SAVE_PLAYER_TOO_LARGE")
             self._unsettled[snapshot.player_id] = request.SerializeToString(deterministic=True)
+            self._note_unconfirmed(snapshot.player_id, request.save_seq)
             try:
                 result = await self._request("SavePlayer", request, prior_unknown=previous is not None)
             except StoreRejected:
@@ -846,11 +880,32 @@ class DataServicePlayerStore(_SnapshotStore):
                 raise
             except StoreUnavailable as exc:
                 raise SaveInDoubt(f"玩家 {snapshot.player_id} 存盘结果待定") from exc
+            verdict = result.DESCRIPTOR.fields_by_name["result"].enum_type.values_by_number.get(result.result)
+            self._save_answered(request, result, verdict)
+            if refused := _REFUSALS.get(verdict.name) if verdict else "other":
+                _SAVE_REFUSED.inc(result=refused)
             self._check_result(result, {"SAVE_PLAYER_COMMITTED", "SAVE_PLAYER_EQUAL"}, snapshot.player_id)
+            if audit_snapshots and not result.audit_outbox_written:
+                _AUDIT_STORE_TOO_OLD.inc()
+                logger.error("[player_store] save of player %s committed without its audit snapshot (store older than scene?)",
+                             snapshot.player_id)
             return replace(
                 self._saved(snapshot, revision, changes, request.save_seq, release),
                 schema_gen=self._schema_gen,
             )
+
+    def _note_unconfirmed(self, player_id: int, save_seq: int) -> None:
+        self._unconfirmed_seq[player_id] = max(save_seq, self._unconfirmed_seq.get(player_id, 0))
+
+    def _row_seq_reached(self, player_id: int, row_save_seq: int) -> None:
+        """写权行的序号只升不降：它到过这个值，不大于它的旧请求就再也提交不了。"""
+        if self._unconfirmed_seq.get(player_id, 0) <= row_save_seq:
+            self._unconfirmed_seq.pop(player_id, None)
+
+    def _save_answered(self, request: Message, result: Message, value) -> None:
+        # 提交了，写权行就到了这一笔的序号；被拒时看应答带回的写权行序号（没读到写权行就拒的带 0）。
+        committed = value is not None and value.name in {"SAVE_PLAYER_COMMITTED", "SAVE_PLAYER_EQUAL"}
+        self._row_seq_reached(request.player_id, request.save_seq if committed else result.row_save_seq)
 
     def _check_result(self, result: Message, accepted: set[str], player_id: int = 0) -> None:
         enum = result.DESCRIPTOR.fields_by_name["result"].enum_type
@@ -861,7 +916,7 @@ class DataServicePlayerStore(_SnapshotStore):
         if player_id:
             self._unsettled.pop(player_id, None)
         if value.name not in accepted:
-            raise StoreRejected(value.name)
+            raise StoreRejected(value.name, row_owner_epoch=0 if player_id else result.owner_epoch)
 
     async def _request(
         self, method: str, request: Message, *, prior_unknown: bool = False
@@ -908,6 +963,7 @@ def _validate_rows(rows: Mapping[int, bytes]) -> dict[int, bytes]:
 def _check_save_size(changes: Mapping[int, bytes]) -> None:
     sizes = [len(payload) for payload in changes.values()]
     if sum(sizes) > _MAX_SAVE_BYTES or any(size > _MAX_ROW_BYTES for size in sizes):
+        _SAVE_REFUSED.inc(result="too_large")
         raise StoreRejected("SAVE_PLAYER_TOO_LARGE")
 
 

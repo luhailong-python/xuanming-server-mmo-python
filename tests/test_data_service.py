@@ -1,7 +1,8 @@
 """data_service round trips: the login ``directory.py`` client is the golden client against the new gRPC server.
 
-Every scenario runs on the in-memory store; with ``XUANMING_TEST_MYSQL=host:port:user:password`` (an account
-that may CREATE/DROP databases, e.g. a throw-away container) the same scenarios also run on ``SqlStore``.
+Every scenario runs on the in-memory store and on the real ``SqlStore`` over sqlite; with
+``XUANMING_TEST_MYSQL=host:port:user:password`` (an account that may CREATE/DROP databases, e.g. a throw-away
+container) the same scenarios also run on MySQL.
 """
 
 import asyncio
@@ -16,14 +17,21 @@ from types import SimpleNamespace
 import grpc
 import pytest
 
-from data_service_fakes import MemoryStore
-from xuanming.data_service import names
+from data_service_fakes import (PLAYER_STORE_DDL, STORAGE, FakeFences, MemoryStore, assert_every_row_is_in_its_shard,
+                                sqlite_store)
+from sqlite_mysql import SqlitePool
+from xuanming.data.asset_ledger import WORDS
+from xuanming.data_service import names, node
 from xuanming.data_service.config import DataServiceConfig
 from xuanming.data_service.model import MergedZones
+from xuanming.data_service.role_fence import PARTICIPANTS
 from xuanming.data_service.service import DataService
+from xuanming.data_service.shards import directory_databases, require_shard_row, shard_schema
+from xuanming.data_service.sql_store import SqlStore, open_pool
 from xuanming.grpc_runtime import GrpcClient, serve_grpc, sign_service_call
 from xuanming.login.directory import (Conflict, DataService as Directory, DirectoryError, Full, Missing,
                                       NotCommitted, status_name)
+from xuanming.ops.schemamigrate import apply_plan, parse_schema_file
 from xuanming.protocol import Protocol
 from xuanming.settings import Settings
 
@@ -33,36 +41,31 @@ SECRETS = {
     "scene": b"scene-directory-secret-0123456789",
     "scene_manager": b"scene-manager-secret-0123456789ab",
     "trade": b"trade-directory-secret-0123456789",
+    "trade_role_fence": b"trade-role-fence-secret-012345678",
     "db": b"db-role-fence-secret-0123456789ab",
     "player_inbox": b"inbox-role-fence-secret-012345678",
+    "chat": b"chat-role-fence-secret-0123456789",
+    "content_guard": b"content-guard-directory-secret-01",
 }
 ADMIN_TOKEN = "test-data-service-admin-token-0123456789"
-STORAGE = 1_000_000
 PATH = "/data_service.DataService/"
 MYSQL = os.environ.get("XUANMING_TEST_MYSQL")
-KINDS = ["memory", pytest.param("sql", marks=pytest.mark.skipif(not MYSQL, reason="XUANMING_TEST_MYSQL not set"))]
+CONFIG = Path(__file__).resolve().parents[1] / "config"
+KINDS = ["memory", "sqlite", "sqlite64", pytest.param("sql", marks=pytest.mark.skipif(not MYSQL, reason="XUANMING_TEST_MYSQL not set"))]
 
 
 async def sql_store(protocol, stack):
     import aiomysql
 
-    from xuanming.data_service.sql_store import SqlStore, open_pool
-
     host, port, user, password = MYSQL.split(":", 3)
     credentials = dict(host=host, port=int(port), user=user, password=password)
     suffix = uuid.uuid4().hex[:8]
-    names_ = {"global": f"ds_test_g_{suffix}", "store": f"ds_test_s_{suffix}"}
+    shards, saves, ledger = directory_databases(f"ds_test_g_{suffix}", 4), f"ds_test_s_{suffix}", f"ds_test_l_{suffix}"
     admin = await aiomysql.connect(**credentials, autocommit=True)
     async with admin.cursor() as cursor:
-        for database in names_.values():
+        for database in (*shards, saves, ledger):
             await cursor.execute(f"CREATE DATABASE {database} CHARACTER SET utf8mb4 COLLATE utf8mb4_bin")
-        # player_store is owned by go/db; this is only the shape upsertInitialPlayerStoreRows needs.
-        await cursor.execute(
-            f"CREATE TABLE {names_['store']}.player_store (player_id BIGINT UNSIGNED NOT NULL, kind INT NOT NULL,"
-            "owner_epoch BIGINT UNSIGNED NOT NULL, save_seq BIGINT UNSIGNED NOT NULL, schema_gen INT UNSIGNED NOT NULL,"
-            "holder_instance VARBINARY(64) NOT NULL, released INT UNSIGNED NOT NULL,"
-            "claim_seq BIGINT UNSIGNED NOT NULL DEFAULT 0, payload MEDIUMBLOB NOT NULL,"
-            "PRIMARY KEY(player_id,kind))")
+        await cursor.execute(PLAYER_STORE_DDL.replace("player_store", f"{saves}.player_store", 1))
 
     async def close_pool(item):
         item.close()
@@ -70,17 +73,22 @@ async def sql_store(protocol, stack):
 
     async def drop():
         async with admin.cursor() as cursor:
-            for database in names_.values():
+            for database in (*shards, saves, ledger):
                 await cursor.execute(f"DROP DATABASE IF EXISTS {database}")
         admin.close()
 
     stack.push_async_callback(drop)
-    pool = await open_pool(**credentials, database=names_["global"])
-    store_pool = await open_pool(**credentials, database=names_["store"], maxsize=2)
-    for item in (pool, store_pool):
+    pools = [await open_pool(**credentials, database=database, maxsize=2) for database in shards]
+    ledger_pool = await open_pool(**credentials, database=ledger, maxsize=2)
+    store_pool = await open_pool(**credentials, database=saves, maxsize=2)
+    for item in (*pools, ledger_pool, store_pool):
         stack.push_async_callback(close_pool, item)
-    store = SqlStore(pool, protocol, storage_pools={STORAGE: store_pool})
-    await store.bootstrap()
+    for slot, pool in enumerate(pools):
+        await apply_plan(pool, shard_schema(parse_schema_file(CONFIG / "data_service_schema.sql"), slot, len(pools)))
+        await require_shard_row(pool, slot, len(pools))
+    await apply_plan(ledger_pool, parse_schema_file(CONFIG / "data_service_ledger_schema.sql"))
+    store = SqlStore(pools, ledger_pool, protocol, storage_pools={STORAGE: store_pool})
+    store.fences = FakeFences()
     return store
 
 
@@ -89,7 +97,11 @@ async def running(kind, *, admin_token=ADMIN_TOKEN, deletion_cooling_off_ms=60_0
     protocol = Protocol()
     clock = clock_ms or (lambda: time.time_ns() // 1_000_000)
     async with AsyncExitStack() as stack:
-        store = await sql_store(protocol, stack) if kind == "sql" else MemoryStore(protocol, clock_ms=clock)
+        if kind == "memory":
+            store = MemoryStore(protocol, clock_ms=clock)
+        else:
+            store = (await sql_store(protocol, stack) if kind == "sql"
+                     else await sqlite_store(protocol, 64 if kind == "sqlite64" else 1))
         service = DataService(
             protocol, store, SECRETS, zone_refresh=0.05, clock_ms=clock,
             admin_token=admin_token, deletion_cooling_off_ms=deletion_cooling_off_ms,
@@ -124,6 +136,8 @@ async def running(kind, *, admin_token=ADMIN_TOKEN, deletion_cooling_off_ms=60_0
 
         env.role, env.signed, env.admin_call = role, signed, admin_call
         yield env
+        if kind.startswith("sqlite"):
+            assert_every_row_is_in_its_shard(store)
 
 
 def exercise(kind, scenario, **kwargs):
@@ -143,6 +157,22 @@ async def new_player(env, zone=1):
     pid = await env.directory.mint_player_id()
     await env.directory.register_player_zone(pid, zone, STORAGE)
     return pid
+
+
+async def save_player(env, pid, *, epoch=5, seq=10, appearance_id=None, holder=""):
+    """模拟 scene 落盘：各行一起进到 (epoch, seq)；给了外观就改资料行。holder 是写权行的现任实例，空串 = 没人持有。"""
+    row = env.store.database_type(profile_component={"appearance_id": appearance_id or ""}).SerializeToString()
+    if env.kind == "memory":
+        env.store.store_holders[pid] = [epoch, holder.encode(), 1, seq]
+        if appearance_id:
+            env.store.store_rows[pid, 4] = row
+        return
+    saves = env.store.storage_pools[STORAGE]
+    await env.store._one(saves, "UPDATE player_store SET owner_epoch=%s,save_seq=%s WHERE player_id=%s", (epoch, seq, pid))
+    await env.store._one(saves, "UPDATE player_store SET holder_instance=%s WHERE player_id=%s AND kind=0", (holder, pid))
+    if appearance_id:
+        await env.store._one(saves, "UPDATE player_store SET payload=UNHEX(%s) WHERE player_id=%s AND kind=4",
+                             (row.hex(), pid))
 
 
 @pytest.mark.parametrize("kind", KINDS)
@@ -338,8 +368,10 @@ def test_id_segments_and_unimplemented(kind):
 
         first, second, big = await allocate("item"), await allocate("txlog", 7), await allocate("item", 10_000_000)
         assert (first.error_code, first.hi - first.lo) == (0, 100)       # step 0 = default 100
-        assert (second.error_code, second.lo, second.hi - second.lo) == (0, first.hi, 7)
-        assert big.error_code == 0 and big.lo == second.hi and big.hi - big.lo == 10_000_000
+        if kind != "memory":  # 真库上的号带时间下限（纪元 2026-01-01，每秒 2^24 个号）
+            assert first.lo >= (int(time.time()) - 1767225600 - 60) << 24
+        assert second.error_code == 0 and second.lo >= first.hi and second.hi - second.lo == 7
+        assert big.error_code == 0 and big.lo >= second.hi and big.hi - big.lo == 10_000_000
         assert (await allocate("nope")).error_code == 20                 # unknown tag, still an OK status
         assert (await allocate("Bad Tag")).error_code == 14 and (await allocate("")).error_code == 14
         assert (await allocate("item", 10_000_001)).error_code == 14
@@ -350,7 +382,8 @@ def test_id_segments_and_unimplemented(kind):
     exercise(kind, scenario)
 
 
-def test_extended_route_fence_and_ledger_rpcs():
+@pytest.mark.parametrize("kind", KINDS)
+def test_extended_route_fence_and_ledger_rpcs(kind):
     async def scenario(env):
         await env.directory.register_player_zone(9001, 2, 1_000_000)
         await env.directory.create_role("acc-ext", env.role(9001, zone_id=2, name="Hero"))
@@ -381,6 +414,15 @@ def test_extended_route_fence_and_ledger_rpcs():
         sign_service_call(PATH + "GetRoleFenceState", req_fence, "player_inbox", int(time.time() * 1000), SECRETS["player_inbox"])
         raw_fence = await env.client.call(PATH + "GetRoleFenceState", req_fence.SerializeToString(deterministic=True))
         fence_resp = env.protocol.parse("data_service.GetRoleFenceStateResponse", raw_fence)
+        # trade 有两把密钥：读护栏只认护栏那一把，角色交易那一把在这里不好使
+        for name, ok in (("trade_role_fence", True), ("trade", False)):
+            sign_service_call(PATH + "GetRoleFenceState", req_fence, "trade", int(time.time() * 1000), SECRETS[name])
+            call = env.client.call(PATH + "GetRoleFenceState", req_fence.SerializeToString(deterministic=True))
+            if ok:
+                assert await call == raw_fence
+            else:
+                with pytest.raises(grpc.aio.AioRpcError, match="PERMISSION_DENIED"):
+                    await call
         assert fence_resp.found and fence_resp.state.account == "acc-ext" and fence_resp.state.owner_revision == 1
 
         # RegisterRoleAdmission -> VerifyRoleAdmission (signed as player_inbox)
@@ -418,7 +460,7 @@ def test_extended_route_fence_and_ledger_rpcs():
         )
         assert env.protocol.parse("data_service.GetPlayerItemGainBlockResponse", raw_block).found is True
 
-    exercise("memory", scenario)
+    exercise(kind, scenario)
 
 
 def test_name_charset_vectors_shared_with_go():
@@ -438,20 +480,70 @@ def test_name_normalize_contract():
     assert names.normalize("a b")[2] == names.INVALID and names.normalize("😀")[2] == names.INVALID
 
 
+@pytest.mark.parametrize(("shards", "maxsize"), [(1, 8), (4, 2)])
+def test_startup_opens_and_checks_every_directory_shard_and_the_ledger(shards, maxsize, monkeypatch):
+    opened, checked, wrong = {}, [], None
+
+    async def fake_open_pool(*, database, maxsize, **_credentials):
+        pool = opened[database] = SqlitePool()
+        pool.maxsize = maxsize
+        if database == "g_ledger":
+            await pool.apply_schema("data_service_ledger")
+        elif database != f"player_store_{STORAGE}_db":
+            slot = directory_databases("g", shards).index(database)
+            await pool.apply_schema("data_service", lambda plan: shard_schema(plan, slot if wrong is None else wrong, shards))
+        return pool
+
+    async def fake_require_schema(pool, name, extra_check=None, *, shape=lambda plan: plan):
+        plan = shape(parse_schema_file(CONFIG / f"{name}_schema.sql"))
+        checked.append((name, any(table.table_name == "zone_merged_into" for table in plan.tables)))
+        if extra_check is not None:
+            await extra_check()
+
+    monkeypatch.setattr(node, "open_pool", fake_open_pool)
+    monkeypatch.setattr(node, "require_schema", fake_require_schema)
+    config = DataServiceConfig(mysql_database="g", logical_shards=shards, storage_ids=(STORAGE,), id_issuer_region=1,
+                               secrets=SECRETS | {"coordinator": b"c" * 32},
+                               role_fence_participants=dict.fromkeys(PARTICIPANTS, "127.0.0.1:1"))
+
+    async def main():
+        async with AsyncExitStack() as stack:
+            service = await node.open_service(config, Protocol(), stack)
+            assert list(opened) == [*directory_databases("g", shards), "g_ledger", f"player_store_{STORAGE}_db"]
+            assert [pool.maxsize for pool in service.store.shards.pools] == [maxsize] * shards
+            assert service.store.ledger is opened["g_ledger"] and service.store.fences.recall is service.store
+            assert sorted(checked) == sorted([("data_service", True), ("data_service_ledger", False),
+                                              *[("data_service", False)] * (shards - 1)])
+
+    asyncio.run(main())
+    wrong = 1 if shards > 1 else 0
+    if shards > 1:  # 库里记着的片号与配置不符：不启动
+        with pytest.raises(RuntimeError, match="shard count cannot change"):
+            asyncio.run(main())
+
+
 def test_cluster_example_config_and_secret_rules():
     settings = Settings.load(Path(__file__).parents[1] / "config" / "cluster.example.toml")
     environ = {"MMORPG_ACCOUNT_DIRECTORY_SECRET_LOGIN": "a" * 32, "MMORPG_ACCOUNT_DIRECTORY_SECRET_SCENE": "b" * 32}
     config = DataServiceConfig.from_settings(settings, environ)
     assert (config.node_id, config.grpc_port, config.logical_shards, sorted(config.secrets)) == (
-        105, 9000, 1, ["login", "scene"])
+        0, 9000, 1, ["login", "scene"])
     with pytest.raises(ValueError):  # secrets must be distinct
         DataServiceConfig.from_settings(settings, environ | {"MMORPG_ACCOUNT_DIRECTORY_SECRET_SCENE": "a" * 32})
     with pytest.raises(ValueError):  # and at least 32 bytes
         DataServiceConfig.from_settings(settings, environ | {"MMORPG_ACCOUNT_DIRECTORY_SECRET_LOGIN": "short"})
     sharded = Settings.load(Path(__file__).parents[1] / "config" / "cluster.example.toml")
-    object.__setattr__(sharded, "data_service_node", sharded.data_service_node | {"logical_shards": 2})
-    with pytest.raises(ValueError, match="logical_shards"):
-        DataServiceConfig.from_settings(sharded, environ)
+    object.__setattr__(sharded, "data_service_node", settings.data_service_node | {"logical_shards": 64})
+    assert DataServiceConfig.from_settings(sharded, environ).logical_shards == 64
+    for bad in ({"logical_shards": 3}, {"logical_shards": 128}, {"logical_shards": 0}, {"logical_shards": "1"},
+                {"audit_snapshot_days": 0}, {"audit_transaction_log_days": 0}):
+        object.__setattr__(sharded, "data_service_node", settings.data_service_node | bad)
+        with pytest.raises(ValueError, match="logical_shards|审计"):
+            DataServiceConfig.from_settings(sharded, environ)
+    for region in (0, 64, "1"):  # 漏写就是 0；没有地域码的两个地域会发出相同的 id
+        object.__setattr__(sharded, "data_service_node", settings.data_service_node | {"id_issuer_region": region})
+        with pytest.raises(ValueError, match="id_issuer_region"):
+            DataServiceConfig.from_settings(sharded, environ)
     with_payment = DataServiceConfig.from_settings(
         settings, environ | {"MMORPG_ACCOUNT_DIRECTORY_SECRET_PAYMENT": "p" * 32, "DATA_SERVICE_ADMIN_TOKEN": "tok"},
     )
@@ -713,6 +805,7 @@ def test_role_trade_prepare_freeze_cancel_transfer_slot_and_drain_ack(kind):
             env.protocol.message("data_service.RegisterRoleAdmissionRequest", identity=ident),
             "RegisterRoleAdmissionResponse", "scene",
         )
+        await save_player(env, pid, holder=instance)  # 这台 scene 认领了存档，还活着
 
         # BeginAccountRoleTrade -> FREEZING 且快照 holder
         begin_req = env.protocol.message(
@@ -741,8 +834,7 @@ def test_role_trade_prepare_freeze_cancel_transfer_slot_and_drain_ack(kind):
         await env.signed("AckRoleTradeDrain", ack_req, "Empty", "scene")
 
         # 排空后更新存盘版本（模拟 scene 最终存盘），Confirm 进入 FROZEN
-        if env.kind == "memory":
-            env.store.store_holders[pid] = [5, b"", 1, 10]
+        await save_player(env, pid)
         frozen = await env.signed("ConfirmAccountRoleTradeFreeze", confirm_req, "AccountRoleTradeReceipt", "trade")
         assert frozen.state == 2 and frozen.HasField("freeze_evidence") and len(frozen.freeze_evidence.persisted_digest) == 32
 
@@ -790,6 +882,7 @@ def test_role_trade_prepare_freeze_cancel_transfer_slot_and_drain_ack(kind):
             env.protocol.message("data_service.RegisterRoleAdmissionRequest", identity=ident2),
             "RegisterRoleAdmissionResponse", "scene",
         )
+        await save_player(env, pid, epoch=6, holder=ident2.scene_instance_id)
         b3 = await env.signed(
             "BeginAccountRoleTrade",
             env.protocol.message(
@@ -860,19 +953,16 @@ def test_role_rename_appearance_repair_remove_and_channel_identity(kind):
             )
         assert code(err.value) == "FAILED_PRECONDITION"
 
-        # UpdateRoleAppearance 同步永久外观，不动 owner_revision
-        upd1 = await env.signed(
-            "UpdateRoleAppearance",
-            env.protocol.message("data_service.UpdateRoleAppearanceRequest", player_id=pid, appearance_id="03_jade"),
-            "UpdateRoleAppearanceResponse", "scene",
-        )
-        assert upd1.updated is True
-        upd2 = await env.signed(
-            "UpdateRoleAppearance",
-            env.protocol.message("data_service.UpdateRoleAppearanceRequest", player_id=pid, appearance_id="03_jade"),
-            "UpdateRoleAppearanceResponse", "scene",
-        )
-        assert upd2.updated is False
+        # UpdateRoleAppearance 只是触发：写进目录的是存档里已提交的外观，不动 owner_revision
+        async def project(appearance_id, caller="scene"):
+            request = env.protocol.message(
+                "data_service.UpdateRoleAppearanceRequest", player_id=pid, appearance_id=appearance_id)
+            return (await env.signed("UpdateRoleAppearance", request, "UpdateRoleAppearanceResponse", caller)).updated
+
+        assert await project("99_never_saved") is False  # 存档里还没有外观，不写
+        await save_player(env, pid, appearance_id="03_jade")
+        assert await project("02_late_retry") is True
+        assert await project("03_jade", "login") is False
         owned = await env.directory.lookup_role(pid)
         assert owned.role.appearance_id == "03_jade" and owned.owner_revision == 1
 
@@ -885,12 +975,29 @@ def test_role_rename_appearance_repair_remove_and_channel_identity(kind):
             ),
             "Empty", "login",
         )
-        raw_ch = await env.client.call(
-            PATH + "GetPlayerChannelIdentity",
-            env.protocol.message("data_service.GetPlayerChannelIdentityRequest", player_id=pid).SerializeToString(),
-        )
-        ch = env.protocol.parse("data_service.GetPlayerChannelIdentityResponse", raw_ch)
+        async def identity(caller, **by):
+            request = env.protocol.message("data_service.GetPlayerChannelIdentityRequest", **by)
+            return await env.signed("GetPlayerChannelIdentity", request, "GetPlayerChannelIdentityResponse", caller)
+
+        ch = await identity("chat", player_id=pid)
         assert (ch.found, ch.account, ch.channel, ch.open_id) == (True, "acct-ops", "wechat_minigame", "wx_openid_12345")
+        # 存档库读得到：还没存过盘的新角色是 0 级，不是「没读到」。读存档的语句出错只记日志，不核这两处就发现不了
+        assert ch.HasField("player_level") and ch.player_level == 0
+        # 存档资料只给 chat；建角送检时角色还没发号，content_guard 按账号查
+        by_player = await identity("content_guard", player_id=pid)
+        assert by_player.open_id == "wx_openid_12345" and not by_player.HasField("player_level")
+        by_account = await identity("content_guard", account="acct-ops")
+        assert (by_account.found, by_account.open_id) == (True, "wx_openid_12345")
+        assert by_account.account_created_ms == ch.account_created_ms > 0
+        unbound = await identity("content_guard", account="acct-other")
+        assert (unbound.found, unbound.channel, unbound.open_id) == (True, "", "")
+        assert not (await identity("content_guard", player_id=888888)).found
+        raw_displays = await env.client.call(
+            PATH + "BatchGetPlayerDisplay",
+            env.protocol.message("data_service.BatchGetPlayerDisplayRequest", player_ids=[pid]).SerializeToString(),
+        )
+        displays = env.protocol.parse("data_service.BatchGetPlayerDisplayResponse", raw_displays).players
+        assert pid in displays and displays[pid].level == 0
 
         # RenameRole：成功、重放、STALE_SEQ、SAME_NAME、COOLDOWN、TAKEN、INVALID、NOT_FOUND
         rn1 = await env.signed(
@@ -1080,8 +1187,8 @@ def test_snapshots_txlog_and_batch_recall_admin_lifecycle():
         stream.stream_epoch = 1
         stream.watermark = 0
         stream.max_seq = 1
-        stream.seen_bits.extend([1] + [0] * 15)
-        stream.applied_bits.extend([1] + [0] * 15)
+        stream.seen_bits.extend([1] + [0] * (WORDS - 1))
+        stream.applied_bits.extend([1] + [0] * (WORDS - 1))
         receipt = stream.receipts.add()
         receipt.seq = 1
         receipt.correlation_id = 5001
@@ -1177,7 +1284,7 @@ def test_snapshots_txlog_and_batch_recall_admin_lifecycle():
         env.store.recall_ops[op_id]["status"] = 1  # PENDING
         env.store.recall_ops[op_id]["stream_epoch"] = 1
         env.store.recall_ops[op_id]["seq"] = 1
-        env.store.recall_ops[op_id]["last_send_ms"] = now[0] - 120_000
+        env.store.recall_ops[op_id]["last_send_ms"] = now[0] - 30 * 60_000
         env.store.recall_ops[op_id]["lease_until_ms"] = 0
         refused_res = await env.admin_call(
             "ResolveRecallOp",
@@ -1261,7 +1368,8 @@ def test_fail_closed_caller_and_admin_auth():
             ("CheckAccountRoleSlot", "CheckAccountRoleSlotRequest", "CheckAccountRoleSlotResponse", "login"),
             ("AckRoleTradeDrain", "AckRoleTradeDrainRequest", "Empty", "trade"),
             ("RenameRole", "RenameRoleRequest", "RenameRoleResponse", "login"),
-            ("UpdateRoleAppearance", "UpdateRoleAppearanceRequest", "UpdateRoleAppearanceResponse", "login"),
+            ("UpdateRoleAppearance", "UpdateRoleAppearanceRequest", "UpdateRoleAppearanceResponse", "trade"),
+            ("GetPlayerChannelIdentity", "GetPlayerChannelIdentityRequest", "GetPlayerChannelIdentityResponse", "login"),
             ("UpsertAccountChannelIdentity", "UpsertAccountChannelIdentityRequest", "Empty", "scene"),
             ("RepairAccountRole", "RepairAccountRoleRequest", "AccountDirectoryResponse", "scene"),
             ("RemoveAccountRoles", "RemoveAccountRolesRequest", "Empty", "trade"),

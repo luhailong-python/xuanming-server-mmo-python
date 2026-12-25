@@ -280,6 +280,8 @@ def test_skill_clone_single_skill_rapid_rhythm_cooldown_and_half_mana(battle_env
     assert engine.finalize_prep_phase()
 
     actor_a = engine.actors[8201]
+    # 减半耗蓝与短冷却只给选中的那一招，保底发的回蓝技能不吃
+    assert [sid for sid in actor_a.skill_table_ids if engine.is_effective_single_cloned_skill(sid)] == [chosen_id]
     full_cost = mana_cost(actor_a, chosen_rule)
     expected_half_cost = full_cost // 2
     cast_a = protocol.message("BattleAction", action_type=2, skill_table_id=chosen_id, target_id=8202)

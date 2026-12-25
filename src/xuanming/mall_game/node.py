@@ -9,6 +9,7 @@ from contextlib import AsyncExitStack
 
 from aiohttp import web
 
+from ..ops.schemamigrate import require_schema
 from ..settings import Settings
 from .app import create_mall_app
 from .config import MallGameConfig
@@ -77,9 +78,7 @@ async def run(settings: Settings) -> None:
             stack.push_async_callback(_close_pool, pool)
 
             store = SqlMallStore(pool, config)
-            if config.bootstrap_schema:
-                await store.bootstrap()
-            await store.verify_schema()
+            await require_schema(pool, "mall_game", store.verify_schema)
 
             app = create_mall_app(store, config)
             runner = web.AppRunner(app, access_log=None)

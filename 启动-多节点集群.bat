@@ -2,6 +2,8 @@
 REM ============================================================
 REM  CLUSTER profile - pure-Python multi-node cluster
 REM  Requires MySQL/Redis/etcd/Kafka already running.
+REM  New environment: create databases, tables and topics first, see
+REM  the notes at the top of config/processes.cluster.json.
 REM  Starts all nodes in parallel via tools/supervisor.py (pure stdlib).
 REM    - preflight requires check for MySQL/Redis/etcd/Kafka
 REM    - parallel spawn with real TCP port readiness probe

@@ -8,6 +8,7 @@ import logging
 import math
 import re
 import struct
+from bisect import bisect_left, bisect_right
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from importlib.resources import files
@@ -28,6 +29,8 @@ _SIDE_OFFSETS = {0: (1, 0), 2: (0, 1), 4: (-1, 0), 6: (0, -1)}
 _EPS = 1e-8
 _MAX_RAY_POLYS = 256
 _MAX_PATH_POLYS = 4096
+_MASK_TOLERANCE = 0.02  # 掩码格中心与它的最近可走点在每个轴上最多差这么远
+_BIT_DIGITS = bytes.maketrans(b"\0\1", b"01")
 DEFAULT_SPAWN: Point = (180.0, 200.0, 0.0)
 
 
@@ -231,6 +234,14 @@ def _aligned(size: int) -> int:
 
 def _overlap(lo, hi, other_lo, other_hi):
     return all(a <= d and b >= c for a, b, c, d in zip(lo, hi, other_lo, other_hi))
+
+
+def _crossing(start, end, low, high) -> tuple[float, float]:
+    """线段（按 Z 升序）在 [low, high] 这一段里 X 的两端；水平线段给出整段。"""
+    if start[0] == end[0]:
+        return start[1], end[1]
+    slope = (end[1] - start[1]) / (end[0] - start[0])
+    return start[1] + (low - start[0]) * slope, start[1] + (high - start[0]) * slope
 
 
 def _closest_edge(a, b, p):
@@ -522,29 +533,73 @@ class NavigationMesh:
                 best = distance, key, snapped
         return best[1:] if best is not None else None
 
+    def _covers_mask_cell(self, col: int, row: int) -> bool:
+        """格子中心的最近可走点是不是就在它自己身上。"""
+        mask = self.mask
+        bounds = mask.cell_bounds(col, row)
+        if bounds is None:
+            x = mask.min_x + (col + 0.5) * mask.cell_size
+            z = mask.min_z + (mask.rows - row - 0.5) * mask.cell_size
+        else:
+            x0, x1, z0, z1 = bounds
+            x, z = (x0 + x1) / 2, (z0 + z1) / 2
+        nearest = self._nearest_raw((z, x, 0.0))
+        return nearest is not None and all(
+            abs(found - wanted) <= _MASK_TOLERANCE for found, wanted in zip(nearest[1], (z, x, 0.0)))
+
     def verify_mask_geometry(self) -> None:
-        """Reject a mask whose cells disagree with the loaded navigation geometry."""
+        """Reject a mask whose cells disagree with the loaded navigation geometry.
+
+        逐格做最近点查询，百万格的地图一张就要十几秒。中心落在可走多边形里的格子，最近点就是中心自己，不用查：先按多边形
+        逐行填出这些格子，再只查两种——中心紧贴多边形边（在容差之内）的，和填出来与掩码不一样的。结论与逐格查相同。
+        """
         mask = self.mask
         if mask is None:
             return
-        for row in range(mask.rows):
-            for col in range(mask.columns):
-                bounds = mask.cell_bounds(col, row)
-                if bounds is None:
-                    x = mask.min_x + (col + 0.5) * mask.cell_size
-                    z = mask.min_z + (mask.rows - row - 0.5) * mask.cell_size
-                else:
-                    x0, x1, z0, z1 = bounds
-                    x, z = (x0 + x1) / 2, (z0 + z1) / 2
-                nearest = self._nearest_raw((z, x, 0.0))
-                if nearest is None:
-                    found = False
-                else:
-                    point = nearest[1]
-                    found = (abs(point[0] - z) <= 0.02 and abs(point[1] - x) <= 0.02
-                             and abs(point[2]) <= 0.02)
-                if found != mask.cell(col, row):
-                    raise ValueError("navigation geometry does not match walkability mask")
+        columns, rows = mask.columns, mask.rows
+        # 有效区里的列与行是连续的一段；行按 Z 从小到大排，与掩码的行号相反。
+        across = [mask.cell_bounds(col, rows // 2) for col in range(columns)]
+        upward = [mask.cell_bounds(columns // 2, row) for row in reversed(range(rows))]
+        first_col = next((index for index, cell in enumerate(across) if cell), columns)
+        first_line = next((index for index, cell in enumerate(upward) if cell), rows)
+        xs = [(cell[0] + cell[1]) / 2 for cell in across if cell]
+        zs = [(cell[2] + cell[3]) / 2 for cell in upward if cell]
+        filled = bytearray(columns * rows)
+        doubtful = set()
+        if len(xs) * len(zs) < columns * rows:
+            doubtful = {(col, row) for row in range(rows) for col in range(columns) if mask.cell_bounds(col, row) is None}
+        reach = _MASK_TOLERANCE * 1.5  # 大于 0.02 的对角线，容差之内的点一定在这个距离里
+        for polygon in self._polygons if abs(self._height) <= _MASK_TOLERANCE else ():
+            if not polygon.flags:
+                continue
+            low, _, high, _ = polygon.bounds
+            for line in range(bisect_left(zs, low - reach), bisect_right(zs, high + reach)):
+                z, inside, near = zs[line], [], []
+                for a, b in polygon.edges:
+                    start, end = (a, b) if a[0] <= b[0] else (b, a)
+                    if start[0] <= z <= end[0]:
+                        inside += _crossing(start, end, z, z)
+                    if start[0] <= z + reach and end[0] >= z - reach:
+                        near += _crossing(start, end, max(start[0], z - reach), min(end[0], z + reach))
+                row = rows - 1 - first_line - line
+                left, right = bisect_left(xs, min(near) - reach), bisect_right(xs, max(near) + reach)
+                begin, stop = (bisect_left(xs, min(inside)), bisect_right(xs, max(inside))) if inside else (right, right)
+                if begin < stop:
+                    offset = row * columns + first_col
+                    filled[offset + begin:offset + stop] = b"\1" * (stop - begin)
+                doubtful.update((first_col + index, row) for index in (*range(left, begin), *range(max(begin, stop), right)))
+        for col, row in doubtful:
+            if not filled[row * columns + col]:
+                filled[row * columns + col] = self._covers_mask_cell(col, row)
+        padding = -len(filled) % 8
+        built = int(filled.translate(_BIT_DIGITS), 2) << padding
+        different = f"{built ^ int.from_bytes(mask.packed):0{len(filled) + padding}b}"
+        index = different.find("1")
+        while index >= 0:
+            row, col = divmod(index, columns)
+            if self._covers_mask_cell(col, row) != mask.cell(col, row):
+                raise ValueError("navigation geometry does not match walkability mask")
+            index = different.find("1", index + 1)
 
     def snap(self, position: Point) -> Point | None:
         nearest = self._nearest(position)

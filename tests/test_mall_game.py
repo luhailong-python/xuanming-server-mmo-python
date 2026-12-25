@@ -75,6 +75,7 @@ def make_config(
     consignment_sale_ms: int = 60_000,
     consignment_cooling_ms: int = 5_000,
     consignment_fee_bps: int = 500,
+    admin_allow_unapproved: bool = True,  # 批准记录单独一条用例核，其余用例不带
 ) -> MallGameConfig:
     cfg = MallGameConfig(
         host="127.0.0.1",
@@ -92,6 +93,7 @@ def make_config(
         consignment_sale_ms=consignment_sale_ms,
         consignment_cooling_ms=consignment_cooling_ms,
         consignment_fee_bps=consignment_fee_bps,
+        admin_allow_unapproved=admin_allow_unapproved,
     )
     cfg.validate()
     return cfg
@@ -181,7 +183,7 @@ def test_schema_sql_compatible_with_schemamigrate() -> None:
     assert "commerce_consignment" in table_names
     assert "commerce_reversal_intent" in table_names
     assert "commerce_schema_version" in table_names
-    assert STORAGE_CONTRACT == "mall-game-official-sku-v3-manual-resolution"
+    assert STORAGE_CONTRACT == "mall-game-official-sku-v6-reversal-refund"
     assert "tidb_txn_mode='pessimistic'" in session_init_sql(require_tidb=True)
     assert "READ-COMMITTED" in session_init_sql(require_tidb=False)
 
@@ -579,6 +581,38 @@ async def test_delivery_payment_revision_reversal_and_manual_admin() -> None:
         st, view = await h.signed("admin", "mall-admin", "POST", "/internal/admin/order-view", {"orderId": oid})
         assert st == 200 and view["state"] == "DELIVERED" and view["paymentRevision"] == 2
 
+        # 又撤销、扣回、再撤回（revision=4）：这次交易补不了发放 -> 结论 REFUND_PENDING，同时建退款待办；撤销的修订号不收这个结论
+        async def revise(revision: int, fact: str) -> None:
+            status, _ = await h.signed(
+                "payment", "payment-adapter", "POST", "/internal/payments/revision",
+                {"orderId": oid, "channel": "apple", "transactionId": "apl-tx-1", "revision": revision, "fact": fact},
+            )
+            assert status == 200
+
+        async def reversal(revision: int, state: str) -> int:
+            status, _ = await h.signed(
+                "delivery", "trade", "POST", "/internal/reversals/receipt",
+                {"orderId": oid, "revision": revision, "tradeOrderId": "90001", "state": state, "proof": PROOF_B},
+            )
+            return status
+
+        await revise(3, "REVOKED")
+        assert await reversal(3, "REFUND_PENDING") == 400
+        assert await reversal(3, "REVERSED") == 200
+        await revise(4, "PAID")
+        assert await reversal(4, "REVERSED") == 400
+        assert await reversal(4, "REFUND_PENDING") == 200
+        assert await reversal(4, "REFUND_PENDING") == 200  # 重放
+        assert await reversal(4, "DELIVERED") == 409  # 同一修订号换结论
+        st, view = await h.signed("admin", "mall-admin", "POST", "/internal/admin/order-view", {"orderId": oid})
+        assert st == 200 and view["state"] == "REFUND_PENDING"
+        st, refunds = await h.signed("payment", "payment-adapter", "POST", "/internal/refunds/poll", {"limit": 10, "cursor": ""})
+        assert st == 200 and [r["orderId"] for r in refunds["entries"]] == [oid]
+        # 之后渠道再改这笔付款，按退款待办处理，不再写扣回待办
+        await revise(5, "REVOKED")
+        st, view = await h.signed("admin", "mall-admin", "POST", "/internal/admin/order-view", {"orderId": oid})
+        assert st == 200 and view["state"] == "REFUNDED"
+
         # 再测一个订单：交付前付款被撤销 -> trade 报 VOIDED + 退款人工单处置
         st, ord2 = await h.signed(
             "gateway", "30001", "POST", "/api/orders",
@@ -590,17 +624,32 @@ async def test_delivery_payment_revision_reversal_and_manual_admin() -> None:
             {"orderId": oid2, "channel": "apple", "transactionId": "apl-tx-2", "amountMinor": 64800, "currency": "CNY"},
         )
         assert st == 200
-        # 交付被拒转 MANUAL -> 管理员 CREATE_REFUND -> 渠道关闭转 MANUAL -> 管理员 MARK_REFUNDED
+        # 交付转 MANUAL -> 管理员 RETRY_DELIVERY 交还交易收敛 -> 交易判定不交付 -> 渠道关闭转 MANUAL -> 管理员 MARK_REFUNDED
         st, _ = await h.signed(
             "delivery", "trade", "POST", "/internal/deliveries/receipt",
             {"orderId": oid2, "tradeOrderId": "90002", "state": "MANUAL", "proof": PROOF_A},
         )
         assert st == 200
-        st, r_create = await h.signed(
+        # 商城不单方面下「已交付」或「退款」的结论
+        for index, action in enumerate(("CREATE_REFUND", "MARK_DELIVERED")):
+            st, _ = await h.signed(
+                "admin", "mall-admin", "POST", "/internal/admin/manual/orders/resolve",
+                {"requestId": f"adm-gone-{index}", "orderId": oid2, "action": action, "reason": "delivery impossible"},
+            )
+            assert st == 400
+        st, r_retry = await h.signed(
             "admin", "mall-admin", "POST", "/internal/admin/manual/orders/resolve",
-            {"requestId": "adm-cr-ref-2", "orderId": oid2, "action": "CREATE_REFUND", "reason": "delivery impossible"},
+            {"requestId": "adm-retry-dlv-2", "orderId": oid2, "action": "RETRY_DELIVERY", "reason": "trade settled it"},
         )
-        assert st == 200 and r_create["resultingState"] == "REFUND_PENDING"
+        assert st == 200 and r_retry["resultingState"] == "DELIVERY_PENDING"
+        st, dpoll = await h.signed("delivery", "trade", "POST", "/internal/deliveries/poll", {"limit": 10, "cursor": ""})
+        assert st == 200 and [e["intent"]["orderId"] for e in dpoll["entries"]] == [oid2]
+        # 人工那张回执已清掉，交易可以给出另一个结论
+        st, _ = await h.signed(
+            "delivery", "trade", "POST", "/internal/deliveries/receipt",
+            {"orderId": oid2, "tradeOrderId": "90002", "state": "REFUND_PENDING", "proof": PROOF_A},
+        )
+        assert st == 200
         st, _ = await h.signed(
             "payment", "payment-adapter", "POST", "/internal/refunds/close",
             {"orderId": oid2, "channel": "apple", "paymentTransactionId": "apl-tx-2", "reason": "apple_no_api"},
@@ -756,7 +805,10 @@ async def test_rmb_consignment_full_lifecycle_and_dispute_resolution() -> None:
 
 @_async_test
 async def test_mock_blocked_in_prod_and_reconcile_in_test() -> None:
-    prod_cfg = make_config(run_mode="prod", require_tidb=True, mock_payment_enabled=False, allowed_channels=frozenset(("alipay",)))
+    prod_cfg = make_config(
+        run_mode="prod", require_tidb=True, mock_payment_enabled=False, allowed_channels=frozenset(("alipay",)),
+        admin_allow_unapproved=False,
+    )
     async with LiveMallHarness(prod_cfg) as h:
         st, _ = await h.signed(
             "payment", "payment-adapter", "POST", "/internal/mock/pay",
@@ -896,13 +948,14 @@ async def test_wire_compatibility_with_http_mall_client_and_trade_mall_adapter()
             wf.rmb.seller_account = "wire_seller"
             wf.rmb.market_zone = 1
             wf.rmb.asset_kind = "ITEMS"
-            wf.rmb.escrow_reference = "77701"
+            wf.rmb.escrow_reference = "trade:55501"
+            wf.rmb.designated_buyer_account = "wire_buyer"
             wf.rmb.escrow_proof = hashlib.sha256(b"escrow-wire").hexdigest()
             wf.rmb.price_fen = 3000
             wf.rmb.title = "联调寄售法宝"
 
             reg_view = await trade_adapter.rmb_register(rec, wf)
-            assert int(reg_view.listing_id) == 55501 and reg_view.state == "LISTED"
+            assert int(reg_view.listing_id) == 55501 and reg_view.state == "LISTED" and reg_view.designated_only
 
             list_resp = await trade_adapter.rmb_list()
             assert len(list_resp.listings) == 1
@@ -933,14 +986,14 @@ async def test_wire_compatibility_with_http_mall_client_and_trade_mall_adapter()
             await trade_adapter.close()
 
 
-# -- 8. 补充覆盖：VOIDED 交付、全部人工处置动作、订单过期清理与 46 路由全量清点 ------------------------------
+# -- 8. 补充覆盖：VOIDED 交付、全部人工处置动作、订单过期清理与 47 路由全量清点 ------------------------------
 
 @_async_test
 async def test_voided_delivery_all_manual_actions_expiry_and_route_inventory() -> None:
     clock = FakeClock()
     cfg = make_config(consignment_notice_ms=0, consignment_sale_ms=60_000, consignment_cooling_ms=10_000)
     async with LiveMallHarness(cfg, clock) as h:
-        # 校验全部 46 个业务路由 + 3 个健康路由均已注册
+        # 校验全部 47 个业务路由 + 3 个健康路由均已注册
         routes = {
             (r.method, r.resource.canonical)
             for r in h.app.router.routes()
@@ -971,6 +1024,7 @@ async def test_voided_delivery_all_manual_actions_expiry_and_route_inventory() -
             ("POST", "/internal/admin/manual/orders/resolve"),
             ("POST", "/internal/admin/manual/refunds/resolve"),
             ("POST", "/internal/admin/manual/consignments/resolve"),
+            ("POST", "/internal/admin/manual/incomes/dispute"),
             ("POST", "/internal/admin/skus/list"),
             ("POST", "/internal/admin/skus/create"),
             ("POST", "/internal/admin/skus/update"),
@@ -994,7 +1048,7 @@ async def test_voided_delivery_all_manual_actions_expiry_and_route_inventory() -
             ("POST", "/internal/mock/withdraw"),
             ("POST", "/internal/mock/withdrawals/reconcile"),
         }
-        assert len(expected_business_routes) == 46
+        assert len(expected_business_routes) == 47
         assert expected_business_routes.issubset(routes)
         assert ("GET", "/actuator/health") in routes
 
@@ -1116,3 +1170,122 @@ async def test_voided_delivery_all_manual_actions_expiry_and_route_inventory() -
         st, exp_view = await h.signed("admin", "mall-admin", "POST", "/internal/admin/order-view", {"orderId": o_exp["orderId"]})
         assert st == 200 and exp_view["state"] == "CANCELLED"
 
+
+
+# -- 9. 指定买家、争议冻结、寄售交付重试与管理写命令的双人复核 ------------------------------------------------------
+
+@_async_test
+async def test_designated_buyer_delivery_retry_and_income_dispute() -> None:
+    clock = FakeClock()
+    async with LiveMallHarness(make_config(consignment_notice_ms=0, consignment_cooling_ms=5_000), clock) as h:
+        async def trade(path: str, body: dict) -> tuple[int, dict]:
+            return await h.signed("delivery", "trade", "POST", "/internal/" + path, body)
+
+        async def payment(path: str, body: dict) -> tuple[int, dict]:
+            return await h.signed("payment", "payment-adapter", "POST", "/internal/" + path, body)
+
+        requests = iter(range(1, 100))
+
+        async def admin(path: str, body: dict) -> tuple[int, dict]:
+            body = {"requestId": f"adm-v5-{next(requests):04d}", "reason": "ticket", **body}
+            return await h.signed("admin", "mall-admin", "POST", "/internal/admin/manual/" + path, body)
+
+        def listing(lid: str, buyer: str | None) -> dict:
+            return {
+                "listingId": lid, "sellerPlayerId": "80001", "sellerAccount": "sell_v5", "marketZone": 1, "assetKind": "ITEMS",
+                "escrowReference": f"trade:{lid}", "escrowProof": PROOF_A, "priceFen": 1000, "title": "法宝",
+                "designatedBuyerAccount": buyer,
+            }
+
+        def buy(lid: str, account: str) -> dict:
+            return {
+                "listingId": lid, "buyerPlayerId": "80002", "buyerAccount": account, "requestId": f"buy-v5-{lid}-{account}",
+                "buyerOwnerRevision": "1",
+            }
+
+        # 只卖给指定的账号，不能指定自己
+        assert (await trade("consignments/register", listing("301", "sell_v5")))[0] == 409
+        st, view = await trade("consignments/register", listing("301", "buyer_a"))
+        assert st == 200 and view["designatedBuyerAccount"] == "buyer_a"
+        assert (await trade("consignments/buy", buy("301", "buyer_b")))[0] == 409
+        st, order = await trade("consignments/buy", buy("301", "buyer_a"))
+        assert st == 200
+        oid = order["orderId"]
+        paid = {"orderId": oid, "channel": "alipay", "transactionId": "ali-v5-301"}
+        assert (await payment("payments", {**paid, "amountMinor": 1000, "currency": "CNY"}))[0] == 200
+
+        # 交易报转人工：付款还有效，不能把货退给卖家，只能放回去让交易重新回执
+        receipt = {"orderId": oid, "tradeOrderId": "301", "state": "MANUAL", "proof": PROOF_B}
+        assert (await trade("deliveries/receipt", receipt))[0] == 200
+        assert (await admin("consignments/resolve", {"listingId": "301", "action": "RETURN_TO_SELLER"}))[0] == 409
+        st, done = await admin("consignments/resolve", {"listingId": "301", "action": "RETRY_DELIVERY"})
+        assert st == 200 and done["resultingState"] == "SOLD"
+        assert (await admin("consignments/resolve", {"listingId": "301", "action": "RETRY_DELIVERY"}))[0] == 409
+
+        # 又撤款、又撤回撤款：这次交付待办是商城自己拦下的，没有回执，同一个动作放回去
+        for revision, fact in ((1, "REVOKED"), (2, "PAID")):
+            assert (await payment("payments/revision", {**paid, "revision": revision, "fact": fact}))[0] == 200
+            expected = 409 if fact == "REVOKED" else 200
+            assert (await admin("consignments/resolve", {"listingId": "301", "action": "RETRY_DELIVERY"}))[0] == expected
+        st, polled = await trade("consignments/deliveries/poll", {"limit": 10, "cursor": ""})
+        assert st == 200 and [e["intent"]["listingId"] for e in polled["entries"]] == ["301"]
+        assert (await trade("deliveries/receipt", {**receipt, "state": "DELIVERED"}))[0] == 200
+
+        async def dispute(action: str, amount: int) -> tuple[int, str]:
+            st, res = await admin(
+                "incomes/dispute", {"orderId": oid, "action": action, "amountFen": amount, "caseId": "case-7"}
+            )
+            return st, res.get("resultingState")
+
+        async def income() -> tuple[int, str | None]:
+            _, page = await trade("consignments/incomes", {"account": "sell_v5", "afterOrderId": "", "limit": 10})
+            return page["incomes"][0]["disputeFrozenFen"], page["incomes"][0]["disputeCaseId"]
+
+        async def withdraw(amount: int) -> int:
+            body = {"account": "sell_v5", "requestId": f"wd-v5-{next(requests):04d}", "amountFen": amount}
+            return (await trade("consignments/withdrawals/create", body))[0]
+
+        # 净收入 950：冻住 300 就只提得走 650；提走的冻不回来；放开以后才能提
+        assert await dispute("FREEZE_DISPUTE", 951) == (409, None)
+        assert await dispute("FREEZE_DISPUTE", 300) == (200, "DISPUTE_FROZEN:300") and await income() == (300, "case-7")
+        clock.advance(5_001)
+        assert await withdraw(651) == 409 and await withdraw(650) == 200
+        assert await dispute("FREEZE_DISPUTE", 1) == (409, None)
+        assert await dispute("RELEASE_DISPUTE", 301) == (409, None)
+        assert await dispute("RELEASE_DISPUTE", 100) == (200, "DISPUTE_FROZEN:200")
+        assert await withdraw(101) == 409
+        assert await dispute("RELEASE_DISPUTE", 200) == (200, "DISPUTE_RELEASED") and await income() == (0, None)
+        assert await withdraw(300) == 200
+
+
+@_async_test
+async def test_admin_writes_need_a_dual_control_approval() -> None:
+    async with LiveMallHarness(make_config(admin_allow_unapproved=False)) as h:
+        terms = {
+            "productId": 1, "skuCode": "DUAL-1", "priceMinor": 600, "currency": "CNY", "published": True,
+            "currencyType": 1, "currencyAmount": 60, "title": "测试档位",
+        }
+        good = {"approvalId": "900000001", "proposer": "alice", "approver": "bob@ops", "approvedAtMs": 1_760_000_000_000}
+
+        async def create(request_id: str = "900000001", **changes: object) -> int:
+            body = {"requestId": request_id, "skuId": 7001, "terms": terms, "stock": 5, "approval": {**good, **changes}}
+            return (await h.signed("admin", "mall-admin", "POST", "/internal/admin/skus/create", body))[0]
+
+        async def listed() -> int:
+            st, page = await h.signed("admin", "mall-admin", "POST", "/internal/admin/skus/list", {"afterSkuId": 0, "limit": 10})
+            assert st == 200  # 只读的不用批准
+            return len(page["skus"])
+
+        body = {"requestId": "900000001", "skuId": 7001, "terms": terms, "stock": 5}
+        assert (await h.signed("admin", "mall-admin", "POST", "/internal/admin/skus/create", body))[0] == 403
+        assert await create(approver="alice") == 403  # 自己批自己
+        assert await create(request_id="900000002") == 403  # 请求号必须就是批准号
+        assert await create(approvedAtMs=0) == 403
+        assert await create(proposer="a b") == 403
+        assert await create(note="x") == 400
+        assert await create(approvedAtMs="now") == 400
+        assert await listed() == 0
+        assert await create() == 200 and await create() == 200 and await listed() == 1  # 同一批准号重放回原结果
+        assert await create(approver="carol") == 409
+    with pytest.raises(ValueError):
+        make_config(run_mode="prod", require_tidb=True, mock_payment_enabled=False, allowed_channels=frozenset())

@@ -9,10 +9,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-import re
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from pathlib import Path
 from typing import TypeVar
 
 import aiomysql
@@ -20,6 +18,7 @@ import pymysql
 from google.protobuf.message import Message
 
 from .. import portal_sql
+from ..data.id_segments import work_shard, work_shard_filter
 from ..protocol import Protocol
 from .errors import FriendError, StoreUnavailableError
 from .model import (
@@ -28,7 +27,9 @@ from .model import (
     FriendRequestEntry,
     FriendRules,
     RECOMMEND_ANCHOR_WINDOW,
+    REQUEST_STATUS_ACCEPTED,
     REQUEST_STATUS_PENDING,
+    REQUEST_STATUS_REJECTED,
     RecommendCandidate,
     RoleFenceRow,
     valid_role_fence_state,
@@ -45,7 +46,6 @@ from .store import (
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_FILE = Path(__file__).resolve().parents[3] / "config" / "friend_schema.sql"
 DB_NOW_MS = "CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS UNSIGNED)"
 LOCK_ERRORS = (1205, 1213, 9007)  # 锁等待超时、死锁、TiDB 写冲突
 TX_MAX_ATTEMPTS = 3
@@ -90,13 +90,17 @@ CANCEL_PENDING_REQUEST_SQL = (
     "WHERE from_player_id = %s AND to_player_id = %s AND status = %s"
 )
 UNBLOCK_SQL = "DELETE FROM friend_block WHERE player_id = %s AND blocked_player_id = %s"
-ROLE_PURGE_PEERS_SQL = (
-    "SELECT friend_player_id FROM friend WHERE player_id = %s"
-    " UNION SELECT player_id FROM friend WHERE friend_player_id = %s"
-    " UNION SELECT to_player_id FROM friend_request WHERE from_player_id = %s"
-    " UNION SELECT from_player_id FROM friend_request WHERE to_player_id = %s"
-    " UNION SELECT blocked_player_id FROM friend_block WHERE player_id = %s"
-    " UNION SELECT player_id FROM friend_block WHERE blocked_player_id = %s"
+ROLE_PURGE_FRIENDS_SQL = (
+    "SELECT friend_player_id AS peer FROM friend WHERE player_id = %s"
+    " UNION SELECT player_id AS peer FROM friend WHERE friend_player_id = %s ORDER BY peer LIMIT %s"
+)
+ROLE_PURGE_REQUESTS_SQL = (
+    "SELECT from_player_id, to_player_id FROM friend_request WHERE from_player_id = %s"
+    " UNION ALL SELECT from_player_id, to_player_id FROM friend_request WHERE to_player_id = %s LIMIT %s"
+)
+ROLE_PURGE_BLOCKS_SQL = (
+    "SELECT player_id, blocked_player_id FROM friend_block WHERE player_id = %s"
+    " UNION ALL SELECT player_id, blocked_player_id FROM friend_block WHERE blocked_player_id = %s LIMIT %s"
 )
 
 RECOMMEND_BY_MUTUAL_BASE_SQL = """SELECT c.candidate_id, c.mutual
@@ -256,11 +260,19 @@ class _SqlTx:
         self, from_player_id: int, to_player_id: int, now_ms: int, request_id: int
     ) -> None:
         await self._cur.execute(
-            "INSERT INTO friend_request (from_player_id, to_player_id, request_time_ms, status, updated_ms, request_id) "
-            "VALUES (%s, %s, %s, %s, %s, %s) "
+            "INSERT INTO friend_request (from_player_id, to_player_id, request_time_ms, status, updated_ms, request_id,"
+            " work_shard) VALUES (%s, %s, %s, %s, %s, %s, %s) "
             "ON DUPLICATE KEY UPDATE status=VALUES(status), request_time_ms=VALUES(request_time_ms), "
             "updated_ms=VALUES(updated_ms), request_id=VALUES(request_id)",
-            (from_player_id, to_player_id, now_ms, REQUEST_STATUS_PENDING, now_ms, request_id),
+            (
+                from_player_id,
+                to_player_id,
+                now_ms,
+                REQUEST_STATUS_PENDING,
+                now_ms,
+                request_id,
+                work_shard(from_player_id),
+            ),
         )
 
     async def backfill_pending_request_id(self, from_player_id: int, to_player_id: int, request_id: int) -> int:
@@ -483,12 +495,25 @@ class _SqlTx:
             for row in await self._cur.fetchall()
         ]
 
-    async def query_purge_peers(self, player_id: int) -> list[int]:
-        await self._cur.execute(
-            ROLE_PURGE_PEERS_SQL,
-            (player_id, player_id, player_id, player_id, player_id, player_id),
-        )
+    async def query_purge_friends(self, player_id: int, limit: int) -> list[int]:
+        await self._cur.execute(ROLE_PURGE_FRIENDS_SQL, (player_id, player_id, limit))
         return [int(row[0]) for row in await self._cur.fetchall()]
+
+    async def query_purge_requests(self, player_id: int, limit: int) -> list[tuple[int, int]]:
+        await self._cur.execute(ROLE_PURGE_REQUESTS_SQL, (player_id, player_id, limit))
+        return [(int(row[0]), int(row[1])) for row in await self._cur.fetchall()]
+
+    async def query_purge_blocks(self, player_id: int, limit: int) -> list[tuple[int, int]]:
+        await self._cur.execute(ROLE_PURGE_BLOCKS_SQL, (player_id, player_id, limit))
+        return [(int(row[0]), int(row[1])) for row in await self._cur.fetchall()]
+
+    async def delete_point_locked(self, lock_sql: str, key: tuple, delete_sql: str, args: tuple) -> int:
+        """先锁住主键那一行，再带全部条件删：锁上之后已经不该删的不会被删。"""
+        await self._cur.execute(lock_sql, key)
+        if await self._cur.fetchone() is None:
+            return 0
+        await self._cur.execute(delete_sql, args)
+        return int(self._cur.rowcount)
 
     async def delete_request_row(self, from_player_id: int, to_player_id: int) -> None:
         await self._cur.execute(
@@ -574,54 +599,51 @@ class SqlFriendStore(FriendStoreCore):
             clock_ms=clock_ms,
         )
 
-    async def bootstrap(self, schema: Path = SCHEMA_FILE) -> None:
-        """幂等执行 config/friend_schema.sql 中的 5 张权威表 DDL。"""
-        text = "\n".join(line for line in schema.read_text("utf-8").splitlines() if not line.startswith("--"))
+
+    # -- 后台清理：各回 (满保留期的行数, 删掉的行数)，每次至多 limit 行，只看 owned 这些片 -----------------
+
+    async def sweep_handled_requests(
+        self, cutoff_ms: int, limit: int, owned: Sequence[int], *, delete: bool
+    ) -> tuple[int, int]:
+        """处理满保留期的申请。没记处理时刻（0）的不碰。"""
+        handled = (REQUEST_STATUS_ACCEPTED, REQUEST_STATUS_REJECTED, cutoff_ms)
+        condition = "status IN (%s, %s) AND updated_ms BETWEEN 1 AND %s"
+        shards, shard_args = work_shard_filter("work_shard", owned)
+        return await self._sweep(
+            f"SELECT from_player_id, to_player_id FROM friend_request WHERE {condition} AND {shards} LIMIT %s",
+            (*handled, *shard_args, limit),
+            LOCK_REQUEST_ROW_SQL,
+            f"DELETE FROM friend_request WHERE from_player_id = %s AND to_player_id = %s AND {condition}",
+            handled,
+            delete,
+        )
+
+    async def sweep_idle_capacities(
+        self, cutoff_ms: int, limit: int, owned: Sequence[int], *, delete: bool
+    ) -> tuple[int, int]:
+        """建行满保留期的零好友容量行：对任何人发一次申请都会建一行。"""
+        condition = "friend_count = 0 AND created_ms <= %s"
+        shards, shard_args = work_shard_filter("MOD(player_id, 64)", owned)
+        return await self._sweep(
+            f"SELECT player_id FROM friend_capacity WHERE {condition} AND {shards} LIMIT %s",
+            (cutoff_ms, *shard_args, limit),
+            LOCK_CAPACITY_ROW_SQL,
+            f"DELETE FROM friend_capacity WHERE player_id = %s AND {condition}",
+            (cutoff_ms,),
+            delete,
+        )
+
+    async def _sweep(
+        self, select_sql: str, select_args: tuple, lock_sql: str, delete_sql: str, delete_args: tuple, delete: bool
+    ) -> tuple[int, int]:
         async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:
-            for statement in re.split(r";\s*\n", text):
-                sql = statement.strip().rstrip(";")
-                if sql:
-                    await cursor.execute(sql)
-
-    async def verify_schema(self) -> None:
-        """启动前核对 5 张表的列、friend_request.request_id 索引及 role_fence.account 列形。"""
-        async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:
-            for probe in (
-                "SELECT player_id,friend_player_id,since_ms FROM friend LIMIT 0",
-                "SELECT from_player_id,to_player_id,request_time_ms,status,updated_ms,request_id "
-                "FROM friend_request LIMIT 0",
-                "SELECT player_id,friend_count,created_ms FROM friend_capacity LIMIT 0",
-                "SELECT player_id,blocked_player_id,since_ms FROM friend_block LIMIT 0",
-                "SELECT player_id,account,owner_revision,freeze_token,freeze_final,version,home_zone,updated_ms "
-                "FROM role_fence LIMIT 0",
-            ):
-                await cursor.execute(probe)
-
-            await cursor.execute(
-                "SELECT COUNT(*) FROM information_schema.statistics "
-                "WHERE table_schema=DATABASE() AND table_name='friend_request' "
-                "AND column_name='request_id' AND seq_in_index=1"
-            )
-            idx_row = await cursor.fetchone()
-            if idx_row is None or int(idx_row[0]) == 0:
-                raise RuntimeError("friend_request missing request_id leading index")
-
-            await cursor.execute(
-                "SELECT DATA_TYPE,CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS "
-                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='role_fence' AND COLUMN_NAME='account'"
-            )
-            col_row = await cursor.fetchone()
-            if col_row is None or str(col_row[0]).lower() != "varbinary" or int(col_row[1] or 0) != 191:
-                raise RuntimeError("role_fence.account must be VARBINARY(191)")
-
-            await cursor.execute(
-                "SELECT COLUMN_NAME FROM information_schema.STATISTICS "
-                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='role_fence' AND INDEX_NAME='PRIMARY' "
-                "ORDER BY SEQ_IN_INDEX"
-            )
-            pk_cols = [str(row[0]) for row in await cursor.fetchall()]
-            if pk_cols != ["player_id"]:
-                raise RuntimeError(f"role_fence primary key must be (player_id), got {pk_cols}")
+            await cursor.execute(select_sql, select_args)
+            keys = await cursor.fetchall()
+        deleted = 0
+        for key in keys if delete else ():
+            deleted += await self._driver.run_tx(
+                lambda tx, key=key: tx.delete_point_locked(lock_sql, key, delete_sql, (*key, *delete_args)))
+        return len(keys), deleted
 
 
 async def open_pool(
@@ -635,7 +657,7 @@ async def open_pool(
     minsize: int = 1,
 ):
     """创建 READ-COMMITTED / autocommit / utf8mb4 连接池。"""
-    return await aiomysql.create_pool(
+    return portal_sql.track_pool("friend", await aiomysql.create_pool(
         host=host,
         port=port,
         user=user,
@@ -646,5 +668,5 @@ async def open_pool(
         connect_timeout=3,
         autocommit=True,
         charset="utf8mb4",
-        init_command="SET SESSION transaction_isolation='READ-COMMITTED'",
-    )
+        init_command=f"SET SESSION transaction_isolation='READ-COMMITTED', {portal_sql.STRICT_MODE}",
+    ))

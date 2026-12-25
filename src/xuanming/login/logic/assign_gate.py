@@ -7,6 +7,7 @@ import logging
 from ...cluster import GATE
 from .. import gate_drain
 from ..cellroute import select_cell_affinity_candidates
+from ..metrics import ADMIT_GATE_RECHECK, QUEUE_ASSIGN
 from ..queue import (
     STATUS_ADMITTED,
     STATUS_ERROR,
@@ -84,7 +85,10 @@ def _make_admit_signer(ctx):
                     repicked = pick_gate(candidates)
                     if repicked is not None:
                         chosen = repicked
+                ADMIT_GATE_RECHECK.inc(outcome="unchecked" if not candidates else "gone" if matched is None else
+                                       gate_verdict(matched) or "kept")
             except Exception:
+                ADMIT_GATE_RECHECK.inc(outcome="unchecked")
                 logger.info("Admit gate recheck failed; signing original slot gate=%d", slot.node_id)
         return sign_gate_token(
             protocol, chosen, config.gate_token_secret, config.gate_token_ttl, account=account,
@@ -215,6 +219,7 @@ async def run(ctx, request, details):
     if account:
         reconnecting_pid = await _reconnecting_player(ctx, account, config.zone_id)
         if reconnecting_pid:
+            QUEUE_ASSIGN.inc(zone=config.zone_id, outcome="reconnect")
             try:
                 await queue.hold_reconnect_slot(config.zone_id, reconnecting_pid)
             except Exception:
@@ -248,12 +253,14 @@ async def run(ctx, request, details):
             logger.exception("AssignGate fast-path slot reservation failed zone=%d", config.zone_id)
             reserved = False
         if reserved:
+            QUEUE_ASSIGN.inc(zone=config.zone_id, outcome="fast_path")
             return await _sign_fast_path(ctx, config.zone_id, response, account=account)
 
     # 7. 入队
     try:
         result = await queue.enqueue(config.zone_id, account, request.device_id)
     except QueueFullError:
+        QUEUE_ASSIGN.inc(zone=config.zone_id, outcome="queue_full")
         response.status = STATUS_QUEUE_FULL
         response.retry_after_ms = retry_after_when_full()
         return response
@@ -262,6 +269,7 @@ async def run(ctx, request, details):
         response.status, response.error = STATUS_ERROR, "queue write failed"
         return response
 
+    QUEUE_ASSIGN.inc(zone=config.zone_id, outcome="rejoined" if result.rejoined else "enqueued")
     response.status = STATUS_QUEUEING
     response.queue_token = result.queue_token
     response.queue_rank = result.rank

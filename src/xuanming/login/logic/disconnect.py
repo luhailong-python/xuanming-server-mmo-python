@@ -25,6 +25,8 @@ async def run(ctx, request, details):
         logger.exception("Disconnect 栅栏关闭失败，gate 重试 session=%s", conn)
         raise GrpcUnavailable("login session fence unavailable, gate retries Disconnect") from error
     await login_session.cleanup(ctx.login_redis, conn)
+    if ctx.anti_addiction is not None:
+        await ctx.anti_addiction.end_session(conn)
     failed = False
     for player_id in players_to_settle(details.player_id, bound):
         try:

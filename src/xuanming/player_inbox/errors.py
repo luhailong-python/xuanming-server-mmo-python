@@ -20,6 +20,7 @@ ERR_EPOCH_AHEAD = 29011
 ERR_ITEM_NOT_FOUND = 29012
 ERR_ITEM_STATE_CONFLICT = 29013
 ERR_STORE_UNAVAILABLE = 29014
+ERR_ROLE_REMOVED = 29015
 
 
 class InboxError(Exception):
@@ -28,6 +29,10 @@ class InboxError(Exception):
 
 class OriginalRoleError(InboxError):
     """原角色身份缺失、已换主、冻结或入场登记失效（非故障，映射为 ERR_STALE_OWNER）。"""
+
+
+class RoleRemovedError(OriginalRoleError):
+    """角色已注销（本库副本是墓碑）：不会再有新条目，只按永久收据答（映射为 ERR_ROLE_REMOVED）。"""
 
 
 class RoleNotFoundError(InboxError):

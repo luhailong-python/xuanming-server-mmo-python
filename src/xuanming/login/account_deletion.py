@@ -1,15 +1,18 @@
-"""账号注销编排服务（对应 Go ``pkg/accountdeletion/service.go``）。
+"""账号注销编排服务（对应 Go ``pkg/accountdeletion/service.go`` 与 ``executor.go``）。
 
 状态与互斥全部落在 data_service 账号行上，本模块只负责：
 - 申请/撤销注销调用与响应码映射；
-- 申请进入冷静期后尽力吊销令牌家族并踢掉在线设备。
+- 申请进入冷静期后尽力吊销令牌家族并踢掉在线设备；
+- 冷静期满之后的执行：每个 login 副本一个后台循环，认领、踢线、逐名删角、收尾。哪一步没成留到下一轮，只会前滚。
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from . import gate_commands, tips
+from .directory import Conflict, Missing
 from .passport import passport_subject
 
 logger = logging.getLogger(__name__)
@@ -29,6 +32,9 @@ OUTCOME_TOO_LATE = 5
 STATE_NONE = 0
 STATE_PENDING = 1
 STATE_DELETING = 2
+
+EXECUTE_INTERVAL_SEC = 30.0
+CLAIM_BATCH = 8
 
 
 def mask_account(account: str) -> str:
@@ -86,23 +92,29 @@ async def kick_account_players(
         logger.info("Read roles for sign-out kick failed account=%s err=%s", mask_account(account), error)
         return
     for role in players:
-        try:
-            session = await locator.get(role.player_id)
-            if session is not None and session.gate_id and session.gate_instance_id:
-                built = gate_commands.kick_player(
-                    protocol,
-                    session.gate_id,
-                    session.gate_instance_id,
-                    session.session_id,
-                    role.player_id,
-                    session.login_generation + 1,
-                    reason_tip=reason_tip,
-                )
-                node_id, command = built
-                await publish(node_id, command, str(role.player_id).encode())
-                await locator.delete(role.player_id, session.session_id, session.gate_instance_id)
-        except Exception as error:
-            logger.info("Kick player failed player_id=%d err=%s", role.player_id, error)
+        await kick_player(protocol, locator, publish, role.player_id, reason_tip)
+
+
+async def kick_player(protocol, locator, publish, player_id: int, reason_tip: int) -> None:
+    """尽力把一名角色踢下线并按正常登出收尾；失败只记日志。"""
+    if locator is None or publish is None:
+        return
+    try:
+        session = await locator.get(player_id)
+        if session is not None and session.gate_id and session.gate_instance_id:
+            node_id, command = gate_commands.kick_player(
+                protocol,
+                session.gate_id,
+                session.gate_instance_id,
+                session.session_id,
+                player_id,
+                session.login_generation + 1,
+                reason_tip=reason_tip,
+            )
+            await publish(node_id, command, str(player_id).encode())
+            await locator.delete(player_id, session.session_id, session.gate_instance_id)
+    except Exception as error:
+        logger.info("Kick player failed player_id=%d err=%s", player_id, error)
 
 
 class AccountDeletionService:
@@ -186,4 +198,68 @@ class AccountDeletionService:
             except Exception as error:
                 logger.error("Revoke tokens failed during account deletion account=%s err=%s",
                              mask_account(account), error)
-        await kick_account_players(self.protocol, self.data, self.locator, self.publish, account)
+        await kick_account_players(self.protocol, self.data, self.locator, self.publish, account,
+                                   reason_tip=tips.ACCOUNT_DELETION_PENDING)
+
+    # -- executor --------------------------------------------------------------------------------------
+    async def run_executor(self) -> None:
+        """冷静期满的开始删，没删完的接着删。每个副本都跑，由目录里的租约互斥。"""
+        while True:
+            await asyncio.sleep(EXECUTE_INTERVAL_SEC)
+            try:
+                await self.execute_due()
+            except Exception:
+                logger.exception("[account-deletion] executor round failed, the next one retries")
+
+    async def execute_due(self) -> int:
+        """认领一批到期账号逐个处理，返回删完了几个。"""
+        finished = 0
+        for account in await self.data.claim_account_deletions(CLAIM_BATCH):
+            try:
+                finished += await self._execute(account)
+            except Exception:
+                logger.exception("[account-deletion] executor failed, retried next round account=%s",
+                                 mask_account(account))
+        return finished
+
+    async def _execute(self, account: str) -> bool:
+        """推进一个已认领的账号，返回账号行删掉没有。"""
+        try:
+            await self.tokens.revoke_all(account)
+        except Exception as error:
+            logger.error("[account-deletion] executor revoke tokens failed account=%s err=%s", mask_account(account), error)
+        try:
+            players, _, lifecycle = await self.data.read_account_with_lifecycle(account, False)
+        except Missing:
+            return True  # 别的副本已经收尾
+        if lifecycle.deletion_state != STATE_DELETING:
+            raise RuntimeError(f"a claimed account is not DELETING: state={lifecycle.deletion_state}")
+        if not all([await self._remove_role(account, role.player_id) for role in players]):
+            return False
+        # 排在收尾之前：账号行一删，就再没有记录能让执行者想起通行证那边还留着这个人的邮箱、手机号。
+        if passport_subject(account) and self.passport_admin is None:
+            logger.error("[account-deletion] passport user NOT deleted, no admin client configured account=%s",
+                         mask_account(account))
+        await self.delete_passport_user(account)
+        done, remaining = await self.data.finish_account_deletion(account)
+        logger.info("[account-deletion] account=%s done=%s remaining=%d", mask_account(account), done, remaining)
+        return done
+
+    async def _remove_role(self, account: str, player_id: int) -> bool:
+        """踢线并删一名角色，返回是否已经删掉。"""
+        await kick_player(self.protocol, self.locator, self.publish, player_id, tips.ACCOUNT_DELETION_IN_PROGRESS)
+        try:
+            owned = await self.data.lookup_role(player_id)
+            if owned.account != account:  # 冷静期前已在途的寄售成交了，不再是这个账号的角色
+                return True
+            await self.data.remove_account_roles(account, [(player_id, owned.owner_revision)])
+        except Missing:
+            return True  # 已经是墓碑
+        except Conflict:
+            # 多半是踢线后持有节点还在存盘，或者资产指令、组队在途：会自己结束。一直不结束由逾期告警报出来。
+            logger.info("[account-deletion] role still has unfinished business, retried next round player=%d", player_id)
+            return False
+        except Exception as error:
+            logger.info("[account-deletion] role removal not finished, retried next round player=%d err=%r", player_id, error)
+            return False
+        return True

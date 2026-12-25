@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 import grpc
 
-from .grpc_runtime import GrpcClient
+from .grpc_runtime import ETCD_REQUIRE_LEADER, EtcdClient
 
 _LOG = logging.getLogger(__name__)
 _PREFIX = b"/mmorpg/killswitch/"
@@ -161,7 +161,7 @@ class EtcdKillSwitch:
 
     def __init__(self, protocol, endpoint: str, target: KillSwitch) -> None:
         self.protocol, self.target = protocol, target
-        self.client = GrpcClient(endpoint, timeout=4)
+        self.client = EtcdClient(endpoint)
         self._tasks: tuple[asyncio.Task, ...] = ()
         self._ready = asyncio.Event()
         self._closed = False
@@ -194,7 +194,7 @@ class EtcdKillSwitch:
             call = None
             compacted = False
             try:
-                call = self.client.channel.stream_stream("/etcdserverpb.Watch/Watch")()
+                call = self.client.channel.stream_stream("/etcdserverpb.Watch/Watch")(metadata=ETCD_REQUIRE_LEADER)
                 request = self.protocol.message("etcdserverpb.WatchRequest", create_request={
                     "key": _PREFIX, "range_end": _RANGE_END, "start_revision": self.target.revision + 1,
                 })

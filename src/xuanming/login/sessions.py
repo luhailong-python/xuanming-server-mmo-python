@@ -35,7 +35,11 @@ class Decision(IntEnum):
 
 
 class SessionChanged(Exception):
-    """player_locator answered ABORTED: the record changed after it was read; nothing was written."""
+    """player_locator answered ABORTED: the record changed after it was read; nothing was written, redo at once."""
+
+
+class SessionCleanupPending(Exception):
+    """上一条会话的清理还没做完（SetSession 回 FAILED_PRECONDITION），确定没写；等一等再从读开始重做。"""
 
 
 def decide(existing, account: str) -> Decision:
@@ -71,6 +75,8 @@ class PlayerLocator:
         except Exception as error:
             if _code(error) == "ABORTED":
                 raise SessionChanged(str(error)) from error
+            if _code(error) == "FAILED_PRECONDITION":
+                raise SessionCleanupPending(str(error)) from error
             raise
 
     async def set_disconnecting(self, player_id: int, session_id: int, gate_instance_id: str, incarnation: int) -> None:
@@ -79,12 +85,18 @@ class PlayerLocator:
                         gate_instance_id=gate_instance_id, session_incarnation=incarnation)
 
     async def reconnect(self, *, player_id, session_id, gate_id, gate_instance_id, incarnation, account,
-                        request_id, login_generation):
-        response = await self._rpc(
-            "Reconnect", "ReconnectRequest", "ReconnectResponse", player_id=player_id, new_session_id=session_id,
-            gate_id=gate_id, gate_instance_id=gate_instance_id, account=account, request_id=request_id,
-            login_generation=login_generation, session_incarnation=incarnation,
-        )
+                        request_id, login_generation, minor_play_deadline_ms):
+        try:
+            response = await self._rpc(
+                "Reconnect", "ReconnectRequest", "ReconnectResponse", player_id=player_id, new_session_id=session_id,
+                gate_id=gate_id, gate_instance_id=gate_instance_id, account=account, request_id=request_id,
+                login_generation=login_generation, session_incarnation=incarnation,
+                minor_play_deadline_ms=minor_play_deadline_ms,
+            )
+        except Exception as error:
+            if _code(error) == "ABORTED":  # 记录已经不是读到的那条断线会话，典型是租约恰好到期被清理
+                raise SessionChanged(str(error)) from error
+            raise
         if not response.success:
             raise RuntimeError(f"reconnect failed: {response.error_message}")
         return response.session
@@ -99,12 +111,12 @@ class PlayerLocator:
                         expected_gate_instance_id=gate_instance_id)
 
     def online_session(self, existing, *, player_id, session_id, gate_id, gate_instance_id, incarnation, account,
-                       request_id, login_generation):
+                       request_id, login_generation, minor_play_deadline_ms):
         return self.protocol.message(
             "playerlocator.PlayerSession", player_id=player_id, session_id=session_id, gate_id=gate_id,
             gate_instance_id=gate_instance_id, session_incarnation=incarnation, account=account,
             state=STATE_ONLINE, last_active_ts=time.time_ns() // 1_000_000, request_id=request_id,
-            login_generation=login_generation,
+            login_generation=login_generation, minor_play_deadline_ms=minor_play_deadline_ms,
             session_version=1 if existing is None else existing.session_version + 1,
         )
 

@@ -12,6 +12,7 @@ from typing import Any
 
 from google.protobuf.message import DecodeError
 
+from ..localization import encode
 from ..protocol import Protocol
 from .errors import (
     ERR_CHANNEL_UNAVAILABLE,
@@ -52,6 +53,17 @@ SYSTEM_WORLD_NOTICE_JIANGHU_DUEL_WIN_GOLD = 4
 SYSTEM_WORLD_NOTICE_JIANGHU_DUEL_DRAW = 5
 SYSTEM_WORLD_NOTICE_JIANGHU_DUEL_STREAK_MILESTONE = 6
 SYSTEM_WORLD_NOTICE_JIANGHU_DUEL_STREAK_BROKEN = 7
+
+# 上面几种播报的文本号（ServerText.xlsx，与 Go shared/localization 相同）；参数次序两版一致
+TEXT_NOTICE_DUEL_START_SILVER = 200001
+TEXT_NOTICE_DUEL_START_SILVER_TEAM = 200002
+TEXT_NOTICE_DUEL_START_GOLD = 200003
+TEXT_NOTICE_DUEL_START_GOLD_TEAM = 200004
+TEXT_NOTICE_DUEL_WIN_SILVER = 200005
+TEXT_NOTICE_DUEL_WIN_GOLD = 200006
+TEXT_NOTICE_DUEL_DRAW = 200007
+TEXT_NOTICE_DUEL_STREAK_MILESTONE = 200008
+TEXT_NOTICE_DUEL_STREAK_BROKEN = 200009
 
 # 世界频道 Kafka 推送协议号（与 proto/message_id.txt 对齐）
 WORLD_BROADCAST_MSG_ID = 383  # ClientPlayerChatNotifyWorldChat
@@ -142,7 +154,7 @@ class ChatRules:
 class PlayerProfile:
     """防刷/等级门槛与权威排面外观所需的玩家基础档案。"""
 
-    level: int = 0
+    level: int | None = None  # None = 这一次没读到（存档库不可用），不是 0 级
     account_created_ms: int = 0
     bubble_skin_id: int = 0
     share_card_skin_id: int = 0
@@ -192,7 +204,6 @@ class SendResult:
     cooldown: bool = False
     message: Any = None
     pending_platform_review: bool = False
-    platform_review_content: str = ""
 
 
 def valid_account(account: str) -> bool:
@@ -293,7 +304,7 @@ def sanitize_notice_actor_name(raw: str) -> tuple[str, bool]:
 
 
 def render_system_world_notice(request: Any) -> tuple[str, bool]:
-    """严格按白名单模板渲染全服系统播报正文（绝不接收客户端自由文本）。"""
+    """严格按白名单模板渲染全服系统播报正文（绝不接收客户端自由文本）。正文是多语言令牌，客户端按当前语种拼出文字。"""
     if request is None:
         return "", False
     notice_id = str(getattr(request, "notice_id", "") or "").strip()
@@ -320,29 +331,22 @@ def render_system_world_notice(request: Any) -> tuple[str, bool]:
 
     if template_id == SYSTEM_WORLD_NOTICE_JIANGHU_DUEL_START_SILVER:
         if team_size <= 1:
-            return f"【天墉生死擂】{actor_a} 向 {actor_b} 下达江湖战书，点击观战！", True
-        return f"【天墉生死擂】{actor_a} 向 {actor_b} 下达江湖战书（{team_size}V{team_size}），点击观战！", True
+            return encode(TEXT_NOTICE_DUEL_START_SILVER, actor_a, actor_b), True
+        return encode(TEXT_NOTICE_DUEL_START_SILVER_TEAM, actor_a, actor_b, team_size, team_size), True
     if template_id == SYSTEM_WORLD_NOTICE_JIANGHU_DUEL_START_GOLD:
         if team_size <= 1:
-            return f"【金帖生死状】{actor_a} 向 {actor_b} 掷出金帖生死状，名动天墉，点击观战！", True
-        return f"【金帖生死状】{actor_a} 向 {actor_b} 掷出金帖生死状（{team_size}V{team_size}），名动天墉，点击观战！", True
+            return encode(TEXT_NOTICE_DUEL_START_GOLD, actor_a, actor_b), True
+        return encode(TEXT_NOTICE_DUEL_START_GOLD_TEAM, actor_a, actor_b, team_size, team_size), True
     if template_id == SYSTEM_WORLD_NOTICE_JIANGHU_DUEL_WIN_SILVER:
-        rounds = rounds or 1
-        return f"【天墉生死擂】{actor_a} 历经 {rounds} 回合击败 {actor_b}，略胜一筹！", True
+        return encode(TEXT_NOTICE_DUEL_WIN_SILVER, actor_a, rounds or 1, actor_b), True
     if template_id == SYSTEM_WORLD_NOTICE_JIANGHU_DUEL_WIN_GOLD:
-        rounds = rounds or 1
-        return f"【金帖生死状】{actor_a} 历经 {rounds} 回合大破 {actor_b}，快意恩仇！", True
+        return encode(TEXT_NOTICE_DUEL_WIN_GOLD, actor_a, rounds or 1, actor_b), True
     if template_id == SYSTEM_WORLD_NOTICE_JIANGHU_DUEL_DRAW:
-        rounds = rounds or 1
-        return f"【天墉生死擂】{actor_a} 与 {actor_b} 大战 {rounds} 回合难分胜负，各自收剑！", True
-    if template_id == SYSTEM_WORLD_NOTICE_JIANGHU_DUEL_STREAK_MILESTONE:
-        if streak < 3:
-            return "", False
-        return f"【宿敌连胜】{actor_a} 再度力克宿敌 {actor_b}，豪取 {streak} 连胜！", True
-    if template_id == SYSTEM_WORLD_NOTICE_JIANGHU_DUEL_STREAK_BROKEN:
-        if streak < 3:
-            return "", False
-        return f"【快意雪耻】{actor_a} 终结了宿敌 {actor_b} 的 {streak} 连胜，扬眉吐气！", True
+        return encode(TEXT_NOTICE_DUEL_DRAW, actor_a, actor_b, rounds or 1), True
+    if template_id == SYSTEM_WORLD_NOTICE_JIANGHU_DUEL_STREAK_MILESTONE and streak >= 3:
+        return encode(TEXT_NOTICE_DUEL_STREAK_MILESTONE, actor_a, actor_b, streak), True
+    if template_id == SYSTEM_WORLD_NOTICE_JIANGHU_DUEL_STREAK_BROKEN and streak >= 3:
+        return encode(TEXT_NOTICE_DUEL_STREAK_BROKEN, actor_a, actor_b, streak), True
     return "", False
 
 

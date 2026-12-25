@@ -140,7 +140,8 @@ class RedisSessionStore:
         if self._redis is None:
             raise StoreUnavailableError("player redis handle is not configured")
         try:
-            values = await self._redis.mget(list(keys))
+            # 各玩家的会话键落在不同 slot，集群客户端要按 slot 分开读
+            values = await getattr(self._redis, "mget_nonatomic", self._redis.mget)(list(keys))
         except Exception as exc:
             raise StoreUnavailableError(f"mget player sessions failed: {exc}") from exc
         if len(values) != len(keys):
@@ -293,9 +294,10 @@ class RedisQuotaLimiter:
 class RedisSyncDigestBumper:
     """基于 PlayerRedis 的落地同步摘要 Lua bump 器（与 Go shared/playersync 对齐）。"""
 
-    def __init__(self, redis_client, *, ttl_sec: int = SYNC_DIGEST_TTL_SEC) -> None:
+    def __init__(self, redis_client, *, ttl_sec: int = SYNC_DIGEST_TTL_SEC, service: str = "friend") -> None:
         self._redis = redis_client
         self._ttl_arg = str(int(ttl_sec))
+        self._service = service  # 谁在用，写进日志
 
     async def bump_all(self, player_ids: Sequence[int], *domains: int) -> None:
         if self._redis is None:
@@ -308,7 +310,7 @@ class RedisSyncDigestBumper:
         for domain in domains:
             val = int(domain)
             if val <= 0:
-                logger.error("playersync invalid sync domain ignored service=friend domain=%d", val)
+                logger.error("playersync invalid sync domain ignored service=%s domain=%d", self._service, val)
                 continue
             if val in seen_domains:
                 continue
@@ -322,7 +324,8 @@ class RedisSyncDigestBumper:
                 await self._redis.eval(SYNC_DIGEST_BUMP_SCRIPT, 1, sync_digest_key(pid), *args)
             except Exception as exc:
                 logger.warning(
-                    "playersync digest bump failed service=friend player=%d domains=%s error=%s",
+                    "playersync digest bump failed service=%s player=%d domains=%s error=%s",
+                    self._service,
                     pid,
                     domain_args,
                     exc,

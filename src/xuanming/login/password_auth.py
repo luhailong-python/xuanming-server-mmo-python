@@ -19,6 +19,8 @@ from urllib.parse import unquote, urlsplit
 
 from . import keys
 
+from ..portal_sql import STRICT_MODE, track_pool
+
 logger = logging.getLogger(__name__)
 
 # 口令与账号形状边界（与 Go password_provider.go 一致）
@@ -343,7 +345,7 @@ async def open_password_auth_pool(dsn: str, *, minsize: int = 1, maxsize: int = 
     import aiomysql
 
     params = parse_mysql_dsn(dsn)
-    return await aiomysql.create_pool(
+    return track_pool("login", await aiomysql.create_pool(
         host=params["host"],
         port=params["port"],
         user=params["user"],
@@ -354,8 +356,8 @@ async def open_password_auth_pool(dsn: str, *, minsize: int = 1, maxsize: int = 
         connect_timeout=3,
         autocommit=True,
         charset="utf8mb4",
-        init_command="SET SESSION transaction_isolation='READ-COMMITTED'",
-    )
+        init_command=f"SET SESSION transaction_isolation='READ-COMMITTED', {STRICT_MODE}",
+    ), "password_auth")
 
 
 class SqlPasswordAuthStore:

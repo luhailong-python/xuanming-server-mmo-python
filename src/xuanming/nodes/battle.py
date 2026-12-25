@@ -10,12 +10,13 @@ import re
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
-from math import ceil, isfinite
+from dataclasses import dataclass, field, replace
+from math import isfinite
 from typing import TYPE_CHECKING
 
 from google.protobuf.message import DecodeError, Message
 
+from ..localization import encode_table
 from .battle_dropin_effects import (
     BOON_EARTH_CLUTCH_SHIELD,
     BOON_EARTH_DOUBLE_REFLECT,
@@ -36,15 +37,11 @@ from .battle_dropin_effects import (
     BOON_WOOD_DOT_SPREAD,
     BOON_WOOD_HEAL_EMPOWER,
     BOON_WOOD_PET_FOLLOW_UP,
-    BOSS_AFFIX_FIRE,
-    BOSS_AFFIX_FIRE_EXPOSED_BURN_CAP,
-    BOSS_AFFIX_FIRE_EXPOSED_BURN_MAX_HP_PCT,
     BOSS_AFFIX_METAL,
     BOSS_AFFIX_METAL_ENEMY_OPENING_SHIELD_PCT,
     BOSS_AFFIX_METAL_EXPOSED_CRIT_BONUS_PCT,
-    BOSS_AFFIX_WATER,
-    BOSS_AFFIX_WATER_CHARGE_OR_PERIODIC_DAMAGE_BONUS_PCT,
     BOSS_TRIAL_ACTION_TIMEOUT_MS,
+    BOSS_TRIAL_KIND_BARRIER,
     BOSS_TRIAL_KIND_CHARACTER_TALE,
     BOSS_TRIAL_KIND_FESTIVAL_BEAST,
     BOSS_TRIAL_KIND_GUARDIAN_RESCUE,
@@ -55,10 +52,12 @@ from .battle_dropin_effects import (
     BOSS_TRIAL_KIND_SKILL_CLONE_SINGLE,
     BOSS_TRIAL_KIND_SKILL_CLONE_TEAM_SPLIT,
     BOSS_TRIAL_KIND_TACTICAL_PUZZLE,
+    BUFF_TYPE_INVINCIBILITY,
     CLONE_POOL_MASK_GENERAL,
     CLONE_POOL_MASK_SINGLE,
     CLUTCH_COMEBACK_LOW_HP_DENOMINATOR,
     CLUTCH_COMEBACK_MIN_ESCALATION_STACKS,
+    DIRECT_DAMAGE_ORIGINS,
     ERR_RATE_LIMIT_EXCEEDED,
     ERR_SURRENDER_ALREADY_VOTED,
     ERR_SURRENDER_COOLDOWN,
@@ -68,6 +67,8 @@ from .battle_dropin_effects import (
     EVENT_WUXING_SYNERGY,
     HIGHLIGHT_CONTROL_MIN_COUNT,
     JIANGHU_DUEL_DEFAULT_MAX_ROUNDS,
+    GUILD_WAR_DEFAULT_MAX_ROUNDS,
+    GUILD_WAR_ESCALATION_STEP_PCT,
     MATCH_MODE_GUILD_WAR_PVP,
     MATCH_MODE_GUILD_WAR_SIEGE,
     MATCH_MODE_JIANGHU_DUEL,
@@ -89,13 +90,11 @@ from .battle_dropin_effects import (
     PREP_PROTECT_HASH_SALT,
     PREP_SKILL_BAN_SLOTS_PER_TEAM,
     PREP_SKILL_PROTECT_SLOTS_PER_TEAM,
-    PVP_ESCALATION_DAMAGE_STEP_PCT,
+    PVP_DAMAGE_SCALE,
     PVP_ESCALATION_LEAD_ROUNDS,
     PVP_ESCALATION_MIN_MAX_ROUNDS,
+    PVP_ESCALATION_STEP_PCT,
     PVP_ESCALATION_SUPPORT_FLOOR_PCT,
-    PVP_ESCALATION_SUPPORT_STEP_PCT,
-    PVP_PRIMARY_FOCUS_DEN,
-    PVP_PRIMARY_FOCUS_NUM,
     PVP_SUMMON_PET_UNLOCK_ROUND,
     PVP_SURRENDER_EXPIRE_COOLDOWN_ROUNDS,
     PVP_SURRENDER_IDLE_EXCLUDE_ROUNDS,
@@ -124,7 +123,6 @@ from .battle_dropin_effects import (
     TOURNAMENT_LEYLINE_METAL,
     TOURNAMENT_LEYLINE_UNSPECIFIED,
     TOURNAMENT_LEYLINE_WATER,
-    TOURNAMENT_LEYLINE_WOOD,
     VOW_BAN_CONTROL,
     VOW_NO_PET,
     VOW_SINGLE_ARTIFACT,
@@ -139,12 +137,14 @@ from .battle_dropin_effects import (
     WUXING_REALM_V2_VERSION,
     WUXING_SYNERGY_BONUS_PCT,
     WUXING_TOWER_MAX_FLOORS,
+    BattleDamageOrigin,
     BattleEffectOp,
     BattleModifier,
     BattleStateKind,
     BattleTrigger,
     ConfiguredAbilitiesController,
     DungeonMonsterAiProfile,
+    EffectContext,
     EncounterV2Controller,
     EquipmentBattleEffects,
     MonsterAiDirectorDirective,
@@ -195,10 +195,10 @@ from .battle_dropin_effects import (
     tower_monster_attack_pct,
     tower_monster_health_pct,
 )
-from .battle_effects import CONTROL_TYPES, FREEZE, SILENCE, STUN, U64_MAX, BattleEffects, landed_damage, landed_heal, rank_factor, scaled
-from .battle_replay import BattleReplayRecorder
+from .battle_effects import CONTROL_TYPES, FREEZE, SILENCE, STUN, U64_MAX, BattleEffects, rank_factor, rounded_damage, scaled
+from .battle_replay import ENGINE_ONLY_ACTOR_FIELDS, OWNER_ONLY_ACTOR_FIELDS, BattleReplayRecorder
 from .battle_script import BattleScriptRuntime
-from .battle_skills import BattleSkills, active as _active, base_stat, mana_cost
+from .battle_skills import BattleSkills, active as _active, base_stat
 from .battle_spectate import END, STATE, TURN, SpectateChannels, SpectateSink
 from .battle_tables import BattleBuff, BattleItem, BattleSkill, BattleTables, _Mt19937_64
 from .pve_llm_director import PveLlmConfig, PveLlmDirector
@@ -214,12 +214,14 @@ _PET_ACTOR_BASE = _ENGINE_ACTOR_FLAG | (2 << 32)
 _PVE_MODES = {4, 5}
 _PLAYER, _MONSTER, _PET = 1, 2, 3
 _PARTICIPANT, _OBSERVER = 1, 2
-_ATTACK, _SKILL, _DEFEND, _ITEM, _FLEE, _SUMMON_PET = 1, 2, 3, 4, 5, 8
+_ATTACK, _SKILL, _DEFEND, _ITEM, _FLEE, _CAPTURE, _RECALL_PET, _SUMMON_PET = range(1, 9)
 _INVALID_TABLE, _UNAVAILABLE, _MISSING, _INVALID, _FEATURE = range(1002, 1007)
 _AT_CAPACITY, _INACTIVE = 1008, 1009
 _INVALID_TARGET, _WRONG_TARGET = 7001, 7002
 _SPECTATE_FULL = 16021
 _ACTION_MS, _ROUND_MS, _MAX_ROUNDS = 25_000, 6_000, 300
+_ACTIVITY_KIND_GUILD_WAR = 3
+AUTO_COMMAND_WINDOW_MS = 3_000
 _OBSERVER_GRACE_MS = 30_000
 _MAX_SPECTATOR_OPERATIONS = 100_000
 _MAX_OUTCOME_PAYLOAD = 960 * 1024
@@ -229,6 +231,131 @@ CLIENT_REQUESTS = {140: "GetBattleStateRequest", 149: "SubmitBattleActionRequest
                    162: "SetAutoBattleRequest", 165: "StopWatchBattleRequest",
                    479: "SurrenderBattleRequest", 504: "UpdateBattlePrepRequest",
                    532: "SendBattlePingRequest"}
+
+
+def estimate_turn_playback_ms(result: Message) -> int:
+    """按客户端 TurnPlan 1.0x 拍表同构估算本回合攻击演出时长（毫秒；空事件为 0）。"""
+    events = result.events
+    if not events:
+        return 0
+    any_group = any(ev.group_id != 0 for ev in events)
+    beats: list[dict[str, object]] = []
+    current_idx: int | None = None
+    pending_deaths: list[int] = []
+
+    def _flush_deaths() -> None:
+        for victim in pending_deaths:
+            beats.append({"kind": "death", "actor_id": victim, "group_id": 0,
+                          "duration_ms": 1200, "overlap_next_ms": 600, "target_segments": {}})
+        pending_deaths.clear()
+
+    for ev in events:
+        et = ev.event_type
+        if et in (1, 2):  # ATTACK / SKILL
+            _flush_deaths()
+            is_skill = et == 2
+            beats.append({"kind": "cast" if is_skill else "attack", "actor_id": ev.source_id,
+                          "group_id": ev.group_id, "duration_ms": 1450 if is_skill else 900,
+                          "overlap_next_ms": 0, "target_segments": {}})
+            current_idx = len(beats) - 1
+        elif et in (3, 12, 13):  # DAMAGE / MISS / BLOCK
+            can_merge = current_idx is not None and (
+                (ev.group_id != 0 and ev.group_id == beats[current_idx]["group_id"])
+                if any_group
+                else beats[current_idx]["kind"] in ("attack", "cast")
+            )
+            if not can_merge:
+                _flush_deaths()
+                beats.append({"kind": "other", "actor_id": ev.source_id, "group_id": ev.group_id,
+                              "duration_ms": 600, "overlap_next_ms": 0, "target_segments": {}})
+                current_idx = len(beats) - 1
+            cur = beats[current_idx]
+            segments: dict[int, int] = cur["target_segments"]  # type: ignore[assignment]
+            seg = segments.get(ev.target_id, 0)
+            segments[ev.target_id] = seg + 1
+            hit_tail_ms = (850 if cur["kind"] == "cast" else 550) + seg * 120 + 280
+            if hit_tail_ms > cur["duration_ms"]:  # type: ignore[operator]
+                cur["duration_ms"] = hit_tail_ms
+        elif et in (17, 18, 19, 20):  # REVIVE / MAX_HEALTH / PET_RETREAT / SHIELD
+            _flush_deaths()
+            if beats and beats[-1]["kind"] == "death":
+                beats[-1]["overlap_next_ms"] = 0
+            if et == 17:
+                for beat in reversed(beats):
+                    if beat["kind"] == "death" and beat["actor_id"] == ev.target_id:
+                        beat["overlap_next_ms"] = 0
+                        break
+            beats.append({"kind": "other", "actor_id": ev.source_id, "group_id": ev.group_id,
+                          "duration_ms": 500, "overlap_next_ms": 0, "target_segments": {ev.target_id: 1}})
+            current_idx = None
+        elif et in (4, 5, 6):  # HEAL / BUFF_ADD / BUFF_REMOVE
+            can_merge = current_idx is not None and (
+                (ev.group_id != 0 and ev.group_id == beats[current_idx]["group_id"])
+                if any_group
+                else (beats[current_idx]["kind"] in ("attack", "cast", "item")
+                      and (ev.source_id == 0 or ev.source_id == beats[current_idx]["actor_id"]))
+            )
+            if can_merge:
+                segments = beats[current_idx]["target_segments"]  # type: ignore[assignment]
+                segments.setdefault(ev.target_id, 1)
+            else:
+                _flush_deaths()
+                beats.append({"kind": "other", "actor_id": ev.source_id, "group_id": ev.group_id,
+                              "duration_ms": 800 if et == 4 else 500, "overlap_next_ms": 0,
+                              "target_segments": {ev.target_id: 1}})
+                current_idx = len(beats) - 1
+        elif et == 14:  # MANA
+            if current_idx is None:
+                _flush_deaths()
+                beats.append({"kind": "other", "actor_id": ev.source_id, "group_id": ev.group_id,
+                              "duration_ms": 300, "overlap_next_ms": 0, "target_segments": {}})
+                current_idx = None
+        elif et == 7:  # BUFF_TICK
+            _flush_deaths()
+            beats.append({"kind": "other", "actor_id": ev.source_id, "group_id": ev.group_id,
+                          "duration_ms": 250, "overlap_next_ms": 0, "target_segments": {}})
+            current_idx = None
+        elif et == 8:  # DEATH
+            who = ev.target_id if ev.target_id != 0 else ev.source_id
+            can_defer = (
+                current_idx is not None and who != 0
+                and (not any_group or (ev.group_id != 0 and ev.group_id == beats[current_idx]["group_id"]))
+                and who in beats[current_idx]["target_segments"]  # type: ignore[operator]
+            )
+            if can_defer:
+                pending_deaths.append(who)
+            else:
+                _flush_deaths()
+                beats.append({"kind": "death", "actor_id": who, "group_id": 0,
+                              "duration_ms": 1200, "overlap_next_ms": 600, "target_segments": {}})
+                current_idx = None
+        elif et in (9, 11, 16):  # DEFEND / FLEE / CAPTURE
+            _flush_deaths()
+            beats.append({"kind": "other", "actor_id": ev.source_id, "group_id": ev.group_id,
+                          "duration_ms": 600, "overlap_next_ms": 0, "target_segments": {}})
+            current_idx = None
+        elif et == 10:  # ITEM
+            _flush_deaths()
+            beats.append({"kind": "item", "actor_id": ev.source_id, "group_id": ev.group_id,
+                          "duration_ms": 600, "overlap_next_ms": 0, "target_segments": {}})
+            current_idx = len(beats) - 1
+        elif et == 22:  # BOSS_MECHANIC
+            _flush_deaths()
+            beats.append({"kind": "other", "actor_id": ev.source_id, "group_id": ev.group_id,
+                          "duration_ms": 500, "overlap_next_ms": 0, "target_segments": {}})
+            current_idx = None
+
+    _flush_deaths()
+    if not beats:
+        return 0
+    total_ms = 0
+    for idx, beat in enumerate(beats):
+        eff: int = beat["duration_ms"]  # type: ignore[assignment]
+        overlap: int = beat["overlap_next_ms"]  # type: ignore[assignment]
+        if idx + 1 < len(beats) and overlap < eff:
+            eff -= overlap
+        total_ms += eff
+    return total_ms + 150
 
 
 class BattleError(ValueError):
@@ -268,6 +395,7 @@ class BattleEventCounters:
     observer_seats_reclaimed_connect_timeout: int = 0
     observer_seats_reclaimed_reconnect_timeout: int = 0
     spectate_frames_not_sent: int = 0
+    settlement_source_invalid: int = 0
 
 
 @dataclass(slots=True)
@@ -322,7 +450,7 @@ class TurnEngine:
         self, protocol: Protocol, request: Message, *, monsters: Iterable[Message] = (),
         skills: Mapping[int, BattleSkill], items: Mapping[int, BattleItem], max_rounds: int,
         buffs: Mapping[int, BattleBuff] | None = None, silence_permissions: tuple[int, ...] | None = None,
-        monster_ids: set[int] | None = None,
+        monster_ids: set[int] | None = None, capture_rates: Mapping[int, int] | None = None,
         monster_ai_profiles: Mapping[int, DungeonMonsterAiProfile] | None = None,
         auto_human_like_monster_ai: bool = False,
         trial_context: Message | TrialContext | None = None,
@@ -380,6 +508,10 @@ class TurnEngine:
         self.pve = request.match_mode in _PVE_MODES
         self.rng = _Mt19937_64(request.seed)
         self.item_rules = items
+        if self.is_guild_war_battle and not (
+            request.activity_context.kind == _ACTIVITY_KIND_GUILD_WAR and request.activity_context.HasField("guild_war")
+        ):
+            raise BattleError("guild war battle needs its guild war activity context")
 
         # 提取并校验五行幻境 V2/V1 上下文（仅单人 PVE 携带，V2 校验战斗节点与 601..643 奇策共鸣）。
         self.tower_context: Message | None = None
@@ -418,9 +550,11 @@ class TurnEngine:
                         self.tower_context.active_resonance_element = computed_resonance
                     break
 
-        # 排位默认回合上限收敛到 20，物法易势 5V5 默认 16，天墉生死状默认 30，瑞兽迎春硬性校验并取冻结 round_limit。
+        # 排位与帮战默认回合上限收敛到 20，物法易势 5V5 默认 16，天墉生死状默认 30，瑞兽迎春硬性校验并取冻结 round_limit。
         if self.is_ranked_battle and not has_explicit_round_limit:
             max_rounds = min(max_rounds, RANKED_DEFAULT_MAX_ROUNDS)
+        if self.is_guild_war_battle and not has_explicit_round_limit:
+            max_rounds = min(max_rounds, GUILD_WAR_DEFAULT_MAX_ROUNDS)
         if self.is_jianghu_duel_battle:
             duel_rounds = JIANGHU_DUEL_DEFAULT_MAX_ROUNDS
             if self.jianghu_duel_context is not None and self.jianghu_duel_context.round_limit_override > 0:
@@ -492,7 +626,7 @@ class TurnEngine:
                 or not self.uses_free_preset
                 or self.tower_context is not None
                 or self.custom_duel_rules is not None
-                or not is_valid_tactical_puzzle_context(request.tactical_puzzle_context)
+                or not is_valid_tactical_puzzle_context(request.tactical_puzzle_context, request.players[0])
             ):
                 raise BattleError("invalid tactical puzzle battle context")
             self.tactical_puzzle_context = request.tactical_puzzle_context
@@ -572,6 +706,8 @@ class TurnEngine:
         self.pending: dict[int, Message] = {}
         self.items_used: Counter[int] = Counter()
         self.items_consumed: dict[int, Counter[int]] = {}
+        self.capture_rates = capture_rates or {}  # 怪物表号 → 满血时的捕捉成功率（万分比）
+        self.captured_pets: dict[int, list[int]] = {}  # 本人本局捉到的宠物种类，随结算入账
         self.last_action_order: list[int] = []
         self.defeated_monsters: list[int] = []
         self.effects = BattleEffects(self, buffs or {})
@@ -641,6 +777,7 @@ class TurnEngine:
         self.prep_options_by_player: dict[int, _PrepPlayerOptions] = {}
         self.team_formation_ids: list[int] = [0, 0]
         self.opening_shield_by_actor: dict[int, int] = {}
+        self.opening_shield_capacity_by_actor: dict[int, int] = {}  # 每次加厚后等于当时的余额
         self.synergy_active_actor_ids: set[int] = set()
         self.total_damage_dealt_by_player: dict[int, int] = {}
         self.total_healing_done_by_player: dict[int, int] = {}
@@ -685,6 +822,11 @@ class TurnEngine:
             if bool(getattr(player, "ai_controlled", False)):
                 actor.is_auto = True
                 self.ai_controlled_players.add(actor_id)
+            elif bool(getattr(player, "offline_hosted", False)):
+                # 挂机月卡离线托管：无客户端来开自动，开局即托管并计入进房与显式自动；不入 ai_controlled，重连后可取消。
+                actor.is_auto = True
+                self.trial_tracker.explicit_auto_players.add(actor_id)
+                self.trial_tracker.entered_players.add(actor_id)
             if player.HasField("combat"):
                 actor.combat.CopyFrom(player.combat)
             actor.buffs.extend(player.buffs)
@@ -700,36 +842,64 @@ class TurnEngine:
                     del trimmed.artifacts[1:]
                     if not self.equipment_effects.initialize_equipment(actor, trimmed):
                         raise BattleError("invalid equipment effects snapshot")
-                else:
-                    if not self.equipment_effects.initialize_equipment(actor, player.equipment_effects):
+                elif not self.equipment_effects.initialize_equipment(actor, player.equipment_effects):
+                    # 守旗阵托管快照是成员登记时抓拍的，之后改过配表就可能对不上：不带装备效果照常上阵，
+                    # 不让一份旧快照拦住整局攻旗。真人快照取自这一刻，对不上照旧拒绝开局。
+                    if actor_id not in self.ai_controlled_players:
                         raise BattleError("invalid equipment effects snapshot")
+                    _LOG.warning(
+                        "garrison snapshot equipment effects rejected; fighting without them: battle_id=%s player_id=%s",
+                        self.battle_id, actor_id,
+                    )
             if self.is_skill_clone_battle and actor.HasField("equipment_effects"):
                 if actor.equipment_effects.HasField("season_seal"):
                     actor.equipment_effects.ClearField("season_seal")
                 actor.ClearField("season_seal_state")
                 self.equipment_effects.clear_season_seal_runtime(actor_id)
             self.items[actor_id] = []
-            for item in player.items:
+            for item in () if self.is_guild_war_battle else player.items:  # 帮战不用局外背包里的道具
                 if item.count:
                     entry = type(item)()
                     entry.CopyFrom(item)
                     self.items[actor_id].append(entry)
 
-        pet_ids: set[int] = set()
+        # 守旗阵托管快照里的灵宠，登记之后可能已交易给本局的进攻方或别的守旗成员：真人快照里的优先，
+        # 托管快照里重号或已失效的那只不上场（托管之间先到先得），不让一份旧快照拦住整局攻旗。
+        live_pet_ids = {
+            pet.pet_id for player in request.players if player.player_id not in self.ai_controlled_players
+            for pet in player.pets if pet.pet_id
+        }
+        joined_pet_ids: set[int] = set()
         for player in request.players:
             if player.team_index == 0 and self.has_trial_vow(VOW_NO_PET):
                 continue
+            hosted = player.player_id in self.ai_controlled_players
             for pet in player.pets:
-                if pet.pet_id and pet.pet_id in pet_ids:
+                if hosted and pet.pet_id in live_pet_ids | joined_pet_ids:
+                    _LOG.warning(
+                        "garrison snapshot pet already fights in this battle; skipped: battle_id=%s player_id=%s pet_id=%s",
+                        self.battle_id, player.player_id, pet.pet_id,
+                    )
+                    continue
+                if pet.pet_id in joined_pet_ids:
                     raise BattleError("invalid pet snapshot")
-                actor = self._build_pet_actor(
-                    player, pet, _PET_ACTOR_BASE + self._next_pet_actor_index, slots[player.team_index],
-                )
+                try:
+                    actor = self._build_pet_actor(
+                        player, pet, _PET_ACTOR_BASE + self._next_pet_actor_index, slots[player.team_index],
+                    )
+                except BattleError as error:
+                    if not hosted:
+                        raise
+                    _LOG.warning(
+                        "garrison snapshot pet rejected; skipped: battle_id=%s player_id=%s pet_id=%s error=%s",
+                        self.battle_id, player.player_id, pet.pet_id, error,
+                    )
+                    continue
                 slots[player.team_index] += 1
                 self._next_pet_actor_index += 1
                 self.actors[actor.actor_id] = actor
                 if pet.pet_id:
-                    pet_ids.add(pet.pet_id)
+                    joined_pet_ids.add(pet.pet_id)
         self._init_tactical_prep(request)
         monster_list = list(monsters)
         if self.encounter.is_festival_beast:
@@ -741,8 +911,6 @@ class TurnEngine:
             actor.actor_id = _MONSTER_ACTOR_BASE + index
             actor.actor_type = _MONSTER
             actor.team_index = 1
-            actor.formation_slot = slots[1]
-            slots[1] += 1
             if self.encounter.is_festival_beast:
                 fb = request.activity_context.festival_beast
                 actor.is_boss = True
@@ -773,6 +941,8 @@ class TurnEngine:
                     atk_pct = tower_monster_attack_pct(self.tower_context.floor)
                 actor.max_health = max(1, (actor.max_health * hp_pct) // 100)
                 actor.attributes.health = actor.max_health
+                if actor.attributes.strength > 0:
+                    actor.attributes.strength = max(1, (actor.attributes.strength * atk_pct) // 100)
                 if actor.physical_attack > 0:
                     actor.physical_attack = max(1, (actor.physical_attack * atk_pct) // 100)
                 if actor.magic_attack > 0:
@@ -790,6 +960,15 @@ class TurnEngine:
                         int(actor.attributes.speed), int(enemy_spec.speed_delta_pct),
                     )
                     actor.capture_pet_table_id = 0
+            if (
+                self.encounter.boss_trial_kind == BOSS_TRIAL_KIND_GUARDIAN_RESCUE
+                and not actor.is_boss
+                and not self.encounter.protected_guard_actor_id
+            ):  # 护卫救援：首个非首领单位站到玩家一侧受保护
+                actor.team_index = 0
+                self.encounter.protected_guard_actor_id = actor.actor_id
+            actor.formation_slot = slots[actor.team_index]
+            slots[actor.team_index] += 1
             self.actors[actor.actor_id] = actor
         if {actor.team_index for actor in self.actors.values()} != {0, 1}:
             raise BattleError("both sides need a unit")
@@ -815,9 +994,9 @@ class TurnEngine:
     def is_skill_clone_battle(self) -> bool:
         return self.skill_clone_rule != SKILL_CLONE_NONE
 
-    @property
-    def is_skill_clone_single_skill_rapid_rhythm(self) -> bool:
-        return self.skill_clone_rule == SKILL_CLONE_SINGLE_SKILL
+    def is_effective_single_cloned_skill(self, skill_id: int) -> bool:
+        """单技克隆局里被选中的那一招：耗蓝减半、冷却更短的快节奏只给它，保底回蓝技能不吃。"""
+        return self.skill_clone_rule == SKILL_CLONE_SINGLE_SKILL and self.cloned_skill_ids[:1] == [skill_id]
 
     @property
     def prep_timeout_ms(self) -> int:
@@ -885,10 +1064,18 @@ class TurnEngine:
             competitive_temporary=is_temp_pet,
             is_auto=True,
         )
-        actor.name = pet.pet_name
+        # 玩家起过名就用玩家的名；没起过发 Pet 表令牌，客户端按当前语种显示物种名。
+        actor.name = pet.pet_name or encode_table("Pet", pet.pet_table_id, "name")
         if getattr(pet, "cosmetic_art_key", ""):
             actor.pet_cosmetic_art_key = pet.cosmetic_art_key
         self.skills.initialize(actor, pet, pet=True)
+        if (
+            actor.skill_ranks
+            and owner_snapshot.player_id not in self.ai_controlled_players
+            and not bool(getattr(owner_snapshot, "offline_hosted", False))
+        ):
+            # 会放技能的宝宝由主人下指令；守旗阵托管快照与离线托管没有真人出指令，它的灵宠一直自动，否则每回合都要等到超时。
+            actor.is_auto = False
         if pet.HasField("pet_cultivation"):
             self.pet_support.initialize_pet_cultivation(actor, pet.pet_cultivation)
         return actor
@@ -1569,18 +1756,26 @@ class TurnEngine:
         )
         if existing_pet is not None:
             formation_slot = existing_pet.formation_slot
-            self.pending.pop(existing_pet.actor_id, None)
-            del self.actors[existing_pet.actor_id]
         else:
             formation_slot = self._team_slots[actor.team_index]
             self._team_slots[actor.team_index] += 1
         new_actor_id = _PET_ACTOR_BASE + self._next_pet_actor_index
         self._next_pet_actor_index += 1
         summoned = self._build_pet_actor(owner_snap, chosen_pet, new_actor_id, formation_slot)
-        self.actors[new_actor_id] = summoned
+        if summoned.skill_ranks:
+            # 会放技能的新宠跟主人此刻的自动状态走，与 set_auto 同口径，不看开局快照。
+            summoned.is_auto = actor.is_auto
+        if existing_pet is None:
+            self.actors[new_actor_id] = summoned
+        else:
+            # 新宠占旧宠的次序：回合末按单位次序结算，挪到最后会改变结算先后。
+            self.pending.pop(existing_pet.actor_id, None)
+            self.actors = {
+                unit.actor_id: unit
+                for unit in (summoned if unit is existing_pet else unit for unit in self.actors.values())
+            }
         self.summon_pet_remaining_by_player[owner_id] = 0
         self.standby_pet_pool_by_player.pop(owner_id, None)
-        self.trial_tracker.record_effective_contribution(actor)
         self._event(
             turn, group, EVENT_SUMMON_PET, actor, summoned,
             skill_table_id=summoned.pet_table_id,
@@ -1601,6 +1796,20 @@ class TurnEngine:
             return
         for pet in self.standby_pet_pool_by_player.get(viewer_player_id, ()):
             self._populate_pet_option(pet, state.self_standby_pets.add())
+
+    def fill_skill_block_reasons_for_viewer(self, state: Message, viewer_player_id: int) -> None:
+        """给观看者本人和他的宝宝填上此刻放不出来的技能与原因；对局结束后不再提示（对照 `FillSkillCastStateForViewer`）。"""
+        if self.outcome:
+            return
+        for visible in state.actors:
+            actor = self.actors.get(visible.actor_id)
+            if (
+                actor is None or not _active(actor)
+                or viewer_player_id not in (actor.actor_id, actor.owner_player_id)
+            ):
+                continue
+            for skill_id, reason in self.configured.skill_block_reasons(actor).items():
+                visible.skill_block_reasons[skill_id] = reason
 
     def submit_battle_ping(self, player_id: int, target_actor_id: int, kind: int) -> tuple[int, Message | None]:
         """队内一键战术标点（532/533）：每回合限 2 次，仅同队可见且校验目标阵营。"""
@@ -1669,7 +1878,7 @@ class TurnEngine:
         if self_opt is None:
             return out
         for seal in self_opt.available_seals:
-            out.self_available_seals.add(seal_id=seal.seal_id, effect_id=seal.effect_id, name=seal.name)
+            out.self_available_seals.add(seal_id=seal.seal_id, effect_id=seal.effect_id)
         for pet in self_opt.available_pets:
             self._populate_pet_option(pet, out.self_available_pets.add())
         out.ban_candidate_skill_ids.extend(self.ban_candidate_skill_ids)
@@ -1792,18 +2001,60 @@ class TurnEngine:
         if target.team_index == 0 and self.has_realm_boon(BOON_WOOD_HEAL_EMPOWER):
             self.boon_runtime.heal_shield_empowered_actors.add(target.actor_id)
 
-    def current_total_shield_of(self, target: Message) -> int:
-        """统计单位当前全部未耗尽护盾容量之和（首领灵障盾 + 开场盾 + 配置盾 Buff）。"""
-        total = 0
-        if target.is_boss and self.encounter.boss_barrier_shield > 0:
-            total = min(U64_MAX, total + self.encounter.boss_barrier_shield)
-        opening = self.opening_shield_by_actor.get(target.actor_id, 0)
-        if opening > 0:
-            total = min(U64_MAX, total + opening)
-        for entry in target.buffs:
-            if entry.remaining_capacity > 0:
-                total = min(U64_MAX, total + entry.remaining_capacity)
-        return total
+    def has_extend_control_boon(self, caster: Message, target: Message) -> bool:
+        """622 寒渊延控：己方给敌方挂的硬控多持续 1 回合，没挂上则改挂易伤。"""
+        return caster.team_index == 0 and target.team_index != 0 and self.has_realm_boon(BOON_WATER_EXTEND_CONTROL)
+
+    def mark_vulnerable_by_failed_control(self, target: Message) -> None:
+        """622 寒渊延控：硬控被免疫或抵抗后，目标 2 回合内受直伤 +18%。"""
+        self.boon_runtime.vulnerable_until_round[target.actor_id] = self.round_index + 2
+
+    def water_resonance_cooldown(self, actor: Message, rounds: int) -> int:
+        """3 水共鸣：己方主动技能冷却少 1 回合（最低 1 回合），挂冷却时就减好，回合末照常每回合减 1。"""
+        return rounds - 1 if rounds > 1 and actor.team_index == 0 and self.has_realm_resonance(WUXING_ELEMENT_WATER) else rounds
+
+    def water_resonance_mana_regen(self, receiver: Message, amount: int) -> int:
+        """3 水共鸣：己方法力回复 +30%。凡是「回复」都过这里，返还耗蓝的不算。"""
+        return amount * 130 // 100 if receiver.team_index == 0 and self.has_realm_resonance(WUXING_ELEMENT_WATER) else amount
+
+    def shield_totals_of(self, target: Message) -> tuple[int, int]:
+        """单位身上没耗尽的护盾合计，返回（余额, 上限）：首领灵障、开局护盾与护盾条目（对照 `ShieldTotalsOf`）。"""
+        actor_id, encounter = target.actor_id, self.encounter
+        shields = [(self.opening_shield_by_actor.get(actor_id, 0), self.opening_shield_capacity_by_actor.get(actor_id, 0))]
+        if encounter.boss_trial_kind == BOSS_TRIAL_KIND_BARRIER and target.is_boss:
+            shields.append((encounter.boss_barrier_shield, encounter.boss_barrier_shield_capacity))
+        shields += [
+            (entry.remaining_capacity, entry.snapshot_value)
+            for entry in target.buffs if self.equipment_effects.is_shield_entry(entry)
+        ]
+        alive = [(remaining, capacity) for remaining, capacity in shields if remaining > 0]
+        return min(U64_MAX, sum(remaining for remaining, _ in alive)), min(U64_MAX, sum(capacity for _, capacity in alive))
+
+    def trigger_clutch_shield(self, target: Message) -> None:
+        """642 绝境磐石：每战首次气血跌破 35% 获得 25% 最大气血的护盾；掉血、付气血都算。"""
+        if (
+            target.team_index != 0
+            or not _active(target)
+            or not self.has_realm_boon(BOON_EARTH_CLUTCH_SHIELD)
+            or target.attributes.health * 100 >= target.max_health * 35
+            or target.actor_id in self.boon_runtime.emergency_shield_triggered
+        ):
+            return
+        self.boon_runtime.emergency_shield_triggered.add(target.actor_id)
+        self.add_opening_shield(target.actor_id, max(1, target.max_health * 25 // 100))
+        self.mark_wuxing_heal_shield_empowered(target)
+
+    def apply_shield_shatter_blast(
+        self, attacker: Message, target: Message, broken_capacity: int, turn: Message, group: int, hit_index: int = 0,
+    ) -> None:
+        """631 焚盾爆炎：任意护盾碎裂时，按碎掉的护盾上限 30% 对敌方全体造成真伤（封顶 1800）。"""
+        if broken_capacity <= 0 or not self.has_realm_boon(BOON_FIRE_SHIELD_BLAST):
+            return
+        blast = min(BOON_SHIELD_SHATTER_DAMAGE_CAP, max(1, broken_capacity * 30 // 100))
+        source_id = attacker.actor_id if attacker.team_index == 0 else target.actor_id
+        for enemy in self.actors.values():
+            if enemy.team_index == 1:
+                self._deal_true_proc_damage(turn, group, source_id, enemy, blast, hit_index)
 
     @property
     def active_leyline(self) -> int:
@@ -1865,7 +2116,7 @@ class TurnEngine:
             added.remain_rounds = self.max_rounds
         elif op == int(BattleEffectOp.PERIODIC_DAMAGE):
             added.snapshot_value = max(0, int(periodic_damage))
-            ticks = int(rule.interval_count) if int(rule.interval_count) > 0 else self.max_rounds
+            ticks = rule.tick_count or self.max_rounds
             added.remaining_ticks = ticks
             added.remain_rounds = ticks
         else:
@@ -1873,7 +2124,7 @@ class TurnEngine:
             added.remain_rounds = dur
         added.remaining_hits = int(rule.hit_limit)
         added.applied_round = 1
-        added.tick_round = 2
+        added.tick_round = 1 if rule.tick_on_apply else 2
 
     def _apply_tactical_puzzle_setup(self) -> None:
         """落地残局开局气血/法力百分比、护盾、玩家减益、敌方增益与阵法配置。"""
@@ -1934,8 +2185,15 @@ class TurnEngine:
         """返回指定单位当前剩余开场护盾余额（土厚灵脉 / 地载阵 / 幻境厚土符印）。"""
         return self.opening_shield_by_actor.get(actor_id, 0)
 
+    def add_opening_shield(self, actor_id: int, amount: int) -> int:
+        """加厚开局护盾并返回新余额；上限跟着变成当前余额，碎盾类效果按上限算（对照 `AddEarthShield`）。"""
+        remaining = min(U64_MAX, self.opening_shield_by_actor.get(actor_id, 0) + amount)
+        self.opening_shield_by_actor[actor_id] = self.opening_shield_capacity_by_actor[actor_id] = remaining
+        return remaining
+
     def _init_opening_shields(self) -> None:
         self.opening_shield_by_actor.clear()
+        self.opening_shield_capacity_by_actor.clear()
         earth_leyline = self.active_leyline == TOURNAMENT_LEYLINE_EARTH
         metal_boss_affix = self.encounter.boss_weekly_affix_id == BOSS_AFFIX_METAL
         for actor in self.actors.values():
@@ -1953,15 +2211,11 @@ class TurnEngine:
             if metal_boss_affix and actor.team_index == 1:
                 pct += BOSS_AFFIX_METAL_ENEMY_OPENING_SHIELD_PCT
             if pct > 0:
-                self.opening_shield_by_actor[actor.actor_id] = max(1, (actor.max_health * pct) // 100)
+                self.add_opening_shield(actor.actor_id, max(1, (actor.max_health * pct) // 100))
 
     def has_any_active_shield(self, actor: Message) -> bool:
         """判定单位是否持有任意未耗尽护盾（含配置盾/开场盾/首领灵障盾）。"""
-        if self.opening_shield_by_actor.get(actor.actor_id, 0) > 0:
-            return True
-        if actor.is_boss and self.encounter.boss_barrier_shield > 0:
-            return True
-        return any(e.remaining_capacity > 0 for e in actor.buffs)
+        return self.shield_totals_of(actor)[0] > 0
 
     def _absorb_opening_shield(self, actor_id: int, remaining: int) -> tuple[int, int]:
         if remaining <= 0 or not self.opening_shield_by_actor:
@@ -1975,6 +2229,7 @@ class TurnEngine:
             self.opening_shield_by_actor[actor_id] = left
         else:
             self.opening_shield_by_actor.pop(actor_id, None)
+            self.opening_shield_capacity_by_actor.pop(actor_id, None)
         return remaining - absorbed, absorbed
 
     def is_control_skill(self, rule: BattleSkill) -> bool:
@@ -1991,7 +2246,8 @@ class TurnEngine:
         return False
 
     def wuxing_speed_bonus_pct(self, actor: Message) -> int:
-        if actor.team_index in (0, 1):
+        """阵法速度只加人物，宝宝按自身速度出手。"""
+        if actor.actor_type == _PLAYER and actor.team_index in (0, 1):
             return formation_of(self.team_formation_ids[actor.team_index]).speed_bonus_pct
         return 0
 
@@ -2212,6 +2468,10 @@ class TurnEngine:
 
     @property
     def escalation_start_round(self) -> int:
+        if self.is_guild_war_battle:
+            # 帮会开战时按 GuildWarRule.frenzy_start_round 冻结；协议同步到有这个字段之前按 12 算。
+            start = int(getattr(self.create_request.activity_context.guild_war, "frenzy_start_round", 12))
+            return start if self.max_rounds >= start else 0
         if self.is_competitive_pvp_battle and self.max_rounds >= PVP_ESCALATION_MIN_MAX_ROUNDS:
             return self.max_rounds - PVP_ESCALATION_LEAD_ROUNDS
         return 0
@@ -2222,12 +2482,17 @@ class TurnEngine:
         return (self.round_index - start + 1) if (start > 0 and self.round_index >= start) else 0
 
     @property
+    def escalation_step_pct(self) -> int:
+        """战意渐盛（帮战叫「决胜煞气」）每层的百分点：增伤与疗盾削减同幅。"""
+        return GUILD_WAR_ESCALATION_STEP_PCT if self.is_guild_war_battle else PVP_ESCALATION_STEP_PCT
+
+    @property
     def escalation_damage_pct(self) -> int:
-        return 100 + self.escalation_stacks * PVP_ESCALATION_DAMAGE_STEP_PCT
+        return 100 + self.escalation_stacks * self.escalation_step_pct
 
     @property
     def escalation_support_pct(self) -> int:
-        drop = self.escalation_stacks * PVP_ESCALATION_SUPPORT_STEP_PCT
+        drop = self.escalation_stacks * self.escalation_step_pct
         max_drop = 100 - PVP_ESCALATION_SUPPORT_FLOOR_PCT
         return PVP_ESCALATION_SUPPORT_FLOOR_PCT if drop >= max_drop else (100 - drop)
 
@@ -2362,7 +2627,7 @@ class TurnEngine:
         return self.monster_ai.build_tactical_summary()
 
     def support_summary(self, actor_id: int) -> Message | None:
-        """生成指定单位当前回合的辅助效果只读投影（治疗/护盾）。"""
+        """指定单位当前回合的治疗 / 护盾加成明细，只读。"""
         actor = self.actors.get(actor_id)
         return self.pet_support.build_support_summary(actor, self.round_index) if actor is not None else None
 
@@ -2380,19 +2645,70 @@ class TurnEngine:
         self.actors[actor_id] = actor
         return actor
 
-    def pending_players(self) -> list[int]:
+    def is_action_locked(self, actor: Message) -> bool:
+        """本回合自己选的行动一定不执行（眩晕、冰冻、昏睡、混乱）：就绪判定不等它，提交也会被拒。"""
+        return self.effects.has(actor, STUN, FREEZE) or any(
+            self.configured.has_state(actor, state)
+            for state in (BattleStateKind.FREEZE, BattleStateKind.SLEEP, BattleStateKind.CONFUSION)
+        )
+
+    def pending_actor_ids(self) -> list[int]:
+        """本回合还在等指令的单位：玩家和由主人指挥的宝宝；挂自动的、受控的不等。"""
         if self.outcome or self.prep_active:
             return []
         return [actor.actor_id for actor in self.actors.values()
-                if actor.actor_type == _PLAYER and _active(actor) and not actor.is_auto
-                and actor.actor_id not in self.pending]
+                if actor.actor_type in (_PLAYER, _PET) and _active(actor) and not actor.is_auto
+                and actor.actor_id not in self.pending and not self.is_action_locked(actor)]
+
+    def set_auto(self, player_id: int, enabled: bool) -> int:
+        """切换挂机自动，会放技能的宝宝跟着主人切；返回 tip，0 为成功（对照 `SetActorAuto`）。"""
+        if self.outcome:
+            return _INVALID
+        if self.prep_active:
+            return _FEATURE
+        if player_id in self.ai_controlled_players:
+            return _INVALID
+        actor = self.actors.get(player_id)
+        if actor is None or actor.actor_type != _PLAYER:
+            return _INVALID
+        if not _active(actor):
+            return _INACTIVE
+        actor.is_auto = enabled
+        if enabled:
+            self.trial_tracker.explicit_auto_players.add(player_id)
+        for pet in self.actors.values():
+            if pet.actor_type == _PET and pet.owner_player_id == player_id and pet.skill_ranks:
+                pet.is_auto = enabled
+        return 0
+
+    def commanded_actor(self, player_id: int, request: Message) -> Message | None:
+        """这条行动指令指挥的单位；不归这名玩家指挥、或回合号对不上时为空（对照 `CanCommandBattleActor`）。
+
+        票据只授权本人和本人的出战宝宝，同队不代表有指令权。老客户端指挥人物时可以不带单位号和回合号；
+        指挥宝宝必须带回合号，而且只能普攻、放技能或防御。
+        """
+        if request.round_index not in (0, self.round_index):
+            return None
+        actor = self.actors.get(request.actor_id or player_id)
+        if actor is None:
+            return None
+        if actor.actor_type == _PET:
+            allowed = (
+                actor.owner_player_id == player_id and request.round_index != 0
+                and request.action.action_type in (_ATTACK, _SKILL, _DEFEND)
+            )
+        else:
+            allowed = actor.actor_id == player_id
+        return actor if allowed else None
 
     def snapshot(
-        self, deadline_ms: int, viewer: int = 0, *, unredacted: bool = False, prep_deadline_ms: int = 0,
+        self, deadline_ms: int, viewer: int = 0, *, unredacted: bool = False,
+        prep_deadline_ms: int = 0, action_window_start_ms: int = 0,
     ) -> Message:
         state = self.protocol.message(
             "BattleStateS2C", battle_id=self.battle_id, round_index=self.round_index,
-            action_deadline_ms=deadline_ms, outcome=self.outcome, pending_actor_ids=self.pending_players(),
+            action_deadline_ms=deadline_ms, action_window_start_ms=action_window_start_ms,
+            outcome=self.outcome, pending_actor_ids=self.pending_actor_ids(),
             round_limit=self.max_rounds,
             spectate_chat_enabled=bool(getattr(self.create_request, "spectate_chat_enabled", False)),
         )
@@ -2402,6 +2718,8 @@ class TurnEngine:
         if esc_start > 0:
             state.escalation_start_round = esc_start
             state.escalation_stacks = self.escalation_stacks
+            if hasattr(state, "escalation_step_pct"):  # 协议同步到有这个字段之后才有
+                state.escalation_step_pct = self.escalation_step_pct
         surrender_unlock = self.surrender_unlock_round
         if surrender_unlock > 0:
             state.surrender_unlock_round = surrender_unlock
@@ -2462,12 +2780,14 @@ class TurnEngine:
 
     def personalize(self, state: Message, viewer: int, *, prep_deadline_ms: int = 0) -> None:
         for actor in state.actors:
-            actor.ClearField("combat")
-            if actor.HasField("season_seal_state"):
-                actor.ClearField("season_seal_state")
-            if not viewer or (actor.actor_id != viewer and actor.owner_player_id != viewer):
-                actor.ClearField("skill_cooldown_rounds")
-            if actor.HasField("support_effects") and (not viewer or actor.actor_id != viewer):
+            for field_name in ENGINE_ONLY_ACTOR_FIELDS:
+                actor.ClearField(field_name)
+            if not viewer or viewer not in (actor.actor_id, actor.owner_player_id):
+                for field_name in OWNER_ONLY_ACTOR_FIELDS:
+                    actor.ClearField(field_name)
+            if viewer and actor.actor_id == viewer:  # 加成明细只给本人
+                actor.support_effects.CopyFrom(self.support_summary(viewer))
+            else:
                 actor.ClearField("support_effects")
         state.ClearField("self_items")
         state.ClearField("surrender_vote")
@@ -2482,6 +2802,7 @@ class TurnEngine:
             self.fill_surrender_vote_for_viewer(state, viewer)
             self.fill_team_pings_for_viewer(state, viewer)
             self.fill_summon_state_for_viewer(state, viewer)
+            self.fill_skill_block_reasons_for_viewer(state, viewer)
         if self.prep_active:
             self.fill_prep_state_for_viewer(state, viewer, prep_deadline_ms)
 
@@ -2498,44 +2819,73 @@ class TurnEngine:
             return 7006
         action_type = action.action_type
         if action_type == _ATTACK:
-            if (
-                self.configured.has_state(actor, BattleStateKind.SEAL_PHYSICAL)
-                or self.configured.is_physical_forbidden(actor)
-            ):
-                return 7004
-            return 0
+            return 7004 if self.configured.is_basic_attack_blocked(actor) else 0
         if action_type == _DEFEND:
             return 0
         if action_type == _FLEE:
             return 0 if self.pve else _INVALID
         if action_type == _SKILL:
-            rule = self.skills.rules.get(action.skill_table_id)
-            if rule is not None and self.is_control_banned_for_actor(actor) and self.is_control_skill(rule):
-                return 7004
-            error = self.skills.validate(actor, action)
-            if error == 7004 and rule is not None and rule.castable:
-                if self.is_wuxing_free_first_cast(actor):
-                    orig_mana = actor.attributes.mana
-                    needed = mana_cost(actor, rule)
-                    if needed > orig_mana:
-                        actor.attributes.mana = needed
-                        try:
-                            if self.skills.validate(actor, action) == 0:
-                                return 0
-                        finally:
-                            actor.attributes.mana = orig_mana
-                if actor.HasField("equipment_effects") and actor.equipment_effects.mana_reduction_bps:
-                    discounted = self.equipment_effects.discount_skill_mana(actor, rule, mana_cost(actor, rule))
-                    if discounted <= actor.attributes.mana:
-                        return 0
-            return error
+            return self.skills.validate(actor, action)
         if action_type == _ITEM:
             if self.is_festival_beast_battle:
                 return _INVALID
             return self._validate_item(actor, action.item_table_id, action.target_id)
+        if action_type == _CAPTURE:
+            return 0 if self._capturable_monster(actor, action.target_id) is not None else _INVALID
+        if action_type == _RECALL_PET:
+            return 0 if self._recallable_pet(actor, action.target_id) is not None else _INVALID
         if action_type == _SUMMON_PET:
             return self.check_summon_pet(actor, int(getattr(action, "summon_pet_id", 0)))
         return _INVALID
+
+    def _recallable_pet(self, actor: Message, pet_actor_id: int) -> Message | None:
+        """被劝退、且已到归队回合的本人宝宝；不满足返回空。"""
+        pet = self.actors.get(pet_actor_id)
+        if (
+            actor.actor_type == _PLAYER
+            and pet is not None
+            and pet.actor_type == _PET
+            and pet.owner_player_id == actor.actor_id
+            and pet.fled
+            and not pet.is_dead
+            and 0 < pet.withdraw_until_round <= self.round_index
+        ):
+            return pet
+        return None
+
+    def _capturable_monster(self, actor: Message, target_id: int) -> Message | None:
+        """本人此刻能捉的那只野怪，不满足返回空；提交时和出手时各查一次（对照 `CheckCapture`）。"""
+        target = self.actors.get(target_id)
+        slots = next((player.pet_capture_slots for player in self.create_request.players
+                      if player.player_id == actor.actor_id), 0)
+        if (
+            self.pve
+            and not self.is_festival_beast_battle
+            and actor.actor_type == _PLAYER
+            and actor.team_index == 0
+            and self._enemy(actor, target)
+            and target.actor_type == _MONSTER
+            and target.capture_pet_table_id
+            and actor.level >= target.capture_min_level
+            and len(self.captured_pets.get(actor.actor_id, ())) < slots
+        ):
+            return target
+        return None
+
+    def _capture(self, turn: Message, group: int, actor: Message, target_id: int) -> None:
+        """捕捉野外灵宠：满血按表上的成功率，血越少越容易，见底时三倍（对照 `ExecuteCapture`）。"""
+        event = turn.events.add(event_type=16, source_id=actor.actor_id, target_id=target_id, group_id=group)
+        target = self._capturable_monster(actor, target_id)
+        if target is None:  # 同回合被别人捉走或打死了：这一手照样用掉，不改选别的目标
+            return
+        lost_ratio = 1.0 - target.attributes.health / target.max_health
+        chance = min(1.0, self.capture_rates.get(target.monster_table_id, 0) / 10_000 * (1.0 + 2.0 * lost_ratio))
+        event.success = chance >= 1.0 or self.rng.unit() < chance
+        event.value, event.target_health_after = target.capture_pet_table_id, target.attributes.health
+        if event.success:
+            target.captured_by_player_id = actor.actor_id
+            target.fled = True
+            self.captured_pets.setdefault(actor.actor_id, []).append(target.capture_pet_table_id)
 
     def _validate_item(self, actor: Message, item_id: int, target_id: int) -> int:
         if self.is_festival_beast_battle:
@@ -2571,11 +2921,19 @@ class TurnEngine:
     def _update_outcome(self) -> None:
         if self.outcome:
             return
-        if self.encounter.boss_trial_kind == BOSS_TRIAL_KIND_GUARDIAN_RESCUE and self.encounter.protected_guard_actor_id:
+        if self.encounter.boss_trial_kind == BOSS_TRIAL_KIND_GUARDIAN_RESCUE:
+            # 受保护护卫阵亡即判负，同一回合击倒首领也不算赢；玩家全倒、回合用尽同样判负。
             guard = self.actors.get(self.encounter.protected_guard_actor_id)
-            if guard is None or not _active(guard):
+            standing = [actor for actor in self.actors.values() if _active(actor)]
+            if guard is None or guard.is_dead or not any(
+                actor.actor_type == _PLAYER and actor.team_index == 0 for actor in standing
+            ):
                 self.outcome = 2
-                return
+            elif not any(actor.team_index == 1 for actor in standing):
+                self.outcome = 1
+            elif self.round_index >= self.max_rounds:
+                self.outcome = 2
+            return
         side_a, side_b = (any(_active(actor) and actor.team_index == side for actor in self.actors.values())
                           for side in (0, 1))
         if not side_a and not side_b:
@@ -2607,6 +2965,12 @@ class TurnEngine:
             return turn
         if self.prep_active:
             self.finalize_prep_phase()
+        # 整回合被控住的玩家交不了手，不算「连续未手动提交」。
+        locked_players = {
+            actor.actor_id for actor in self.actors.values()
+            if actor.actor_type == _PLAYER and _active(actor) and self.is_action_locked(actor)
+        }
+        self.configured.begin_round()
         # 回合初：五行相生合击判定与广播 + 水润灵脉 / 云垂阵 / 幻境符印与共鸣回合初气血法力回复。
         self.boon_runtime.free_mana_used_this_round.clear()
         self.boon_runtime.first_attack_used_this_round.clear()
@@ -2629,9 +2993,7 @@ class TurnEngine:
             if actor.team_index == 0 and self.tower_context is not None:
                 mana_pct += self.tower_sigil_bonuses.round_mana_regen_pct
             if mana_pct > 0 and actor.max_mana > 0 and actor.attributes.mana < actor.max_mana:
-                regen = max(1, (actor.max_mana * mana_pct) // 100)
-                if actor.team_index == 0 and self.has_realm_resonance(WUXING_ELEMENT_WATER):
-                    regen = (regen * 130) // 100
+                regen = self.water_resonance_mana_regen(actor, max(1, (actor.max_mana * mana_pct) // 100))
                 actor.attributes.mana = min(actor.max_mana, actor.attributes.mana + regen)
             hp_regen_pct = self.tower_sigil_bonuses.round_hp_regen_pct if (actor.team_index == 0 and self.tower_context is not None) else 0
             if actor.team_index == 0 and self.has_realm_resonance(WUXING_ELEMENT_WOOD):
@@ -2646,26 +3008,26 @@ class TurnEngine:
         self.last_action_order = [actor.actor_id for actor in order]
         turn.action_order.extend(self.last_action_order)
         self._group = 0
-        for actor in order:
-            if self.encounter.is_slow_phase_actor(actor.actor_id):
+        for actor_id in self.last_action_order:
+            actor = self.actors.get(actor_id)  # 主人先手唤灵会把还没出手的旧宠换下场，要按号重新找
+            if actor is None or not _active(actor) or self.encounter.is_slow_phase_actor(actor_id):
                 continue
-            if _active(actor):
-                self._group += 1
-                self._execute(turn, self._group, actor, self.pending[actor.actor_id])
+            if actor.actor_type == _PLAYER and not self.is_action_locked(actor):
+                self.trial_tracker.had_operable_turn_players.add(actor_id)
+            self._group += 1
+            self._execute(turn, self._group, actor, self.pending[actor_id])
         self.encounter.execute_slow_and_guardian_actions(turn)
         for actor in self.actors.values():
             if _active(actor) and actor.buffs:
                 self._group += 1
-                tick_start = len(turn.events)
                 self.effects.tick(actor, turn, self._group)
-                self._post_process_buff_ticks(actor, turn, tick_start)
+        self.configured.tick_buffs(turn)
         self._apply_wuxing_round_end_boon_effects(turn)
         for actor in self.actors.values():
             actor.is_defending = False
-            cd_step = 2 if (actor.team_index == 0 and self.has_realm_resonance(WUXING_ELEMENT_WATER)) else 1
             for skill_id, remaining in list(actor.skill_cooldown_rounds.items()):
                 if remaining:
-                    actor.skill_cooldown_rounds[skill_id] = (remaining - cd_step) if remaining > cd_step else 0
+                    actor.skill_cooldown_rounds[skill_id] = remaining - 1
         self._update_outcome()
         if not self.outcome and self.is_boss_trial_battle:
             self._group += 1
@@ -2680,7 +3042,7 @@ class TurnEngine:
             manual_rounds = self.trial_tracker.manual_action_rounds.get(actor.actor_id)
             if manual_rounds is not None and self.round_index in manual_rounds:
                 self.consecutive_idle_rounds_by_player[actor.actor_id] = 0
-            else:
+            elif actor.actor_id not in locked_players:
                 self.consecutive_idle_rounds_by_player[actor.actor_id] = (
                     self.consecutive_idle_rounds_by_player.get(actor.actor_id, 0) + 1
                 )
@@ -2697,72 +3059,6 @@ class TurnEngine:
         turn.state.CopyFrom(self.snapshot(0, unredacted=True))
         return turn
 
-    def _post_process_buff_ticks(self, target: Message, turn: Message, event_start: int) -> None:
-        """对本回合周期效果事件补充宠物毒伤修炼增幅、首领破绽易伤与怪物护卫回血追踪。"""
-        for event in turn.events[event_start:]:
-            if event.event_type != 7 or not event.value:
-                continue
-            rule = self.effects.rules.get(event.buff_table_id)
-            caster = self.actors.get(event.source_id)
-            if rule is None or caster is None:
-                continue
-            if rule.buff_type == 50 and caster.actor_type == _PET and caster.HasField("pet_cultivation"):
-                bonus = self.pet_support.pet_poison_bonus(caster)
-                if bonus > 0.0 and not target.is_dead:
-                    extra = landed_damage(target, float(event.value) * bonus)
-                    if extra > 0:
-                        target.attributes.health -= extra
-                        event.value += extra
-                        event.target_health_after = target.attributes.health
-                        self._death(turn, event.group_id, target, caster.actor_id)
-            if rule.buff_type in (50, 51) and not target.is_dead:
-                periodic_bonus = self.configured.modifier(caster, BattleModifier.PERIODIC_DAMAGE_BONUS)
-                if periodic_bonus > 0.0:
-                    extra_pb = landed_damage(target, float(event.value) * periodic_bonus)
-                    if extra_pb > 0:
-                        target.attributes.health -= extra_pb
-                        event.value += extra_pb
-                        event.target_health_after = target.attributes.health
-                        self._death(turn, event.group_id, target, caster.actor_id)
-                if (
-                    not target.is_dead
-                    and self.is_boss_trial_battle
-                    and caster.team_index == 0
-                    and target.team_index == 1
-                    and self.encounter.boss_weekly_affix_id == BOSS_AFFIX_WATER
-                ):
-                    extra_water = min(
-                        target.attributes.health,
-                        (event.value * BOSS_AFFIX_WATER_CHARGE_OR_PERIODIC_DAMAGE_BONUS_PCT) // 100,
-                    )
-                    if extra_water > 0:
-                        target.attributes.health -= extra_water
-                        event.value += extra_water
-                        event.target_health_after = target.attributes.health
-                        self._death(turn, event.group_id, target, caster.actor_id)
-            if rule.buff_type in (50, 51) and self.is_boss_trial_battle and target.team_index == 1 and not target.is_dead:
-                vuln_pct = 0
-                exp = self.encounter.exposed_actors.get(target.actor_id)
-                if exp is not None and exp[1] >= self.round_index:
-                    vuln_pct += exp[0]
-                if target.is_boss and self.encounter.boss_phase >= 2:
-                    vuln_pct += 15
-                if vuln_pct > 0:
-                    extra = min(target.attributes.health, (event.value * vuln_pct) // 100)
-                    if extra > 0:
-                        target.attributes.health -= extra
-                        event.value += extra
-                        event.target_health_after = target.attributes.health
-                        self._death(turn, event.group_id, target, caster.actor_id)
-            elif rule.buff_type in (40, 42):
-                self.trial_tracker.record_monster_heal(caster, target, event.value)
-            if (
-                (rule.buff_type in (50, 51) or rule.battle_op == BattleEffectOp.PERIODIC_DAMAGE)
-                and target.team_index == 1
-                and event.value > 0
-            ):
-                self._apply_wuxing_periodic_spread(event.source_id, target, event.value, turn, event.group_id)
-
     def _fill_default_actions(self) -> None:
         self.scripts.fill()
         if self.monster_ai.active:
@@ -2771,23 +3067,31 @@ class TurnEngine:
             if not _active(actor) or actor.actor_id in self.pending:
                 continue
             default = None
-            if actor.actor_type == _MONSTER:
+            if actor.actor_id == self.encounter.protected_guard_actor_id:  # 受保护护卫只防御保命
+                default = self.protocol.message("BattleAction", action_type=_DEFEND)
+            elif actor.actor_type == _MONSTER:
                 default = choose_monster_action(self, actor)
-            elif actor.actor_type == _PET and actor.skill_table_ids:
-                target = next((other for other in self.actors.values() if self._enemy(actor, other)), None)
-                if target is not None:
-                    for skill_id in actor.skill_table_ids:
-                        action = self.protocol.message("BattleAction", action_type=_SKILL, skill_table_id=skill_id,
-                                                       target_id=target.actor_id)
-                        if not self.validate(actor, action):
-                            default = action
-                            break
-            elif actor.actor_type == _PLAYER and actor.is_auto:
-                default = self.skills.auto_action(actor)
+            elif actor.actor_type == _PET:
+                default = self.configured.auto_action(actor) or self._legacy_pet_action(actor)
+            elif actor.is_auto:
+                default = self.configured.auto_action(actor) or self.skills.auto_action(actor)
             fallback_type = _DEFEND if self.configured.is_physical_forbidden(actor) else _ATTACK
             self.pending[actor.actor_id] = (
                 default if default is not None else self.protocol.message("BattleAction", action_type=fallback_type)
             )
+
+    def _legacy_pet_action(self, actor: Message) -> Message | None:
+        """宝宝没有配置化技能可放时，按技能栏顺序对首个敌人放旧技能。"""
+        target = next((other for other in self.actors.values() if self._enemy(actor, other)), None)
+        if target is None:
+            return None
+        for skill_id in actor.skill_table_ids:
+            action = self.protocol.message(
+                "BattleAction", action_type=_SKILL, skill_table_id=skill_id, target_id=target.actor_id,
+            )
+            if not self.validate(actor, action):
+                return action
+        return None
 
     def _sort_key(self, actor: Message) -> tuple[int, int, int]:
         action = self.pending.get(actor.actor_id)
@@ -2810,29 +3114,20 @@ class TurnEngine:
     def _execute(self, turn: Message, group: int, actor: Message, action: Message) -> None:
         if self.configured.execute_prepared_cast_if_ready(actor, turn, group):
             return
-        if (
-            self.effects.has(actor, STUN, FREEZE)
-            or self.configured.has_state(actor, BattleStateKind.FREEZE)
-            or self.configured.has_state(actor, BattleStateKind.SLEEP)
-        ):
+        if self.configured.execute_control(actor, action, turn, group) or self.effects.has(actor, STUN, FREEZE):
             return
         if action.action_type == _DEFEND:
-            actor.is_defending = True
-            self._event(turn, group, 9, actor, actor)
-            if actor.HasField("equipment_effects"):
-                self.equipment_effects.on_defend(actor, self.round_index, turn, group)
-            affix_mana_bps = SeasonBattleRules.defend_bonus_mana_regen_bps(self.active_season_weekly_affix_id)
-            if affix_mana_bps > 0 and actor.max_mana > 0 and actor.attributes.mana < actor.max_mana:
-                entry_max_mana = actor.entry_max_mana or actor.max_mana
-                gain = min(actor.max_mana - actor.attributes.mana, floor_bps(entry_max_mana, affix_mana_bps))
-                if gain > 0:
-                    actor.attributes.mana += gain
-                    self._event(
-                        turn, group, 14, actor, actor,
-                        value=gain, mana_delta=gain,
-                        target_health_after=actor.attributes.health,
-                        target_mana_after=actor.attributes.mana,
-                    )
+            self._defend(turn, group, actor)
+            return
+        if action.action_type == _CAPTURE:
+            self._capture(turn, group, actor, action.target_id)
+            return
+        if action.action_type == _RECALL_PET:
+            pet = self._recallable_pet(actor, action.target_id)
+            if pet is not None:  # 归队当回合不插入行动
+                pet.fled = False
+                pet.withdraw_until_round = 0
+                self._event(turn, group, 19, actor, pet, success=True, target_health_after=pet.attributes.health)
             return
         if action.action_type == _SUMMON_PET:
             self.execute_summon_pet(actor, int(getattr(action, "summon_pet_id", 0)), turn, group)
@@ -2859,121 +3154,29 @@ class TurnEngine:
             self._use_item(turn, group, actor, action)
             return
         if action.action_type == _SKILL:
-            self._execute_skill_with_dropin(turn, group, actor, action)
+            self.skills.execute(actor, action, turn, group)
             return
         if action.action_type == _ATTACK:
-            if (
-                self.configured.has_state(actor, BattleStateKind.SEAL_PHYSICAL)
-                or self.configured.is_physical_forbidden(actor)
-            ):
-                return
             self._attack_target(turn, group, actor, action.target_id)
 
-    def _execute_skill_with_dropin(self, turn: Message, group: int, actor: Message, action: Message) -> None:
-        """执行技能并接入装备减耗、治疗增幅、法宝触发与试炼志事件追踪。"""
-        event_start = len(turn.events)
-        rule = self.skills.rules.get(action.skill_table_id)
-        is_legacy_skill = rule is not None and rule.battle_model != 1
-        legacy_free_first = is_legacy_skill and self.is_wuxing_free_first_cast(actor)
-        discount_saved = 0
-        original_cost = 0
-        borrowed_mana = 0
-        if legacy_free_first:
-            original_cost = mana_cost(actor, rule)
-            if original_cost > actor.attributes.mana:
-                borrowed_mana = original_cost - actor.attributes.mana
-                actor.attributes.mana += borrowed_mana
-        elif (
-            rule is not None
-            and actor.HasField("equipment_effects")
-            and actor.equipment_effects.mana_reduction_bps
-        ):
-            original_cost = mana_cost(actor, rule)
-            discounted_cost = self.equipment_effects.discount_skill_mana(actor, rule, original_cost)
-            discount_saved = max(0, original_cost - discounted_cost)
-            if discount_saved > 0 and discounted_cost <= actor.attributes.mana < original_cost:
-                borrowed_mana = original_cost - actor.attributes.mana
-                actor.attributes.mana += borrowed_mana
-
-        self.skills.execute(actor, action, turn, group)
-
-        if legacy_free_first:
-            self.mark_wuxing_free_first_cast_used(actor)
-            if original_cost > 0:
-                mana_indices = [
-                    idx for idx in range(event_start, len(turn.events))
-                    if turn.events[idx].event_type == 14
-                    and turn.events[idx].source_id == actor.actor_id
-                    and turn.events[idx].target_id == actor.actor_id
-                    and turn.events[idx].mana_delta < 0
-                ]
-                if mana_indices:
-                    spent_actual = abs(turn.events[mana_indices[0]].mana_delta)
-                    refund = spent_actual - borrowed_mana
-                    if refund > 0:
-                        actor.attributes.mana = min(actor.max_mana, actor.attributes.mana + refund)
-                    elif refund < 0:
-                        actor.attributes.mana = max(0, actor.attributes.mana + refund)
-                    del turn.events[mana_indices[0]]
-                elif borrowed_mana > 0:
-                    actor.attributes.mana = max(0, actor.attributes.mana - borrowed_mana)
-        elif discount_saved > 0:
-            mana_events = [
-                ev for ev in turn.events[event_start:]
-                if ev.event_type == 14 and ev.source_id == actor.actor_id and ev.target_id == actor.actor_id and ev.mana_delta < 0
-            ]
-            if mana_events:
-                refund = discount_saved - borrowed_mana
-                if refund > 0:
-                    actor.attributes.mana = min(actor.max_mana, actor.attributes.mana + refund)
-                elif refund < 0:
-                    actor.attributes.mana = max(0, actor.attributes.mana + refund)
-                discounted_actual = max(1, abs(mana_events[0].mana_delta) - discount_saved)
-                mana_events[0].value = discounted_actual
-                mana_events[0].mana_delta = -discounted_actual
-                mana_events[0].target_mana_after = actor.attributes.mana
-            elif borrowed_mana > 0:
-                actor.attributes.mana = max(0, actor.attributes.mana - borrowed_mana)
-
-        new_events = list(turn.events[event_start:])
-        first_heal = True
-        legacy_extend_ctrl = is_legacy_skill and actor.team_index == 0 and self.has_realm_boon(BOON_WATER_EXTEND_CONTROL)
-        for event in new_events:
-            if event.event_type == 4 and event.value > 0:
-                target = self.actors.get(event.target_id)
-                if target is not None:
-                    self.equipment_effects.amplify_heal_event(
-                        actor, target, event, self.round_index, turn, group,
-                        is_primary_first_hit=(first_heal and event.skill_table_id == action.skill_table_id),
-                    )
-                    first_heal = False
-                    self.mark_wuxing_heal_shield_empowered(target)
-                    self.trial_tracker.record_effective_contribution(actor)
-                    self.trial_tracker.record_monster_heal(actor, target, event.value)
-            elif event.event_type == 5 and legacy_extend_ctrl and self._is_hard_control_buff(event.buff_table_id):
-                target = self.actors.get(event.target_id)
-                if target is not None and target.team_index != 0:
-                    for b_entry in reversed(target.buffs):
-                        if b_entry.buff_table_id == event.buff_table_id and b_entry.remain_rounds > 0:
-                            b_entry.remain_rounds += 1
-                            break
-            elif event.event_type == 15 and legacy_extend_ctrl and self._is_hard_control_buff(event.buff_table_id):
-                target = self.actors.get(event.target_id)
-                if target is not None and target.team_index != 0:
-                    self.boon_runtime.vulnerable_until_round[target.actor_id] = self.round_index + 2
-            elif event.event_type == 6:
-                target = self.actors.get(event.target_id)
-                if target is not None:
-                    if target.team_index != actor.team_index and target.actor_type == _MONSTER:
-                        self.trial_tracker.record_guard_stance_dispelled(event.buff_table_id)
-                        self.trial_tracker.record_effective_contribution(actor)
-                    elif target.team_index == actor.team_index and actor.actor_type == _PLAYER:
-                        self.trial_tracker.record_anti_control_or_season_skill(actor)
+    def _defend(self, turn: Message, group: int, actor: Message, *, with_equipment: bool = True) -> None:
+        """进入防御；混乱时被迫的防御不触发防御类法宝（`with_equipment` 为假），赛季回蓝照发。"""
+        actor.is_defending = True
+        event = self._event(turn, group, 9, actor, actor)
+        affix_mana_bps = SeasonBattleRules.defend_bonus_mana_regen_bps(self.active_season_weekly_affix_id)
+        missing = actor.max_mana - actor.attributes.mana
+        if affix_mana_bps > 0 and missing > 0:  # 灵息充盈周：回蓝量写在防御事件的 value 里，不另发法力事件
+            event.value = min(missing, self.water_resonance_mana_regen(
+                actor, max(1, floor_bps(actor.max_mana, affix_mana_bps)),
+            ))
+            actor.attributes.mana += event.value
+        if with_equipment and actor.HasField("equipment_effects"):
+            self.equipment_effects.on_defend(actor, self.round_index, turn, group)
 
     def _attack_target(self, turn: Message, group: int, actor: Message, target_id: int) -> None:
         target = self._target(actor, target_id)
         if target is not None:
-            self._basic_attack(turn, group, actor, target)
+            self._basic_attack(turn, group, actor, target, primary=target_id in (0, target.actor_id))
 
     def _use_item(self, turn: Message, group: int, actor: Message, action: Message) -> None:
         target_id = action.target_id
@@ -2983,51 +3186,37 @@ class TurnEngine:
             target_id = actor.actor_id
         rule = self.item_rules[action.item_table_id]
         target = self.actors.get(target_id, actor)
-        old_health, old_mana = target.attributes.health, target.attributes.mana
-        raw_heal = float(rule.heal_health)
-        if self.active_leyline == TOURNAMENT_LEYLINE_WOOD:
-            raw_heal *= 110.0 / 100.0
-        support_bonus_pct = self.wuxing_support_bonus_pct(actor)
-        if support_bonus_pct > 0:
-            raw_heal *= (100.0 + support_bonus_pct) / 100.0
-        if self.escalation_stacks > 0:
-            raw_heal *= self.escalation_support_pct / 100.0
-        healed_hp = landed_heal(target, raw_heal)
-        target.attributes.health = old_health + healed_hp
-        if healed_hp > 0:
-            self.mark_wuxing_heal_shield_empowered(target)
-        target.attributes.mana = old_mana + min(rule.heal_mana, max(0, target.max_mana - old_mana))
+        healed = self.configured._apply_heal(target, float(rule.heal_health))
+        restored_mana = min(
+            max(0, target.max_mana - target.attributes.mana), self.water_resonance_mana_regen(target, rule.heal_mana),
+        )
+        target.attributes.mana += restored_mana
         item = next(entry for entry in self.items[actor.actor_id]
                     if entry.item_table_id == action.item_table_id and entry.count)
         item.count -= 1
         self.items_used[actor.actor_id] += 1
         self.items_consumed.setdefault(actor.actor_id, Counter())[action.item_table_id] += 1
-        mana_delta = target.attributes.mana - old_mana
         event = self._event(turn, group, 10, actor, target, item_table_id=action.item_table_id,
-                            value=(target.attributes.health - old_health) or mana_delta,
+                            value=healed or restored_mana,
                             target_health_after=target.attributes.health, target_mana_after=target.attributes.mana)
         if rule.heal_mana:
-            event.mana_delta = mana_delta
+            event.mana_delta = restored_mana
 
-    def _basic_attack(self, turn: Message, group: int, actor: Message, target: Message, hit_kind: int = 0) -> None:
-        rule = BattleSkill(10, physical=True)
-        events_before = len(turn.events)
-        self._event(turn, group, 1, actor, target, hit_kind=hit_kind)
-        self._damage(turn, group, actor, target, rule, hit_kind=hit_kind)
-        if hit_kind == 0 and _active(actor) and _active(target) and self.rng.percent(actor.combat.combo_rate):
-            self._damage(turn, group, actor, target, rule, hit_kind=1, hit_index=1)
+    def _basic_attack(self, turn: Message, group: int, actor: Message, target: Message, *, primary: bool = True) -> None:
+        self._event(turn, group, 1, actor, target)
+        begin = len(turn.events)
+        if not self._basic_attack_hit(turn, group, actor, target, primary=primary):
+            # 整段被护盾接住也算打出去了，单次物理攻击标记照花；被闪避、打在冰冻目标上则留着。
+            if _active(actor) and self.configured.inspect_direct_strike(turn, begin, actor.actor_id, 0)[0]:
+                self.configured.consume_one_shot_attack_modifiers(actor, 1, turn, group)
+            return
+        if _active(actor) and _active(target) and self.rng.percent(actor.combat.combo_rate):
+            self._basic_attack_hit(turn, group, actor, target, hit_kind=1)
         # 单次物理攻击标记覆盖整次普攻行动（含连击），行动末一次性消耗。
-        if hit_kind == 0 and _active(actor):
+        if _active(actor):
             self.configured.consume_one_shot_attack_modifiers(actor, 1, turn, group)
-            landed_normal = any(
-                ev.event_type == 3 and ev.source_id == actor.actor_id and ev.target_id == target.actor_id and ev.value > 0
-                for ev in turn.events[events_before:]
-            )
-            if landed_normal and _active(target):
-                self.configured.trigger_buffs(actor, target, BattleTrigger.AFTER_BASIC, 1, turn, group)
         if (
-            hit_kind == 0
-            and _active(actor)
+            _active(actor)
             and _active(target)
             and not self.effects.has(target, STUN, FREEZE)
             and not self.configured.has_state(target, BattleStateKind.FREEZE)
@@ -3036,38 +3225,74 @@ class TurnEngine:
             and self.rng.percent(target.combat.counter_rate)
         ):
             self._group += 1
-            self._basic_attack(turn, self._group, target, actor, hit_kind=2)
+            self._event(turn, self._group, 1, target, actor, hit_kind=2)
+            self._basic_attack_hit(turn, self._group, target, actor, hit_kind=2)
 
-    def _damage_before_critical(self, actor: Message, target: Message, rule: BattleSkill, base: float) -> float:
-        if base <= 0 or not isfinite(base):
-            return 0.0
-        damage_kind = rule.damage_kind
-        attack = (
-            self.configured.effective_physical_attack(actor)
-            if damage_kind == 1
-            else self.configured.effective_magic_attack(actor)
-            if damage_kind == 0
-            else 0
+    def _basic_attack_hit(
+        self, turn: Message, group: int, actor: Message, target: Message, *, hit_kind: int = 0, primary: bool = False,
+    ) -> bool:
+        """普攻的一段（首段、连击、反击），返回后续连击与反击是否还能判（对照 `ResolveBasicAttackHit`）。"""
+        combo = int(hit_kind == 1)
+        damage, critical = self._roll_damage(
+            actor, target, BattleSkill(10, physical=True), 10, scale=0.5 if combo else 1.0,
         )
+        if hit_kind == 0:  # 连击与反击不消费「下一次普攻」，免得本次行动刚挂上就用掉
+            damage = self.effects.trigger_next_basic_attack(actor, target, damage, turn, group)
+        ctx = EffectContext(
+            origin=BattleDamageOrigin.MIRROR if hit_kind == 2 else BattleDamageOrigin.DIRECT,
+            primary_target_id=target.actor_id if primary else 0, hit_index=combo, hit_ordinal=combo, critical=critical,
+        )
+        dealt = self._resolve_damage(turn, group, actor, target, damage, 1, ctx, hit_kind=hit_kind)
+        self.encounter.apply_breaker_sunder_on_basic_hit(actor, target, dealt, hit_kind, turn, group)
+        if dealt > 0 and hit_kind == 0 and _active(actor):
+            self.configured.trigger_buffs(
+                actor, target, BattleTrigger.AFTER_BASIC, 1, replace(ctx, actual_damage=dealt), turn, group,
+            )
+        if hit_kind != 2:
+            self._try_reflect(turn, group, actor, target, dealt, combo)
+        return dealt > 0
+
+    def _try_reflect(
+        self, turn: Message, group: int, actor: Message, target: Message, dealt: int, hit_index: int,
+    ) -> None:
+        """受击方按反震率把实际扣血的一半弹回去；条件都满足才掷骰，不白耗随机数。"""
+        if dealt <= 0 or not _active(actor) or not _active(target) or not self.rng.percent(target.combat.reflect_rate):
+            return
+        self._resolve_damage(
+            turn, group, target, actor, float(max(1, (dealt + 1) // 2)), 1,
+            EffectContext(origin=BattleDamageOrigin.REFLECT, hit_index=hit_index), hit_kind=3,
+        )
+
+    def _damage_before_critical(
+        self, actor: Message, target: Message, rule: BattleSkill, base: float, *, attack: int | None = None,
+    ) -> float:
+        """掷骰之前就能算定的伤害：攻防抗性、对人战系数、灵脉、周词缀与五行加减（对照 `DamageBeforeCriticalRoll`）。"""
+        damage_kind = rule.damage_kind
+        if attack is None:
+            attack = (
+                self.configured.effective_physical_attack(actor)
+                if damage_kind == 1
+                else self.configured.effective_magic_attack(actor)
+                if damage_kind == 0
+                else 0
+            )
         resist_bonus = target.combat.physical_resist if damage_kind == 1 else target.combat.magic_resist if damage_kind == 0 else 0
         resistance = min(100, target.attributes.resistance + resist_bonus) / 100
         level_factor = 360 + 120 * min(85, max(1, target.level))
-        eff_def = self.configured.effective_defense(target)
+        armor, defense = target.attributes.armor, self.configured.effective_defense(target)
         penetration = max(0.0, min(0.5, self.configured.modifier(actor, BattleModifier.DEFENSE_PENETRATION)))
-        defense = (float(target.attributes.armor) + float(eff_def)) * (1.0 - penetration)
-        ratio = max(1.0 - 0.60, level_factor / (defense + level_factor) * (1 - resistance))
+        if penetration > 0.0:
+            armor, defense = int(armor * (1.0 - penetration)), int(defense * (1.0 - penetration))
+        ratio = max(1.0 - 0.60, level_factor / (float(armor) + float(defense) + level_factor) * (1 - resistance))
         multiplier = rule.attack_multiplier
         if not isfinite(multiplier) or multiplier < 0:
             multiplier = 0.0
-        raw = base * (1 + float(actor.attributes.strength) * 0.1) + float(attack) * multiplier
-        if not isfinite(raw) or raw <= 0:
-            return 0.0
-        damage = raw * ratio
-        if target.HasField("equipment_effects"):
-            damage = self.equipment_effects.apply_equipment_resist(
-                target, damage, damage_kind, eff_def,
-            )
-        damage = damage * (1.0 if self.pve else 0.3)
+        raw = 0.0  # 没有基础伤害就是纯辅助技能，攻击再高也不变成伤害
+        if isfinite(base) and base > 0:
+            raw = base * (1 + float(actor.attributes.strength) * 0.1) + float(attack) * multiplier
+        damage = raw * ratio if isfinite(raw) and raw > 0 else 0.0
+        damage = self.equipment_effects.apply_equipment_resist(target, damage, damage_kind, armor, defense)
+        damage = damage * (1.0 if self.pve else PVP_DAMAGE_SCALE)
         leyline = self.active_leyline
         if leyline == TOURNAMENT_LEYLINE_METAL:
             damage *= 104.0 / 100.0
@@ -3075,7 +3300,65 @@ class TurnEngine:
             damage *= 106.0 / 100.0
         elif leyline == TOURNAMENT_LEYLINE_EARTH:
             damage *= 95.0 / 100.0
+        if self.active_season_weekly_affix_id:  # 周环境词缀：开局两回合减伤、打无盾目标增伤
+            open_guard_pct = SeasonBattleRules.opening_guard_damage_reduce_pct(
+                self.active_season_weekly_affix_id, self.round_index,
+            )
+            if open_guard_pct > 0:
+                damage *= (100.0 - open_guard_pct) / 100.0
+            sharp_pct = SeasonBattleRules.sharp_tempo_damage_bonus_pct(
+                self.active_season_weekly_affix_id, self.has_any_active_shield(target),
+            )
+            if sharp_pct > 0:
+                damage *= (100.0 + sharp_pct) / 100.0
+        bonus_pct = self._wuxing_damage_bonus_pct(actor, target)
+        if bonus_pct > 0:
+            damage *= (100.0 + bonus_pct) / 100.0
+        if actor.team_index == 0 and self.has_realm_boon(BOON_EARTH_SHIELD_STRIKE):
+            shield = self.shield_totals_of(actor)[0]
+            if shield > 0:
+                damage += float(min(BOON_SHIELD_ATTACK_BONUS_CAP, max(1, (shield * 25) // 100)))
+        reduce_pct = 0
+        if target.team_index in (0, 1):
+            reduce_pct += formation_of(self.team_formation_ids[target.team_index]).damage_taken_reduce_pct
+        if target.team_index == 0 and self.tower_context is not None:
+            reduce_pct += self.tower_sigil_bonuses.damage_taken_reduce_pct
+        if reduce_pct > 0:
+            damage *= (100.0 - min(80, reduce_pct)) / 100.0
         return damage
+
+    def _wuxing_damage_bonus_pct(self, actor: Message, target: Message) -> int:
+        """出手方的五行增伤合计：阵法与克制、人宠相生、幻境符印与奇策；402 只给单体，在首领规则那一步单独乘。"""
+        bonus, is_pet, boons = 0, actor.actor_type == _PET, self.boon_runtime
+        if actor.team_index in (0, 1):
+            formation_id = self.team_formation_ids[actor.team_index]
+            formation = formation_of(formation_id)
+            bonus += formation.damage_bonus_pct + (formation.pet_damage_bonus_pct if is_pet else 0)
+            if target.team_index in (0, 1):
+                bonus += formation_counter_bonus_pct(formation_id, self.team_formation_ids[target.team_index])
+        if actor.actor_id in self.synergy_active_actor_ids:
+            bonus += WUXING_SYNERGY_BONUS_PCT
+        if actor.team_index == 0 and self.tower_context is not None:
+            sigils = self.tower_sigil_bonuses
+            bonus += sigils.damage_pct + (sigils.pet_damage_pct if is_pet else 0)
+            if self.round_index <= 3:
+                bonus += sigils.first3_rounds_damage_pct
+            if sigils.shield_break_bonus_pct > 0 and self.has_any_active_shield(target):
+                bonus += sigils.shield_break_bonus_pct
+            if self.has_realm_boon(BOON_METAL_FIRST_PIERCE) and actor.actor_id not in boons.first_attack_used_this_round:
+                bonus += 35
+            if self.has_realm_boon(BOON_WOOD_HEAL_EMPOWER) and actor.actor_id in boons.heal_shield_empowered_actors:
+                bonus += 20
+            if self.has_realm_boon(BOON_FIRE_LOW_HP_FURY) and actor.max_health > 0:
+                hp_pct = (actor.attributes.health * 100) // actor.max_health
+                if hp_pct < 60:
+                    bonus += ((60 - hp_pct) * 35) // 60
+        if self.is_wuxing_realm_v2:
+            if boons.vulnerable_until_round.get(target.actor_id, 0) >= self.round_index:
+                bonus += 18
+            if boons.armor_broken_until_round.get(target.actor_id, 0) >= self.round_index:
+                bonus += 15
+        return bonus
 
     def _critical_chance(self, actor: Message, rule: BattleSkill) -> float:
         kind = rule.damage_kind
@@ -3106,12 +3389,30 @@ class TurnEngine:
         return self._damage_before_critical(actor, target, rule, base) * (1 + self._critical_chance(actor, rule))
 
     def _damage(self, turn: Message, group: int, actor: Message, target: Message, rule: BattleSkill,
-                *, skill_id: int = 0, hit_kind: int = 0, hit_index: int = 0,
-                base: float | None = None, rank: int = 0,
-                is_multi_target: bool = False, is_primary_target: bool = True,
-                is_primary_focus: bool = False, damage_scale: float = 1.0,
-                damage_origin: int = 0, paid_mana: int = 0) -> None:
-        damage = self._damage_before_critical(actor, target, rule, rule.base_damage if base is None else base)
+                *, skill_id: int = 0, hit_index: int = 0, base: float | None = None, rank: int = 0,
+                is_multi_target: bool = False, primary_target_id: int = 0, attack: int | None = None) -> int:
+        """旧技能、职业技能与首领重击的一段直接伤害，返回实际扣血。"""
+        damage, critical = self._roll_damage(
+            actor, target, rule, rule.base_damage if base is None else base, rank=rank, attack=attack,
+        )
+        return self._resolve_damage(
+            turn, group, actor, target, damage, rule.damage_kind,
+            EffectContext(
+                skill_id=skill_id, rank=rank, primary_target_id=primary_target_id, hit_index=hit_index,
+                critical=critical, is_multi_target=is_multi_target,
+            ),
+        )
+
+    def pvp_skill_damage_factor(self, rule: BattleSkill | None) -> float:
+        """技能表 pvp_damage_pct 折成的倍数：只在对人战生效，0 或没有技能行为 1。"""
+        return rule.pvp_damage_pct / 100.0 if not self.pve and rule is not None and rule.pvp_damage_pct else 1.0
+
+    def _roll_damage(
+        self, actor: Message, target: Message, rule: BattleSkill, base: float, *, rank: int = 0, scale: float = 1.0,
+        attack: int | None = None,
+    ) -> tuple[float, bool]:
+        """掷暴击并算出一段攻击的出手伤害，返回（伤害, 是否暴击）；增减伤、护盾与加时在 `_resolve_damage`。"""
+        damage = self._damage_before_critical(actor, target, rule, base, attack=attack)
         critical_rate = self._critical_chance(actor, rule)
         if (
             self.is_boss_trial_battle
@@ -3127,198 +3428,136 @@ class TurnEngine:
             if actor.team_index == 0 and self.tower_context is not None and self.tower_sigil_bonuses.crit_damage_pct > 0:
                 crit_mult += self.tower_sigil_bonuses.crit_damage_pct / 100.0
             damage *= crit_mult
-        damage *= rank_factor(rank)
-        if damage_scale != 1.0:
-            damage *= damage_scale
-        if hit_kind == 1:
+        return damage * rank_factor(rank) * scale * self.pvp_skill_damage_factor(rule), critical
+
+    def _resolve_damage(
+        self, turn: Message, group: int, source: Message, target: Message, damage: float, damage_kind: int,
+        ctx: EffectContext, *, hit_kind: int = 0,
+    ) -> int:
+        """结算一段伤害：闪避、增减伤、首领规则、护盾、扣血与触发，返回实际扣血（对照 `ResolveConfiguredDamage`）。"""
+        if not _active(target) or self.configured.has_state(target, BattleStateKind.FREEZE):
+            return 0
+        origin = ctx.origin
+        strike = origin in DIRECT_DAMAGE_ORIGINS
+        # 出手方主动打出的那一段（反击记作 MIRROR）：首领规则、五行派生与试炼统计只认它。
+        direct_primary = origin == BattleDamageOrigin.DIRECT
+        if strike:
+            dodge = max(0.0, min(0.75, self.configured.modifier(target, BattleModifier.EVASION)))
+            if dodge > 0.0 and self.rng.unit() < dodge:
+                self._event(turn, group, 12, source, target, skill_table_id=ctx.skill_id, hit_index=ctx.hit_index,
+                            target_health_after=target.attributes.health)
+                if origin == BattleDamageOrigin.DIRECT:
+                    self.configured.trigger_buffs(
+                        target, source, BattleTrigger.AFTER_DODGE, damage_kind, ctx, turn, group,
+                    )
+                return 0
+            damage = self.configured.scale_direct_damage(source, target, damage, damage_kind, ctx, hit_kind, turn, group)
+        elif origin == BattleDamageOrigin.PERIODIC:
+            damage *= max(0.0, 1.0 + self.configured.modifier(source, BattleModifier.PERIODIC_DAMAGE_BONUS))
+        if self.effects.has(target, BUFF_TYPE_INVINCIBILITY):
+            damage = 0.0
+        if target.is_defending and origin not in (BattleDamageOrigin.REFLECT, BattleDamageOrigin.REDIRECT):
             damage *= 0.5
-        if is_primary_focus:
-            damage *= PVP_PRIMARY_FOCUS_NUM / PVP_PRIMARY_FOCUS_DEN
-        if hit_kind != 3:
-            typed_out = self.configured.modifier(
-                actor,
-                BattleModifier.OUTGOING_PHYSICAL_DAMAGE if rule.damage_kind == 1 else BattleModifier.OUTGOING_MAGIC_DAMAGE,
-            )
-            one_shot_out = (
-                self.configured.modifier(
-                    actor,
-                    BattleModifier.NEXT_PHYSICAL_ATTACK if rule.damage_kind == 1 else BattleModifier.NEXT_MAGIC_ATTACK,
-                )
-                if damage_origin == 0
-                else 0.0
-            )
-            out_bonus = (
-                self.configured.modifier(actor, BattleModifier.OUTGOING_DAMAGE)
-                + self.configured.modifier(actor, BattleModifier.SELF_GROWING_DIRECT_DAMAGE)
-                + typed_out
-                + one_shot_out
-            )
-            if out_bonus != 0.0:
-                damage *= max(0.0, 1.0 + out_bonus)
-            in_bonus = self.configured.modifier(target, BattleModifier.INCOMING_DAMAGE) + self.configured.hit_vulnerability_bonus(target)
-            if in_bonus != 0.0:
-                damage *= max(0.0, 1.0 + in_bonus)
-            # 赛季周词缀：首两回合减伤（3）与无盾增伤（4）
-            if self.active_season_weekly_affix_id:
-                open_guard_pct = SeasonBattleRules.opening_guard_damage_reduce_pct(
-                    self.active_season_weekly_affix_id, self.round_index,
-                )
-                if open_guard_pct > 0:
-                    damage *= (100.0 - open_guard_pct) / 100.0
-                sharp_pct = SeasonBattleRules.sharp_tempo_damage_bonus_pct(
-                    self.active_season_weekly_affix_id, self.has_any_active_shield(target),
-                )
-                if sharp_pct > 0:
-                    damage *= (100.0 + sharp_pct) / 100.0
-            # 五行阵法 / 阵法克制环 / 人宠五行相生 / 五行幻境符印直伤与受击减伤修正。
-            wuxing_out_pct = 0
-            if actor.team_index in (0, 1):
-                atk_fid = self.team_formation_ids[actor.team_index]
-                atk_form = formation_of(atk_fid)
-                wuxing_out_pct += atk_form.damage_bonus_pct
-                if actor.actor_type == _PET:
-                    wuxing_out_pct += atk_form.pet_damage_bonus_pct
-                if target.team_index in (0, 1) and target.team_index != actor.team_index:
-                    wuxing_out_pct += formation_counter_bonus_pct(atk_fid, self.team_formation_ids[target.team_index])
-            if actor.actor_id in self.synergy_active_actor_ids:
-                wuxing_out_pct += WUXING_SYNERGY_BONUS_PCT
-            if actor.team_index == 0 and self.tower_context is not None:
-                sb = self.tower_sigil_bonuses
-                wuxing_out_pct += sb.damage_pct
-                if actor.actor_type == _PET:
-                    wuxing_out_pct += sb.pet_damage_pct
-                if self.round_index <= 3:
-                    wuxing_out_pct += sb.first3_rounds_damage_pct
-                if not is_multi_target:
-                    wuxing_out_pct += sb.single_target_damage_pct
-                if sb.shield_break_bonus_pct > 0 and self.has_any_active_shield(target):
-                    wuxing_out_pct += sb.shield_break_bonus_pct
-                if self.has_realm_boon(BOON_METAL_FIRST_PIERCE) and actor.actor_id not in self.boon_runtime.first_attack_used_this_round:
-                    wuxing_out_pct += 35
-                if self.has_realm_boon(BOON_WOOD_HEAL_EMPOWER) and actor.actor_id in self.boon_runtime.heal_shield_empowered_actors:
-                    wuxing_out_pct += 20
-                if self.has_realm_boon(BOON_FIRE_LOW_HP_FURY) and actor.max_health > 0:
-                    hp_pct = (actor.attributes.health * 100) // actor.max_health
-                    if hp_pct < 60:
-                        wuxing_out_pct += ((60 - hp_pct) * 35) // 60
-            if self.is_wuxing_realm_v2:
-                if self.boon_runtime.vulnerable_until_round.get(target.actor_id, 0) >= self.round_index:
-                    wuxing_out_pct += 18
-                if self.boon_runtime.armor_broken_until_round.get(target.actor_id, 0) >= self.round_index:
-                    wuxing_out_pct += 15
-            if wuxing_out_pct > 0:
-                damage *= (100.0 + wuxing_out_pct) / 100.0
-            if actor.team_index == 0 and self.has_realm_boon(BOON_EARTH_SHIELD_STRIKE):
-                cur_shield = self.current_total_shield_of(actor)
-                if cur_shield > 0:
-                    shield_bonus = min(BOON_SHIELD_ATTACK_BONUS_CAP, max(1, (cur_shield * 25) // 100))
-                    damage += float(shield_bonus)
-            wuxing_reduce_pct = 0
-            if target.team_index in (0, 1) and target.team_index != actor.team_index:
-                wuxing_reduce_pct += formation_of(self.team_formation_ids[target.team_index]).damage_taken_reduce_pct
-                if target.team_index == 0 and self.tower_context is not None:
-                    wuxing_reduce_pct += self.tower_sigil_bonuses.damage_taken_reduce_pct
-            if wuxing_reduce_pct > 0:
-                damage *= max(0.1, (100.0 - wuxing_reduce_pct) / 100.0)
-        if actor.actor_type == _PET and actor.HasField("pet_cultivation"):
-            damage = self.pet_support.apply_pet_damage_bonus(
-                actor, damage, rule.damage_kind, is_direct=(hit_kind != 3), hit_kind=hit_kind,
-            )
-        extra_bonus = self.equipment_effects.actor_bonus(actor.actor_id)
-        if extra_bonus is not None and extra_bonus.damage_bonus_bps > 0:
-            damage = self.pet_support.apply_bonus(damage, extra_bonus.damage_bonus_bps / 10_000.0)
-        if self.escalation_stacks > 0 and hit_kind != 3:
+        if self.escalation_stacks > 0 and origin != BattleDamageOrigin.REDIRECT:
             damage *= self.escalation_damage_pct / 100.0
+        if origin == BattleDamageOrigin.REFLECT and source.team_index == 0 and self.has_realm_boon(BOON_EARTH_DOUBLE_REFLECT):
+            # 641 镇岳倍反：己方弹回的伤害翻倍，被弹的一方挂 2 回合破甲
+            damage *= 2.0
+            self.boon_runtime.armor_broken_until_round[target.actor_id] = self.round_index + 2
 
-        shield_cap_before = self.current_total_shield_of(target)
-        had_shield_before = shield_cap_before > 0
-        splash_reduced = False
-        if self.encounter.has_active_damage_modifiers:
-            scaled_dmg = damage * (0.5 if target.is_defending else 1.0)
-            remaining = ceil(scaled_dmg) if (scaled_dmg > 0 and isfinite(scaled_dmg)) else 0
-            remaining, splash_reduced = self.encounter.apply_encounter_damage_modifiers(
-                actor, target, remaining, rule.damage_kind, hit_kind != 2, turn, group,
-                is_multi_target_skill=is_multi_target, is_primary_target=is_primary_target,
+        capacity_before, barrier_before = self.shield_totals_of(target)[1], self.encounter.boss_barrier_shield
+        remaining, splash_reduced = self.encounter.apply_encounter_damage_modifiers(
+            source, target, rounded_damage(damage), damage_kind, direct_primary, turn, group,
+            is_multi_target_skill=ctx.is_multi_target,
+            is_primary_target=ctx.primary_target_id in (0, target.actor_id),
+            is_charged_or_periodic=ctx.is_prepared_cast or origin == BattleDamageOrigin.PERIODIC,
+            is_pursuit=origin == BattleDamageOrigin.PURSUIT,
+            hit_index=ctx.hit_index,
+        )
+        # 灵障自带护盾事件与贡献，不进伤害事件的 absorbed
+        barrier_absorbed = barrier_before - self.encounter.boss_barrier_shield
+        absorbed, shield_damage, breakable = 0, remaining, []
+        if strike:
+            remaining, absorbed, shield_damage, breakable = self.configured.resolve_defenses(
+                source, target, remaining, damage_kind, ctx, turn, group,
             )
-            dealt = min(target.attributes.health, remaining)
-        else:
-            dealt = landed_damage(target, damage)
-        if dealt > 0 and (
-            target.HasField("equipment_effects")
-            or self.equipment_effects.actor_bonus(target.actor_id) is not None
-        ):
-            dealt = self.equipment_effects.reduce_damage(
-                actor, target, dealt, self.round_index, turn, group,
-                direct_or_pursuit_or_mirror=(hit_kind != 3),
-            )
-        original_shields = [entry.buff_id for entry in target.buffs if entry.remaining_capacity > 0]
-        buff_absorbed = 0
-        if dealt > 0 and original_shields:
-            dealt, buff_absorbed = self.equipment_effects.absorb_shields(actor, target, dealt, turn, group)
-            if actor.HasField("equipment_effects") and hit_kind == 0 and hit_index == 0:
-                self.equipment_effects.break_shields(
-                    actor, target, dealt + buff_absorbed, rule.damage_kind,
-                    self.round_index, turn, group, original_shields,
-                    skill_id=skill_id, paid_mana=paid_mana,
-                )
-        opening_absorbed = 0
-        if dealt > 0 and self.opening_shield_by_actor:
-            dealt, opening_absorbed = self._absorb_opening_shield(target.actor_id, dealt)
-        absorbed = buff_absorbed + opening_absorbed
-        shield_cap_after = self.current_total_shield_of(target)
-        total_shield_absorbed = max(absorbed, max(0, shield_cap_before - shield_cap_after))
-        shield_broke = had_shield_before and not self.has_any_active_shield(target)
-        if dealt > 0 or opening_absorbed > 0 or not absorbed:
-            self._apply_damage(
-                turn, group, actor, target, dealt, critical=critical, skill_id=skill_id,
-                hit_kind=hit_kind, hit_index=hit_index, absorbed=opening_absorbed,
-                is_splash_reduced=splash_reduced, is_primary_focus=is_primary_focus,
-                damage_origin=damage_origin,
-            )
-        if not skill_id:
-            self.encounter.apply_breaker_sunder_on_basic_hit(actor, target, dealt, hit_kind, turn, group)
-        if (dealt + absorbed) > 0 and hit_kind in (0, 1):
-            self.trial_tracker.record_direct_damage(actor, target, rule.damage_kind, dealt + absorbed)
-            self.encounter.record_player_direct_damage(actor, target, rule.damage_kind, dealt + absorbed)
-        if (dealt + absorbed) > 0 and hit_kind != 3 and damage_origin in (0, 5) and _active(target):
-            self.configured.increment_hit_vulnerability(target, self.round_index, group)
+        remaining = self.equipment_effects.reduce_damage(
+            source, target, remaining, self.round_index, turn, group,
+            direct_or_pursuit_or_mirror=origin in (
+                BattleDamageOrigin.DIRECT, BattleDamageOrigin.PURSUIT, BattleDamageOrigin.MIRROR,
+            ),
+        )
+        remaining, opening_absorbed = self._absorb_opening_shield(target.actor_id, remaining)
+        absorbed += opening_absorbed
+
+        dealt = min(target.attributes.health, remaining)
+        target.attributes.health -= dealt
+        total = dealt + absorbed
+        if total > 0:
+            if direct_primary:
+                self.trial_tracker.record_direct_damage(source, target, damage_kind, total)
+                self.encounter.record_player_direct_damage(source, target, damage_kind, total)
+            self.trial_tracker.record_effective_contribution(source)
+        self._event(
+            turn, group, 3, source, target, value=dealt, absorbed=absorbed, is_critical=ctx.critical,
+            skill_table_id=ctx.skill_id, hit_kind=hit_kind, hit_index=ctx.hit_index, damage_origin=origin,
+            instigator_id=ctx.instigator_id, is_splash_reduced=splash_reduced, is_primary_focus=ctx.is_primary_focus,
+            target_health_after=target.attributes.health, target_mana_after=target.attributes.mana,
+        )
         if dealt > 0:
-            self.equipment_effects.apply_lifesteal(actor, dealt, turn, group)
+            self._wake_sleeping(turn, group, target, ctx.hit_index)
+        # 倒下会清掉剩下的护盾，那不算被打碎：先按倒下前的样子记，活着的再把法宝破盾算进去。
+        capacity_after = self.shield_totals_of(target)[1]
+        self._death(turn, group, target, source.actor_id, ctx.hit_index)
+        if total > 0 and origin in (BattleDamageOrigin.DIRECT, BattleDamageOrigin.PURSUIT) and _active(target):
+            self.configured.increment_hit_vulnerability(target, self.round_index, group)
         if (
-            hit_kind != 3
-            and dealt > 0
-            and self.is_boss_trial_battle
-            and self.encounter.boss_weekly_affix_id == BOSS_AFFIX_FIRE
-            and actor.team_index == 0
-            and target.team_index == 1
-            and _active(target)
-            and target.max_health > 0
-            and self.encounter.is_actor_exposed(target.actor_id)
+            origin == BattleDamageOrigin.DIRECT
+            and ctx.hit_ordinal == 0
+            and ctx.primary_target_id == target.actor_id
         ):
-            fire_burn = min(
-                target.attributes.health,
-                BOSS_AFFIX_FIRE_EXPOSED_BURN_CAP,
-                max(1, (target.max_health * BOSS_AFFIX_FIRE_EXPOSED_BURN_MAX_HP_PCT) // 100),
+            self.equipment_effects.break_shields(
+                source, target, shield_damage, damage_kind, self.round_index, turn, group, breakable,
+                skill_id=ctx.skill_id, paid_mana=ctx.paid_mana,
             )
-            if fire_burn > 0:
-                self._apply_damage(turn, group, actor, target, fire_burn, hit_kind=hit_kind, hit_index=hit_index)
-        if hit_kind not in (2, 3) and (dealt > 0 or total_shield_absorbed > 0) and self.tower_context is not None:
+        if not target.is_dead:
+            capacity_after = self.shield_totals_of(target)[1]
+        broken_capacity = max(0, capacity_before - capacity_after)
+        self.trigger_clutch_shield(target)
+        self.apply_shield_shatter_blast(source, target, broken_capacity, turn, group, ctx.hit_index)
+        if strike:
+            self.equipment_effects.apply_lifesteal(source, dealt, turn, group)
+        if direct_primary:
             self._apply_wuxing_post_direct_hit_effects(
-                turn, group, actor, target, dealt, critical,
-                hit_kind=hit_kind, hit_index=hit_index,
-                shield_absorbed=total_shield_absorbed, shield_broke=shield_broke,
-                broken_shield_cap=shield_cap_before, skill_id=skill_id,
-                is_multi_target=is_multi_target,
+                turn, group, source, target, dealt, ctx.critical, hit_index=ctx.hit_index,
+                shield_absorbed=absorbed + barrier_absorbed, broken_shield_capacity=broken_capacity,
+                skill_id=ctx.skill_id, is_multi_target=ctx.is_multi_target,
             )
-        if not skill_id and hit_kind != 2 and dealt and _active(actor) and _active(target) and self.rng.percent(target.combat.reflect_rate):
-            base_reflected = max(1, (dealt + 1) // 2)
-            if target.team_index == 0 and self.has_realm_boon(BOON_EARTH_DOUBLE_REFLECT):
-                base_reflected *= 2
-                self.boon_runtime.armor_broken_until_round[actor.actor_id] = self.round_index + 2
-            reflected = min(actor.attributes.health, base_reflected)
-            self._apply_damage(turn, group, target, actor, reflected, hit_kind=3, hit_index=hit_index)
+        if origin == BattleDamageOrigin.PERIODIC and target.team_index == 1:
+            self._apply_wuxing_periodic_spread(source.actor_id, target, dealt, turn, group, ctx.hit_index)
+        if dealt > 0:
+            taken = replace(ctx, actual_damage=dealt)
+            if origin in (BattleDamageOrigin.DIRECT, BattleDamageOrigin.REDIRECT) and _active(target):
+                self.configured.trigger_buffs(target, source, BattleTrigger.AFTER_TAKE, damage_kind, taken, turn, group)
+            elif origin == BattleDamageOrigin.PERIODIC and _active(source):
+                self.configured.trigger_buffs(
+                    source, target, BattleTrigger.AFTER_PERIODIC, damage_kind, taken, turn, group,
+                )
+        return dealt
 
-    def _deal_true_proc_damage(self, turn: Message, group: int, source_id: int, dst: Message, dmg: int) -> None:
+    def _wake_sleeping(self, turn: Message, group: int, target: Message, hit_index: int) -> None:
+        """扣到血就打醒昏睡。"""
+        for buff_id in [
+            entry.buff_id for entry in target.buffs
+            if (row := self.effects.rules.get(entry.buff_table_id)) is not None
+            and row.battle_op == BattleEffectOp.CONTROL
+            and row.state_kind == BattleStateKind.SLEEP
+        ]:
+            self.configured.remove_buff(target, buff_id, turn, group, hit_index)
+
+    def _deal_true_proc_damage(
+        self, turn: Message, group: int, source_id: int, dst: Message, dmg: int, hit_index: int = 0,
+    ) -> None:
         """五行幻境 V2 派生真伤结算（直接扣血、产出伤害事件并触发死亡判定）。"""
         if dmg <= 0 or not _active(dst):
             return
@@ -3331,14 +3570,15 @@ class TurnEngine:
             source_id=source_id,
             target_id=dst.actor_id,
             group_id=group,
+            hit_index=hit_index,
             value=applied,
             target_health_after=dst.attributes.health,
             target_mana_after=dst.attributes.mana,
         )
-        self._death(turn, group, dst, source_id)
+        self._death(turn, group, dst, source_id, hit_index)
 
     def _apply_wuxing_periodic_spread(
-        self, source_actor_id: int, victim: Message, dealt: int, turn: Message, group: int,
+        self, source_actor_id: int, victim: Message, dealt: int, turn: Message, group: int, hit_index: int = 0,
     ) -> None:
         """611 毒蔓蔓延：敌方持续伤害跳字向其余存活敌方传染 50%（封顶 1500，受 proc_depth 守卫）。"""
         if (
@@ -3353,7 +3593,7 @@ class TurnEngine:
             for other in self.actors.values():
                 if other.actor_id == victim.actor_id or other.team_index != 1 or not _active(other):
                     continue
-                self._deal_true_proc_damage(turn, group, source_actor_id, other, spread)
+                self._deal_true_proc_damage(turn, group, source_actor_id, other, spread, hit_index)
         finally:
             self.boon_runtime.proc_depth -= 1
 
@@ -3381,8 +3621,8 @@ class TurnEngine:
                         continue
                     if row.buff_type in (50, 51) or row.battle_op == BattleEffectOp.PERIODIC_DAMAGE:
                         tick_val = b.snapshot_value
-                        if tick_val <= 0 and row.health_damage is not None:
-                            tick_val = max(1, int(row.health_damage(enemy.level, enemy.max_health)))
+                        if tick_val <= 0 and row.interval_damage:
+                            tick_val = max(1, int(row.interval_damage))
                         if tick_val > 0:
                             extra = min(U64_MAX, extra + max(1, tick_val // 2))
                 if extra > 0:
@@ -3431,11 +3671,9 @@ class TurnEngine:
         dealt: int,
         is_critical: bool,
         *,
-        hit_kind: int = 0,
         hit_index: int = 0,
         shield_absorbed: int = 0,
-        shield_broke: bool = False,
-        broken_shield_cap: int = 0,
+        broken_shield_capacity: int = 0,
         skill_id: int = 0,
         is_multi_target: bool = False,
     ) -> None:
@@ -3458,10 +3696,10 @@ class TurnEngine:
                 max(1, (target.max_health * sb.crit_burn_max_hp_pct) // 100),
             )
             if burn > 0:
-                self._apply_damage(turn, group, attacker, target, burn, hit_kind=hit_kind, hit_index=hit_index)
+                self._apply_damage(turn, group, attacker, target, burn, hit_index=hit_index)
         # V1 302 玄冰护心：受直接伤害回复 4% 最大法力。
         if dealt > 0 and target.team_index == 0 and sb.on_hit_mana_regen_pct > 0 and _active(target) and target.max_mana > 0:
-            gain = max(1, (target.max_mana * sb.on_hit_mana_regen_pct) // 100)
+            gain = self.water_resonance_mana_regen(target, max(1, (target.max_mana * sb.on_hit_mana_regen_pct) // 100))
             target.attributes.mana = min(target.max_mana, target.attributes.mana + gain)
         # 土系反震（V1 502/503 + V2 641 镇岳倍反 ×2 破甲 + 3 土共鸣护盾承伤亦反震）。
         reflect_base = (dealt + shield_absorbed) if self.has_realm_resonance(WUXING_ELEMENT_EARTH) else dealt
@@ -3481,25 +3719,9 @@ class TurnEngine:
         # 全部 V2 奇策与共鸣派生段均受 proc_depth 守卫（最大深度 1），杜绝循环递归。
         self.boon_runtime.proc_depth += 1
         try:
-            # 642 绝境磐石：每战首次气血跌破 35% 自动获得 25% 最大气血护盾。
-            if (
-                target.team_index == 0
-                and _active(target)
-                and self.has_realm_boon(BOON_EARTH_CLUTCH_SHIELD)
-                and target.max_health > 0
-                and target.attributes.health * 100 < target.max_health * 35
-                and target.actor_id not in self.boon_runtime.emergency_shield_triggered
-            ):
-                self.boon_runtime.emergency_shield_triggered.add(target.actor_id)
-                shield_cap = max(1, (target.max_health * 25) // 100)
-                self.opening_shield_by_actor[target.actor_id] = min(
-                    U64_MAX, self.opening_shield_by_actor.get(target.actor_id, 0) + shield_cap,
-                )
-                self.mark_wuxing_heal_shield_empowered(target)
-
             # 601 破盾返元：击碎敌方任意护盾时返还 50% 最大法力并追加 60% 威力斩击。
             if (
-                shield_broke
+                broken_shield_capacity > 0
                 and attacker.team_index == 0
                 and target.team_index == 1
                 and self.has_realm_boon(BOON_METAL_BREAK_REFUND)
@@ -3509,16 +3731,14 @@ class TurnEngine:
                     refund = max(1, attacker.max_mana // 2)
                     attacker.attributes.mana = min(attacker.max_mana, attacker.attributes.mana + refund)
                 if _active(target):
-                    atk = max(self.configured.effective_physical_attack(attacker), attacker.magic_attack, 1)
-                    self._deal_true_proc_damage(turn, group, attacker.actor_id, target, max(1, (atk * 60) // 100))
-
-            # 631 焚盾爆炎：任意护盾碎裂时对敌方全体造成护盾上限 30% 真伤（封顶 1800）。
-            if shield_broke and broken_shield_cap > 0 and self.has_realm_boon(BOON_FIRE_SHIELD_BLAST):
-                blast = min(BOON_SHIELD_SHATTER_DAMAGE_CAP, max(1, (broken_shield_cap * 30) // 100))
-                src_id = attacker.actor_id if attacker.team_index == 0 else target.actor_id
-                for enemy in self.actors.values():
-                    if enemy.team_index == 1 and _active(enemy):
-                        self._deal_true_proc_damage(turn, group, src_id, enemy, blast)
+                    atk = max(
+                        self.configured.effective_physical_attack(attacker),
+                        self.configured.effective_magic_attack(attacker),
+                        1,
+                    )
+                    self._deal_true_proc_damage(
+                        turn, group, attacker.actor_id, target, max(1, (atk * 60) // 100), hit_index,
+                    )
 
             # 602 绝锋连斩：单体暴击向另一存活敌方溅射 40% 实伤。
             if (
@@ -3530,7 +3750,9 @@ class TurnEngine:
             ):
                 for other in self.actors.values():
                     if other.team_index == 1 and other.actor_id != target.actor_id and _active(other):
-                        self._deal_true_proc_damage(turn, group, attacker.actor_id, other, max(1, (dealt * 40) // 100))
+                        self._deal_true_proc_damage(
+                            turn, group, attacker.actor_id, other, max(1, (dealt * 40) // 100), hit_index,
+                        )
                         break
 
             # 613 灵宠协战：主角普攻/单体技能后存活灵宠免费追击 70% 普攻（每回合 1 次）。
@@ -3555,10 +3777,14 @@ class TurnEngine:
                     )
                     if assist_target is not None:
                         self.boon_runtime.pet_assist_used_this_round.add(attacker.actor_id)
-                        pet_atk = max(self.configured.effective_physical_attack(pet), pet.magic_attack, 1)
-                        self._deal_true_proc_damage(turn, group, pet.actor_id, assist_target, max(1, (pet_atk * 70) // 100))
+                        pet_atk = max(
+                            self.configured.effective_physical_attack(pet), self.configured.effective_magic_attack(pet), 1,
+                        )
+                        self._deal_true_proc_damage(
+                            turn, group, pet.actor_id, assist_target, max(1, (pet_atk * 70) // 100), hit_index,
+                        )
 
-            # 623 镜花水月：主角每第 3 次施放主动进攻技能额外以 55% 威力连发 1 次。
+            # 623 镜花水月：主角每第 3 次主动进攻技能，这一次的每段命中都额外以 55% 威力连发。
             if (
                 dealt > 0
                 and attacker.team_index == 0
@@ -3566,16 +3792,22 @@ class TurnEngine:
                 and skill_id != 0
                 and self.has_realm_boon(BOON_WATER_SKILL_ECHO)
             ):
-                casts = self.boon_runtime.skill_cast_counts.get(attacker.actor_id, 0) + 1
-                self.boon_runtime.skill_cast_counts[attacker.actor_id] = casts
-                if casts % 3 == 0 and _active(target):
-                    self._deal_true_proc_damage(turn, group, attacker.actor_id, target, max(1, (dealt * 55) // 100))
+                casts, *last_cast = self.boon_runtime.offensive_casts_by_player.get(attacker.actor_id, (0, 0, 0))
+                if last_cast != [self.round_index, group]:
+                    casts += 1
+                    self.boon_runtime.offensive_casts_by_player[attacker.actor_id] = (casts, self.round_index, group)
+                if casts % 3 == 0:
+                    self._deal_true_proc_damage(
+                        turn, group, attacker.actor_id, target, max(1, (dealt * 55) // 100), hit_index,
+                    )
 
             # 3 火共鸣·焚城烈焰：己方直击附带 15% 溅射灼伤至另一存活敌方。
             if dealt > 0 and attacker.team_index == 0 and self.has_realm_resonance(WUXING_ELEMENT_FIRE):
                 for other in self.actors.values():
                     if other.team_index == 1 and other.actor_id != target.actor_id and _active(other):
-                        self._deal_true_proc_damage(turn, group, attacker.actor_id, other, max(1, (dealt * 15) // 100))
+                        self._deal_true_proc_damage(
+                            turn, group, attacker.actor_id, other, max(1, (dealt * 15) // 100), hit_index,
+                        )
                         break
 
             # 3 金共鸣·破军锋芒：敌方受击后气血跌至斩杀阈值（首领 12% / 非首领 20%）直接斩杀。
@@ -3588,24 +3820,18 @@ class TurnEngine:
             ):
                 exec_pct = 12 if target.is_boss else 20
                 if target.attributes.health * 100 <= target.max_health * exec_pct:
-                    self._deal_true_proc_damage(turn, group, attacker.actor_id, target, target.attributes.health)
+                    self._deal_true_proc_damage(
+                        turn, group, attacker.actor_id, target, target.attributes.health, hit_index,
+                    )
         finally:
             self.boon_runtime.proc_depth -= 1
 
     def _apply_damage(self, turn: Message, group: int, source: Message, target: Message, value: int,
-                      *, critical: bool = False, skill_id: int = 0, hit_kind: int = 0, hit_index: int = 0,
-                      absorbed: int = 0, is_splash_reduced: bool = False, is_primary_focus: bool = False,
-                      damage_origin: int = 0) -> None:
+                      *, hit_kind: int = 0, hit_index: int = 0) -> None:
+        """反震、灼伤等派生伤害直接扣血，不再过减伤与护盾；`value` 不得超过当前气血。"""
         target.attributes.health -= value
-        ev = self._event(turn, group, 3, source, target, value=value, absorbed=absorbed, is_critical=critical,
-                         skill_table_id=skill_id, hit_kind=hit_kind, hit_index=hit_index,
-                         target_health_after=target.attributes.health, target_mana_after=target.attributes.mana)
-        if damage_origin:
-            ev.damage_origin = damage_origin
-        if is_splash_reduced:
-            ev.is_splash_reduced = True
-        if is_primary_focus:
-            ev.is_primary_focus = True
+        self._event(turn, group, 3, source, target, value=value, hit_kind=hit_kind, hit_index=hit_index,
+                    target_health_after=target.attributes.health, target_mana_after=target.attributes.mana)
         self._death(turn, group, target, source.actor_id, hit_index)
 
     def _death(self, turn: Message, group: int, target: Message, source_id: int, hit: int = 0) -> None:
@@ -3622,22 +3848,19 @@ class TurnEngine:
         target.charging_skill_id = 0
         if target.artifact_states:
             self.equipment_effects.clear_pending_echoes_on_death(target)
-        has_configured = any(
-            (r := self.effects.rules.get(b.buff_table_id)) is not None and r.battle_op != 0
-            for b in target.buffs
-        )
-        if not has_configured:
+        if not self.configured.has_configured_buffs(target):
             target.ClearField("buffs")
         else:
-            keep = []
+            # 有配置化条目时逐条移除并发事件；临时气血要借移除把上限退回去，被动与监听条目留着等复活。
+            doomed = []
             for entry in target.buffs:
                 row = self.effects.rules.get(entry.buff_table_id)
-                if row is not None and (row.keep_on_death or row.trigger_event != 0 or "Passive" in row.tags):
-                    copy = type(entry)()
-                    copy.CopyFrom(entry)
-                    keep.append(copy)
-            target.ClearField("buffs")
-            target.buffs.extend(keep)
+                if row is None or not (
+                    row.keep_on_death or self.effects.is_listener(entry) or "Passive" in row.tags
+                ):
+                    doomed.append(entry.buff_id)
+            for buff_id in doomed:
+                self.configured.remove_buff(target, buff_id, turn, group, hit)
             self.configured.reset_volatile_growing_stacks(target)
         self.trial_tracker.record_death(target)
         self.monster_ai.notify_dead(target.actor_id)
@@ -3652,6 +3875,7 @@ class _Room:
     deadline_ms: int
     action_deadline_ms: int
     routing: dict[int, Message]
+    action_window_start_ms: int = 0
     action_due_steady_ms: int = 0
     battle_due_steady_ms: int = 0
     prep_deadline_ms: int = 0
@@ -3673,6 +3897,7 @@ class _Room:
     outcome_replay: Message | None = None
     spectate: SpectateChannels = field(default_factory=SpectateChannels)
     minor_play_limits: dict[int, _MinorPlayLimit] = field(default_factory=dict)
+    afk_hosting_until_ms: dict[int, int] = field(default_factory=dict)
 
 
 class BattleNode:
@@ -3708,6 +3933,7 @@ class BattleNode:
         self.instance_id = instance_id
         self.host = host
         self.port = port
+        self.ws_url = ""  # 小程序客户端连的地址，监听口开好才知道
         self.ticket_secret = ticket_secret.encode() if isinstance(ticket_secret, str) else ticket_secret
         self.physical_region = physical_region
         self.max_rooms = max_rooms
@@ -3788,7 +4014,8 @@ class BattleNode:
             if bool(getattr(player, "ai_controlled", False)):
                 continue
             human_count += 1
-            if not player.routing.gate_instance_id or not player.routing.scene_instance_id:
+            # 开战时离线托管的人没有大厅连接，大厅路由本来就是空的；场景路由谁都不能缺。
+            if not (player.routing.gate_instance_id or player.offline_hosted) or not player.routing.scene_instance_id:
                 return self._error(response, _INVALID)
         if human_count == 0:
             return self._error(response, _INVALID)
@@ -3817,10 +4044,18 @@ class BattleNode:
                 "tactical_puzzle_context" in request.DESCRIPTOR.fields_by_name
                 and request.HasField("tactical_puzzle_context")
             )
+            # 攻打没有守旗快照的灵脉：守方是副本表里的镇守使怪物，奖励由帮会结算，不取 PVE 奖励档。
+            guardian_siege = request.match_mode == MATCH_MODE_GUILD_WAR_SIEGE and all(
+                player.team_index != 1 for player in request.players
+            )
+            if guardian_siege and self.tables is not None and not self.tables.has_monster_group(request.battle_config_id):
+                return self._error(response, _INVALID_TABLE)
             if has_puzzle_ctx and self.tables is not None:
                 monsters = self._build_tactical_puzzle_monsters(request)
+            elif self.monster_factory and (request.match_mode in _PVE_MODES or guardian_siege):
+                monsters = self.monster_factory(request)
             else:
-                monsters = self.monster_factory(request) if self.monster_factory and request.match_mode in _PVE_MODES else ()
+                monsters = ()
             max_rounds = self.tables.max_rounds(request, self.max_rounds) if self.tables else self.max_rounds
             boss_trial_kind, battle_difficulty, explicit_round_limit = (
                 self.tables.dungeon_meta(request.battle_config_id)
@@ -3835,6 +4070,8 @@ class BattleNode:
                                 max_rounds=max_rounds, buffs=self.buffs,
                                 silence_permissions=self.tables.silence_permissions if self.tables else None,
                                 monster_ids={row.id for row in self.tables.tables["Monster"].rows()} if self.tables else None,
+                                capture_rates={row.id: row.capture_rate for row in self.tables.tables["Monster"].rows()
+                                               if row.capture_rate} if self.tables else None,
                                 monster_ai_profiles=resolved_ai_profiles,
                                 auto_human_like_monster_ai=auto_pve_ai,
                                 trial_context=resolved_trial_ctx,
@@ -3848,26 +4085,27 @@ class BattleNode:
         if request.admit_before_ms <= now:
             return self._error(response, _INVALID)
         deadline = request.deadline_ms if request.deadline_ms > now else now + (_MAX_ROUNDS + 2) * _ROUND_MS
-        manual_window_ms = BOSS_TRIAL_ACTION_TIMEOUT_MS if engine.is_boss_trial_battle else _ACTION_MS
         original = self.protocol.message("CreateBattleRequest")
         original.CopyFrom(request)
-        routing = {
-            player.player_id: player.routing
-            for player in original.players
-            if player.routing.gate_instance_id and player.routing.scene_instance_id
-        }
+        # 真人快照的路由在上面逐个核过；守旗阵托管快照没有真人在场，不发票、不推帧、不结算个人收益。
+        routing = {player.player_id: player.routing for player in original.players if not player.ai_controlled}
         in_prep_phase = engine.is_in_prep_phase
         minor_play_limits: dict[int, _MinorPlayLimit] = {}
+        afk_hosting_until_ms: dict[int, int] = {}
         for player in original.players:
             if bool(getattr(player, "ai_controlled", False)):
                 continue
             dl = int(getattr(player, "minor_play_deadline_ms", 0))
             if dl > 0:
                 minor_play_limits[int(player.player_id)] = _MinorPlayLimit(deadline_ms=dl)
-        room = _Room(engine, original, deadline, 0 if in_prep_phase else (now + manual_window_ms), routing,
+            hosting_until = int(getattr(player, "afk_hosting_until_ms", 0))
+            if hosting_until > 0:
+                afk_hosting_until_ms[int(player.player_id)] = hosting_until
+        room = _Room(engine, original, deadline, 0, routing,
                      reward_profile=reward_profile,
                      confirm_until_ms=now + 180_000,
-                     minor_play_limits=minor_play_limits)
+                     minor_play_limits=minor_play_limits,
+                     afk_hosting_until_ms=afk_hosting_until_ms)
         # 战前明牌变阵期延迟录制回放起点至 _finalize_battle_prep 亮牌后再录。
         if request.record_replay and not in_prep_phase:
             fingerprint = self.tables.fingerprint if self.tables else ""
@@ -3882,13 +4120,10 @@ class BattleNode:
         armed_at = self._steady_ms()
         if in_prep_phase:
             prep_timeout_ms = engine.prep_timeout_ms
-            room.action_deadline_ms = 0
-            room.action_due_steady_ms = 0
             room.prep_deadline_ms = admitted_at + prep_timeout_ms
             room.prep_due_steady_ms = armed_at + prep_timeout_ms
         else:
-            room.action_deadline_ms = admitted_at + manual_window_ms
-            room.action_due_steady_ms = armed_at + manual_window_ms
+            self._arm_round_timer(room)
         room.battle_due_steady_ms = armed_at + deadline - now
         self.rooms[request.battle_id] = room
         if not in_prep_phase:
@@ -3899,14 +4134,16 @@ class BattleNode:
             request.placement_operation_id, request.deadline_ms + 60_000, canonical,
         )
         for player, route in routing.items():
-            if self.on_lobby_push:
-                self._publish(self.on_lobby_push, route, player, 177, assignments[player])
-                start = self.protocol.message(
-                    "BattleStartS2C",
-                    battle_id=request.battle_id,
-                    state=engine.snapshot(room.action_deadline_ms, player, prep_deadline_ms=room.prep_deadline_ms),
-                )
-                self._publish(self.on_lobby_push, route, player, 143, start)
+            self._push_lobby(room, route, player, 177, assignments[player])
+            self._push_lobby(room, route, player, 143, self.protocol.message(
+                "BattleStartS2C",
+                battle_id=request.battle_id,
+                state=engine.snapshot(
+                    room.action_deadline_ms, player,
+                    prep_deadline_ms=room.prep_deadline_ms,
+                    action_window_start_ms=room.action_window_start_ms,
+                ),
+            ))
             if self.on_confirm:
                 self._publish(self.on_confirm, route, player, request.battle_id, deadline)
         room.confirm_retry_steady_ms = self._steady_ms() + 10_000
@@ -3916,28 +4153,10 @@ class BattleNode:
         """按残局规格 enemies 列表从 Monster 表逐项构造敌方单位（与 C++ InitMonsters 同源）。"""
         assert self.tables is not None
         level = max(1, max((int(p.level) for p in request.players), default=1))
-        out: list[Message] = []
-        for enemy in request.tactical_puzzle_context.spec.enemies:
-            monster_id = int(enemy.monster_table_id)
-            row = self.tables.tables["Monster"].get(monster_id)
-            attributes = self.protocol.message("BaseAttributesComp", health=300, strength=5, armor=24, speed=60)
-            is_boss = False
-            if row is not None and row.health:
-                for field_name in ("health", "strength", "armor", "resistance", "critchance"):
-                    setattr(attributes, field_name, getattr(row, field_name))
-                attributes.speed = row.speed or 60
-                is_boss = bool(getattr(row, "is_boss", 0))
-            actor = self.protocol.message(
-                "BattleActorState",
-                level=level,
-                monster_table_id=monster_id,
-                is_boss=is_boss,
-                attributes=attributes,
-                max_health=attributes.health,
-            )
-            actor.name = getattr(row, "name", "") or "残局敌将"
-            out.append(actor)
-        return out
+        return [
+            self.tables.monster_actor(request, enemy.monster_table_id, level)
+            for enemy in request.tactical_puzzle_context.spec.enemies
+        ]
 
     def _fingerprint_mismatches(self, request: Message) -> list[str]:
         if self.tables is None or self.fingerprint_mode == "off":
@@ -4001,7 +4220,7 @@ class BattleNode:
         ).SerializeToString(deterministic=True)
         signature = hmac.new(self.ticket_secret, payload, "sha256").hexdigest().encode("ascii")
         return self.protocol.message(
-            "BattleAssignedS2C", battle_id=room.engine.battle_id, host=self.host, port=self.port,
+            "BattleAssignedS2C", battle_id=room.engine.battle_id, host=self.host, port=self.port, ws_url=self.ws_url,
             token_payload=payload, token_signature=signature, expire_at_ms=expire_at_ms, role=role,
         )
 
@@ -4075,6 +4294,8 @@ class BattleNode:
             raise BattleError("minor play deadline reached")
         old = room.connections.get(ticket.player_id)
         room.connections[ticket.player_id] = _Connection(emit, close, is_live)
+        if ticket.role == _PARTICIPANT:
+            room.engine.trial_tracker.entered_players.add(ticket.player_id)
         if ticket.role == _OBSERVER:
             obs = room.observers[ticket.player_id]
             obs.expires_ms = 0
@@ -4108,6 +4329,23 @@ class BattleNode:
             del room.connections[ticket.player_id]
             if ticket.role == _OBSERVER:
                 room.observers[ticket.player_id].expires_ms = self._steady_ms() + _OBSERVER_GRACE_MS
+            elif ticket.role == _PARTICIPANT and ticket.player_id in room.routing:
+                self._host_disconnected_player(room, ticket.player_id)
+
+    def _host_disconnected_player(self, room: _Room, player_id: int) -> None:
+        until_ms = room.afk_hosting_until_ms.get(player_id)
+        if until_ms is None or self.now_ms() >= until_ms or room.proposed_outcome:
+            return
+        was_ready = not room.engine.pending_actor_ids()
+        # 已阵亡 / 已逃 / 变阵期 / 托管态校验在引擎内，置不上就算了。
+        if room.engine.set_auto(player_id, True):
+            return
+        _LOG.info(
+            "Battle player disconnected with an active AFK pass; switched to auto: battle_id=%s player_id=%s",
+            room.engine.battle_id, player_id,
+        )
+        if not was_ready and not room.engine.pending_actor_ids():
+            self._rearm_command_window(room)
 
     def add_observer(self, request: Message) -> Message:
         response = self.protocol.message("AddObserverResponse")
@@ -4310,7 +4548,12 @@ class BattleNode:
         steady = self._steady_ms()
         room = self._member(ticket) if request.battle_id == ticket.battle_id else None
         if message_id == 140:
-            return self._snapshot(room, ticket.player_id if ticket.role == _PARTICIPANT else 0) if room is not None else self.protocol.message("BattleStateS2C")
+            if room is None:
+                return self.protocol.message("BattleStateS2C")
+            if ticket.role != _PARTICIPANT:
+                return self._snapshot(room, 0)
+            room.engine.trial_tracker.entered_players.add(ticket.player_id)
+            return self._snapshot(room, ticket.player_id)
         responses = {
             149: "SubmitBattleActionResponse",
             162: "SetAutoBattleResponse",
@@ -4333,6 +4576,8 @@ class BattleNode:
         if room.proposed_outcome or room.battle_due_steady_ms <= steady:
             return self._error(response, _UNAVAILABLE)
         engine = room.engine
+        if message_id in (504, 532):  # 战前布置和标点都说明人在房里，没被接受也算
+            engine.trial_tracker.entered_players.add(ticket.player_id)
         if message_id == 532:
             if engine.is_in_prep_phase and room.prep_due_steady_ms and steady >= room.prep_due_steady_ms:
                 self._finalize_battle_prep(room)
@@ -4404,24 +4649,36 @@ class BattleNode:
         if steady >= room.action_due_steady_ms:
             self._resolve(room)
             return self._error(response, _INVALID)
-        actor = engine.actors[ticket.player_id]
-        if not _active(actor):
-            return self._error(response, _INACTIVE)
         if message_id == 162:
-            if ticket.player_id in engine.ai_controlled_players:
-                return self._error(response, _INVALID)
-            was_ready = not engine.pending_players()
-            actor.is_auto = request.enabled
-            if request.enabled and not was_ready and not engine.pending_players():
-                self._resolve(room)
-        else:
-            error = engine.validate(actor, request.action)
+            was_ready = not engine.pending_actor_ids()
+            error = engine.set_auto(ticket.player_id, request.enabled)
             if error:
                 return self._error(response, error)
-            engine.pending[ticket.player_id] = self.protocol.message("BattleAction")
-            engine.pending[ticket.player_id].CopyFrom(request.action)
+            now_ms = self.now_ms()
+            if request.enabled and not was_ready and not engine.pending_actor_ids():
+                if now_ms >= room.action_window_start_ms:
+                    self._resolve(room)
+                else:
+                    self._rearm_command_window(room, now_ms, steady)
+            elif not request.enabled and was_ready and engine.pending_actor_ids():
+                self._rearm_command_window(room, now_ms, steady)
+            if not room.proposed_outcome:
+                response.action_window_start_ms = room.action_window_start_ms
+                response.action_deadline_ms = room.action_deadline_ms
+        else:
+            actor = engine.commanded_actor(ticket.player_id, request)
+            if actor is None:
+                return self._error(response, _INVALID)
+            if not _active(actor):
+                return self._error(response, _INACTIVE)
+            error = 7004 if engine.is_action_locked(actor) else engine.validate(actor, request.action)
+            if error:
+                return self._error(response, error)
+            command = self.protocol.message("BattleAction")
+            command.CopyFrom(request.action)
+            engine.pending[actor.actor_id] = command
             engine.trial_tracker.record_manual_action(ticket.player_id, engine.round_index)
-            if not engine.pending_players():
+            if not engine.pending_actor_ids():
                 self._resolve(room)
         return response
 
@@ -4433,9 +4690,7 @@ class BattleNode:
         room.prep_due_steady_ms = 0
         if not room.engine.finalize_prep_phase():
             return
-        manual_window_ms = BOSS_TRIAL_ACTION_TIMEOUT_MS if room.engine.is_boss_trial_battle else _ACTION_MS
-        room.action_deadline_ms = self.now_ms() + manual_window_ms
-        room.action_due_steady_ms = self._steady_ms() + manual_window_ms
+        self._arm_round_timer(room)
         if room.original.record_replay and room.replay is None:
             fingerprint = self.tables.fingerprint if self.tables else ""
             room.replay = BattleReplayRecorder(self.protocol, room.original, fingerprint, room.engine.snapshot(0))
@@ -4444,10 +4699,12 @@ class BattleNode:
             start = self.protocol.message(
                 "BattleStartS2C",
                 battle_id=room.engine.battle_id,
-                state=room.engine.snapshot(room.action_deadline_ms, player),
+                state=room.engine.snapshot(
+                    room.action_deadline_ms, player,
+                    action_window_start_ms=room.action_window_start_ms,
+                ),
             )
-            if self.on_lobby_push:
-                self._publish(self.on_lobby_push, route, player, 143, start)
+            self._push_lobby(room, route, player, 143, start)
         for observer_id in tuple(room.observers):
             self._push_observer_state(room, observer_id)
         if room.spectate.targets():
@@ -4466,20 +4723,17 @@ class BattleNode:
             return
         for snap in original.players:
             actor = engine.actors.get(snap.player_id)
-            pet = next(
-                (a for a in engine.actors.values() if a.actor_type == _PET and a.owner_player_id == snap.player_id),
+            fielded = next(
+                (a.pet_id for a in engine.actors.values()
+                 if a.actor_type == _PET and a.owner_player_id == snap.player_id),
                 None,
             )
-            seal_id = 0
-            if actor is not None and actor.HasField("equipment_effects") and actor.equipment_effects.HasField("season_seal"):
-                seal_id = int(actor.equipment_effects.season_seal.seal_id)
-            elif snap.HasField("equipment_effects") and snap.equipment_effects.HasField("season_seal"):
-                seal_id = int(snap.equipment_effects.season_seal.seal_id)
+            # 种类与名字取入场快照：局内单位的 pet_table_id 是外观，没起名时 name 是本地化令牌，而客户端这一栏不解析令牌。
+            pet = next((p for p in (*snap.pets, *snap.standby_pets) if p.pet_id == fielded), None)
+            pet_table_id = (pet.combat_pet_table_id or pet.pet_table_id) if pet is not None else 0
             fid = 0 if engine.is_skill_clone_battle else int(getattr(snap, "formation_id", 0))
             if not is_valid_formation_id(fid):
                 fid = 0
-            if engine.is_skill_clone_battle:
-                seal_id = 0
             summary = pb_replay.actor_builds.add(
                 player_id=snap.player_id,
                 name=snap.player_name,
@@ -4488,10 +4742,10 @@ class BattleNode:
                 level=snap.level,
                 formation_id=fid,
                 wuxing_element=element_of_class(snap.class_id),
-                season_seal_id=seal_id,
-                active_pet_table_id=pet.pet_table_id if pet is not None else 0,
-                active_pet_name=pet.name if pet is not None else "",
-                active_pet_element=element_of_pet(pet.pet_table_id) if pet is not None else 0,
+                season_seal_id=actor.equipment_effects.season_seal.seal_id if actor is not None else 0,
+                active_pet_table_id=pet_table_id,
+                active_pet_name=pet.pet_name if pet is not None else "",
+                active_pet_element=element_of_pet(pet_table_id) if pet is not None else 0,
                 used_free_preset=engine.uses_free_preset,
             )
             skills_src = actor.skill_table_ids if actor is not None else snap.skill_table_ids
@@ -4503,7 +4757,30 @@ class BattleNode:
     def _snapshot(room: _Room, viewer: int) -> Message:
         if room.proposed_outcome:
             return room.visible_before_terminal.get(viewer, room.visible_before_terminal[0])
-        return room.engine.snapshot(room.action_deadline_ms, viewer, prep_deadline_ms=room.prep_deadline_ms)
+        return room.engine.snapshot(
+            room.action_deadline_ms, viewer,
+            prep_deadline_ms=room.prep_deadline_ms,
+            action_window_start_ms=room.action_window_start_ms,
+        )
+
+    def _arm_round_timer(self, room: _Room, playback_ms: int = 0) -> None:
+        now_ms = self.now_ms()
+        steady = self._steady_ms()
+        manual_window_ms = BOSS_TRIAL_ACTION_TIMEOUT_MS if room.engine.is_boss_trial_battle else _ACTION_MS
+        command_window_ms = manual_window_ms if room.engine.pending_actor_ids() else AUTO_COMMAND_WINDOW_MS
+        room.action_window_start_ms = now_ms + playback_ms
+        room.action_deadline_ms = room.action_window_start_ms + command_window_ms
+        room.action_due_steady_ms = steady + playback_ms + command_window_ms
+
+    def _rearm_command_window(self, room: _Room, now_ms: int | None = None, steady_ms: int | None = None) -> None:
+        now = self.now_ms() if now_ms is None else now_ms
+        steady = self._steady_ms() if steady_ms is None else steady_ms
+        base_start_ms = max(now, room.action_window_start_ms)
+        manual_window_ms = BOSS_TRIAL_ACTION_TIMEOUT_MS if room.engine.is_boss_trial_battle else _ACTION_MS
+        command_window_ms = manual_window_ms if room.engine.pending_actor_ids() else AUTO_COMMAND_WINDOW_MS
+        room.action_window_start_ms = base_start_ms
+        room.action_deadline_ms = base_start_ms + command_window_ms
+        room.action_due_steady_ms = steady + (room.action_deadline_ms - now)
 
     def _resolve(self, room: _Room) -> None:
         visible = self._terminal_visibility(room)
@@ -4515,10 +4792,7 @@ class BattleNode:
             room.final_turn = turn
             self._propose_outcome(room, room.engine.outcome, self.now_ms())
             return
-        manual_window_ms = BOSS_TRIAL_ACTION_TIMEOUT_MS if room.engine.is_boss_trial_battle else _ACTION_MS
-        interval = manual_window_ms if room.engine.pending_players() else max(2000, 250 * len(turn.action_order))
-        room.action_deadline_ms = self.now_ms() + interval
-        room.action_due_steady_ms = self._steady_ms() + interval
+        self._arm_round_timer(room, estimate_turn_playback_ms(turn))
         self._broadcast_turn(room, turn)
         self._maybe_request_pve_llm_advice(room)
 
@@ -4545,7 +4819,11 @@ class BattleNode:
     @staticmethod
     def _terminal_visibility(room: _Room) -> dict[int, Message]:
         return {
-            viewer: room.engine.snapshot(room.action_deadline_ms, viewer, prep_deadline_ms=room.prep_deadline_ms)
+            viewer: room.engine.snapshot(
+                room.action_deadline_ms, viewer,
+                prep_deadline_ms=room.prep_deadline_ms,
+                action_window_start_ms=room.action_window_start_ms,
+            )
             for viewer in (0, *room.routing)
         }
 
@@ -4555,12 +4833,16 @@ class BattleNode:
             viewer = player if player in room.routing else 0
             turn = self.protocol.message("TurnResultS2C")
             turn.CopyFrom(original)
-            turn.state.CopyFrom(room.engine.snapshot(room.action_deadline_ms, viewer))
+            turn.state.CopyFrom(room.engine.snapshot(
+                room.action_deadline_ms, viewer, action_window_start_ms=room.action_window_start_ms,
+            ))
             self._emit(room, player, 139 if viewer else 158, turn)
         if room.spectate.targets():
             turn = type(original)()
             turn.CopyFrom(original)
-            turn.state.CopyFrom(room.engine.snapshot(room.action_deadline_ms))
+            turn.state.CopyFrom(room.engine.snapshot(
+                room.action_deadline_ms, action_window_start_ms=room.action_window_start_ms,
+            ))
             self._spectate_frame(room, TURN, turn.round_index, turn)
 
     def _propose_outcome(self, room: _Room, outcome: int, now: int) -> None:
@@ -4569,16 +4851,30 @@ class BattleNode:
             room.proposed_outcome = outcome
             room.outcome_finished_ms = now
             room.outcome_since_ms = steady
+            room.action_window_start_ms = 0
             room.action_deadline_ms = 0
             room.prep_deadline_ms = 0
             room.prep_due_steady_ms = 0
             for state in room.visible_before_terminal.values():
+                state.action_window_start_ms = 0
                 state.action_deadline_ms = 0
-            result = self._result(room)
-            room.outcome_payload = result.SerializeToString(deterministic=True)
-            if room.replay is not None:
-                room.outcome_replay = room.replay.freeze(outcome, result.total_rounds, now)
-                room.replay = None
+                for actor in state.actors:
+                    actor.ClearField("skill_block_reasons")
+            try:
+                result = self._result(room)
+                payload = result.SerializeToString(deterministic=True)
+                if len(payload) > _MAX_OUTCOME_PAYLOAD:
+                    raise ValueError(f"battle result is {len(payload)} bytes, limit {_MAX_OUTCOME_PAYLOAD}")
+            except Exception:  # 终局只算一次，不重算：这一局保持未知，到期由匹配服裁决；房间算滞留，告警会报
+                room.outcome_exhausted = True
+                self.event_counters.settlement_source_invalid += 1
+                _LOG.exception("metric=battle_settlement_source_invalid battle_id=%s; terminal remains unknown",
+                               room.engine.battle_id)
+            else:
+                room.outcome_payload = payload
+                if room.replay is not None:
+                    room.outcome_replay = room.replay.freeze(outcome, result.total_rounds, now)
+                    room.replay = None
         age = steady - room.outcome_since_ms
         if age >= 6 * 3_600_000:
             room.outcome_exhausted = True
@@ -4622,16 +4918,14 @@ class BattleNode:
                         ended_opponent_streak = max(ended_opponent_streak, int(other.win_streak))
             settlement = event.settlements.add(
                 battle_id=engine.battle_id, player_id=player, outcome=room.proposed_outcome,
-                player_team_index=actor.team_index, health=actor.attributes.health, mana=actor.attributes.mana,
-                is_dead=actor.is_dead, fled=actor.fled, total_rounds=rounds,
+                player_team_index=actor.team_index, health=actor.attributes.health, max_health=actor.max_health,
+                mana=actor.attributes.mana, is_dead=actor.is_dead, fled=actor.fled, total_rounds=rounds,
                 finished_at_ms=event.finished_at_ms, match_mode=request.match_mode,
                 battle_config_id=request.battle_config_id,
                 surrendered=(engine.surrendered_team is not None and actor.team_index == engine.surrendered_team),
                 use_free_preset=engine.uses_free_preset,
                 boss_trial_kind=engine.encounter.boss_trial_kind,
                 battle_difficulty=engine.encounter.battle_difficulty,
-                manual_action_rounds=len(engine.trial_tracker.manual_action_rounds.get(player, ())),
-                effective_combat_contribution=(player in engine.trial_tracker.effective_contribution_players),
                 total_damage_dealt=engine.total_damage_dealt_by_player.get(player, 0),
                 total_healing_done=engine.total_healing_done_by_player.get(player, 0),
                 total_controls_landed=engine.total_controls_landed_by_player.get(player, 0),
@@ -4643,6 +4937,9 @@ class BattleNode:
                 ended_opponent_streak=ended_opponent_streak,
                 player_display_name=actor.name,
             )
+            if not engine.pve:  # 只有对人战的负 / 平局奖励看这两项
+                settlement.manual_action_rounds = len(engine.trial_tracker.manual_action_rounds.get(player, ()))
+                settlement.effective_combat_contribution = player in engine.trial_tracker.effective_contribution_players
             if actor.HasField("equipment_effects") and actor.equipment_effects.HasField("season_seal"):
                 settlement.final_season_seal_id = actor.equipment_effects.season_seal.seal_id
                 seal_rt = engine.equipment_effects.find_season_seal_runtime(player)
@@ -4692,6 +4989,13 @@ class BattleNode:
                             settlement.core_skill_ids.append(sid)
                             if len(settlement.core_skill_ids) >= 4:
                                 break
+                    # 正式 1V1 打完带上对手，供结算页发「不服再战」切磋邀请（不计排位分）。
+                    fighters = [other for other in engine.actors.values() if other.actor_type == _PLAYER]
+                    if (engine.outcome and rounds > 0
+                            and len(fighters) == 2 and fighters[0].team_index != fighters[1].team_index):
+                        opponent = next(other for other in fighters if other.actor_id != player)
+                        settlement.rematch_opponent_id = opponent.actor_id
+                        settlement.rematch_opponent_name = opponent.name
             if (tower_echo := engine.build_tower_settlement_echo()) is not None:
                 settlement.tower_settlement.CopyFrom(tower_echo)
             if engine.is_festival_beast_battle:
@@ -4700,6 +5004,7 @@ class BattleNode:
                 settlement.competitive_ranked = True
                 settlement.season_id = engine.ranked_context.season_id
                 settlement.ranked_rule_version = engine.ranked_context.rule_version
+                settlement.participated = engine.trial_tracker.did_participate(player)
             if engine.jianghu_duel_context is not None:
                 settlement.jianghu_duel.CopyFrom(engine.jianghu_duel_context)
             if (
@@ -4713,11 +5018,14 @@ class BattleNode:
                 event.dead_player_ids.append(player)
             for item_id, count in engine.items_consumed.get(player, {}).items():
                 settlement.items_consumed.add(item_table_id=item_id, count=count)
+            settlement.captured_pet_table_ids.extend(engine.captured_pets.get(player, ()))
             for pet in engine.actors.values():
                 if pet.actor_type == _PET and pet.owner_player_id == player and not pet.competitive_temporary:
-                    settlement.pets.add(pet_id=pet.pet_id, health=pet.attributes.health,
+                    settlement.pets.add(pet_id=pet.pet_id, health=pet.attributes.health, max_health=pet.max_health,
                                         mana=pet.attributes.mana, is_dead=pet.is_dead)
+            # 瑞兽迎春、五行幻境和残局各有自己的结算，不发常规击杀与掉落。
             if (engine.pve and not engine.is_festival_beast_battle and not engine.is_tactical_puzzle_battle
+                    and engine.tower_context is None
                     and engine.outcome == 1 and actor.team_index == 0 and _active(actor)):
                 for monster_id in engine.defeated_monsters:
                     settlement.defeated_monsters.add(monster_config_id=monster_id, count=1)
@@ -4725,13 +5033,14 @@ class BattleNode:
                     self.tables.add_rewards(request, settlement, profile=room.reward_profile)
             if engine.trial_tracker.enabled:
                 engine.trial_tracker.populate_settlement(settlement, player)
+            event.participation_facts.add().CopyFrom(engine.trial_tracker.participation_fact(player))
         for side, players in sorted(teams.items()):
             event.teams.add(team_index=side, player_ids=players)
         return event
 
     def outcome_request(self, battle_id: int) -> Message | None:
         room = self.rooms.get(battle_id)
-        if room is None or not 0 < len(room.outcome_payload) <= _MAX_OUTCOME_PAYLOAD:
+        if room is None or not room.outcome_payload:
             return None
         request = self.protocol.message(
             "match.CommitBattleOutcomeRequest", battle_id=battle_id,
@@ -4743,14 +5052,14 @@ class BattleNode:
         return request
 
     def pending_outcome_ids(self) -> tuple[int, ...]:
-        return tuple(battle_id for battle_id, room in self.rooms.items()
-                     if 0 < len(room.outcome_payload) <= _MAX_OUTCOME_PAYLOAD)
+        return tuple(battle_id for battle_id, room in self.rooms.items() if room.outcome_payload)
 
     def decide_outcome(self, battle_id: int, *, committed: bool) -> bool:
         """Apply the terminal decision from the outcome authority once."""
         room = self.rooms.get(battle_id)
         if room is None or not room.proposed_outcome:
             return False
+        room.action_window_start_ms = 0
         room.action_deadline_ms = 0
         if committed and room.final_turn is not None:
             self._broadcast_turn(room, room.final_turn)
@@ -4915,6 +5224,9 @@ class BattleNode:
             "# HELP battle_spectate_frames_not_sent_total Spectate relay and broadcast frames not handed to the sink.",
             "# TYPE battle_spectate_frames_not_sent_total counter",
             f"battle_spectate_frames_not_sent_total {c.spectate_frames_not_sent}",
+            "# HELP battle_settlement_source_failures_total Battle results that could not be frozen for submission; the terminal stays unknown.",
+            "# TYPE battle_settlement_source_failures_total counter",
+            f'battle_settlement_source_failures_total{{kind="invalid"}} {c.settlement_source_invalid}',
         ]
         if self.pve_llm_director is not None:
             lines.extend(self.pve_llm_director.collect_metrics_lines())
@@ -4930,6 +5242,15 @@ class BattleNode:
             "metric=battle_frame_dropped_no_direct battle_id=%s player_id=%s message_id=%s",
             room.engine.battle_id, player, message_id,
         )
+
+    def _push_lobby(self, room: _Room, route: Message, player: int, message_id: int, message: Message) -> None:
+        """参战者的大厅公告（落点分配、开战包）：有活直连就直发，没有才回落大厅。
+        开战时离线托管的人没有大厅路由，不发；他重连进场后由场景推重连提示。"""
+        connection = room.connections.get(player)
+        if connection is not None and (connection.is_live is None or connection.is_live()):
+            self._publish(connection.emit, message_id, message)
+        elif self.on_lobby_push and route.gate_instance_id:
+            self._publish(self.on_lobby_push, route, player, message_id, message)
 
     @staticmethod
     def _publish(callback: Callable, *args: object) -> None:

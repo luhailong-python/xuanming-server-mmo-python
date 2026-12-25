@@ -238,7 +238,10 @@ class LocalLogin:
             response.error_message.id = _PLAYER_FULL
             return
         name = request.name.strip() or f"{account[:10]}-2"
-        if len(name) > 12 or request.gender not in (0, 1, 2):
+        if request.gender not in (0, 1, 2):
+            response.error_message.id = _INVALID_PARAMETER
+            return
+        if len(name) > 12:
             response.error_message.id = _ROLE_NAME_INVALID
             return
         roles.append(self._new_role(

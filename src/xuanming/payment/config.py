@@ -137,7 +137,7 @@ def validate_base_url(field_name: str, raw: str, *, allow_http: bool, allow_path
 class PaymentConfig:
     """payment 节点配置：由 ``[payment_node]`` 与环境变量组装。"""
 
-    node_id: int = 119
+    node_id: int = 0  # 0 = 登记到 etcd 时自动占号
     host: str = "127.0.0.1"
     grpc_port: int = DEFAULT_GRPC_PORT
     advertise_host: str = ""
@@ -160,7 +160,6 @@ class PaymentConfig:
     mysql_password: str = ""
     max_open_conn: int = 16
     min_open_conn: int = 1
-    bootstrap_schema: bool = False
 
     # 商城内部 HTTP 接入
     mall_base_url: str = "http://127.0.0.1:18120"
@@ -290,10 +289,8 @@ class PaymentConfig:
         raw.setdefault("physical_region", settings.physical_region)
         raw.setdefault("release_track", settings.release_track)
         raw.setdefault("data_service", settings.data_service)
-        if not raw.get("advertise_host"):
-            pod_ip = environ.get("POD_IP", "").strip()
-            if pod_ip:
-                raw["advertise_host"] = pod_ip
+        if pod_ip := environ.get("POD_IP", "").strip():  # 副本各登记各的地址；advertise_host 写的是几个副本共用的服务名
+            raw["advertise_host"] = pod_ip
 
         if "platforms" in raw and isinstance(raw["platforms"], dict):
             raw["platforms"] = tuple((k, tuple(v)) for k, v in raw["platforms"].items())
@@ -354,7 +351,7 @@ class PaymentConfig:
         return config
 
     def validate(self, *, settings: Settings | None = None) -> None:
-        if not 0 < self.node_id < (1 << 17):
+        if not 0 <= self.node_id < (1 << 17):
             raise ValueError(f"payment node_id invalid: {self.node_id}")
         if not 0 <= self.grpc_port <= 65535 or not 0 <= self.notify_port <= 65535:
             raise ValueError("payment grpc_port or notify_port invalid")

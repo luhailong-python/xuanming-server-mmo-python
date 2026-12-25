@@ -80,9 +80,11 @@ class WorldChannelDirectoryPublisher:
         node_registry,
         clock_ms: Callable[[], int] | None = None,
         world_conf_ids: Sequence[int] | None = None,
+        is_leader: Callable[[], bool] = lambda: True,
     ) -> None:
         self.protocol = protocol
         self.config = cfg
+        self.is_leader = is_leader
         self.control_store = control_store
         self.node_registry = node_registry
         self._clock_ms = clock_ms or (lambda: time.time_ns() // 1_000_000)
@@ -178,7 +180,7 @@ class WorldChannelDirectoryPublisher:
         return published
 
     async def run(self, stop: asyncio.Event) -> None:
-        """按配置周期持续发布分线目录，直到 stop 触发。"""
+        """按配置周期持续发布分线目录，直到 stop 触发；只有领导者发布，目录的 TTL 盖得住一次换主。"""
         interval = self.config.effective_channel_directory_refresh_sec()
         if interval <= 0:
             logger.info("world channel directory publisher disabled by configuration")
@@ -189,7 +191,8 @@ class WorldChannelDirectoryPublisher:
         )
         while not stop.is_set():
             try:
-                await self.publish_zone()
+                if self.is_leader():
+                    await self.publish_zone()
             except Exception as exc:
                 logger.error("world channel directory publish tick failed zone=%d error=%s", self.config.zone_id, exc)
             try:

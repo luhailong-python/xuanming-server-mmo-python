@@ -120,6 +120,12 @@ message BattlePlayerSnapshot {
   uint32 formation_skin_id = 35;
   // 玩家权威穿戴的擂台/会武入场与胜利演出横幅 ID（CosmeticShowcase.id, slot_kind=2; 0=默认，纯视觉零数值）。
   uint32 entrance_victory_skin_id = 36;
+  // true = 挂机月卡离线托管中的真人(docs/design/afk-offline-hosted-battle.md):开局即托管出手(连带灵宠)、算有效参战、照常个人结算。
+  // 由 scene 在 PrepareBattle 按托管状态如实填写;放不放行只由 match 判。与 ai_controlled 不同:重连后可随时取消自动。
+  bool offline_hosted = 37;
+  // 中途断线转托管:本场放行离线托管(match 按 afk-offline-hosted-battle.md §4 判)时,match 盖上挂机月卡到期时刻(Unix 毫秒;0 = 不托管)。
+  // battle 在这名参战者战斗直连断开、且此刻未到期时,替他开自动。scene 不填、填了也被 match 覆盖。
+  uint64 afk_hosting_until_ms = 38;
 }
 
 // ---- 宝宝战斗快照:与主人同队、独立行动的战斗单位(设计文档 player-pet.md §5)----
@@ -131,7 +137,7 @@ message BattlePetSnapshot {
   // kPetActorIdBase 段的局内号,真实 pet_id 存进 BattleActorState.pet_id,结算回写只认它。
   uint64 pet_id = 1;
   uint64 owner_player_id = 2;     // 主人;决定队伍与结算归属
-  string pet_name = 3;
+  string pet_name = 3;     // 玩家给灵宠起的名;没起过为空,客户端按灵宠种类 ID 查 Pet 表显示物种名。玩家写的字,客户端不解析 @@i18n 令牌;战斗端据此给灵宠 actor 起名,空则发 Pet 表令牌
   uint32 pet_table_id = 4;
   uint32 level = 5;
   BaseAttributesComp base_attributes = 6;
@@ -158,6 +164,27 @@ enum eBattleActorType {
   BATTLE_ACTOR_TYPE_PLAYER = 1;
   BATTLE_ACTOR_TYPE_MONSTER = 2;
   BATTLE_ACTOR_TYPE_PET = 3;     // 宝宝:与主人同队,无客户端行动权,由默认行动路径代打
+}
+
+// 主动技能此刻不可施放的原因(docs/design/battle-skill-cast-verdict.md)。
+// 服务端用提交校验的同一条判定链算出,只回填给本人与本人宝宝;客户端只做展示,不自行推断。
+enum eBattleSkillBlockReason {
+  BATTLE_SKILL_BLOCK_NONE = 0;              // 可施放(不会出现在 skill_block_reasons 里)
+  BATTLE_SKILL_BLOCK_ACTION_LOCKED = 1;     // 受控:眩晕 / 冰冻 / 昏睡 / 混乱,本回合不接受指令
+  BATTLE_SKILL_BLOCK_SEALED_ACTIVE = 2;     // 被封灵:全部主动技能被封
+  BATTLE_SKILL_BLOCK_SEALED_PHYSICAL = 3;   // 被封物(含禁物理修正):物攻技能不可用
+  BATTLE_SKILL_BLOCK_SEALED_MAGIC = 4;      // 被封法(含禁法术修正):法攻技能不可用
+  BATTLE_SKILL_BLOCK_SILENCED = 5;          // 被沉默(旧沉默状态按 SkillPermission 表禁用)
+  BATTLE_SKILL_BLOCK_MANA = 6;              // 法力不足(按减耗后的实际耗蓝)
+  BATTLE_SKILL_BLOCK_HEALTH = 7;            // 气血不足以支付气血消耗
+  BATTLE_SKILL_BLOCK_COOLDOWN = 8;          // 冷却中
+  BATTLE_SKILL_BLOCK_USES_EXHAUSTED = 9;    // 本场可用次数已用完
+  BATTLE_SKILL_BLOCK_CHARGING = 10;         // 蓄力中,不能再起蓄力技能
+  BATTLE_SKILL_BLOCK_BANNED = 11;           // 本局禁用(战前禁招)
+  BATTLE_SKILL_BLOCK_DUEL_RULE_NO_CONTROL = 12; // 切磋规则禁用控制技能
+  BATTLE_SKILL_BLOCK_TRIAL_VOW_NO_CONTROL = 13; // 试炼誓约「禁控硬破」禁用控制技能(只约束立誓一方)
+  BATTLE_SKILL_BLOCK_NO_TARGET = 14;        // 场上没有合法目标
+  BATTLE_SKILL_BLOCK_UNAVAILABLE = 15;      // 其他原因不可用(未学会 / 不是本单位可用的技能 / 表数据异常)
 }
 
 message BattleActorState {
@@ -190,13 +217,14 @@ message BattleActorState {
   // 战斗类属性的装备加成(来自快照;怪物 / 宝宝全 0)。只供引擎判定用:
   // 下发给客户端的状态快照里会被清空,不暴露对手的装备概率。
   CombatAttributes combat = 27;
-  // 本局职业技能生效等级(来自快照 skill_ranks,引擎复核后的值;怪物 / 宝宝为空)。
+  // 本局技能生效等级(职业技能与配置技能,来自快照 skill_ranks 经引擎复核;怪物为空)。
+  // 仅本人与本人宝宝可见,节点脱敏时对其他单位清空。
   map<uint32, uint32> skill_ranks = 28;
   uint32 capture_pet_table_id = 29; // 仅可捕捉的普通野怪填写，0表示不可捕捉。
   uint64 captured_by_player_id = 30; // 成功捕捉者；不计为击杀，不产生怪物掉落。
   uint32 capture_min_level = 31;
   map<uint32, uint32> ability_use_counts = 32; // 本场限次；技能表定义上限。
-  repeated uint32 runtime_skills = 33; // 非主动技能也保留，供被动、追击、开场查询。
+  repeated uint32 runtime_skills = 33; // 本局生效的配置技能(含被动、追击、开场);仅本人与本人宝宝可见。
   uint32 withdraw_until_round = 34; // 劝退返回边界；与阵亡分开。
   map<uint32, uint64> round_effect_usage = 35; // 来源技能的全体目标共享回合预算，下一回合清零。
   EquipmentEffects equipment_effects = 36;
@@ -214,6 +242,9 @@ message BattleActorState {
   uint32 win_streak = 48; // 正式排位开局前本季连胜数（>=3 时展示「连胜势 ×N」并供终局破势终结判定，非排位/未达 3 为 0）。
   uint32 formation_skin_id = 49;        // 仅玩家有效：权威脚底五行阵纹外观 ID（0=默认，敌我与观战可见，零数值）。
   uint32 entrance_victory_skin_id = 50; // 仅玩家有效：权威入场与胜利演出横幅 ID（0=默认，零数值）。
+  // 仅本人与本人宝宝可见:此刻不可施放的主动技能 -> 原因(skill_table_ids 里不在本表的即可施放)。
+  // 由节点在脱敏后按收信人回填(TurnBattleEngine::FillSkillCastStateForViewer)。
+  map<uint32, eBattleSkillBlockReason> skill_block_reasons = 51;
 }
 
 // 法宝按物品实例记录次数；死亡不刷新已用次数，仅清除待用补偿。
@@ -336,16 +367,18 @@ message BattleSurrenderVoteState {
 
 // 论剑 V3 战前 15 秒明牌变阵可选赛季印摘要（仅向收信本人下发）。
 message BattlePrepSealOption {
+  // 原 name：展示文字由客户端按 ID 查本地配置表（docs/design/localization-ui-text-system.md §九），2026-12-10 删除，不复用。
+  reserved 3;
+  reserved "name";
   uint32 seal_id = 1;
   uint32 effect_id = 2;
-  string name = 3;
 }
 
 // 论剑 V3 战前 15 秒明牌变阵可选首发灵宠摘要（仅向收信本人下发）。
 message BattlePrepPetOption {
   uint64 pet_id = 1;
   uint32 pet_table_id = 2;
-  string pet_name = 3;
+  string pet_name = 3;     // 玩家给灵宠起的名;没起过为空,客户端按灵宠种类 ID 查 Pet 表显示物种名。玩家写的字,客户端不解析 @@i18n 令牌
   uint32 level = 4;
   uint64 max_health = 5;
   uint64 speed = 6;
@@ -370,7 +403,7 @@ message BattlePrepPlayerState {
   uint32 selected_seal_id = 3;
   uint64 selected_pet_id = 4;
   uint32 selected_pet_table_id = 5;
-  string selected_pet_name = 6;
+  string selected_pet_name = 6;  // 玩家给灵宠起的名;没起过为空,客户端按 selected_pet_table_id 查 Pet 表
   bool ready = 7;
   // 本人当前提名的本局禁用技能有序列表（0..3，下标 0 为最高优先级；仅向同队下发）。
   repeated uint32 nominated_ban_skill_ids = 8;
@@ -566,6 +599,8 @@ message BattleSettlementData {
   string rematch_opponent_name = 56;
   // 万象残局坊冻结上下文回传（用于战后结算面板快速重开 / 看作者标准解 / 点赞 / 分享，非残局坊留空）。
   TacticalPuzzleBattleContext tactical_puzzle_context = 57;
+  // 战后气血上限:群仙问道赛淘汰赛判平按剩余气血百分比决胜,用它当分母;scene 不回写。
+  uint64 max_health = 58;
 }
 
 // ---- 出战宝宝的结算数据(随主人的 BattleSettlementData 一起回 scene)----
@@ -574,6 +609,7 @@ message BattlePetSettlementData {
   uint64 health = 2;   // 战后终值
   uint64 mana = 3;
   bool is_dead = 4;
+  uint64 max_health = 5;  // 战后气血上限,用途同 BattleSettlementData.max_health
 }
 
 // ---- 活动对局上下文(帮会同道历练,docs/design/guild-phase2/06-activities.md §6.17) ----
@@ -593,7 +629,7 @@ message GuildWarBattleContext {
   uint32 zone_id = 1;                        // 归属区
   uint64 attacker_guild_id = 2;              // 攻方帮会 ID
   uint64 defender_guild_id = 3;              // 守方帮会 ID(无主灵脉守卫为 0)
-  uint32 leyline_id = 4;                     // 关联灵脉 ID(1八仙岛/2碧渊水宫/3月汐湾;纯野外路遇无关联为 0)
+  uint32 leyline_id = 4;                     // 关联灵脉 ID(1..3,所在地图见 guild war.AllLeylines;纯野外路遇无关联为 0)
   uint32 war_battle_kind = 5;                // 1界面真人/2守旗踢馆/3野外路遇/4灵脉现场/5追杀结单
   uint64 bounty_id = 6;                      // 关联追杀令 ID(非追杀局为 0)
   uint32 week_key = 7;                       // 开战时 ISO 周键(gameday.WeekKey)
@@ -620,7 +656,7 @@ message FestivalBeastBattleContext {
   uint32 first_heavy_round = 12;     // 首次重击回合（默认 3）
   uint32 telegraph_lead_rounds = 13; // 预告提前回合数（默认 1，即 R2/5/8/11）
   uint32 heavy_damage_percent = 14;  // 重击倍率百分比（默认 180）
-  string boss_name = 15;             // 冻结首领展示名
+  string boss_name = 15;             // 冻结首领展示名：配置表令牌 @@i18n:tbl:FestivalBeastActivity:<id>:boss_name，战斗端原样转进 BattleActorState.name
   uint64 boss_health = 16;           // 冻结档位首领气血上限
   uint64 boss_physical_attack = 17;  // 冻结档位首领物理攻击
   uint64 boss_defense = 18;          // 冻结档位首领防御
@@ -808,7 +844,7 @@ message CustomDuelRules {
   bool ban_control_skills = 4;                     // true=禁控纯拼直伤与续航
   bool allow_public_spectate = 5;                  // true=允许全服公开观战
   uint32 challenger_character_preset_id = 6;       // 公平模板切磋时发起者所选人物预设（0=默认 101）
-  uint32 challenger_pet_preset_id = 7;             // 公平模板切磋时发起者所选灵宠预设（0=默认 203）
+  uint32 challenger_pet_preset_id = 7;             // 公平模板切磋时发起者所选灵宠预设（0=默认 201；切磋坊 1V1 不提供支援预设 203）
   uint32 skill_ban_slots_per_team = 8;             // 战前纯禁招每队槽数（白名单 0 或 3；禁止与 use_free_preset=true 同开）
   uint64 rematch_source_battle_id = 9;             // 论剑 V7 战后不服再战来源局 ID（0=普通自定义切磋；非 0 时服务端缩短应答 TTL 至 15s）
   SkillCloneRuleKind skill_clone_rule = 10;        // 道友切磋坊技能克隆规则（非 0 时须 use_free_preset=true 且 skill_ban_slots_per_team=0）
@@ -825,7 +861,7 @@ message BattleActorBuildSummary {
   uint32 wuxing_element = 7;                       // 1金/2木/3水/4火/5土
   uint32 season_seal_id = 8;
   uint32 active_pet_table_id = 9;
-  string active_pet_name = 10;
+  string active_pet_name = 10;  // 玩家给灵宠起的名;没起过为空,客户端按 active_pet_table_id 查 Pet 表
   uint32 active_pet_element = 11;                  // 1金/2木/3水/4火/5土
   repeated uint32 skill_table_ids = 12;
   repeated uint32 wuxing_sigil_ids = 13;
@@ -838,15 +874,20 @@ message JianghuDuelBattleContext {
   uint64 duel_invite_id = 1;           // 发号器永久 ID（兼作幂等扣费与退费键）
   uint32 writ_tier = 2;                // 1=普通 500 银两战书, 2=金帖生死状(Item 3415)
   uint64 challenger_captain_id = 3;    // A 方（发起方）队长 player_id
-  string challenger_captain_name = 4;  // A 方队长展示名
+  string challenger_captain_name = 4;  // A 方队长展示名；空串 = 发战书时没查到昵称（客户端显示本地化占位，全服播报跳过）
   uint64 target_captain_id = 5;        // B 方（应战方）队长 player_id
-  string target_captain_name = 6;      // B 方队长展示名
+  string target_captain_name = 6;      // B 方队长展示名；空串同上
   uint64 side_a_guild_id = 7;          // 若 A 方全员同帮则为该帮 guild_id，否则 0
   string side_a_guild_name = 8;
   uint64 side_b_guild_id = 9;          // 若 B 方全员同帮则为该帮 guild_id，否则 0
   string side_b_guild_name = 10;
   uint32 round_limit_override = 11;    // 冻结的生死状回合上限（默认 30，打满双方存活权威判平）
   uint32 team_size = 12;               // 每侧人数（1..5）
+  // 成局提交点冻结的双方队长归属修订号：与成局票据同源，入场事务持角色护栏副本行锁核过。
+  // 个人恩怨录按 (player_id, owner_revision, peer) 分桶，入账只认这两个值，不再事后查：
+  // 结果迟到到角色过户之后，仍记在对局时的主人名下。0 = 冻结之前成局的遗留对局，入账时跳过个人恩怨录。
+  uint64 challenger_captain_owner_revision = 13;
+  uint64 target_captain_owner_revision = 14;
 }
 
 // ---- 万象残局坊（UGC 回合解谜工坊 V1，docs/planning/tactical-puzzle-workshop-v1.md）----

@@ -16,6 +16,12 @@ SESSION_STATE_OFFLINE = 3
 
 LEASE_KEY_PREFIX = "player:leases:"
 GATE_INDEX_KEY_PREFIX = "player:gate_index:"
+# 索引审计的占用键：存在 = 有副本正在审计、上次失败还在冷却，或离上次完成还不到一个周期。
+GATE_INDEX_AUDIT_KEY = "player:gate_index:audit:{pl:gix}"
+# 还在扫的副本（ZSET，成员是实例身份，分数是到期毫秒），每种扫描一张。
+_SCANNERS_KEY = "player:locator_scanners:{pl:scan}:"
+_SESSION_KEY_PREFIX = "player:session:{"
+SESSION_KEY_PATTERN = "player:session:{*}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +58,13 @@ def session_key(player_id: int) -> str:
     return f"player:session:{{{player_id}}}"
 
 
+def parse_session_key(key: str) -> int | None:
+    """从会话键取玩家号；不是写路径会写出的键返回 None。"""
+    if not key.startswith(_SESSION_KEY_PREFIX) or not key.endswith("}"):
+        return None
+    return parse_index_member(key[len(_SESSION_KEY_PREFIX):-1])
+
+
 def location_key(player_id: int) -> str:
     return f"player:{{{player_id}}}:location"
 
@@ -68,6 +81,10 @@ def hosted_presence_key(player_id: int) -> str:
 def hosted_return_key(player_id: int) -> str:
     """离线托管归位信息键（与 Go redisslot.HostedReturnKey 逐字一致）。"""
     return f"player:{{{player_id}}}:hosted_return"
+
+
+def scanners_key(role: str) -> str:
+    return _SCANNERS_KEY + role
 
 
 def lease_keys_for_slot(slot: int) -> LeaseKeys:
@@ -169,3 +186,8 @@ def prune_gate_index_member_keys(player_id: int, gate: str) -> tuple[str, str]:
 
 def release_gate_index_keys(slot: int, gate: str) -> tuple[str, str]:
     return (gate_session_index_key(slot, gate), gate_registry_key(slot))
+
+
+def repair_gate_index_member_keys(player_id: int, gate: str) -> tuple[str, str, str]:
+    slot = player_slot(player_id)
+    return (session_key(player_id), gate_session_index_key(slot, gate), gate_registry_key(slot))

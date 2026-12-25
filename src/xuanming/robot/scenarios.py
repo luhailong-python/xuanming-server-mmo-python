@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
 from inspect import isawaitable
 import logging
@@ -287,6 +288,134 @@ async def run_smoke_suite(
             results.append(ScenarioResult(name=name, passed=False, duration_ms=elapsed_ms, error=str(exc)))
             logger.warning("Smoke scenario %s failed in %.2fms: %s", name, elapsed_ms, exc)
     return results
+
+
+_SAME_ID_GAP_SEC = 0.3  # Gate 对写类消息按消息号限流（5 次 / 秒）
+_MASTER_EXIT_SETTLE_SEC = 1.0  # 同区有多个 Gate 时，宗师的退出通知与买家的请求不在同一条连接上：留一秒让退出先到场景
+_MASTER_GONE_TIMEOUT_SEC = 20.0  # 宗师的角色从场景上消失最多等这么久（退出要先存盘）
+_GRANT_BATCH = 99  # GmGrantItem 一次最多发的件数
+_PROXY_MASTER_UNAVAILABLE, _PROXY_FEE_CHANGED = 28030, 28039
+
+
+async def run_craft_proxy_smoke(login: Callable[[str], Awaitable[GateRobotClient]]) -> str:
+    """两个新号走一遍「宗师开摊 → 下线 → 别人找他代制技能书 → 回来收摊」，对照 C++ ``robot/craft_proxy_smoke_scenario.go``。
+
+    盯的是下单那一刻按谁的条款成交：宗师不在本节点时，只认为这一单现读的目录条目。宗师必须正式下线并等到 LeaveGame 的
+    回包：直接断开会按断线保留把角色留在原地 25 秒，成交走的是本节点存档那一支，场景照样通过却什么也没测到。
+    ``login`` 建新连接并让账号入场；场景里要放行 GM 消息（发残页与银两）。失败抛 ``RobotError``，开头是步骤名。
+    """
+    stamp = time.time_ns() // 1_000_000
+    master_account, buyer_account = f"robot_98{stamp}1", f"robot_98{stamp}2"
+    fee = 60  # 本场景给宗师定的制书代工费，合法区间 50..100
+    skill, clients, stall_open = "SceneSkillClientPlayer", [], False
+
+    async def enter(account: str) -> GateRobotClient:
+        client = await login(account)
+        clients.append(client)
+        return client
+
+    async def leave(client: GateRobotClient) -> None:
+        clients.remove(client)
+        try:
+            await client.leave_game()
+        finally:
+            await client.close()
+
+    async def call(client: GateRobotClient, method: str, service: str = skill, **fields: Any) -> Any:
+        reply = await client.rpc(service, method, fields)
+        await asyncio.sleep(_SAME_ID_GAP_SEC)
+        return reply
+
+    async def crafting_state(client: GateRobotClient, step: str) -> Any:
+        reply = await call(client, "GetSkillCraftingState")
+        _check_reply_ok(reply, step)
+        return reply.state
+
+    async def fund(client: GateRobotClient, step: str, fragments: int, gold: int) -> None:
+        while fragments > 0:
+            batch = min(fragments, _GRANT_BATCH)
+            _check_reply_ok(await call(client, "GmGrantItem", "SceneBagClientPlayer",
+                                       config_id=scroll.fragment_item_id, count=batch), step)
+            fragments -= batch
+        _check_reply_ok(await call(client, "GmAddCurrency", "SceneCurrencyClientPlayer", amount=gold), step)
+
+    async def craft(client: GateRobotClient, state: Any, **fields: Any) -> Any:
+        return await call(client, "CraftSkillBook", mode=1, scroll_id=scroll.scroll_id,
+                          expected_revision=state.scroll_craft_revision,
+                          **{"client_request_id": secrets.randbits(63) | 1, **fields})
+
+    async def refused(step: str, expected: int, state: Any, master: int, max_fee: int) -> None:
+        reply = await craft(buyer, state, proxy_master_player_id=master, max_proxy_fee_gold=max_fee)
+        _check(reply.error_message.id == expected, f"{step}: tip={reply.error_message.id}, expected {expected}")
+
+    try:
+        master, buyer = await enter(master_account), await enter(buyer_account)
+        master_id = master.player_id
+        state, order_state = await crafting_state(master, "1-state"), await crafting_state(buyer, "1-state")
+        scroll = next((row for row in state.scrolls if not row.rarity_tier and row.random_fragment_count), None)
+        _check(scroll is not None, "1-state: no regular scroll with a random-craft price")
+        await refused("2-no-stall", _PROXY_MASTER_UNAVAILABLE, order_state, master_id, fee)
+        await refused("2-unknown-master", _PROXY_MASTER_UNAVAILABLE, order_state, max(master_id, buyer.player_id) + 1, fee)
+
+        self_crafts = 0
+        while state.scroll_mastery.tier < 3:
+            if state.fragment_owned < scroll.random_fragment_count or state.gold_balance < scroll.random_gold_cost:
+                await fund(master, "3-master", _GRANT_BATCH, scroll.random_gold_cost * 20)
+                state = await crafting_state(master, "3-master")
+            exp = state.scroll_mastery.exp
+            reply = await craft(master, state)
+            _check_reply_ok(reply, "3-master")
+            state, self_crafts = reply.state, self_crafts + 1
+            _check(state.scroll_mastery.exp == exp + 1, f"3-master: exp={state.scroll_mastery.exp}, expected {exp + 1}")
+
+        opened = await call(master, "SetCraftProxyStall", open=True, proxy_scroll_fee_gold=fee)
+        _check_reply_ok(opened, "4-open")
+        stall_open = True
+        _check(opened.state.proxy_stall_open and opened.state.proxy_scroll_fee_gold == fee, "4-open: stall terms not applied")
+        stalls = await call(buyer, "ListCraftProxyStalls")
+        listed = {row.master_player_id: (row.proxy_scroll_fee_gold, row.scroll_mastery_tier) for row in stalls.stalls}
+        _check(listed.get(master_id) == (fee, 3), f"5-list: listed={listed.get(master_id)} among {len(listed)} stalls")
+        await refused("6-online-fee-cap", _PROXY_FEE_CHANGED, order_state, master_id, fee - 1)
+
+        await leave(master)
+        await asyncio.sleep(_MASTER_EXIT_SETTLE_SEC)
+        # 从这里起答复「价变了」只能来自现读到的目录条目；角色还在退出途中时答复是「宗师暂不可用」，继续等。
+        deadline = time.monotonic() + _MASTER_GONE_TIMEOUT_SEC
+        while True:
+            reply = await craft(buyer, order_state, proxy_master_player_id=master_id, max_proxy_fee_gold=fee - 1)
+            if (tip := reply.error_message.id) == _PROXY_FEE_CHANGED:
+                break
+            _check(tip == _PROXY_MASTER_UNAVAILABLE and time.monotonic() < deadline, f"7-offline-fee-cap: tip={tip}")
+
+        await fund(buyer, "8-prepare", scroll.random_fragment_count, scroll.random_gold_cost + fee)
+        order_state = await crafting_state(buyer, "8-prepare")
+        order = {"client_request_id": secrets.randbits(63) | 1, "proxy_master_player_id": master_id, "max_proxy_fee_gold": fee}
+        gold_after = order_state.gold_balance - scroll.random_gold_cost - fee
+        traded = await craft(buyer, order_state, **order)
+        _check_reply_ok(traded, "8-trade")
+        _check(not traded.replayed and traded.crafted_book.crafter_player_id == master_id
+               and traded.state.gold_balance == gold_after,
+               f"8-trade: replayed={traded.replayed} crafter={traded.crafted_book.crafter_player_id} "
+               f"gold={traded.state.gold_balance}, expected master {master_id} and gold {gold_after}")
+        replay = await craft(buyer, order_state, **order)
+        _check(replay.replayed and replay.crafted_book.book_id == traded.crafted_book.book_id
+               and replay.state.gold_balance == gold_after, "9-replay: the resend was not answered as a replay")
+
+        master = await enter(master_account)
+        _check(master.player_id == master_id, "10-relogin: player id changed")
+        closed = await call(master, "SetCraftProxyStall", open=False)
+        _check_reply_ok(closed, "10-close")
+        stall_open = False
+        await refused("10-closed-stall", _PROXY_MASTER_UNAVAILABLE, traded.state, master_id, fee)
+        return f"master={master_id} buyer={buyer.player_id} self_crafts={self_crafts} fee={fee} book={traded.crafted_book.book_id}"
+    finally:
+        if stall_open:
+            # 中途失败也把摊收掉：宗师号每次新建，留在目录里的条目没有人会再去收。
+            with suppress(Exception):
+                await call(master if master in clients else await enter(master_account), "SetCraftProxyStall", open=False)
+        for client in tuple(clients):
+            with suppress(Exception):
+                await leave(client)
 
 
 def _ephemeral_local_settings(folder: str, *, use_websocket: bool = False) -> Settings:

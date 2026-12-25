@@ -24,6 +24,8 @@ async def run(ctx, request, details):
         logger.exception("LeaveGame 栅栏失败，未做任何清理 session=%s", conn)
         raise GrpcUnavailable("login session fence unavailable, retry LeaveGame") from error
     await login_session.cleanup(ctx.login_redis, conn)
+    if ctx.anti_addiction is not None:
+        await ctx.anti_addiction.end_session(conn)
     for player_id in players_to_settle(details.player_id, bound):
         if details.session_id:
             try:

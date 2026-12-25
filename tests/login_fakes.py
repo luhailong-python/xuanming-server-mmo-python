@@ -9,7 +9,7 @@ import json
 import re
 import time
 
-from xuanming.login import anti_addiction, locker, password_auth, queue, session_fence, sessions, tokens
+from xuanming.login import anti_addiction, locker, nppa, password_auth, queue, session_fence, sessions, tokens
 
 
 def _b(value) -> bytes:
@@ -72,6 +72,12 @@ class FakeRedis:
             password_auth.PASSWORD_QUOTA_BEGIN: self._password_quota_begin,
             password_auth.PASSWORD_QUOTA_FINISH: self._password_quota_finish,
             anti_addiction.COUNT_ATTEMPT_SCRIPT: self._count_attempt,
+            nppa.GCRA_SCRIPT: self._nppa_quota,
+            nppa.BEGIN_SCRIPT: self._ledger_begin,
+            nppa.RENEW_SCRIPT: self._ledger_renew,
+            nppa.END_SCRIPT: self._ledger_end,
+            nppa.SWEEP_SCRIPT: self._ledger_sweep,
+            nppa.CLAIM_SCRIPT: self._ledger_claim,
         }
 
     # -- plumbing --------------------------------------------------------------------------------
@@ -192,6 +198,16 @@ class FakeRedis:
             raise ConnectionError("redis down")
         key = self._alive(key)
         return 0 if key is None else len(self.data[key])
+
+    async def zadd(self, key, mapping, *, xx=False):
+        scores = self._zset(key)
+        for member, score in mapping.items():
+            if not xx or _b(member) in scores:
+                scores[_b(member)] = float(score)
+
+    async def zrem(self, key, *members):
+        for member in members:
+            self._zset(key).pop(_b(member), None)
 
     async def zrange(self, key, start, end):
         key = self._alive(key)
@@ -641,6 +657,93 @@ class FakeRedis:
         if nxt == 1:
             self._px(keys_[0], int(argv[0]) * 1000)
         return nxt
+
+    # -- anti-addiction ledger twins (nppa.py) ---------------------------------------------------
+    def _nppa_quota(self, keys_, argv):
+        now, interval, burst = self._wall_ms() * 1000, int(argv[0]), int(argv[1])
+        tat = max(now, int(self.data[keys_[0]]) if self._alive(keys_[0]) is not None else 0)
+        if tat - now > burst:
+            return 0
+        self.data[keys_[0]] = str(tat + interval).encode()
+        self._px(keys_[0], (tat + interval - now + 999) // 1000 + 1000)
+        return 1
+
+    def _ledger_emit(self, outbox, kind, ot, si, pi):
+        self._zset(outbox)[b"|".join((kind, str(ot).encode(), si, pi))] = float(self._wall_ms())
+
+    def _ledger_lease_end(self, lease, cap):
+        now = self._wall_ms()
+        return cap if now < cap < now + lease else now + lease
+
+    def _ledger_begin(self, keys_, argv):
+        conn, si, pi, lease, cap = argv
+        now_s = self._wall_ms() // 1000
+        old = self._hget(keys_[0], conn)
+        if old is not None and old.split(b"|")[0]:
+            self._ledger_emit(keys_[2], b"out", now_s, *old.split(b"|")[:2])
+        self._hash(keys_[0])[conn] = b"|".join((si, pi, cap))
+        self._zset(keys_[1])[conn] = float(self._ledger_lease_end(int(lease), int(cap)))
+        if si:
+            self._ledger_emit(keys_[2], b"in", now_s, si, pi)
+        return 1
+
+    def _ledger_renew(self, keys_, argv):
+        value = self._hget(keys_[0], argv[0])
+        if value is None:
+            return b"-1"
+        cap = value.split(b"|")[2]
+        self._zset(keys_[1])[argv[0]] = float(self._ledger_lease_end(int(argv[1]), int(cap)))
+        return cap
+
+    def _ledger_end(self, keys_, argv):
+        value = self._hget(keys_[0], argv[0])
+        if value is None:
+            return 0
+        del self.data[keys_[0]][argv[0]]
+        self._zset(keys_[1]).pop(argv[0], None)
+        si, pi, _ = value.split(b"|")
+        if si:
+            self._ledger_emit(keys_[2], b"out", self._wall_ms() // 1000, si, pi)
+        return 1
+
+    def _ledger_sweep(self, keys_, argv):
+        lease, limit, backfill = (int(value) for value in argv)
+        now, sweep = self._wall_ms(), self._hash(keys_[3])
+        last = int(sweep.get(b"last", b"0"))
+        sweep[b"last"] = str(now).encode()
+        if last > 0 and now - last > lease / 3:
+            sweep[b"hold_until"] = str(now + lease).encode()
+        if now < int(sweep.get(b"hold_until", b"0")):
+            return 0
+        leases, ended, now_s = self._zset(keys_[1]), 0, now // 1000
+        due = sorted((score, conn) for conn, score in leases.items() if score <= now)[:limit]
+        for lease_ended, conn in due:
+            value = self._hget(keys_[0], conn)
+            if value is None:
+                del leases[conn]
+                continue
+            si, pi, cap = value.split(b"|")
+            if si:
+                ot = max(min(int(lease_ended) // 1000, now_s), now_s - backfill)
+                self._ledger_emit(keys_[2], b"out", ot, si, pi)
+            if int(cap) > 0 and int(lease_ended) == int(cap):
+                self._hash(keys_[0])[conn] = b"||" + cap
+                leases[conn] = float(now + lease)
+                ended += 1
+            else:
+                del self.data[keys_[0]][conn], leases[conn]
+                ended += bool(si) or int(cap) == 0 or lease_ended < int(cap)
+        return ended
+
+    def _ledger_claim(self, keys_, argv):
+        if self._alive(keys_[0]) is None:
+            return []
+        outbox, now = self.data[keys_[0]], self._wall_ms()
+        due = [member for score, member in sorted((score, member) for member, score in outbox.items()) if score <= now]
+        due = due[:int(argv[0])]
+        for member in due:
+            outbox[member] = float(now + int(argv[1]))
+        return due
 
     def _mint(self, keys_, argv):
         current = self._alive(keys_[0]) and int(self.data[keys_[0]])

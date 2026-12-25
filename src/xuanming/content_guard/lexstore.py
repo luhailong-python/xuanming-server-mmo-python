@@ -20,8 +20,9 @@ import logging
 
 import grpc
 
-from ..grpc_runtime import GrpcClient
+from ..grpc_runtime import ETCD_REQUIRE_LEADER, EtcdClient, GrpcClient
 from ..protocol import Protocol
+from .metrics import LEXICON_LOAD_FAILURES
 
 logger = logging.getLogger(__name__)
 
@@ -261,7 +262,7 @@ class LexiconWatcher:
             retry_backoff_sec if retry_backoff_sec > 0 else DEFAULT_RETRY_BACKOFF_SEC
         )
         self._owns_client = client is None
-        self._client = client if client is not None else GrpcClient(endpoint, timeout=rpc_timeout_sec)
+        self._client = client if client is not None else EtcdClient(endpoint, timeout=rpc_timeout_sec)
         self._task: asyncio.Task | None = None
         self._closed = False
         self._applied: Pointer | None = None
@@ -284,6 +285,7 @@ class LexiconWatcher:
             await self._client.close()
 
     def _fail(self, reason: str, exc: Exception) -> None:
+        LEXICON_LOAD_FAILURES.inc(reason=reason)
         if self._on_failure is not None:
             self._on_failure(reason, exc)
 
@@ -325,7 +327,7 @@ class LexiconWatcher:
         """在 ``<prefix>current`` 上监听单轮变更；返回 True 表示收到变更或触发定期重同步。"""
         call = None
         try:
-            call = self._client.channel.stream_stream("/etcdserverpb.Watch/Watch")()
+            call = self._client.channel.stream_stream("/etcdserverpb.Watch/Watch")(metadata=ETCD_REQUIRE_LEADER)
             request = self._protocol.message(
                 "etcdserverpb.WatchRequest",
                 create_request={

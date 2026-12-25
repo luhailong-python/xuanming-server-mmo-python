@@ -19,6 +19,7 @@ from dataclasses import dataclass
 
 from ..nodes.gate import issue_gate_ticket
 from . import keys
+from .metrics import GATE_PICK_EXCLUDED, GATE_PICK_FALLBACK, QUEUE_CAPACITY, QUEUE_CONFIGURED_CAPACITY
 
 logger = logging.getLogger(__name__)
 
@@ -389,7 +390,13 @@ def two_choices(candidates: list[GateCandidate], *, rng=None) -> GateCandidate |
 
 def pick_gate(candidates: list[GateCandidate], *, rng=None) -> GateCandidate | None:
     """分档后随机二选一挑选 gate。"""
-    return two_choices(eligible_gates(candidates), rng=rng)
+    usable = eligible_gates(candidates)
+    for candidate in candidates:
+        if candidate not in usable:
+            GATE_PICK_EXCLUDED.inc(reason=gate_verdict(candidate))
+    if reasons := {gate_verdict(candidate) for candidate in usable} - {""}:
+        GATE_PICK_FALLBACK.inc(reason=reasons.pop() if len(reasons) == 1 else "mixed")
+    return two_choices(usable, rng=rng)
 
 
 def ticket_account_digest(account: str) -> bytes:
@@ -727,6 +734,8 @@ async def free_slots(
     gate_cap, bounded = admission_capacity(candidates)
     if bounded and gate_cap < capacity:
         capacity = gate_cap
+    QUEUE_CONFIGURED_CAPACITY.set(max(0, zone_capacity), zone=zone_id)
+    QUEUE_CAPACITY.set(capacity, zone=zone_id)
     admitted = await queue.admitted_count(zone_id)
     used = online + admitted
     free = max(0, capacity - used)

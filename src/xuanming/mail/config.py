@@ -15,6 +15,7 @@ from .model import (
 )
 from .notify import DEFAULT_NOTIFY_TIMEOUT_SEC
 from .sweep import (
+    DEFAULT_SWEEP_ASSET_OP_RETENTION_DAYS,
     DEFAULT_SWEEP_BATCH_LIMIT,
     DEFAULT_SWEEP_INTERVAL_SEC,
     DEFAULT_SWEEP_RETENTION_DAYS,
@@ -32,6 +33,7 @@ PRODUCER_SECRET_ENVS: dict[str, str] = {
     "rank": "MAIL_PRODUCER_SECRET_RANK",
     "trade": "MAIL_PRODUCER_SECRET_TRADE",
     "battle": "MAIL_PRODUCER_SECRET_BATTLE",
+    "match": "MAIL_PRODUCER_SECRET_MATCH",
 }
 
 DEFAULT_GRPC_PORT = 50900
@@ -75,7 +77,7 @@ def load_producer_secrets(environ) -> tuple[tuple[str, bytes], ...]:
 class MailConfig:
     """mail 节点配置：由 ``[mail_node]`` 与环境变量组装。"""
 
-    node_id: int = 108
+    node_id: int = 0  # 0 = 登记到 etcd 时自动占号
     host: str = "0.0.0.0"
     grpc_port: int = DEFAULT_GRPC_PORT
     advertise_host: str = ""
@@ -96,16 +98,17 @@ class MailConfig:
     guild_service: str = ""
     redis: str = ""
     player_redis: str = ""
+    redis_cluster: bool = False  # 几处都是 Redis Cluster
     kafka: str = ""
     kafka_generation: int = 1
     kafka_partitions: int = 256
     notify_timeout_sec: float = DEFAULT_NOTIFY_TIMEOUT_SEC
     tables_dir: str = ""
-    bootstrap_schema: bool = False
     limits: MailLimits = MailLimits()
-    sweep_mode: str = SWEEP_MODE_REPORT_ONLY
+    sweep_mode: str = SWEEP_MODE_DELETE
     sweep_interval_sec: float = DEFAULT_SWEEP_INTERVAL_SEC
     sweep_retention_days: int = DEFAULT_SWEEP_RETENTION_DAYS
+    sweep_asset_op_retention_days: int = DEFAULT_SWEEP_ASSET_OP_RETENTION_DAYS
     sweep_batch_limit: int = DEFAULT_SWEEP_BATCH_LIMIT
     asset_loop_interval_sec: float = 2.0
     asset_loop_batch: int = 100
@@ -147,13 +150,12 @@ class MailConfig:
         raw.setdefault("release_track", settings.release_track)
         raw.setdefault("data_service", settings.data_service)
         raw.setdefault("redis", settings.redis)
+        raw.setdefault("redis_cluster", settings.redis_cluster)
         raw.setdefault("kafka", settings.kafka)
         raw.setdefault("kafka_generation", settings.kafka_generation)
         raw.setdefault("kafka_partitions", settings.kafka_partitions)
-        if not raw.get("advertise_host"):
-            pod_ip = environ.get("POD_IP", "").strip()
-            if pod_ip:
-                raw["advertise_host"] = pod_ip
+        if pod_ip := environ.get("POD_IP", "").strip():  # 副本各登记各的地址；advertise_host 写的是几个副本共用的服务名
+            raw["advertise_host"] = pod_ip
 
         config = cls(
             **raw,
@@ -167,7 +169,7 @@ class MailConfig:
         return config
 
     def validate(self, *, settings: Settings | None = None) -> None:
-        if not 0 < self.node_id < (1 << 17):
+        if not 0 <= self.node_id < (1 << 17):
             raise ValueError(f"mail node_id invalid: {self.node_id}")
         if not 0 <= self.grpc_port <= 65535:
             raise ValueError(f"mail grpc_port invalid: {self.grpc_port}")
@@ -196,6 +198,8 @@ class MailConfig:
             raise ValueError("mail sweep_interval_sec must be within [1, 86400]")
         if not 1 <= self.sweep_retention_days <= 36500:
             raise ValueError("mail sweep_retention_days must be within [1, 36500]")
+        if not 1 <= self.sweep_asset_op_retention_days <= 36500:
+            raise ValueError("mail sweep_asset_op_retention_days must be within [1, 36500]")
         if not 1 <= self.sweep_batch_limit <= 10000:
             raise ValueError("mail sweep_batch_limit must be within [1, 10000]")
         if self.asset_loop_interval_sec <= 0 or not 1 <= self.asset_loop_workers <= 64:

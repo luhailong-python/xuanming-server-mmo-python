@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
 
 from ..data import StoreRejected, StoreUnavailable, client_request
 from ..data.asset_inventory import (
     BAG_FULL, BAG_INSUFFICIENT, BLOCKED, INVALID, UNAVAILABLE,
     bag_capacity, clone, held_item_count,
 )
+from ..localization import encode
 from .scene_mission import now_ms, reward_items
 from .scene_season import find_active_season_rule, valid_artifact_definition
 
@@ -78,6 +78,10 @@ TRIAL_JOURNAL_BAG_FULL = 35006
 TRIAL_JOURNAL_VOUCHER_NOT_ENOUGH = 35007
 TRIAL_JOURNAL_ARTIFACT_INVALID = 35008
 
+# ServerText 文本号
+_TEXT_ACTION_IN_BATTLE, _TEXT_ACTION_UNAVAILABLE, _TEXT_UNAVAILABLE = 202208, 202209, 202210
+_TEXT_ENTER_IN_BATTLE, _TEXT_ENTER_NEED_NORMAL_CLEAR, _TEXT_ENTER_UNAVAILABLE = 202211, 202212, 202213
+
 
 def has_packed_bit(bits: bytes, index: int) -> bool:
     """读取紧凑位图（低位在前）第 index 位，不修改或截断任何未知高位。"""
@@ -93,119 +97,6 @@ def set_packed_bit(bits: bytes, index: int) -> bytes:
         buf.extend(b"\x00" * (byte_idx + 1 - len(buf)))
     buf[byte_idx] |= 1 << (index % 8)
     return bytes(buf)
-
-
-@dataclass(frozen=True, slots=True)
-class _EntryRow:
-    id: int
-    chapter_id: int
-    chapter_name: str
-    season_id: int
-    source_kind: int
-    difficulty: int
-    variant_key: str
-    rule_version: int
-    rule_version_name: str
-    sort_order: int
-    display_name: str
-    icon_key: str
-    desc: str
-    unlock_mode: int
-    jump_target: str
-    enabled: bool = True
-
-
-@dataclass(frozen=True, slots=True)
-class _SealRow:
-    id: int
-    entry_id: int
-    seal_slot_kind: int
-    condition_type: int
-    condition_param: int
-    title: str
-    desc: str
-    enabled: bool = True
-
-
-@dataclass(frozen=True, slots=True)
-class _MilestoneRow:
-    id: int
-    scope_chapter_id: int
-    season_id: int
-    required_seals: int
-    title: str
-    desc: str
-    bound_sand_count: int
-    bound_artifact_voucher_count: int
-    badge_key: str = ""
-    badge_name: str = ""
-    commentary_key: str = ""
-    commentary_title: str = ""
-    commentary_body: str = ""
-    grant_appearance_id: str = ""
-    reward_id: int = 0
-    enabled: bool = True
-    grant_pet_cosmetic_id: int = 0
-    grant_skill_vfx_id: int = 0
-
-
-# 默认卷一目录与位图下标（与 C++ generated/tables/trialjournal*.json 及 *_bit_index.h 严格一致；
-# 若 ConfigTables 已同步对应三张表则优先读取配表数据）。
-_DEFAULT_ENTRIES: tuple[_EntryRow, ...] = (
-    _EntryRow(101, 1, "卷一 · 破阵试炼", 0, 1, 1, "rejuvenation", 1, "首测规则", 1, "普通·回春",
-              "UI/TrialJournal/guard_rejuvenation",
-              "普通破阵首领配回春护卫：重劈与治疗错峰，适合练手压回合与打断回血。",
-              0, "boss_trial:normal:rejuvenation"),
-    _EntryRow(102, 1, "卷一 · 破阵试炼", 0, 1, 1, "bulwark", 1, "首测规则", 2, "普通·护势",
-              "UI/TrialJournal/guard_bulwark",
-              "普通破阵首领配护势护卫：物法防护交替，可驱散、双系混编或先破首领。",
-              0, "boss_trial:normal:bulwark"),
-    _EntryRow(103, 1, "卷一 · 破阵试炼", 0, 1, 2, "rejuvenation", 1, "首测规则", 3, "困难·回春",
-              "UI/TrialJournal/guard_rejuvenation",
-              "困难破阵首领配回春护卫：重劈与治疗同轮重叠，检验人宠抗伤、治疗与打断节奏。",
-              1, "boss_trial:hard:rejuvenation"),
-    _EntryRow(104, 1, "卷一 · 破阵试炼", 0, 1, 2, "bulwark", 1, "首测规则", 4, "困难·护势",
-              "UI/TrialJournal/guard_bulwark",
-              "困难破阵首领配护势护卫：高压重劈与高额护势并存，检验保命续航与破势策略。",
-              1, "boss_trial:hard:bulwark"),
-)
-
-_DEFAULT_SEALS: tuple[_SealRow, ...] = (
-    _SealRow(1011, 101, 1, 1, 0, "破阵", "有效通关普通·回春（1～5人皆可点亮）"),
-    _SealRow(1012, 101, 4, 2, 7, "速破", "7 回合内有效通关普通·回春"),
-    _SealRow(1013, 101, 3, 4, 0, "断愈", "全场未让首领获得有效回春治疗并有效通关"),
-    _SealRow(1021, 102, 1, 1, 0, "破阵", "有效通关普通·护势（1～5人皆可点亮）"),
-    _SealRow(1022, 102, 4, 2, 7, "速破", "7 回合内有效通关普通·护势"),
-    _SealRow(1023, 102, 3, 5, 0, "破势", "本场成功驱散护势，或物法双系均造成有效直伤并通关"),
-    _SealRow(1031, 103, 1, 1, 0, "破阵", "有效通关困难·回春（1～5人皆可点亮）"),
-    _SealRow(1032, 103, 2, 3, 0, "无损", "困难·回春中本人及本人出战宝宝全程未曾倒地并通关"),
-    _SealRow(1033, 103, 3, 4, 0, "断愈", "困难·回春中首领全程未获有效回春治疗并通关"),
-    _SealRow(1041, 104, 1, 1, 0, "破阵", "有效通关困难·护势（1～5人皆可点亮）"),
-    _SealRow(1042, 104, 2, 3, 0, "无损", "困难·护势中本人及本人出战宝宝全程未曾倒地并通关"),
-    _SealRow(1043, 104, 3, 5, 0, "破势", "困难·护势中成功驱散护势或物法双系均造成有效直伤并通关"),
-)
-
-_DEFAULT_MILESTONES: tuple[_MilestoneRow, ...] = (
-    _MilestoneRow(101, 1, 0, 3, "初涉破阵",
-                  "卷一累计点亮 3 枚战法印，获赠 2 份仅自用重铸砂，可自由试换一次词条并留回旋余地。", 2, 0),
-    _MilestoneRow(102, 1, 0, 6, "破阵试剑",
-                  "卷一累计点亮 6 枚战法印，获赠 1 张自用法宝拓印与名片印戳「破阵试剑」。", 0, 1,
-                  badge_key="badge_trial_sword", badge_name="破阵试剑"),
-    _MilestoneRow(103, 1, 0, 9, "攻守兼备",
-                  "卷一累计点亮 9 枚战法印，获赠 1 张自用法宝拓印与 2 份仅自用重铸砂。", 2, 1),
-    _MilestoneRow(104, 1, 0, 12, "破阵尽墨",
-                  "卷一 12 印全亮，获赠第 3 张自用法宝拓印、名片印戳「破阵尽墨」与留灯院评语《祝停云·破阵跋》。",
-                  0, 1, badge_key="badge_trial_master", badge_name="破阵尽墨",
-                  commentary_key="commentary_tingyun_trial_v1", commentary_title="祝停云·破阵跋",
-                  commentary_body=(
-                      "枪穗上的旧船绳又沾了墨。你在卷一里把快攻、守心、断愈和破势全试了一遍——"
-                      "我原先总以为赢就是抢先一步，如今在败局册末页补了一句：肯换手路的人，比只押一招的人难缠得多。"
-                      "下回演武场见，可别让我半步。"
-                  )),
-)
-
-_DEFAULT_SEAL_BITS: dict[int, int] = {row.id: idx for idx, row in enumerate(_DEFAULT_SEALS)}
-_DEFAULT_MILESTONE_BITS: dict[int, int] = {row.id: idx for idx, row in enumerate(_DEFAULT_MILESTONES)}
 
 
 def _is_season_visible(row_season_id: int, active_season_id: int) -> bool:
@@ -370,59 +261,42 @@ class SceneTrialJournal:
                 return False
         return True
 
-    # ── 目录与位图映射解析（优先配表，缺表时回退到权威默认目录） ──
+    # ── 目录与位图映射解析 ──
 
     def _entries(self) -> tuple:
-        if "TrialJournalEntry" in self.tables.tables:
-            return self.tables["TrialJournalEntry"].rows()
-        return _DEFAULT_ENTRIES
+        return self.tables["TrialJournalEntry"].rows()
 
     def _seals(self) -> tuple:
-        if "TrialJournalSeal" in self.tables.tables:
-            return self.tables["TrialJournalSeal"].rows()
-        return _DEFAULT_SEALS
+        return self.tables["TrialJournalSeal"].rows()
 
     def _milestones(self) -> tuple:
-        if "TrialJournalMilestone" in self.tables.tables:
-            return self.tables["TrialJournalMilestone"].rows()
-        return _DEFAULT_MILESTONES
+        return self.tables["TrialJournalMilestone"].rows()
 
     def _entry_by_id(self, entry_id: int):
-        if "TrialJournalEntry" in self.tables.tables:
-            return self.tables["TrialJournalEntry"].get(entry_id)
-        return next((row for row in _DEFAULT_ENTRIES if row.id == entry_id), None)
+        return self.tables["TrialJournalEntry"].get(entry_id)
 
     def _milestone_by_id(self, milestone_id: int):
-        if "TrialJournalMilestone" in self.tables.tables:
-            return self.tables["TrialJournalMilestone"].get(milestone_id)
-        return next((row for row in _DEFAULT_MILESTONES if row.id == milestone_id), None)
+        return self.tables["TrialJournalMilestone"].get(milestone_id)
 
     def _seals_for_entry(self, entry_id: int) -> list:
         rows = [row for row in self._seals() if row.entry_id == entry_id and row.enabled]
         rows.sort(key=lambda row: row.id)
         return rows
 
+    def _bit_index(self, table_name: str, row_id: int) -> int | None:
+        table = self.tables[table_name]
+        try:
+            return table.bit_index(row_id)
+        except KeyError:
+            pass
+        ordered = sorted(row.id for row in table.rows())
+        return ordered.index(row_id) if row_id in ordered else None
+
     def _seal_bit_index(self, seal_id: int) -> int | None:
-        if "TrialJournalSeal" in self.tables.tables:
-            table = self.tables["TrialJournalSeal"]
-            try:
-                return table.bit_index(seal_id)
-            except KeyError:
-                pass
-            ordered = sorted(row.id for row in table.rows())
-            return ordered.index(seal_id) if seal_id in ordered else None
-        return _DEFAULT_SEAL_BITS.get(seal_id)
+        return self._bit_index("TrialJournalSeal", seal_id)
 
     def _milestone_bit_index(self, milestone_id: int) -> int | None:
-        if "TrialJournalMilestone" in self.tables.tables:
-            table = self.tables["TrialJournalMilestone"]
-            try:
-                return table.bit_index(milestone_id)
-            except KeyError:
-                pass
-            ordered = sorted(row.id for row in table.rows())
-            return ordered.index(milestone_id) if milestone_id in ordered else None
-        return _DEFAULT_MILESTONE_BITS.get(milestone_id)
+        return self._bit_index("TrialJournalMilestone", milestone_id)
 
     def _is_seal_lit(self, comp, seal_id: int, entry_season_id: int) -> bool:
         if entry_season_id:
@@ -547,13 +421,10 @@ class SceneTrialJournal:
             "any_normal_clear": any_normal_clear,
         }
 
-    def _find_appearance_name(self, appearance_id: str) -> str:
-        if not appearance_id or "CharacterAppearance" not in self.tables.tables:
-            return ""
-        for row in self.tables["CharacterAppearance"].rows():
-            if row.appearance_id == appearance_id:
-                return row.name
-        return ""
+    def has_cleared_any_normal_boss(self, data) -> bool:
+        """普通难度首领通关过任意一只；困难难度由此解锁。"""
+        comp = data.trial_journal_component
+        return comp.normal_boss_trial_cleared or self._count_effective_seals(comp, 0)["any_normal_clear"]
 
     def _is_valid_exclusive_appearance(self, appearance_id: str) -> bool:
         if not appearance_id:
@@ -581,12 +452,6 @@ class SceneTrialJournal:
             data.profile_component.appearance_owned_bits = set_packed_bit(
                 data.profile_component.appearance_owned_bits, bit_idx,
             )
-
-    def _find_pet_cosmetic_name(self, cosmetic_id: int) -> str:
-        if not cosmetic_id or "PetCosmetic" not in self.tables.tables:
-            return ""
-        row = self.tables["PetCosmetic"].get(int(cosmetic_id))
-        return row.name if row is not None else ""
 
     def _is_valid_exclusive_pet_cosmetic(self, cosmetic_id: int) -> bool:
         if not cosmetic_id:
@@ -618,12 +483,6 @@ class SceneTrialJournal:
             data.profile_component.pet_cosmetic_owned_bits = set_packed_bit(
                 bytes(getattr(data.profile_component, "pet_cosmetic_owned_bits", b"")), bit_idx,
             )
-
-    def _find_skill_vfx_name(self, cosmetic_id: int) -> str:
-        if not cosmetic_id or "SkillVfxCosmetic" not in self.tables.tables:
-            return ""
-        row = self.tables["SkillVfxCosmetic"].get(int(cosmetic_id))
-        return row.name if row is not None else ""
 
     def _is_valid_exclusive_skill_vfx(self, cosmetic_id: int) -> bool:
         if not cosmetic_id:
@@ -665,11 +524,8 @@ class SceneTrialJournal:
         for entry in data.bag_component.items:
             if entry.bag_type != 0:
                 continue
-            item = entry.instance if entry.HasField("instance") else entry
-            cid = item.config_id
-            size = item.size if entry.HasField("instance") else entry.stack_size
-            if cid == config_id:
-                total += size
+            if entry.instance.config_id == config_id:
+                total += entry.instance.size
         return max(0, total - held_item_count(data, config_id))
 
     def _owned_across_bags(self, data, config_id: int) -> int:
@@ -677,11 +533,8 @@ class SceneTrialJournal:
         for entry in data.bag_component.items:
             if entry.bag_type not in (0, 2):
                 continue
-            if entry.HasField("instance"):
-                if entry.instance.config_id == config_id:
-                    total += entry.instance.size
-            elif entry.config_id == config_id:
-                total += entry.stack_size
+            if entry.instance.config_id == config_id:
+                total += entry.instance.size
         return total
 
     async def _grant_stackable_items(self, data, counts: dict[int, int], *, gains: list) -> int:
@@ -808,7 +661,6 @@ class SceneTrialJournal:
         used_artifact_effect_ids: tuple[int, ...] = (),
         used_season_seal_id: int = 0,
         teammate_names: tuple[str, ...] = (),
-        achieved_at_ms: int | None = None,
         seal_ids: tuple[int, ...] | None = None,
         challenge_vow_mask: int = 0,
         battle_id: int = 0,
@@ -865,7 +717,6 @@ class SceneTrialJournal:
             used_artifact_effect_ids = tuple(facts.used_artifact_effect_ids)
             used_season_seal_id = facts.used_season_seal_id
             teammate_names = tuple(facts.teammate_names)
-            achieved_at_ms = settlement.finished_at_ms or self.clock()
             challenge_vow_mask = int(getattr(facts, "challenge_vow_mask", 0))
             battle_id = int(settlement.battle_id)
 
@@ -913,8 +764,8 @@ class SceneTrialJournal:
                 delta["newly_lit_seal_ids"].append(seal.id)
                 delta["changed"] = True
 
-        if won and total_rounds > 0:
-            stamp = self.clock() if achieved_at_ms is None else achieved_at_ms
+        # 只有 PVE 试炼与护卫救援的胜场刷新最佳回合；PVP 卷三的格子只点亮战法印。
+        if won and total_rounds > 0 and entry.source_kind in (1, 2):
             if initial_human_count == 1:
                 existing = _find_entry_record(comp, entry.id, effective_version)
                 old_rounds = existing.solo_best.best_rounds if existing is not None else 0
@@ -922,7 +773,6 @@ class SceneTrialJournal:
                     record = _find_or_add_entry_record(comp, entry.id, effective_version)
                     record.solo_best.Clear()
                     record.solo_best.best_rounds = total_rounds
-                    record.solo_best.achieved_at_ms = stamp
                     record.solo_best.battle_id = int(battle_id)
                     record.solo_best.loadout.pet_table_id = used_pet_table_id
                     record.solo_best.loadout.artifact_effect_ids.extend(
@@ -939,7 +789,6 @@ class SceneTrialJournal:
                     record.coop_best.Clear()
                     record.coop_best.best_rounds = total_rounds
                     record.coop_best.party_size = initial_human_count
-                    record.coop_best.achieved_at_ms = stamp
                     record.coop_best.pet_table_id = used_pet_table_id
                     record.coop_best.battle_id = int(battle_id)
                     for name in teammate_names[:MAX_COOP_TEAMMATES]:
@@ -1001,13 +850,13 @@ class SceneTrialJournal:
         writable_err = self._writable_error(player)
         out.can_operate = writable_err == 0
         if writable_err == TRIAL_JOURNAL_IN_BATTLE:
-            out.action_unavailable_reason = "战斗中暂不能领取里程碑或兑换法宝，请在结算后重试"
+            out.action_unavailable_reason = encode(_TEXT_ACTION_IN_BATTLE)
         elif writable_err:
-            out.action_unavailable_reason = "当前角色状态暂时不能操作试炼志，请稍后再试"
+            out.action_unavailable_reason = encode(_TEXT_ACTION_UNAVAILABLE)
 
         if not entries_by_chapter:
             out.available = False
-            out.unavailable_reason = "试炼志暂不可用"
+            out.unavailable_reason = encode(_TEXT_UNAVAILABLE)
             return 0
         out.available = True
 
@@ -1016,7 +865,6 @@ class SceneTrialJournal:
             chapter_view = out.chapters.add(
                 chapter_id=chapter_id,
                 season_id=entries[0].season_id,
-                chapter_name=entries[0].chapter_name,
                 lit_seal_count=counts["lit_by_chapter"].get(chapter_id, 0),
                 total_seal_count=counts["total_by_chapter"].get(chapter_id, 0),
             )
@@ -1029,11 +877,8 @@ class SceneTrialJournal:
                     difficulty=entry.difficulty,
                     variant_key=entry.variant_key,
                     rule_version=entry.rule_version,
-                    rule_version_name=entry.rule_version_name,
                     sort_order=entry.sort_order,
-                    display_name=entry.display_name,
                     icon_key=entry.icon_key,
-                    desc=entry.desc,
                     jump_target=entry.jump_target,
                 )
                 seals = self._seals_for_entry(entry.id)
@@ -1047,8 +892,6 @@ class SceneTrialJournal:
                         seal_slot_kind=seal.seal_slot_kind,
                         condition_type=seal.condition_type,
                         condition_param=seal.condition_param,
-                        title=seal.title,
-                        desc=seal.desc,
                         lit=lit,
                     )
                 entry_view.lit_seal_count = entry_lit
@@ -1075,14 +918,14 @@ class SceneTrialJournal:
 
                 if writable_err == TRIAL_JOURNAL_IN_BATTLE:
                     entry_view.can_enter = False
-                    entry_view.enter_blocked_reason = "当前正在战斗中，暂不能前往试炼"
+                    entry_view.enter_blocked_reason = encode(_TEXT_ENTER_IN_BATTLE)
                 elif entry.unlock_mode == UNLOCK_MODE_REQUIRE_NORMAL_CLEAR and not hard_unlocked:
                     entry_view.can_enter = False
-                    entry_view.enter_blocked_reason = "本人普通首领试炼通关一次后开启困难"
+                    entry_view.enter_blocked_reason = encode(_TEXT_ENTER_NEED_NORMAL_CLEAR)
                 else:
                     entry_view.can_enter = writable_err == 0
                     if writable_err:
-                        entry_view.enter_blocked_reason = "当前状态暂不可前往试炼"
+                        entry_view.enter_blocked_reason = encode(_TEXT_ENTER_UNAVAILABLE)
 
         milestones = [
             row for row in self._milestones()
@@ -1103,21 +946,13 @@ class SceneTrialJournal:
                 season_id=row.season_id,
                 required_seals=row.required_seals,
                 current_seals=current_seals,
-                title=row.title,
-                desc=row.desc,
                 bound_sand_count=row.bound_sand_count,
                 bound_artifact_voucher_count=row.bound_artifact_voucher_count,
                 badge_key=row.badge_key,
-                badge_name=row.badge_name,
                 commentary_key=row.commentary_key,
-                commentary_title=row.commentary_title,
-                commentary_body=row.commentary_body,
                 grant_appearance_id=row.grant_appearance_id,
-                grant_appearance_name=self._find_appearance_name(row.grant_appearance_id),
                 grant_pet_cosmetic_id=getattr(row, "grant_pet_cosmetic_id", 0),
-                grant_pet_cosmetic_name=self._find_pet_cosmetic_name(getattr(row, "grant_pet_cosmetic_id", 0)),
                 grant_skill_vfx_id=getattr(row, "grant_skill_vfx_id", 0),
-                grant_skill_vfx_name=self._find_skill_vfx_name(getattr(row, "grant_skill_vfx_id", 0)),
                 reached=reached,
                 claimed=claimed,
                 claimable=reached and not claimed and writable_err == 0,
@@ -1127,8 +962,6 @@ class SceneTrialJournal:
             out.redeemable_artifacts.add(
                 item_config_id=item_config_id,
                 artifact_effect_id=artifact.id,
-                name=artifact.name,
-                description=artifact.description,
                 icon_key=icon_key,
                 owned_count=self._owned_across_bags(data, item_config_id),
             )

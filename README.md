@@ -1,6 +1,6 @@
 # 玄冥服务端 · Python
 
-这是一个独立的纯 Python 服务端项目，已将玄冥 C++ 运行层（Gate、Scene、Battle 完整引擎）、全部 Go/Java 业务微服务及配套运维/离线工具移植为纯 Python，可直接平替 C++ 服务端。当前已校对的 C++ 仓库对照基线为 `main` 提交 `b2aa309f9`（完整 SHA：`b2aa309f9612d2fd79a35cce47a489bfd6bf6763`，含工作区 `linghe-ferry` 导航与就近寻路、消息号 `591~603`、84 张配表 v119 与 570 条路由，2026-11-28；运行模式与一键启动规范见 [docs/rules/runtime-modes-and-startup.md](docs/rules/runtime-modes-and-startup.md)，移植记录见 [全服务移植与基线记录](docs/design/python-full-service-port-plan.md)）。协议快照、消息号、事件号和启动代码都在本项目内，运行和构建仅需此目录。
+这是一个独立的纯 Python 服务端项目，已将玄冥 C++ 运行层（Gate、Scene、Battle 完整引擎）、全部 Go/Java 业务微服务及配套运维/离线工具移植为纯 Python，可直接平替 C++ 服务端。当前已校对的 C++ 仓库对照基线为 `main` 提交 `1b3848507`（完整 SHA：`1b3848507225a219ff9912f470d57f6137da92d2`，574 条路由、84 张配表 v177，2026-12-25；运行模式与一键启动规范见 [docs/rules/runtime-modes-and-startup.md](docs/rules/runtime-modes-and-startup.md)，移植记录见 [全服务移植与基线记录](docs/design/python-full-service-port-plan.md)）。协议快照、消息号、事件号和启动代码都在本项目内，运行和构建仅需此目录。
 
 ## 游戏预览与类型简介（《五行奇谈》）
 
@@ -12,12 +12,12 @@
 - **核心理念**：主打**“有空就玩、随时能停”**（零每日打卡签到、零日清活跃条、零固定钟点排班），强调人宠技能配合与五行阵法博弈，免费玩家可达 100% 相同战力上限。
 - **跨端生态**：配合双形态 Unity 6 客户端（[`mmorpg-client`](https://github.com/luhailong-cpp/mmorpg-client)，面向微信/抖音小游戏与 iOS/Android App），支持**单进程零依赖本地存档一键起服**与**全 Python 微服务集群**两种运行形态。
 
-## 项目完成进度（截至 2026-11-27，未上线研发中）
+## 项目完成进度（截至 2026-12-25，未上线研发中）
 
 | 领域 | 当前状态 | 现状说明 |
 |---|---|---|
 | **纯 Python 全栈平替** | ✅ 主体已落地 | 完整移植 Gate / Scene / Battle 运行节点与全部业务微服务（Login / Portal / DataService / DB / PlayerLocator / Router / Inbox / SceneManager / Match / Guild / Chat / Friend / Mail / Rank / Trade / Payment / ContentGuard / Mall / GM 等）及纯 Python Robot 与运维工具 |
-| **玩法与基线对齐** | ✅ 持续对齐中 | 已校对至 C++ 基线 `f4947968a`（83 张配表 v104、555 条路由），覆盖首领试炼与试炼志 V4、十季赛季技印（S1–S10）、战前禁选 V2、万象残局坊 V1.5、反打卡治理 V1 及扩展大富翁棋盘等；最新增量（如五行幻境 V2 等）持续按 C++ 基线跟进 |
+| **玩法与基线对齐** | ✅ 持续对齐中 | 已校对至 C++ 基线 `1b3848507`（574 条路由、84 张配表 v177；战斗引擎与全天帮战由同期另两个会话核销），本次补齐的内容见 [对齐记录](docs/design/python-parity-20261225.md)；后续按 C++ 基线持续跟进 |
 | **本地开发与集群验证** | ✅ 已支持 | 已支持 Windows 双击单进程 ProtoJSON 存档一键启动、多节点并行启动器、TCP/WebSocket 双承载及本地隔离整栈/TiDB 验收工具 |
 | **上线前待办** | ⏳ 发版前待补齐 | 生产级容量压测与容灾演练、正式客户端双端转包联调及发版合规门禁（商业化开关默认关闭） |
 
@@ -80,11 +80,13 @@ $env:XUANMING_DEV_LOGIN_TOKEN = '换成自己的本机开发令牌'
 | Trade | `xuanming-server trade --config <toml>` | 50800 | 聚宝斋目录、官方商城、寄售/RMB/角色交易与资产交割 |
 | Guild | `xuanming-server guild --config <toml>` | 50310 | 公会管理、审批、分区排行、AssetOp 经济与试炼活动 |
 | MallGame | `xuanming-server mall-game --config <toml>` | 18120 | 官方固定价商城、交付/退款/扣回、RMB 寄售与人工兜底后台 |
-| GmAdmin | `xuanming-server gm-admin --config <toml>` | 8082 | GM 后台概览、个人/系统/全服活动邮件、在线玩家命令与审计流水 |
+| GmAdmin | `xuanming-server gm-admin --config <toml>` | 8082 | GM 后台概览、个人/系统/全服活动邮件、在线玩家命令、交易运营与审计流水；写操作默认要另一名管理员批准 |
 | ConfigNode | `xuanming-server config-node --config <toml>` | 8090 | 61 张配置表只读查询与原子热重载 HTTP 服务 |
 | SaTokenAuth | `xuanming-server satoken-auth --config <toml>` | 8085 | Sa-Token 登录、OAuth 绑定与 dev 登录门禁认证服务 |
-| Ops 运维工具 | `xuanming-server schemamigrate\|table-sync\|table-export\|dbcheck\|dbmove\|navmesh-baker\|battle-art-gen\|identitykeygen\|password-admin\|lexicon\|merge-zone\|data-consistency-check\|kafka-dlq\|devpay-notify\|battle-script-review ...` | — | 全 16 库 156 表迁移/搬迁、Excel 导表、导航烘焙、美术生成、只读巡检、密钥/口令/词库/合服/DLQ/审批与一致性校验 |
+| Ops 运维工具 | `xuanming-server schemamigrate\|kafka-topics\|table-sync\|table-export\|dbcheck\|dbmove\|assetopfix\|commercefix\|formationfix\|mailadmin\|create-residual ...` | — | 全 17 库 212 表迁移、建 Kafka 主题、导表、巡检与人工修单，完整清单见 `xuanming-server --help` |
 | Robot 客户端 | `xuanming-server robot local-smoke\|smoke\|stress ...` | — | 纯 Python TCP/WebSocket/Battle 端到端冒烟与并发压测客户端（容器编排见 [deploy/README.md](deploy/README.md)） |
+
+**第一次部署按这个次序**：先 `xuanming-server schemamigrate --config <toml>` 建表，再 `xuanming-server kafka-topics --config <toml>` 建主题，然后才起服务；常驻进程不会自己建。部署必填项、上线前必须做的事见 [Python 版对齐记录](docs/design/python-parity-20261225.md)，建库后改不了的参数见 [launch-irreversible-parameters.md](docs/design/launch-irreversible-parameters.md)。
 
 设置 `GATE_CLIENT_RPC_ROUTER=0` 后，Gate 根据 etcd 登记直连 Login 和 Match；保留配置中的 `router` 地址或显式设置 `GATE_CLIENT_RPC_ROUTER=1` 可经 Python `client_rpc_router` 转发全部客户端业务服务。Gate 的 `rpc_port` 用于独立的内部 RPC0 监听。Scene 使用玩家域 Redis 做归属、战斗锁和进场同步摘要，使用 DataService、PlayerStore、SceneManager、Match 和 PlayerInbox 做控制面操作，神秘商人和资产补偿唤醒使用独立的 `scene_control_redis`。
 
@@ -107,7 +109,7 @@ $env:XUANMING_PORTAL_ADMIN_API_KEY = '管理接口密钥'
 .venv/Scripts/xuanming-server.exe portal --config config/portal.example.toml
 ```
 
-门户通过 HTTP 监听，应由可信反向代理提供 TLS；`trusted_proxies` 只填写可信代理网段。`home_zone_ids` 指定本实例负责发布策略、健康状态和检查角色容量的区服。管理接口使用 `X-Admin-Key`，未配置密钥时拒绝访问；商城代理另需配置目标服务（可直连纯 Python `mall-game`）及 `COMMERCE_ADMIN_SECRET`。CDN 密钥须与资源校验方一致。全栈业务服务已全部提供纯 Python 实现，不依赖 Go 或 Java 运行环境，仅需外部 MySQL/TiDB、Redis、etcd、Kafka 基础设施。
+门户通过 HTTP 监听，应由可信反向代理提供 TLS；`trusted_proxies` 只填写可信代理网段。`home_zone_ids` 指定本实例负责发布策略、健康状态和检查角色容量的区服。管理接口使用 `X-Admin-Key`，未配置密钥时拒绝访问。CDN 密钥须与资源校验方一致。全栈业务服务已全部提供纯 Python 实现，不依赖 Go 或 Java 运行环境，仅需外部 MySQL/TiDB、Redis、etcd、Kafka 基础设施。
 
 健康探针及 Prometheus 指标在独立的管理监听端口提供，默认绑定 `127.0.0.1:8082`；管理端口与业务端口共享同一 asyncio 事件循环。公开 HTTP 请求会生成新的追踪标识，传入的外部追踪头不作为内部调用链的来源。
 

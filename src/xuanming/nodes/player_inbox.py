@@ -4,6 +4,7 @@ import asyncio
 import logging
 import sqlite3
 import time
+from collections import Counter as Tally
 from contextlib import closing
 from enum import IntEnum
 from inspect import isawaitable
@@ -12,6 +13,7 @@ from itertools import count
 from google.protobuf.message import DecodeError
 
 from ..data.asset_inventory import carries_unknown
+from ..metrics import Counter, Gauge, on_scrape
 from .battle_control import sign_service_call
 from .battle_settlement import BAG_SPACE_DEFERRED
 
@@ -22,10 +24,6 @@ _DOMAINS = (BATTLE, GM, COSMETIC_GIFT)
 APPLIED, REJECTED, SKIPPED, UNKNOWN = 1, 2, 3, 4
 MAX_RECENT = 32
 PAYLOAD_INVALID = 29003
-COSMETIC_GIFT_INVALID_TARGET = 33024
-TX_COSMETIC_GIFT_REFUND = 57
-_INT64_MAX = (1 << 63) - 1
-_CURRENCY_DIAMOND = 1
 
 
 class ConsumerEvent(IntEnum):
@@ -136,6 +134,25 @@ HALT_REASON_NAMES: tuple[str, ...] = (
     "version_skew",
 )
 assert len(HALT_REASON_NAMES) == len(HaltReason)
+
+
+_EVENTS = Counter("scene_player_inbox_events_total",
+                  "One-off inbox consumer events on this scene node since process start, by event.", {"event": CONSUMER_EVENT_NAMES})
+_DEFERRALS = Counter(
+    "scene_player_inbox_deferral_starts_total",
+    "Times an inbox domain of a player on this scene node started deferring for this reason since process start.",
+    {"reason": DEFER_REASON_NAMES[1:]})
+_LEAVE_ACKS = Counter("scene_player_inbox_leave_ack_total",
+                      "Results of the best-effort Ack when a player leaves this scene node since process start, by result.",
+                      {"result": LEAVE_ACK_RESULT_NAMES})
+_CONSUMER_ENABLED = Gauge("scene_player_inbox_consumer_enabled",
+                          "1 when the player_inbox.consumer_enabled config switch of this scene node is on, 0 when it is off.")
+_REGISTRY_BROKEN = Gauge("scene_player_inbox_registry_broken",
+                         "1 when the inbox executor registry self-check failed at startup.")
+_HALTED = Gauge("scene_player_inbox_halted_player_domains",
+                "(player, domain) pairs on this scene node whose inbox domain is halted right now, by halt reason.", ("reason",))
+_LEDGER_INVALID = Gauge("scene_player_inbox_ledger_invalid_players",
+                        "Players on this scene node whose inbox is held back right now because their inbox ledger is invalid.")
 
 
 class InboxPeer:
@@ -281,14 +298,12 @@ class SceneInbox:
         clock=time.monotonic,
         consumer_enabled: bool = True,
         registry_broken: bool = False,
-        on_cosmetic_gift_refund=None,
     ):
         self.scene, self.protocol, self.peer = scene, scene.protocol, peer
         self.settlement, self.assets = settlement, assets
         self._poll_seconds, self._clock = poll_seconds, clock
         self.consumer_enabled = bool(consumer_enabled)
         self.registry_broken = bool(registry_broken)
-        self.on_cosmetic_gift_refund = on_cosmetic_gift_refund
         self._due = {}
         self._jobs = {}
         self._halted = set()
@@ -300,78 +315,39 @@ class SceneInbox:
         self._acking: set[tuple[int, int]] = set()
         self._last_defer_reason: dict[tuple[int, int], DeferReason] = {}
         self._ledger_invalid_players: set[int] = set()
-        self._consumer_events: list[int] = [0] * len(CONSUMER_EVENT_NAMES)
-        self._deferral_starts: list[int] = [0] * len(DEFER_REASON_NAMES)
-        self._leave_acks: list[int] = [0] * len(LEAVE_ACK_RESULT_NAMES)
         self._serial = count(1)
         self._stopping = False
+        on_scrape(self._collect)
 
     def _count_event(self, event: ConsumerEvent) -> None:
-        self._consumer_events[int(event)] += 1
+        _EVENTS.inc(event=CONSUMER_EVENT_NAMES[event])
 
     def _count_defer(self, key: tuple[int, int], reason: DeferReason) -> None:
         if self._last_defer_reason.get(key) != reason:
             self._last_defer_reason[key] = reason
-            self._deferral_starts[int(reason)] += 1
+            _DEFERRALS.inc(reason=DEFER_REASON_NAMES[reason])
 
     def record_leave_ack(self, result: LeaveAckResult) -> None:
         """记录玩家离场补确认结局（对齐 C++ PlayerInboxSystem::OnPlayerLeaving）。"""
-        self._leave_acks[int(result)] += 1
+        _LEAVE_ACKS.inc(result=LEAVE_ACK_RESULT_NAMES[result])
 
     def consumer_event_count(self, event: ConsumerEvent) -> int:
-        return self._consumer_events[int(event)]
+        return _EVENTS.value(event=CONSUMER_EVENT_NAMES[event])
 
     def deferral_start_count(self, reason: DeferReason) -> int:
-        return self._deferral_starts[int(reason)]
+        return _DEFERRALS.value(reason=DEFER_REASON_NAMES[reason])
 
     def leave_ack_count(self, result: LeaveAckResult) -> int:
-        return self._leave_acks[int(result)]
+        return _LEAVE_ACKS.value(result=LEAVE_ACK_RESULT_NAMES[result])
 
-    def render_metrics(self) -> str:
-        """导出 Prometheus 文本格式收件箱指标（对齐 C++ PlayerInboxSystem::WriteMetrics）。"""
-        halted_by_reason = [0] * len(HALT_REASON_NAMES)
-        for key in self._halted:
-            reason = self._halted_reasons.get(key, HaltReason.VERSION_SKEW)
-            halted_by_reason[int(reason)] += 1
-
-        lines = [
-            "# HELP scene_player_inbox_consumer_enabled 1 when the player_inbox.consumer_enabled config switch of this scene node is on, 0 when it is off.",
-            "# TYPE scene_player_inbox_consumer_enabled gauge",
-            f"scene_player_inbox_consumer_enabled {1 if self.consumer_enabled else 0}",
-            "# HELP scene_player_inbox_registry_broken 1 when the inbox executor registry self-check failed at startup.",
-            "# TYPE scene_player_inbox_registry_broken gauge",
-            f"scene_player_inbox_registry_broken {1 if self.registry_broken else 0}",
-            "# HELP scene_player_inbox_halted_player_domains (player, domain) pairs on this scene node whose inbox domain is halted right now, by halt reason.",
-            "# TYPE scene_player_inbox_halted_player_domains gauge",
-        ]
-        for idx in range(1, len(HALT_REASON_NAMES)):
-            lines.append(
-                f'scene_player_inbox_halted_player_domains{{reason="{HALT_REASON_NAMES[idx]}"}} {halted_by_reason[idx]}'
-            )
-        lines.extend([
-            "# HELP scene_player_inbox_ledger_invalid_players Players on this scene node whose inbox is held back right now because their inbox ledger is invalid.",
-            "# TYPE scene_player_inbox_ledger_invalid_players gauge",
-            f"scene_player_inbox_ledger_invalid_players {len(self._ledger_invalid_players)}",
-            "# HELP scene_player_inbox_events_total One-off inbox consumer events on this scene node since process start, by event.",
-            "# TYPE scene_player_inbox_events_total counter",
-        ])
-        for idx, name in enumerate(CONSUMER_EVENT_NAMES):
-            lines.append(f'scene_player_inbox_events_total{{event="{name}"}} {self._consumer_events[idx]}')
-        lines.extend([
-            "# HELP scene_player_inbox_deferral_starts_total Times an inbox domain of a player on this scene node started deferring for this reason since process start.",
-            "# TYPE scene_player_inbox_deferral_starts_total counter",
-        ])
-        for idx in range(1, len(DEFER_REASON_NAMES)):
-            lines.append(
-                f'scene_player_inbox_deferral_starts_total{{reason="{DEFER_REASON_NAMES[idx]}"}} {self._deferral_starts[idx]}'
-            )
-        lines.extend([
-            "# HELP scene_player_inbox_leave_ack_total Results of the best-effort Ack when a player leaves this scene node since process start, by result.",
-            "# TYPE scene_player_inbox_leave_ack_total counter",
-        ])
-        for idx, name in enumerate(LEAVE_ACK_RESULT_NAMES):
-            lines.append(f'scene_player_inbox_leave_ack_total{{result="{name}"}} {self._leave_acks[idx]}')
-        return "\n".join(lines) + "\n"
+    def _collect(self) -> None:
+        """抓取前现算的读数（对齐 C++ PlayerInboxSystem::WriteMetrics）。"""
+        _CONSUMER_ENABLED.set(int(bool(self.consumer_enabled)))
+        _REGISTRY_BROKEN.set(int(self.registry_broken))
+        _LEDGER_INVALID.set(len(self._ledger_invalid_players))
+        halted = Tally(self._halted_reasons.get(key, HaltReason.VERSION_SKEW) for key in self._halted)
+        for reason in tuple(HaltReason)[1:]:
+            _HALTED.set(halted[reason], reason=HALT_REASON_NAMES[reason])
 
     def landed(self, player):
         for domain in _DOMAINS:
@@ -656,18 +632,12 @@ class SceneInbox:
             outcome, reason = SKIPPED, item.void_reason
         elif item.directive == 0:
             if domain == COSMETIC_GIFT:
-                result = self._cosmetic_gift(player, data, item, audits)
+                result = await self._cosmetic_gift(player, data, item, audits)
                 if result is None:
                     return None
                 outcome, reason = result
             elif domain == GM:
-                if item.msg_type == 9:
-                    result = self._cosmetic_gift_revoke(data, item)
-                    if result is None:
-                        return None
-                    outcome, reason = result
-                else:
-                    outcome, reason = self._sanction(data, item)
+                outcome, reason = self._sanction(data, item)
             else:
                 self._count_event(ConsumerEvent.UNKNOWN_TYPE)
                 raise VersionSkew("unregistered inbox domain", halt_reason=HaltReason.UNKNOWN_TYPE)
@@ -715,98 +685,17 @@ class SceneInbox:
                 return None
             raise
 
-    def _cosmetic_gift(self, player, data, item, audits: list):
-        if item.msg_type == 7:
-            payload = self._payload_or_none("player_inbox.CosmeticGiftCreditPayload", item, 512)
-            if (
-                payload is None
-                or int(payload.gift_id) == 0
-                or int(payload.sender_player_id) == 0
-                or not 1 <= int(payload.target_kind) <= 5
-                or int(payload.paid_diamond) > _INT64_MAX
-            ):
-                return REJECTED, PAYLOAD_INVALID
-            appearance = getattr(self.scene, "appearance", None)
-            if appearance is None:
-                return None
-            ok, already_owned = appearance.apply_cosmetic_gift_credit(
-                data,
-                payload,
-                travel_pass=getattr(self.scene, "travel_pass", None),
-            )
-            if not ok:
-                return REJECTED, COSMETIC_GIFT_INVALID_TARGET
-            if already_owned and int(payload.paid_diamond) > 0:
-                refund = self.protocol.message(
-                    "player_inbox.CosmeticGiftRefundPayload",
-                    gift_id=payload.gift_id,
-                    recipient_player_id=player.player_id,
-                    refund_diamond=payload.paid_diamond,
-                    reason="recipient_already_owned",
-                )
-                sender_id = int(payload.sender_player_id)
-                refund_hook = self.on_cosmetic_gift_refund
-                enqueue_hook = getattr(appearance, "enqueue_gift_inbox", None)
-
-                def _dispatch_refund(_snapshot):
-                    if refund_hook is not None:
-                        refund_hook(sender_id, refund)
-                    elif enqueue_hook is not None:
-                        enqueue_hook(sender_id, 8, refund.SerializeToString(deterministic=True))
-                    logger.info(
-                        "[PlayerAppearance] metric=cosmetic_gift_race_refund_dispatched gift_id=%s sender_id=%s refund_diamond=%s",
-                        int(payload.gift_id),
-                        sender_id,
-                        int(payload.paid_diamond),
-                    )
-
-                audits.append(_dispatch_refund)
-            return APPLIED, 0
-
-        if item.msg_type == 8:
-            payload = self._payload_or_none("player_inbox.CosmeticGiftRefundPayload", item, 512)
-            if payload is None or int(payload.gift_id) == 0 or not 0 < int(payload.refund_diamond) <= _INT64_MAX:
-                return REJECTED, PAYLOAD_INVALID
-            before_data = (
-                type(data).FromString(data.SerializeToString())
-                if getattr(self.assets, "audit_enabled", False)
-                else None
-            )
-            err = self.assets.add_currency(data, _CURRENCY_DIAMOND, int(payload.refund_diamond))
-            if err:
-                return REJECTED, err
-            if before_data is not None:
-                audit_cb = self.assets.make_audit_callback(
-                    player, before_data, data, TX_COSMETIC_GIFT_REFUND, correlation=int(payload.gift_id), credit=True,
-                )
-                if audit_cb is not None:
-                    audits.append(audit_cb)
-            logger.info(
-                "[PlayerAppearance] metric=cosmetic_gift_refund_applied player_id=%s gift_id=%s refund_diamond=%s",
-                player.player_id,
-                int(payload.gift_id),
-                int(payload.refund_diamond),
-            )
-            return APPLIED, 0
-
-        self._count_event(ConsumerEvent.UNKNOWN_TYPE)
-        raise VersionSkew("unregistered cosmetic gift message type", halt_reason=HaltReason.UNKNOWN_TYPE)
-
-    def _cosmetic_gift_revoke(self, data, item):
-        payload = self._payload_or_none("player_inbox.CosmeticGiftRevokePayload", item, 512)
-        if payload is None or int(payload.gift_id) == 0 or not 1 <= int(payload.target_kind) <= 5:
-            return REJECTED, PAYLOAD_INVALID
-        appearance = getattr(self.scene, "appearance", None)
-        if appearance is None:
-            return None
-        ok = appearance.apply_cosmetic_gift_revoke(
-            data,
-            payload,
-            travel_pass=getattr(self.scene, "travel_pass", None),
-        )
-        if not ok:
-            return REJECTED, COSMETIC_GIFT_INVALID_TARGET
-        return APPLIED, 0
+    async def _cosmetic_gift(self, player, data, item, audits: list):
+        gifts = self.scene.cosmetic_gifts
+        name, apply = {
+            7: ("player_inbox.CosmeticGiftCreditPayload", gifts.apply_credit),
+            8: ("player_inbox.CosmeticGiftRefundPayload", gifts.apply_refund),
+            9: ("player_inbox.CosmeticGiftRevokePayload", gifts.apply_revoke),
+        }.get(item.msg_type, (None, None))
+        if name is None:
+            self._count_event(ConsumerEvent.UNKNOWN_TYPE)
+            raise VersionSkew("unregistered cosmetic gift message type", halt_reason=HaltReason.UNKNOWN_TYPE)
+        return await apply(player, data, self._payload_or_none(name, item, 512), audits)
 
     def _sanction(self, data, item):
         if item.msg_type in (1, 2):

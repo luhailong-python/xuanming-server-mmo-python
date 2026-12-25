@@ -21,11 +21,12 @@ import secrets
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 import aiomysql
 import pymysql
+
+from ..portal_sql import STRICT_MODE, track_pool
 
 logger = logging.getLogger(__name__)
 
@@ -46,9 +47,11 @@ MAX_PAGE_SIZE = 100
 CAMPAIGN_SAMPLE_LIMIT = 20
 
 MAIL_KINDS = frozenset(("MAIL", "SYSTEM_MAIL", "MAIL_CAMPAIGN"))
-ALL_COMMAND_KINDS = frozenset(("MAIL", "SYSTEM_MAIL", "MAIL_CAMPAIGN", "PLAYER"))
-MAIL_STATUSES = frozenset(("DRAFT", "SENDING", "DELIVERED", "REJECTED", "UNKNOWN"))
-PLAYER_STATUSES = frozenset(("DRAFT", "SENDING", "EXECUTED", "REJECTED", "UNKNOWN"))
+# 不绑定单个玩家的几类，玩家号恒为 0。
+UNBOUND_KINDS = frozenset(("SYSTEM_MAIL", "MAIL_CAMPAIGN", "TRADE_MANUAL", "OPS"))
+# REJECTED 是游戏服务拒绝执行；DECLINED 是批准人驳回或发起人撤回，命令从未发出。
+MAIL_STATUSES = frozenset(("DRAFT", "SENDING", "DELIVERED", "REJECTED", "UNKNOWN", "DECLINED"))
+PLAYER_STATUSES = frozenset(("DRAFT", "SENDING", "EXECUTED", "REJECTED", "UNKNOWN", "DECLINED"))
 
 FROZEN_MAIL_FIELDS = (
     "requestId",
@@ -56,6 +59,7 @@ FROZEN_MAIL_FIELDS = (
     "expireMs",
     "expire_ms",
     "auth",
+    "approval",
     "recipient_player_id",
     "campaignId",
     "campaign_id",
@@ -67,7 +71,6 @@ _CLIENT_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _POSITIVE_UINT64_RE = re.compile(r"^[1-9][0-9]{0,19}$")
 _POSITIVE_INT64_RE = re.compile(r"^[1-9][0-9]{0,18}$")
 
-SCHEMA_FILE = Path(__file__).resolve().parents[3] / "config" / "gm_admin_schema.sql"
 DUP_ENTRY = 1062
 
 
@@ -265,6 +268,8 @@ def _build_view(
     result: dict[str, Any] | None,
     created_ms: int,
     updated_ms: int,
+    approver: str | None,
+    approved_ms: int | None,
 ) -> dict[str, Any]:
     view: dict[str, Any] = {
         "id": command_id,
@@ -273,6 +278,8 @@ def _build_view(
         "operator": operator,
         "playerId": player_id,
         "reason": reason,
+        "approver": approver,
+        "approvedAt": None if approved_ms is None else _format_iso_ms(approved_ms),
         "createdAt": _format_iso_ms(created_ms),
         "updatedAt": _format_iso_ms(updated_ms),
         "request": (
@@ -285,6 +292,24 @@ def _build_view(
     if command_type == "PLAYER":
         view["operation"] = str(full_request.get("operation", ""))
     return view
+
+
+def _with_approval(view: dict[str, Any], full_request: dict[str, Any], approved_ms: int | None) -> dict[str, Any]:
+    """把批准记录放进交给下游的冻结请求，批准号就是请求号；重试原样复用。玩家命令由场景直接执行，不带。"""
+    if view["approver"] is None or view["commandType"] == "PLAYER":
+        return full_request
+    approval = {"approvalId": view["id"], "proposer": view["operator"], "approver": view["approver"],
+                "approvedAtMs": str(approved_ms)}
+    if view["commandType"] == "MAIL_CAMPAIGN":
+        return {**full_request, "mail": {**full_request["mail"], "approval": approval}}
+    return {**full_request, "approval": approval}
+
+
+def _retryable(kind: str, full_request: dict[str, Any]) -> bool:
+    """结果未知后能不能用原号重试：下游按请求号或批准号判重才行。在线玩家命令没有这样的判重；运营处置看申请上冻结的那一项。"""
+    if kind == "OPS":
+        return full_request["retryable"]
+    return kind in MAIL_KINDS or kind == "TRADE_MANUAL"
 
 
 def _default_id_generator() -> int:
@@ -308,8 +333,8 @@ def _validate_prepare_inputs(
         isinstance(client_request_id, str) and bool(_CLIENT_REQUEST_ID_RE.fullmatch(client_request_id)),
         "客户端幂等号非法",
     )
-    if kind in ("SYSTEM_MAIL", "MAIL_CAMPAIGN"):
-        _check(player_id == "0", "系统邮件不绑定单个玩家")
+    if kind in UNBOUND_KINDS:
+        _check(player_id == "0", "该类命令不绑定单个玩家")
     else:
         _check(isinstance(player_id, str) and bool(_POSITIVE_UINT64_RE.fullmatch(player_id)), "玩家 ID 非法")
     _check(isinstance(reason, str) and bool(reason.strip()) and len(reason) <= 1000, "操作原因非法")
@@ -335,6 +360,22 @@ def _validate_prepare_inputs(
         _reject_frozen_fields(input_data, forbid_recipient_player_id=(kind == "SYSTEM_MAIL"))
         if kind == "MAIL" and "recipientPlayerId" in input_data:
             _check(str(input_data["recipientPlayerId"]) == player_id, "玩家不一致")
+    elif kind == "OPS":
+        _check(
+            input_data.keys() == {"target", "command", "body", "retryable"} and isinstance(input_data["body"], dict),
+            "运营处置格式非法",
+        )
+        # 批准记录在放行时补，调用证明在发送时现签；请求号冻结在顶层，由发送方填进下游的请求号字段
+        # （正文里同名的 requestId 可能是别的含义，如撤回回收批次时的批次号，由目录的字段白名单管）。
+        for forbidden in ("approval", "auth"):
+            _check(forbidden not in input_data["body"], "不得覆盖服务端冻结字段")
+    elif kind == "TRADE_MANUAL":
+        _check(
+            all(isinstance(input_data.get(name), str) for name in ("commerceId", "action", "expectVersion", "expectTarget")),
+            "交易人工处置格式非法",
+        )
+        for forbidden in ("operator", "reason", "mode", "approval", "auth", "requestId"):
+            _check(forbidden not in input_data, "不得覆盖服务端冻结字段")
     else:
         _check(
             isinstance(input_data.get("operation"), str) and isinstance(input_data.get("arguments"), dict),
@@ -374,6 +415,11 @@ def _freeze_request(
         mail_req["campaignId"] = command_id
         mail_req["manifestGeneration"] = "1"
         mail_req["expireMs"] = str(now_ms + days * 86_400_000)
+    elif kind == "OPS":
+        request["requestId"] = command_id
+    elif kind == "TRADE_MANUAL":
+        request["operator"] = operator
+        request["reason"] = reason
     else:
         request["requestId"] = command_id
         request["playerId"] = player_id
@@ -410,17 +456,44 @@ SenderFn = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
 # -- 抽象基类（模板方法模式：统一校验与发送编排，子类仅负责持久化事务） -----------------------------
 
 
+def _log_audit(command_id: str, event: str, operator: str, attempt: int) -> None:
+    """审计行提交之后再打一行进日志系统：库里的行以后若被改动，可以和日志对出来。回滚的事务不打。"""
+    logger.info("GM command audit command_id=%s event=%s operator=%s attempt=%d", command_id, event, operator, attempt)
+
+
 class BaseGmJournal:
     """GM 命令日志基类，复用所有校验、幂等重放与两阶段发送状态机。"""
 
     def __init__(
         self,
         *,
+        dual_control: bool = True,
+        approval_ttl_hours: int = 24,
         clock_ms: Callable[[], int] = _default_clock_ms,
         id_generator: Callable[[], int] = _default_id_generator,
     ) -> None:
+        self.dual_control = dual_control
+        self._approval_ttl_ms = approval_ttl_hours * 3_600_000
         self._clock_ms = clock_ms
         self._id_generator = id_generator
+
+    def _is_first_approval(self, view: dict[str, Any], operator: str, created_ms: int, now_ms: int) -> bool:
+        """他能不能放行；返回这一次是不是批准。
+
+        双人复核时第一次放行就是批准，必须是另一名管理员；批过的只会是结果未知后的重试，谁来都不改批准人。
+        没开（本机开发）时只有创建者本人能发，也没有批准记录。
+        """
+        if not self.dual_control:
+            if view["operator"] != operator:
+                raise GmHttpError(403, "仅草稿创建者可发送")
+            return False
+        if view["approver"] is not None:
+            return False
+        if view["operator"] == operator:
+            raise GmHttpError(403, "发起人不能批准自己的申请，需要另一名管理员批准")
+        if now_ms - created_ms > self._approval_ttl_ms:
+            raise _conflict("申请已超过批准时限，请重新发起")
+        return True
 
     def _next_id(self) -> str:
         for _ in range(8):
@@ -467,6 +540,16 @@ class BaseGmJournal:
     ) -> dict[str, Any]:
         return await self._prepare_internal(operator, client_request_id, player_id, reason, input_data, "PLAYER")
 
+    async def prepare_ops(
+        self, operator: str, client_request_id: str, reason: str, input_data: dict[str, Any]
+    ) -> dict[str, Any]:
+        return await self._prepare_internal(operator, client_request_id, "0", reason, input_data, "OPS")
+
+    async def prepare_trade_manual(
+        self, operator: str, client_request_id: str, reason: str, input_data: dict[str, Any]
+    ) -> dict[str, Any]:
+        return await self._prepare_internal(operator, client_request_id, "0", reason, input_data, "TRADE_MANUAL")
+
     async def get(self, command_id: str, kind: str | None = None) -> dict[str, Any]:
         if kind is not None:
             _check(isinstance(command_id, str) and bool(_POSITIVE_UINT64_RE.fullmatch(command_id)), "命令 ID 非法")
@@ -509,6 +592,12 @@ class BaseGmJournal:
     ) -> dict[str, Any]:
         return await self._list_kind("PLAYER", page, page_size, player_id, status)
 
+    async def list_ops(self, page: int = 1, page_size: int = 50, status: str | None = None) -> dict[str, Any]:
+        return await self._list_kind("OPS", page, page_size, None, status)
+
+    async def list_trade_manual(self, page: int = 1, page_size: int = 50, status: str | None = None) -> dict[str, Any]:
+        return await self._list_kind("TRADE_MANUAL", page, page_size, None, status)
+
     async def audit_history(self, command_id: str, kind: str) -> dict[str, Any]:
         _check(isinstance(command_id, str) and bool(_POSITIVE_UINT64_RE.fullmatch(command_id)), "命令 ID 非法")
         view = await self._get_view(command_id)
@@ -528,6 +617,22 @@ class BaseGmJournal:
 
     async def send_player_command(self, command_id: str, operator: str, sender: SenderFn) -> dict[str, Any]:
         return await self._send_internal(command_id, operator, sender, "PLAYER")
+
+    async def send_ops(self, command_id: str, approver: str, sender: SenderFn) -> dict[str, Any]:
+        return await self._send_internal(command_id, approver, sender, "OPS")
+
+    async def send_trade_manual(self, command_id: str, approver: str, sender: SenderFn) -> dict[str, Any]:
+        return await self._send_internal(command_id, approver, sender, "TRADE_MANUAL")
+
+    async def decline(self, command_id: str, operator: str, reason: str, kind: str, *, own_only: bool) -> dict[str, Any]:
+        """驳回一条还没放行的申请，或发起人撤回自己的；之后永远不会发出，要做同一件事得重新发起。
+
+        ``own_only``：操作人只有发起权限、没有放行权限，只能撤回自己发起的那一条。
+        """
+        view = await self.get(command_id, kind)
+        if own_only and view["operator"] != operator:
+            raise GmHttpError(403, "只能撤回自己发起的申请")
+        return await self._decline(command_id, operator, {"declinedBy": operator, "reason": reason})
 
     async def _send_internal(
         self,
@@ -632,6 +737,9 @@ class BaseGmJournal:
     ) -> dict[str, Any]:
         raise NotImplementedError
 
+    async def _decline(self, command_id: str, operator: str, outcome: dict[str, Any]) -> dict[str, Any]:
+        raise NotImplementedError
+
 
 # -- 内存实现（MemoryGmJournal） ----------------------------------------------------------------------
 
@@ -651,6 +759,8 @@ class _MemCommandRow:
     attempt: int
     created_ms: int
     updated_ms: int
+    approver: str | None
+    approved_ms: int | None
 
     def to_view(self) -> dict[str, Any]:
         return _build_view(
@@ -664,6 +774,8 @@ class _MemCommandRow:
             result=self.result,
             created_ms=self.created_ms,
             updated_ms=self.updated_ms,
+            approver=self.approver,
+            approved_ms=self.approved_ms,
         )
 
 
@@ -691,13 +803,8 @@ class _MemAuditRow:
 class MemoryGmJournal(BaseGmJournal):
     """纯内存 GM 命令日志，与 SqlGmJournal 保持完全一致的状态机、幂等和审计语义。"""
 
-    def __init__(
-        self,
-        *,
-        clock_ms: Callable[[], int] = _default_clock_ms,
-        id_generator: Callable[[], int] = _default_id_generator,
-    ) -> None:
-        super().__init__(clock_ms=clock_ms, id_generator=id_generator)
+    def __init__(self, **options) -> None:
+        super().__init__(**options)
         self._lock = asyncio.Lock()
         self._rows: dict[str, _MemCommandRow] = {}
         self._by_key: dict[tuple[str, str], str] = {}
@@ -725,6 +832,7 @@ class MemoryGmJournal(BaseGmJournal):
                 created_ms=now_ms,
             )
         )
+        _log_audit(command_id, event, operator, attempt)
 
     @staticmethod
     def _replay(
@@ -787,6 +895,8 @@ class MemoryGmJournal(BaseGmJournal):
                     attempt=0,
                     created_ms=now_ms,
                     updated_ms=now_ms,
+                    approver=None,
+                    approved_ms=None,
                 )
                 self._rows[command_id] = row
                 self._by_key[(operator, client_request_id)] = command_id
@@ -849,12 +959,11 @@ class MemoryGmJournal(BaseGmJournal):
                 raise GmHttpError(404, "命令不存在")
             if row.command_type != kind:
                 raise _conflict("命令类型与操作入口不符")
-            if row.operator != operator:
-                raise GmHttpError(403, "仅草稿创建者可发送")
+            now_ms = self._clock_ms()
+            approving = self._is_first_approval(row.to_view(), operator, row.created_ms, now_ms)
             if row.status == complete:
                 return row.to_view(), copy.deepcopy(row.full_request), row.attempt, True
 
-            now_ms = self._clock_ms()
             if mail_kind and row.status == "DRAFT":
                 mail_node = row.full_request.get("mail", {}) if kind == "MAIL_CAMPAIGN" else row.full_request
                 expire_ms = _parse_positive_int64(mail_node.get("expireMs", ""))
@@ -866,7 +975,7 @@ class MemoryGmJournal(BaseGmJournal):
                 if issued_at_ms <= 0 or age < 0 or age > PLAYER_DRAFT_TTL_MS:
                     raise _conflict("草稿已过期，请重新创建并核对")
 
-            if mail_kind:
+            if _retryable(kind, row.full_request):
                 claimable = row.status in ("DRAFT", "UNKNOWN") or (
                     row.status == "SENDING" and row.updated_ms < now_ms - lease_ms
                 )
@@ -879,8 +988,12 @@ class MemoryGmJournal(BaseGmJournal):
             row.status = "SENDING"
             row.attempt += 1
             row.updated_ms = now_ms
+            if approving:
+                row.approver, row.approved_ms = operator, now_ms
+                self._append_audit(command_id, operator, "APPROVED", row.attempt, None, now_ms)
             self._append_audit(command_id, operator, "SENDING", row.attempt, None, now_ms)
-            return row.to_view(), copy.deepcopy(row.full_request), row.attempt, False
+            view = row.to_view()
+            return view, _with_approval(view, copy.deepcopy(row.full_request), row.approved_ms), row.attempt, False
 
     async def _finish_send(
         self,
@@ -903,6 +1016,15 @@ class MemoryGmJournal(BaseGmJournal):
                 self._append_audit(command_id, operator, final_state, attempt, outcome, now_ms)
             return row.to_view()
 
+    async def _decline(self, command_id: str, operator: str, outcome: dict[str, Any]) -> dict[str, Any]:
+        async with self._lock:
+            row = self._rows[command_id]
+            if row.status != "DRAFT":
+                raise _conflict("只有尚未放行的申请可以驳回")
+            row.status, row.result, row.updated_ms = "DECLINED", outcome, self._clock_ms()
+            self._append_audit(command_id, operator, "DECLINED", row.attempt, outcome, row.updated_ms)
+            return row.to_view()
+
 
 # -- MySQL/TiDB 实现（SqlGmJournal） ------------------------------------------------------------------
 
@@ -919,7 +1041,7 @@ async def open_pool(
     connect_timeout: float = 5.0,
 ) -> aiomysql.Pool:
     """打开 gm_admin 独占 MySQL/TiDB 连接池（禁用 autocommit，由事务显式提交）。"""
-    return await aiomysql.create_pool(
+    return track_pool("gm_admin", await aiomysql.create_pool(
         host=host,
         port=port,
         user=user,
@@ -930,7 +1052,8 @@ async def open_pool(
         connect_timeout=connect_timeout,
         autocommit=False,
         charset="utf8mb4",
-    )
+        init_command=f"SET SESSION {STRICT_MODE}",
+    ))
 
 
 def _decode_varbinary(raw: Any) -> str:
@@ -939,53 +1062,25 @@ def _decode_varbinary(raw: Any) -> str:
     return str(raw)
 
 
+_ROW_COLUMNS = (
+    "id,command_type,operator_name,player_id,reason,input_json,request_json,result_json,status,attempt,"
+    "created_ms,updated_ms,approver_name,approved_ms"
+)
+
+
 class SqlGmJournal(BaseGmJournal):
     """基于 aiomysql 的持久 GM 命令日志，表结构对应 ``config/gm_admin_schema.sql``。"""
 
-    def __init__(
-        self,
-        pool: aiomysql.Pool,
-        *,
-        clock_ms: Callable[[], int] = _default_clock_ms,
-        id_generator: Callable[[], int] = _default_id_generator,
-        schema_file: Path = SCHEMA_FILE,
-    ) -> None:
-        super().__init__(clock_ms=clock_ms, id_generator=id_generator)
+    def __init__(self, pool: aiomysql.Pool, **options) -> None:
+        super().__init__(**options)
         self._pool = pool
-        self._schema_file = schema_file
-
-    async def bootstrap(self) -> None:
-        """幂等执行 ``config/gm_admin_schema.sql`` 中的全部建表语句。"""
-        sql_text = self._schema_file.read_text(encoding="utf-8")
-        lines = [line for line in sql_text.splitlines() if not line.lstrip().startswith("--")]
-        statements = [stmt.strip() for stmt in "\n".join(lines).split(";") if stmt.strip()]
-        async with self._pool.acquire() as conn:
-            async with conn.cursor() as cur:
-                for stmt in statements:
-                    await cur.execute(stmt)
-            await conn.commit()
-
-    async def verify_schema(self) -> None:
-        """启动期校验 ``gm_command`` 与 ``gm_command_audit`` 表已就绪。"""
-        async with self._pool.acquire() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(
-                    "SELECT table_name FROM information_schema.tables "
-                    "WHERE table_schema = DATABASE() AND table_name IN ('gm_command', 'gm_command_audit')"
-                )
-                found = {row[0] for row in await cur.fetchall()}
-            await conn.commit()
-        missing = {"gm_command", "gm_command_audit"} - found
-        if missing:
-            raise RuntimeError(f"gm_admin required tables missing: {sorted(missing)}")
 
     @staticmethod
-    def _row_to_tuple(row: tuple[Any, ...]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], int]:
+    def _row_to_tuple(row: tuple[Any, ...]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], int, int]:
         (
             cmd_id,
             cmd_type,
             operator_raw,
-            _client_req_raw,
             player_id,
             reason,
             input_json,
@@ -995,6 +1090,8 @@ class SqlGmJournal(BaseGmJournal):
             attempt,
             created_ms,
             updated_ms,
+            approver_raw,
+            approved_ms,
         ) = row
         full_request = json.loads(request_json)
         original = json.loads(input_json)
@@ -1010,8 +1107,10 @@ class SqlGmJournal(BaseGmJournal):
             result=result,
             created_ms=int(created_ms),
             updated_ms=int(updated_ms),
+            approver=None if approver_raw is None else _decode_varbinary(approver_raw),
+            approved_ms=approved_ms,
         )
-        return view, full_request, original, int(attempt)
+        return view, _with_approval(view, full_request, approved_ms), original, int(attempt), int(created_ms)
 
     @staticmethod
     def _replay_sql(
@@ -1033,9 +1132,7 @@ class SqlGmJournal(BaseGmJournal):
 
     async def _find_by_key(self, cur, operator: str, client_request_id: str):
         await cur.execute(
-            "SELECT id,command_type,operator_name,client_request_id,player_id,reason,input_json,"
-            "request_json,result_json,status,attempt,created_ms,updated_ms "
-            "FROM gm_command WHERE operator_name=UNHEX(%s) AND client_request_id=UNHEX(%s)",
+            f"SELECT {_ROW_COLUMNS} FROM gm_command WHERE operator_name=UNHEX(%s) AND client_request_id=UNHEX(%s)",
             (operator.encode("utf-8").hex(), client_request_id.encode("utf-8").hex()),
         )
         row = await cur.fetchone()
@@ -1044,9 +1141,7 @@ class SqlGmJournal(BaseGmJournal):
     async def _load_row(self, cur, command_id: str, *, for_update: bool = False):
         suffix = " FOR UPDATE" if for_update else ""
         await cur.execute(
-            "SELECT id,command_type,operator_name,client_request_id,player_id,reason,input_json,"
-            "request_json,result_json,status,attempt,created_ms,updated_ms "
-            f"FROM gm_command WHERE id=%s{suffix}",
+            f"SELECT {_ROW_COLUMNS} FROM gm_command WHERE id=%s{suffix}",
             (command_id,),
         )
         row = await cur.fetchone()
@@ -1130,8 +1225,9 @@ class SqlGmJournal(BaseGmJournal):
                             ),
                         )
                         await self._insert_audit(cur, command_id, operator, "DRAFT", 0, None, now_ms)
-                        view, _, _, _ = await self._load_row(cur, command_id)
+                        view = (await self._load_row(cur, command_id))[0]
                         await conn.commit()
+                        _log_audit(command_id, "DRAFT", operator, 0)
                         return view
                     except pymysql.IntegrityError as exc:
                         await conn.rollback()
@@ -1147,7 +1243,7 @@ class SqlGmJournal(BaseGmJournal):
     async def _get_view(self, command_id: str) -> dict[str, Any]:
         async with self._pool.acquire() as conn:
             async with conn.cursor() as cur:
-                view, _, _, _ = await self._load_row(cur, command_id)
+                view = (await self._load_row(cur, command_id))[0]
             await conn.commit()
             return view
 
@@ -1170,12 +1266,12 @@ class SqlGmJournal(BaseGmJournal):
             args.append(clean_status)
         where_sql = "WHERE " + " AND ".join(where_parts)
         offset = (page - 1) * page_size
+        columns = _ROW_COLUMNS.replace("input_json", "'{}'")  # 列表用不到原始输入，活动邮件的名单不再多读一份
 
         async with self._pool.acquire() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
-                    "SELECT id,command_type,operator_name,player_id,reason,request_json,status,"
-                    f"result_json,created_ms,updated_ms FROM gm_command {where_sql} "
+                    f"SELECT {columns} FROM gm_command {where_sql} "
                     "ORDER BY created_ms DESC, id DESC LIMIT %s OFFSET %s",
                     (*args, page_size, offset),
                 )
@@ -1184,23 +1280,8 @@ class SqlGmJournal(BaseGmJournal):
                 total_row = await cur.fetchone()
             await conn.commit()
 
-        records = [
-            _build_view(
-                command_id=str(r[0]),
-                command_type=str(r[1]),
-                operator=_decode_varbinary(r[2]),
-                player_id=str(r[3]),
-                reason=str(r[4]),
-                full_request=json.loads(r[5]),
-                status=str(r[6]),
-                result=json.loads(r[7]) if r[7] is not None else None,
-                created_ms=int(r[8]),
-                updated_ms=int(r[9]),
-            )
-            for r in rows
-        ]
         return {
-            "records": records,
+            "records": [self._row_to_tuple(row)[0] for row in rows],
             "total": int(total_row[0]) if total_row else 0,
             "page": page,
             "pageSize": page_size,
@@ -1241,16 +1322,15 @@ class SqlGmJournal(BaseGmJournal):
         async with self._pool.acquire() as conn:
             try:
                 async with conn.cursor() as cur:
-                    view, full_request, _, attempt = await self._load_row(cur, command_id, for_update=True)
+                    view, full_request, _, attempt, created_ms = await self._load_row(cur, command_id, for_update=True)
                     if view["commandType"] != kind:
                         raise _conflict("命令类型与操作入口不符")
-                    if view["operator"] != operator:
-                        raise GmHttpError(403, "仅草稿创建者可发送")
+                    now_ms = self._clock_ms()
+                    approving = self._is_first_approval(view, operator, created_ms, now_ms)
                     if view["status"] == complete:
                         await conn.commit()
                         return view, full_request, attempt, True
 
-                    now_ms = self._clock_ms()
                     if mail_kind and view["status"] == "DRAFT":
                         mail_node = full_request.get("mail", {}) if kind == "MAIL_CAMPAIGN" else full_request
                         expire_ms = _parse_positive_int64(mail_node.get("expireMs", ""))
@@ -1262,26 +1342,34 @@ class SqlGmJournal(BaseGmJournal):
                         if issued_at_ms <= 0 or age < 0 or age > PLAYER_DRAFT_TTL_MS:
                             raise _conflict("草稿已过期，请重新创建并核对")
 
-                    if mail_kind:
-                        changed = await cur.execute(
-                            "UPDATE gm_command SET status='SENDING',attempt=attempt+1,updated_ms=%s "
-                            "WHERE id=%s AND attempt=%s AND "
-                            "(status IN ('DRAFT','UNKNOWN') OR (status='SENDING' AND updated_ms<%s))",
-                            (now_ms, command_id, attempt, now_ms - lease_ms),
-                        )
-                    else:
-                        changed = await cur.execute(
-                            "UPDATE gm_command SET status='SENDING',attempt=attempt+1,updated_ms=%s "
-                            "WHERE id=%s AND attempt=%s AND status='DRAFT'",
-                            (now_ms, command_id, attempt),
-                        )
+                    changes, args = "status='SENDING',attempt=attempt+1,updated_ms=%s", [now_ms]
+                    allowed, allowed_args = "status='DRAFT'", []
+                    if _retryable(kind, full_request):
+                        allowed = "(status IN ('DRAFT','UNKNOWN') OR (status='SENDING' AND updated_ms<%s))"
+                        allowed_args = [now_ms - lease_ms]
+                    if approving:
+                        # 「两人不同」在条件里再判一次：上面的判断将来被改坏，库里也写不进「自己批自己」。
+                        approver = operator.encode("utf-8").hex()
+                        changes += ",approver_name=UNHEX(%s),approved_ms=%s"
+                        args += [approver, now_ms]
+                        allowed += " AND approver_name IS NULL AND operator_name<>UNHEX(%s)"
+                        allowed_args.append(approver)
+                    changed = await cur.execute(
+                        f"UPDATE gm_command SET {changes} WHERE id=%s AND attempt=%s AND {allowed}",
+                        (*args, command_id, attempt, *allowed_args),
+                    )
                     if changed != 1:
                         raise _conflict("命令正在发送或已拒绝，请核对当前状态")
 
                     new_attempt = attempt + 1
+                    if approving:
+                        await self._insert_audit(cur, command_id, operator, "APPROVED", new_attempt, None, now_ms)
                     await self._insert_audit(cur, command_id, operator, "SENDING", new_attempt, None, now_ms)
-                    updated_view, updated_req, _, _ = await self._load_row(cur, command_id)
+                    updated_view, updated_req, *_ = await self._load_row(cur, command_id)
                 await conn.commit()
+                if approving:
+                    _log_audit(command_id, "APPROVED", operator, new_attempt)
+                _log_audit(command_id, "SENDING", operator, new_attempt)
                 return updated_view, updated_req, new_attempt, False
             except Exception:
                 await conn.rollback()
@@ -1307,9 +1395,31 @@ class SqlGmJournal(BaseGmJournal):
                     )
                     if changed == 1:
                         await self._insert_audit(cur, command_id, operator, final_state, attempt, outcome, now_ms)
-                    view, _, _, _ = await self._load_row(cur, command_id)
+                    view = (await self._load_row(cur, command_id))[0]
                 await conn.commit()
-                return view
             except Exception:
                 await conn.rollback()
                 raise
+        if changed == 1:
+            _log_audit(command_id, final_state, operator, attempt)
+        return view
+
+    async def _decline(self, command_id: str, operator: str, outcome: dict[str, Any]) -> dict[str, Any]:
+        async with self._pool.acquire() as conn:
+            try:
+                async with conn.cursor() as cur:
+                    now_ms = self._clock_ms()
+                    await cur.execute(
+                        "UPDATE gm_command SET status='DECLINED',result_json=%s,updated_ms=%s WHERE id=%s AND status='DRAFT'",
+                        (_canonical_json(outcome), now_ms, command_id),
+                    )
+                    if cur.rowcount != 1:
+                        raise _conflict("只有尚未放行的申请可以驳回")
+                    view, _, _, attempt, _ = await self._load_row(cur, command_id)
+                    await self._insert_audit(cur, command_id, operator, "DECLINED", attempt, outcome, now_ms)
+                await conn.commit()
+            except Exception:
+                await conn.rollback()
+                raise
+        _log_audit(command_id, "DECLINED", operator, attempt)
+        return view

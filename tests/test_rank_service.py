@@ -61,7 +61,6 @@ from xuanming.rank import (
     RankService,
     RewardRow,
     RewardWorker,
-    SCHEMA_FILE,
     SEND_PERSONAL_MAIL_PATH,
     SUBMIT_INCREMENT,
     SUBMIT_SET,
@@ -1210,7 +1209,7 @@ def test_pure_domain_helpers_and_policy():
 
 
 def test_schema_sql_and_rank_config_validation():
-    sql_text = SCHEMA_FILE.read_text("utf-8")
+    sql_text = (Path(__file__).resolve().parents[1] / "config" / "rank_schema.sql").read_text("utf-8")
     for table in (
         "rank_board",
         "rank_board_shard",

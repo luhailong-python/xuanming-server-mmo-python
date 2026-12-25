@@ -6,11 +6,12 @@ import os
 from dataclasses import dataclass, fields
 
 from ..settings import Settings
-from .model import DEFAULT_KNOWN_GEN, FIRST_STORAGE_ID, SaveLimits
+from .model import DEFAULT_KNOWN_GEN, FIRST_STORAGE_ID, SaveLimits, storage_db_name
 
 SCENE_SECRET_ENV = "MMORPG_PLAYER_STORE_SECRET_SCENE"
 ROUTE_SECRET_ENV = "MMORPG_ROLE_FENCE_SECRET_DB"
 MYSQL_PASSWORD_ENV = "DB_MYSQL_PASSWORD"
+ALLOWED_DATABASES_ENV = "DB_ALLOWED_DATABASES"
 
 _TOML_FORBIDDEN_FIELDS = frozenset({"scene_secret", "route_secret", "mysql_password"})
 
@@ -27,7 +28,7 @@ def load_secret(environ, env_name: str) -> bytes:
 class DbConfig:
     """db 节点配置：由 ``[db_node]`` 与环境变量共同组装。"""
 
-    node_id: int = 107
+    node_id: int = 0  # 0 = 登记到 etcd 时自动占号
     host: str = "0.0.0.0"
     grpc_port: int = 6000
     advertise_host: str = ""
@@ -49,7 +50,6 @@ class DbConfig:
     max_row_bytes: int = 1 << 20
     max_request_bytes: int = 3 << 20
     data_service: str = ""
-    bootstrap_schema: bool = False
     scene_secret: bytes = b""
     route_secret: bytes = b""
 
@@ -71,10 +71,8 @@ class DbConfig:
         raw.setdefault("physical_region", settings.physical_region)
         raw.setdefault("release_track", settings.release_track)
         raw.setdefault("data_service", settings.data_service)
-        if not raw.get("advertise_host"):
-            pod_ip = environ.get("POD_IP", "").strip()
-            if pod_ip:
-                raw["advertise_host"] = pod_ip
+        if pod_ip := environ.get("POD_IP", "").strip():  # 副本各登记各的地址；advertise_host 写的是几个副本共用的服务名
+            raw["advertise_host"] = pod_ip
         config = cls(
             **raw,
             mysql_password=environ.get(MYSQL_PASSWORD_ENV, ""),
@@ -82,10 +80,15 @@ class DbConfig:
             route_secret=load_secret(environ, ROUTE_SECRET_ENV),
         )
         config.validate(settings)
+        # 部署面另外钉一份允许写哪些库：storage_ids 填成别的地域的编号时在这里停下，不会去写别人的存档。
+        allowed = {name.strip() for name in environ.get(ALLOWED_DATABASES_ENV, "").split(",") if name.strip()}
+        stray = {storage_db_name(storage_id) for storage_id in config.storage_ids} - allowed
+        if allowed and stray:
+            raise ValueError(f"storage_ids point at databases outside {ALLOWED_DATABASES_ENV}: {sorted(stray)}")
         return config
 
     def validate(self, settings: Settings | None = None) -> None:
-        if not 0 < self.node_id < (1 << 17):
+        if not 0 <= self.node_id < (1 << 17):
             raise ValueError(f"db node_id 无效: {self.node_id}")
         if not 0 <= self.grpc_port <= 65535:
             raise ValueError(f"db grpc_port 无效: {self.grpc_port}")
@@ -120,3 +123,5 @@ class DbConfig:
             raise ValueError("db 节点需要配置 data_service gRPC 地址")
         if settings is not None and not settings.etcd:
             raise ValueError("db 节点需要配置 etcd 地址")
+        if settings is not None and not settings.kafka:
+            raise ValueError("db 节点需要配置 kafka 地址：审计发件箱要投出去")

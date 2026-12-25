@@ -3,18 +3,19 @@
 import logging
 from collections import Counter
 
-from ..data.asset_inventory import BAG_FULL, carries_unknown, release_item_hold
+from ..data.asset_inventory import BAG_FULL, UNAVAILABLE, carries_unknown, release_item_hold
 from .battle_dropin_effects import (
     BOSS_TRIAL_KIND_FESTIVAL_BEAST,
     BOSS_TRIAL_KIND_GUARDIAN_RESCUE,
+    MATCH_MODE_PVP_CHALLENGE,
     is_boss_trial_kind,
 )
 from .scene_afk_pass import SceneAfkPass
 from .scene_attributes import (
     BattleProgressionDelta,
     LevelExpRow,
-    ModeRewardRow,
     WeeklySilverRule,
+    load_mode_reward_rows,
     prepare_economy_ledger,
     resolve_level_for_exp,
 )
@@ -27,6 +28,7 @@ from .scene_jianghu import (
     SceneJianghu,
 )
 from .scene_mission import LEVEL, now_ms
+from .scene_season import is_eligible_battle as is_season_battle
 from .scene_stats import pet_pool, pet_stats, player_stats
 
 logger = logging.getLogger(__name__)
@@ -36,21 +38,37 @@ MAX_ITEM_COUNT = (1 << 32) - 1
 MAX_CURRENCY_AMOUNT = (1 << 63) - 1
 ASSET_BLOCKED = 27005
 BAG_SPACE_DEFERRED = 6014  # Native kBagInsufficientBagSpace executor defer reason.
-_PVE_MODES = frozenset({1, 2})
-_PVP_MODES = frozenset({3, 4, 5})
-_MATCH_MODE_SKILL_CLONE = 13
+# match.MatchMode：单人/组队 PVE；5V5、1V1、人数档 PVP、物法易势、真人帮战、问道赛、技能克隆；守旗阵踢馆（AI 托管）。
+_PVE_MODES = frozenset({4, 5})
+_PVP_MODES = frozenset({1, 3, 7, 8, 9, 11, 13})
+_MATCH_MODE_GUILD_WAR_SIEGE = 10
 
 
-def _has_trial_facts(settlement) -> bool:
-    if not hasattr(settlement, "trial_facts"):
-        return False
-    descriptor = getattr(settlement, "DESCRIPTOR", None)
-    if descriptor is not None and "trial_facts" in descriptor.fields_by_name:
-        return bool(settlement.HasField("trial_facts"))
-    has_field = getattr(settlement, "HasField", None)
-    if callable(has_field):
-        return bool(has_field("trial_facts"))
-    return settlement.trial_facts is not None
+def _player_won(settlement) -> bool:
+    return (settlement.outcome, settlement.player_team_index) in ((1, 0), (2, 1))
+
+
+def evaluate_material_reward(settlement) -> tuple[bool, bool, bool]:
+    """这一局给不给装备材料自选额度：（给, 带胜局/高难加成, 是没过防挂机门槛的 PVP 平负）。对齐 C++ EvaluateBattle。
+
+    爬塔、归元城隔离局与生死状由调用方排除。
+    """
+    won, mode = _player_won(settlement), settlement.match_mode
+    if settlement.fled or not settlement.total_rounds or settlement.player_team_index > 1:
+        return False, False, False
+    if mode in _PVE_MODES:
+        return won, won and settlement.battle_difficulty >= 2, False
+    if mode == _MATCH_MODE_GUILD_WAR_SIEGE:
+        return won, False, False
+    if mode not in _PVP_MODES:
+        return False, False, False
+    if settlement.competitive_ranked and not settlement.participated:
+        return False, False, not won
+    if won:
+        return True, True, False
+    qualified = (settlement.total_rounds >= 3 and settlement.manual_action_rounds >= 2
+                 and settlement.effective_combat_contribution)
+    return qualified, False, not qualified
 
 
 class BattleSettlement:
@@ -134,6 +152,16 @@ class BattleSettlement:
         is_festival_beast = (
             settlement.HasField("festival_beast") and settlement.festival_beast.activity_instance_id != 0
         ) or boss_trial_kind == BOSS_TRIAL_KIND_FESTIVAL_BEAST
+        is_tower = settlement.HasField("tower_settlement") and settlement.tower_settlement.floor != 0
+        # 严格资产隔离的玩法（与 C++ 同一判据）：道具、显式货币、击杀任务、场外血蓝与宝宝一概不动，
+        # 只记经验、周银两、材料额度与各玩法进度。
+        isolated = (
+            settlement.competitive_ranked or settlement.use_free_preset or is_festival_beast or is_tower
+            or is_guild_war or is_npc_isolated_encounter
+        )
+        if isolated:
+            consumed, gained = {}, {}
+            currencies = {CURRENCY_GOLD: currencies.get(CURRENCY_GOLD, 0)}
 
         # 天墉生死状一期：零材料/零经验/零银两产出，严格隔离场外血蓝宠；同收件箱原子写 30 分钟败者印记/复仇清标并核销预留金帖或退 0 回合银两。
         if is_jianghu_duel:
@@ -174,11 +202,7 @@ class BattleSettlement:
 
         # 计算全玩法战斗经验/银两与周银两软上限候选账本（与货币入账同一次提交）。
         attributes = getattr(self.scene, "attributes", None)
-        reward_rows = (
-            attributes.load_battle_progression_rewards()
-            if attributes is not None and hasattr(attributes, "load_battle_progression_rewards")
-            else self._load_reward_rows()
-        )
+        reward_rows = load_mode_reward_rows(self.tables)
         silver_rule = (
             attributes.load_weekly_silver_rule()
             if attributes is not None and hasattr(attributes, "load_weekly_silver_rule")
@@ -192,6 +216,8 @@ class BattleSettlement:
         candidate_economy, prog_delta = prepare_economy_ledger(
             existing_economy, week_start_ms, settlement, explicit_exp, explicit_silver, reward_rows, silver_rule,
         )
+        if is_festival_beast or is_npc_isolated_encounter:
+            prog_delta.silver_gain = 0
         if prog_delta.silver_gain > 0:
             currencies[0] = prog_delta.silver_gain
         else:
@@ -212,7 +238,6 @@ class BattleSettlement:
                     )
                     candidate_economy.battle_silver_this_week = restored_used
                     prog_delta.silver_gain = 0
-                    prog_delta.weekly_silver_used_after = restored_used
                 continue
             if any(debt.currency_type == kind and carries_unknown(debt) for debt in data.currency.debts):
                 return False
@@ -227,7 +252,6 @@ class BattleSettlement:
                     )
                     candidate_economy.battle_silver_this_week = restored_used
                     prog_delta.silver_gain = 0
-                    prog_delta.weekly_silver_used_after = restored_used
             elif error:
                 return False
         if prog_delta.ledger_changed:
@@ -253,18 +277,19 @@ class BattleSettlement:
                         defer_reasons.append(BAG_SPACE_DEFERRED)
                     return False
         self._audit(player, checkpoint, data, 20, audits, correlation=settlement.battle_id, item_extra=details, gains=gains)
-        isolate_temp_state = (
-            is_festival_beast
-            or is_npc_isolated_encounter
-            or is_guild_war
-            or bool(getattr(settlement, "use_free_preset", False))
-            or bool(getattr(settlement, "competitive_ranked", False))
-            or is_boss_trial_kind(boss_trial_kind)
-            or boss_trial_kind == BOSS_TRIAL_KIND_GUARDIAN_RESCUE
-            or settlement.HasField("tower_settlement")
-        )
-        if not isolate_temp_state:
-            stats = player_stats(self.protocol, self.tables, data)
+        stats = player_stats(self.protocol, self.tables, data)  # 赛季印点数入账前的上限
+        season_delta = trial_delta = material_delta = None
+        if not is_npc_isolated_encounter:
+            season_delta, trial_delta, material_delta = self._apply_progression_hooks(
+                player, data, settlement, stamp, is_festival_beast=is_festival_beast, is_tower=is_tower,
+            )
+        season_grew = attributes is not None and season_delta is not None and season_delta["points_added"] > 0
+        # 首领试炼、守卫救援与切磋以满血蓝快照入场，战后不改场外血蓝与宝宝；道具与任务照常结算。
+        if (
+            not isolated and not is_boss_trial_kind(boss_trial_kind)
+            and boss_trial_kind != BOSS_TRIAL_KIND_GUARDIAN_RESCUE
+            and settlement.match_mode != MATCH_MODE_PVP_CHALLENGE
+        ):
             base = data.derived_attributes_component
             base.health = min(settlement.health, stats.max_health)
             base.mana = min(settlement.mana, stats.max_mana) if stats.max_mana else settlement.mana
@@ -272,11 +297,24 @@ class BattleSettlement:
                 base.health, base.mana = stats.max_health, stats.max_mana
             if not self._pets(data, settlement.pets):
                 return False
+        # 赛季印点数抬高了上限，当前血蓝按比例跟上。隔离局放到升级之后：升了级就由升级一次补足。
+        if season_grew and not isolated:
+            attributes._rescale(stats, data)
+        # 捉到的灵宠与本局其余奖励一起入账；宠位、号源不够就整笔延后，下次重投。
+        if settlement.captured_pet_table_ids and not isolated:
+            pets = getattr(self.scene, "pets", None)
+            error = await pets.add_captured_pets(data, settlement.captured_pet_table_ids) if pets else UNAVAILABLE
+            if error:
+                logger.warning("Captured pets deferred player_id=%s battle_id=%s err=%s",
+                               player.player_id, settlement.battle_id, error)
+                return False
 
         # 经验入账与等级平滑升级（同帧提交，不覆写超上限旧档）。
-        if data.HasField("level_component"):
+        if data.HasField("level_component") and not is_festival_beast:
             if attributes is not None and hasattr(attributes, "apply_battle_exp_and_level_up"):
-                ok_lvl, lvl_res = attributes.apply_battle_exp_and_level_up(data, prog_delta.exp_gain)
+                ok_lvl, lvl_res = attributes.apply_battle_exp_and_level_up(
+                    data, prog_delta.exp_gain, old=stats if isolated else None,
+                )
             else:
                 ok_lvl, lvl_res = self._apply_exp_fallback(data, prog_delta.exp_gain)
             if not ok_lvl:
@@ -286,6 +324,8 @@ class BattleSettlement:
             prog_delta.total_exp_after = lvl_res.total_exp_after
             prog_delta.next_level_total_exp = lvl_res.next_level_total_exp
             prog_delta.leveled_up = lvl_res.leveled_up
+            if season_grew and isolated and not lvl_res.leveled_up:
+                attributes._rescale(stats, data)
             if lvl_res.leveled_up and self.missions is not None:
                 checkpoint = self._checkpoint(data, audits)
                 lvl_gains = []
@@ -294,7 +334,7 @@ class BattleSettlement:
                     await self.missions._event(data, scope, LEVEL, reached, reached, stamp, gains=lvl_gains)
                 self._audit(player, checkpoint, data, 7, audits, gains=lvl_gains)
 
-        if settlement.defeated_monsters and not is_festival_beast and not is_npc_isolated_encounter:
+        if settlement.defeated_monsters and not isolated:
             checkpoint = self._checkpoint(data, audits)
             gains = []
             await self.missions.battle_defeats(data, settlement.defeated_monsters, stamp, gains=gains)
@@ -303,22 +343,19 @@ class BattleSettlement:
         if fb_delta is None:
             return False
         travel_pass = getattr(self.scene, "travel_pass", None)
-        if not is_npc_isolated_encounter and travel_pass is not None and hasattr(travel_pass, "apply_battle_credit"):
-            travel_pass.apply_battle_credit(data, settlement, stamp)
-        season_delta = None
-        trial_delta = None
-        if not is_npc_isolated_encounter:
-            season_delta, trial_delta = self._apply_progression_hooks(
-                player, data, settlement, stamp, is_festival_beast=is_festival_beast,
-            )
+        if not is_npc_isolated_encounter and travel_pass is not None:
+            # 游历手记存档坏了：整笔延后，不能当成没有点数继续。
+            if travel_pass.apply_battle_credit(data, settlement, stamp) is None:
+                return False
         self._record(
             data.battle_results, settlement, currencies, gained, consumed, stamp,
-            items_mailed=items_mailed, fb_delta=fb_delta, prog_delta=prog_delta,
-            season_delta=season_delta, trial_delta=trial_delta,
+            items_mailed=items_mailed, fb_delta=fb_delta, prog_delta=None if is_festival_beast else prog_delta,
+            season_delta=season_delta, trial_delta=trial_delta, material_delta=material_delta,
+            material_after=self._material_after(player, data, stamp) if fb_delta["active"] else None,
         )
-        # 离线托管期间的真实战斗结算同帧记入收获简报（不额外发产出）。
-        hosting_active = bool(getattr(player, "hosting_active", False) or getattr(player, "disconnect_at", None) is not None)
-        if hosting_active:
+        # 离线托管期间的真实战斗结算同帧记入收获简报（不额外发产出）；资产隔离的对局不进简报，与 C++ 一致。
+        holds = getattr(self.scene, "connection_holds", None)
+        if not isolated and holds is not None and holds.hosted(player):
             won = (
                 (settlement.outcome == 1 and settlement.player_team_index == 0)
                 or (settlement.outcome == 2 and settlement.player_team_index == 1)
@@ -347,113 +384,51 @@ class BattleSettlement:
             data.festival_beast_component.CopyFrom(candidate)
         return delta
 
+    def _material_after(self, player, data, stamp: int):
+        """结算之后的材料自选余额与还能再拿多少，给瑞兽迎春结算摘要用。"""
+        summary = self.protocol.message("FestivalBeastMaterialSummary")
+        festival = getattr(self.scene, "festival_beast", None)
+        if festival is not None:
+            festival.build_material_summary(player, data, stamp, summary)
+        return summary
+
     def _apply_progression_hooks(
-        self, player, data, settlement, stamp: int, *, is_festival_beast: bool = False,
-    ) -> tuple[dict | None, dict | None]:
-        """在战斗终局落盘前，安全推进赛季印、试炼志与装备每日材料自选额度。"""
-        if (
-            settlement.fled
-            or settlement.total_rounds <= 0
-            or settlement.player_team_index > 1
-            or settlement.outcome not in (1, 2, 3)
-        ):
-            return None, None
-        player_won = (
-            (settlement.outcome == 1 and settlement.player_team_index == 0)
-            or (settlement.outcome == 2 and settlement.player_team_index == 1)
-        )
-        season_delta = None
-        trial_delta = None
+        self, player, data, settlement, stamp: int, *, is_festival_beast: bool, is_tower: bool,
+    ) -> tuple[dict | None, dict | None, tuple[int, int, bool]]:
+        """推进赛季印 / 五行幻境、试炼志与装备材料自选额度，返回（赛季增量, 试炼志增量, (材料份数, 可交易份数, 没过 PVP 平负门槛)）。
 
-        if not is_festival_beast:
-            season = getattr(self.scene, "season", None)
-            if season is not None:
-                try:
-                    season_delta = season.record_battle_progress_delta(
-                        data,
-                        match_mode=settlement.match_mode,
-                        player_won=player_won,
-                        fled=bool(settlement.fled),
-                        total_rounds=settlement.total_rounds,
-                        now_ms_val=stamp,
-                        competitive_ranked=bool(getattr(settlement, "competitive_ranked", False)),
-                        participated=bool(getattr(settlement, "participated", True)),
-                        manual_action_rounds=int(getattr(settlement, "manual_action_rounds", 0)),
-                        effective_combat_contribution=bool(
-                            getattr(settlement, "effective_combat_contribution", False)
-                        ),
-                    )
-                except Exception:
-                    logger.warning(
-                        "Battle settlement season progress hook failed player_id=%s battle_id=%s",
-                        player.player_id, settlement.battle_id, exc_info=True,
-                    )
-                if settlement.HasField("tower_settlement"):
-                    try:
-                        season.settle_wuxing_tower_battle(
-                            data,
-                            settlement,
-                            now_ms_val=stamp,
-                            player_name=data.profile_component.name,
-                        )
-                    except Exception:
-                        logger.warning(
-                            "Battle settlement wuxing tower hook failed player_id=%s battle_id=%s",
-                            player.player_id, settlement.battle_id, exc_info=True,
-                        )
+        这里不接异常：哪一项出错都让整笔结算延后重试，不能丢了进度还把这一局记成已结算。
+        """
+        season_delta = trial_delta = None
+        season = getattr(self.scene, "season", None)
+        if season is not None and is_tower:
+            season.settle_wuxing_tower_battle(
+                data, settlement, now_ms_val=stamp, player_name=data.profile_component.name,
+            )
+        elif season is not None and not is_festival_beast and is_season_battle(settlement):
+            season_delta = season.record_battle_progress_delta(
+                data,
+                match_mode=settlement.match_mode,
+                player_won=_player_won(settlement),
+                total_rounds=settlement.total_rounds,
+                now_ms_val=stamp,
+                competitive_ranked=settlement.competitive_ranked,
+                participated=settlement.participated,
+                manual_action_rounds=settlement.manual_action_rounds,
+                effective_combat_contribution=settlement.effective_combat_contribution,
+            )
+        trial_journal = getattr(self.scene, "trial_journal", None)
+        if trial_journal is not None and not is_festival_beast and not is_tower:
+            trial_delta = trial_journal.record_trial_progress(data, settlement=settlement)
 
-            trial_journal = getattr(self.scene, "trial_journal", None)
-            if trial_journal is not None:
-                try:
-                    if _has_trial_facts(settlement):
-                        trial_delta = trial_journal.record_trial_progress(data, settlement=settlement)
-                    elif settlement.battle_config_id:
-                        trial_delta = trial_journal.record_trial_progress(
-                            data,
-                            settlement.battle_config_id,
-                            won=player_won,
-                            participated=bool(getattr(settlement, "participated", False)),
-                            total_rounds=settlement.total_rounds,
-                            self_or_pet_ever_died=bool(settlement.is_dead),
-                            achieved_at_ms=settlement.finished_at_ms or stamp,
-                            battle_id=int(settlement.battle_id),
-                        )
-                except Exception:
-                    logger.warning(
-                        "Battle settlement trial journal hook failed player_id=%s battle_id=%s",
-                        player.player_id, settlement.battle_id, exc_info=True,
-                    )
-
+        eligible, bonus, pvp_loss_ineligible = evaluate_material_reward(settlement)
         equip_craft = getattr(self.scene, "equip_craft", None)
-        skill_clone_eligible = int(settlement.match_mode) == _MATCH_MODE_SKILL_CLONE and (
-            player_won
-            or (
-                int(settlement.total_rounds) >= 3
-                and int(getattr(settlement, "manual_action_rounds", 0)) >= 2
-                and bool(getattr(settlement, "effective_combat_contribution", False))
+        units = tradable = 0
+        if eligible and not is_tower and equip_craft is not None:
+            units, tradable = equip_craft.credit_battle_material_reward_v2(
+                player.player_id, is_win=_player_won(settlement), bonus_units=int(bonus), now_ms_val=stamp, data=data,
             )
-        )
-        material_eligible = (
-            player_won if is_festival_beast else (
-                (settlement.match_mode in _PVE_MODES and player_won)
-                or settlement.match_mode in _PVP_MODES
-                or skill_clone_eligible
-            )
-        )
-        if equip_craft is not None and material_eligible:
-            try:
-                equip_craft.credit_battle_material_reward(
-                    player.player_id,
-                    now_ms_val=stamp,
-                    eligible=True,
-                    data=data,
-                )
-            except Exception:
-                logger.warning(
-                    "Battle settlement material reward hook failed player_id=%s battle_id=%s",
-                    player.player_id, settlement.battle_id, exc_info=True,
-                )
-        return season_delta, trial_delta
+        return season_delta, trial_delta, (units, tradable, pvp_loss_ineligible)
 
     def _checkpoint(self, data, audits):
         if audits is not None and self.assets.audit_enabled:
@@ -511,21 +486,12 @@ class BattleSettlement:
     def _owned(self, data, consumed):
         owned = Counter()
         for entry in data.bag_component.items:
-            if entry.bag_type:
+            instance = entry.instance
+            if entry.bag_type or instance.config_id not in consumed:
                 continue
-            instance = entry.instance if entry.HasField("instance") else None
-            config = instance.config_id if instance is not None else entry.config_id
-            if config not in consumed:
-                continue
-            if instance is None:
-                if not entry.item_uuid or not entry.stack_size or entry.HasField("equip"):
-                    return None
-                owned[config] += entry.stack_size
-            else:
-                if (not instance.item_id or not instance.size or carries_unknown(instance)
-                        or not self.assets.countable(instance)):
-                    return None
-                owned[config] += instance.size
+            if not instance.item_id or not instance.size or not self.assets.countable(instance):
+                return None
+            owned[instance.config_id] += instance.size
         return owned
 
     def _pets(self, data, effects) -> bool:
@@ -561,20 +527,6 @@ class BattleSettlement:
                 pet.health, pet.mana = stats["max_health"], stats["max_mana"]
         return True
 
-    def _load_reward_rows(self) -> list[ModeRewardRow]:
-        if "BattleProgressionReward" not in self.tables.tables:
-            return []
-        return [
-            ModeRewardRow(
-                match_mode=int(row.match_mode),
-                difficulty=int(row.difficulty),
-                outcome_tier=int(row.outcome_tier),
-                exp_gain=int(row.exp_gain),
-                silver_gain=int(row.silver_gain),
-            )
-            for row in self.tables["BattleProgressionReward"].rows()
-        ]
-
     def _load_silver_rule(self) -> WeeklySilverRule | None:
         if "BattleProgressionRule" not in self.tables.tables:
             return None
@@ -608,19 +560,26 @@ class BattleSettlement:
         history, settlement, currencies, gained, consumed, stamp, *,
         items_mailed=False, fb_delta=None, prog_delta: BattleProgressionDelta | None = None,
         season_delta: dict | None = None, trial_delta: dict | None = None,
+        material_delta: tuple[int, int, bool] | None = None, material_after=None,
     ):
         seq = max(history.last_result_seq, max((entry.result_seq for entry in history.entries), default=0)) + 1
         history.last_result_seq = seq
         entry = history.entries.add(
             result_seq=seq, battle_id=settlement.battle_id, outcome=settlement.outcome,
             team_index=settlement.player_team_index, is_dead=settlement.is_dead, fled=settlement.fled,
+            surrendered=settlement.surrendered, season_id=settlement.season_id, exp_gain=settlement.exp_gain,
             total_rounds=settlement.total_rounds, finished_at_ms=settlement.finished_at_ms, settled_at_ms=stamp,
             lines_truncated=len(gained) > MAX_LINES or len(consumed) > MAX_LINES,
             match_mode=settlement.match_mode, battle_config_id=settlement.battle_config_id, items_mailed=items_mailed,
         )
+        if material_delta is not None:
+            (entry.material_credit_units_added, entry.material_tradable_units_added,
+             entry.material_pvp_loss_ineligible) = material_delta
+        if material_after is not None:
+            entry.material_available_units_after = material_after.available_units
+            entry.material_earnable_remaining_after = material_after.earnable_remaining_units
         if season_delta:
-            if season_delta.get("season_id"):
-                entry.season_id = int(season_delta["season_id"])
+            entry.season_id = settlement.season_id or season_delta["season_id"]
             entry.season_seal_points_added = int(season_delta.get("points_added", 0))
             entry.season_seal_progress_after = int(season_delta.get("progress_after", 0))
             entry.season_seal_max_points = int(season_delta.get("max_points", 0))
@@ -636,8 +595,6 @@ class BattleSettlement:
             entry.level_after = int(prog_delta.level_after)
             entry.total_exp_after = int(prog_delta.total_exp_after)
             entry.next_level_total_exp = int(prog_delta.next_level_total_exp)
-            entry.battle_silver_weekly_used = int(prog_delta.weekly_silver_used_after)
-            entry.battle_silver_weekly_soft_cap = int(prog_delta.weekly_silver_soft_cap)
             entry.battle_silver_diminished = bool(prog_delta.silver_diminished)
         if fb_delta and fb_delta.get("active"):
             entry.festival_activity_instance_id = int(fb_delta.get("activity_instance_id", 0))
@@ -671,16 +628,23 @@ class BattleSettlement:
                        if entry.battle_id == settlement.battle_id), None)
         leveled_up = bool(result is not None and result.level_after > result.level_before)
         pets = getattr(self.scene, "pets", None)
-        if (settlement.pets or leveled_up) and pets is not None:
+        if (settlement.pets or settlement.captured_pet_table_ids or leveled_up) and pets is not None:
             pets.notify(player)
         attributes = getattr(self.scene, "attributes", None)
-        if leveled_up and attributes is not None:
+        if attributes is not None and result is not None and (
+            leveled_up or result.season_seal_points_added or result.retro_honor_points_added
+        ):
             attributes.notify(player)
         end_msg = self.protocol.message(
             "BattleEndS2C", battle_id=settlement.battle_id, outcome=settlement.outcome, settlement=settlement,
-            items_mailed=bool(result and result.items_mailed),
+            items_mailed=bool(result and result.items_mailed), season_id=settlement.season_id,
         )
         if result is not None:
+            if result.season_id:
+                end_msg.season_id = result.season_id
+            end_msg.material_credit_units_added = result.material_credit_units_added
+            end_msg.material_tradable_units_added = result.material_tradable_units_added
+            end_msg.material_pvp_loss_ineligible = result.material_pvp_loss_ineligible
             end_msg.level_before = int(result.level_before)
             end_msg.level_after = int(result.level_after)
             end_msg.exp_gain = int(result.exp_gain)

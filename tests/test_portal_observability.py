@@ -6,6 +6,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from xuanming.portal_login import Limiter, LoginRpc
+from xuanming.metrics import render
 from xuanming.portal_observability import Metrics, create_management_app, trace_metadata
 from xuanming.protocol import Protocol
 
@@ -67,8 +68,7 @@ def test_management_health_checks_real_dependencies_and_tracks_lifecycle():
             db.fail, redis.fail = False, True
             assert (await client.get("/actuator/health")).status == 503
             text = await (await client.get("/actuator/prometheus")).text()
-            assert 'portal_mysql_pool_connections{state="size"} 3' in text
-            assert 'portal_mysql_pool_connections{state="free"} 2' in text
+            assert "process_start_time_seconds " in text
             assert "hikaricp" not in text
 
     asyncio.run(run())
@@ -110,7 +110,7 @@ def test_public_trace_is_not_trusted_and_go_login_receives_new_trace(monkeypatch
         assert all(value[3:35] != "a" * 32 for value in traces)
         assert traces[0][3:35] != traces[1][3:35]
         assert trace_metadata() == ()
-        output = metrics.render(Database())
+        output = render()
         assert 'portal_http_requests_total{method="POST",route="/api/login",status="200"} 2' in output
         await rpc.close()
 
@@ -123,11 +123,10 @@ def test_real_rate_limit_decisions_are_exported():
             return [1, 1]
 
     async def run():
-        metrics = Metrics()
         config = SimpleNamespace(rate_limit_enabled=True, trusted_proxies=[], ip_rps=1, ip_burst=1,
                                  zone_rps=1, zone_burst=1, account_cooldown_ms=5000)
-        limiter = Limiter(Redis(), config, metrics=metrics)
+        limiter = Limiter(Redis(), config)
         assert await limiter.check(1, "127.0.0.1", "", "login") == ("deny", "IP_RATE_LIMIT")
-        assert 'gateway_rate_limit_decisions_total{outcome="ip_deny"} 1' in metrics.render(Database())
+        assert 'gateway_rate_limit_decisions_total{outcome="ip_deny"} 1' in render()
 
     asyncio.run(run())

@@ -1,0 +1,32 @@
+# match 确认崩掉的战斗服真的没了：按原 IP 列本命名空间的 Pod，一个活着的都没有就提前作废那一局（src/xuanming/match/battle_pods.py）。
+# 只给 pods 的 list，只在这个命名空间；match 的 Pod 不能关 automountServiceAccountToken，令牌就是查 Pod 的凭据。
+# 不要用 --force --grace-period=0 强删 battle Pod，也不要手工删 Node 对象：Pod 对象先没了、进程可能还活着，它上面在打的局会被误作废。
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: match
+  namespace: xuanming
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: match-battle-pod-reader
+  namespace: xuanming
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: match-battle-pod-reader
+  namespace: xuanming
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: match-battle-pod-reader
+subjects:
+  - kind: ServiceAccount
+    name: match
+    namespace: xuanming

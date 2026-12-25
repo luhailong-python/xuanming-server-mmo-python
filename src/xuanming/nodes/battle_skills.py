@@ -7,8 +7,9 @@ from typing import TYPE_CHECKING
 
 from google.protobuf.message import Message
 
+from ..localization import encode_table
 from .battle_effects import (
-    SILENCE, STAT_TYPES, U64_MAX, effective_rank, landed_damage, landed_heal, rank_factor, scaled,
+    SILENCE, STAT_TYPES, U64_MAX, effective_rank, landed_damage, rank_factor, scaled,
 )
 from .battle_tables import BattleSkill
 
@@ -34,10 +35,6 @@ def mana_cost(actor: Message, skill: BattleSkill) -> int:
     if skill.class_id or skill.battle_model == 1:
         return max(1, scaled(actor.max_mana, skill.mana_percent, up=True)) if skill.mana_percent > 0 else 0
     return skill.mana_cost
-
-
-def restored_mana(target: Message, skill: BattleSkill, rank: int, before: int) -> int:
-    return min(max(0, target.max_mana - before), scaled(target.max_mana, skill.restore_mana_percent * rank_factor(rank), up=True))
 
 
 def base_stat(actor: Message, kind: int) -> int:
@@ -108,44 +105,43 @@ class BattleSkills:
         rule = self.rules.get(skill_id)
         if rule is None:
             return 1001
-        if rule.battle_model == 1:
-            if skill_id not in actor.skill_table_ids or not actor.skill_ranks.get(skill_id):
-                return 1005
-            return self.engine.configured.check_skill(actor, action, rule)
-        if skill_id not in actor.skill_table_ids or rule.class_id and not actor.skill_ranks.get(skill_id):
+        if skill_id not in actor.skill_table_ids:
             return 1005
-        if getattr(self.engine, "is_skill_banned", lambda _sid: False)(skill_id):
-            return 7028
-        if not rule.castable:
-            return 7004
-        if getattr(self.engine, "ban_control_skills", False) and self.engine.is_control_skill(rule):
-            return 7004
-        error = self._validate_target(actor, rule, action.target_id)
-        if error:
-            return error
-        if rule.class_id:
-            if actor.skill_cooldown_rounds.get(skill_id, 0):
-                return 7003
-        else:
-            for cooling, remaining in actor.skill_cooldown_rounds.items():
-                other = self.rules.get(cooling)
-                if remaining and other and not other.class_id and other.cooldown_group == rule.cooldown_group:
-                    return 7003
-        if self.engine.effects.has(actor, SILENCE):
-            if self.permissions is None:
+        _, error = self.engine.configured.cast_verdict(actor, rule, skill_id)
+        return error or self._validate_target(actor, rule, action.target_id)
+
+    def is_cooling(self, actor: Message, rule: BattleSkill, skill_id: int) -> bool:
+        """战法与职业技能各冷却各的；旧技能同一冷却组共用冷却，不和职业技能互相锁住。"""
+        cooldowns = actor.skill_cooldown_rounds
+        if rule.battle_model == 1 or rule.class_id:
+            return cooldowns.get(skill_id, 0) > 0
+        return any(
+            remaining and (other := self.rules.get(cooling)) is not None
+            and not other.class_id and other.cooldown_group == rule.cooldown_group
+            for cooling, remaining in cooldowns.items()
+        )
+
+    def silence_error(self, actor: Message, rule: BattleSkill) -> int:
+        """沉默状态下按技能类型查权限表，返回错误码；没沉默或都放行为 0。"""
+        if not self.engine.effects.has(actor, SILENCE):
+            return 0
+        if self.permissions is None:
+            return 1002
+        for bit in rule.skill_types:
+            if bit >= len(self.permissions) or self.permissions[bit] == 0:
                 return 1002
-            for bit in rule.skill_types:
-                if bit >= len(self.permissions) or self.permissions[bit] == 0:
-                    return 1002
-                if self.permissions[bit] != 1000:
-                    return self.permissions[bit]
-        cost = mana_cost(actor, rule)
-        if getattr(self.engine, "is_skill_clone_single_skill_rapid_rhythm", False):
-            cost //= 2
-        return 7004 if cost > actor.attributes.mana else 0
+            if self.permissions[bit] != 1000:
+                return self.permissions[bit]
+        return 0
 
     def _validate_target(self, actor: Message, rule: BattleSkill, target_id: int) -> int:
         target = self.engine.actors.get(target_id)
+        if rule.battle_model == 1:  # 战法不点目标时，只要求场上有合法目标
+            configured = self.engine.configured
+            legal = (target is not None and configured.target_allowed(actor, target, rule)) if target_id else (
+                configured.has_valid_target(actor, rule)
+            )
+            return 0 if legal else 7002
         if rule.class_id:
             if rule.target_team == SELF:
                 return 0 if target_id in (0, actor.actor_id) else 7002
@@ -178,13 +174,19 @@ class BattleSkills:
         return targets[:max(1, rule.max_targets)]
 
     def execute(self, actor: Message, action: Message, turn: Message, group: int) -> None:
+        from .battle_dropin_effects import EffectContext  # 该模块引用本模块，只能在函数内引入
+
         skill_id = action.skill_table_id
         rule = self.rules.get(skill_id)
         if rule is not None and rule.battle_model == 1:
             self.engine.configured.execute_skill(actor, action, rule, turn, group)
             return
         if rule is None or self.validate(actor, action):
-            if rule is None or not rule.class_id or rule.target_team == ENEMY:
+            # 敌方技能放不出来降级成普攻；被封物、禁物时普攻同样出不了手，这一手作废。
+            if (
+                (rule is None or not rule.class_id or rule.target_team == ENEMY)
+                and not self.engine.configured.is_basic_attack_blocked(actor)
+            ):
                 self.engine._attack_target(turn, group, actor, action.target_id)
             return
         if rule.class_id:
@@ -200,42 +202,30 @@ class BattleSkills:
             return
         rank = actor.skill_ranks.get(skill_id, 0)
         if rule.cooldown_rounds:
-            stored_cd = rule.cooldown_rounds + bool(rule.class_id)
-            if getattr(self.engine, "is_skill_clone_single_skill_rapid_rhythm", False):
-                stored_cd = min(stored_cd, 2)
-            actor.skill_cooldown_rounds[skill_id] = stored_cd
+            # 职业技能多存 1 回合：本回合末先扣掉一回合，之后才是整整 cooldown_rounds 个回合放不了
+            actor.skill_cooldown_rounds[skill_id] = (
+                self.engine.water_resonance_cooldown(actor, rule.cooldown_rounds) + bool(rule.class_id)
+            )
         self.engine._event(turn, group, 2, actor, targets[0], skill_table_id=skill_id)
-        cost = mana_cost(actor, rule)
-        if getattr(self.engine, "is_skill_clone_single_skill_rapid_rhythm", False):
-            cost //= 2
+        cost = min(self.engine.configured.skill_mana_cost(actor, rule, skill_id)[0], actor.attributes.mana)
+        self.engine.mark_wuxing_free_first_cast_used(actor)
         if cost:
-            cost = min(cost, actor.attributes.mana)
             actor.attributes.mana -= cost
             self._mana_event(turn, group, 0, actor, actor, skill_id, -cost)
         base = self._base_damage(actor, rule) if not rule.class_id or rule.target_team == ENEMY else 0.0
-        subject_max_targets = (
-            (rule.pet_max_targets or rule.max_targets) if actor.actor_type == 3 else rule.max_targets
-        )
-        is_multi_target = (subject_max_targets > 1) or (not rule.class_id and 2 in rule.target_modes)
-        explicit_primary = action.target_id != 0 and targets[0].actor_id == action.target_id
-        primary_focus_bonus = (
-            getattr(self.engine, "is_competitive_pvp_battle", False)
-            and actor.actor_type == 1
-            and subject_max_targets > 1
-            and explicit_primary
-            and len(targets) < subject_max_targets
-        )
+        is_multi_target = rule.max_targets > 1 if rule.class_id else 2 in rule.target_modes
+        effects_begin = len(turn.events)
         for hit, target in enumerate(targets):
             if rule.class_id and not active(target):
                 continue
             if base > 0:
-                is_primary_target = (target.actor_id == targets[0].actor_id)
+                # 主目标是玩家点名的那个，点名的已倒下就没有主目标；没点名时职业技能取首个，旧群攻全按主目标算。
+                default_primary = targets[0].actor_id if rule.class_id else target.actor_id if hit == 0 else 0
                 self.engine._damage(
                     turn, group, actor, target, rule, skill_id=skill_id, hit_index=hit,
                     base=base, rank=rank,
                     is_multi_target=is_multi_target,
-                    is_primary_target=is_primary_target,
-                    is_primary_focus=(primary_focus_bonus and is_primary_target),
+                    primary_target_id=action.target_id or default_primary,
                 )
             if target.is_dead:
                 continue
@@ -244,6 +234,11 @@ class BattleSkills:
             percent = rule.buff_percent * rank_factor(rank) if rule.class_id else 0.0
             for buff_id in rule.effects:
                 self.engine.effects.add(target, buff_id, actor.actor_id, turn, group, hit, percent=percent)
+        if rule.class_id:
+            self.engine.configured.finish_active_skill_cast(
+                actor, EffectContext(skill_id=skill_id, rank=rank, primary_target_id=targets[0].actor_id),
+                rule.damage_kind, effects_begin, rule.heal_multiplier > 0 or rule.heal_per_level > 0, turn, group,
+            )
 
     @staticmethod
     def _base_damage(actor: Message, rule: BattleSkill) -> float:
@@ -251,36 +246,35 @@ class BattleSkills:
 
     def _apply_support(self, turn: Message, group: int, hit: int, actor: Message, target: Message,
                        rule: BattleSkill, skill_id: int, rank: int) -> None:
+        from .battle_dropin_effects import EffectContext  # 该模块引用本模块，只能在函数内引入
+
         if rule.heal_multiplier > 0 or rule.heal_per_level > 0:
-            raw_heal = self._heal_amount(actor, target, rule, rank)
-            if getattr(self.engine, "active_leyline", 0) == 2:  # TOURNAMENT_LEYLINE_WOOD
-                raw_heal *= 110.0 / 100.0
-            support_bonus_pct = getattr(self.engine, "wuxing_support_bonus_pct", lambda _a: 0)(actor)
-            if support_bonus_pct > 0:
-                raw_heal *= (100.0 + support_bonus_pct) / 100.0
-            if getattr(self.engine, "escalation_stacks", 0) > 0:
-                raw_heal *= self.engine.escalation_support_pct / 100.0
-            value = landed_heal(target, raw_heal)
-            target.attributes.health += value
-            self.engine._event(turn, group, 4, actor, target, skill_table_id=skill_id, hit_index=hit, value=value,
-                               target_health_after=target.attributes.health, target_mana_after=target.attributes.mana)
+            self.engine.configured.resolve_heal(
+                actor, target, self._heal_amount(actor, target, rule, rank),
+                EffectContext(skill_id=skill_id, rank=rank, hit_index=hit), turn, group,
+            )
         if rule.restore_mana_percent > 0:
-            value = restored_mana(target, rule, rank, target.attributes.mana)
+            value = self._restored_mana(target, rule, rank, target.attributes.mana)
             target.attributes.mana += value
             self._mana_event(turn, group, hit, actor, target, skill_id, value)
         if rule.dispel_count:
-            encounter = getattr(self.engine, "encounter", None)
-            if encounter is not None:
-                if actor.team_index != target.team_index:
-                    encounter.try_dispel_boss_stance(actor, target, turn, group)
-                else:
-                    encounter.clear_sunder_on_ally_dispel(actor, target, turn, group)
+            encounter, tracker = self.engine.encounter, self.engine.trial_tracker
+            friendly = actor.team_index == target.team_index
+            cleared_sunder = friendly and encounter.clear_sunder_on_ally_dispel(actor, target)
+            if not friendly:
+                encounter.try_dispel_boss_stance(actor, target, turn, group)
             removed = self.engine.effects.dispel(target, rule.dispel_count, turn, group, hit)
             if removed:
-                if hasattr(self.engine, "record_dispel_landed"):
-                    self.engine.record_dispel_landed(actor.actor_id, removed)
-                if encounter is not None:
-                    encounter.on_boss_weekly_affix_dispel_triggered(actor.actor_id, turn, group)
+                tracker.record_effective_contribution(actor)
+                if friendly:
+                    tracker.record_anti_control_or_season_skill(actor)
+            if removed or cleared_sunder:
+                self.engine.record_dispel_landed(actor.actor_id, removed + int(cleared_sunder))
+                encounter.on_boss_weekly_affix_dispel_triggered(actor.actor_id, turn, group)
+
+    def _restored_mana(self, target: Message, rule: BattleSkill, rank: int, before: int) -> int:
+        amount = scaled(target.max_mana, rule.restore_mana_percent * rank_factor(rank), up=True)
+        return min(max(0, target.max_mana - before), self.engine.water_resonance_mana_regen(target, amount))
 
     def _mana_event(self, turn: Message, group: int, hit: int, source: Message, target: Message,
                     skill_id: int, delta: int) -> None:
@@ -289,13 +283,28 @@ class BattleSkills:
                            hit_index=hit, target_health_after=target.attributes.health,
                            target_mana_after=target.attributes.mana, mana_delta=delta)
 
-    def _heal_amount(self, actor: Message, target: Message, rule: BattleSkill, rank: int) -> float:
+    def outgoing_heal_bonus(self, actor: Message, breakdown: Message | None = None) -> float:
+        """职业被动给的治疗加成，要明细时逐条写进 `breakdown`；按技能号升序累加，浮点结果才逐位稳定。"""
         bonus = 0.0
         for skill_id, passive_rank in sorted(actor.skill_ranks.items()):
             passive = self.rules.get(skill_id)
-            if passive is not None and passive.passive_stat == "outgoingHeal":
-                bonus += passive.passive_percent * rank_factor(passive_rank, 0.05)
-        amount = (actor.magic_attack * rule.heal_multiplier + actor.level * rule.heal_per_level) * rank_factor(rank) * (1 + bonus)
+            if passive is None or passive.passive_stat != "outgoingHeal":
+                continue
+            value = passive.passive_percent * rank_factor(passive_rank, 0.05)
+            bonus += value
+            if breakdown is not None:
+                breakdown.sources.add(
+                    kind=2, effect_kind=1, skill_table_id=skill_id, name=encode_table("Skill", skill_id, "name"),
+                    raw_bonus_bps=value * 10_000, effective_bonus_bps=value * 10_000, infinite=True,
+                )
+        return bonus
+
+    def _heal_amount(self, actor: Message, target: Message, rule: BattleSkill, rank: int) -> float:
+        magic_attack = self.engine.configured.effective_magic_attack(actor)
+        amount = (
+            (magic_attack * rule.heal_multiplier + actor.level * rule.heal_per_level)
+            * rank_factor(rank) * (1 + self.outgoing_heal_bonus(actor))
+        )
         if rule.execute_heal_threshold > 0 and health_ratio(target) < rule.execute_heal_threshold:
             amount *= 1 + rule.execute_heal_bonus
         return amount
@@ -304,7 +313,10 @@ class BattleSkills:
         if action is None or action.action_type != 2:
             return 0
         skill = self.rules.get(action.skill_table_id)
-        if skill is None or not skill.class_id or not skill.initiative or self.engine.validate(actor, action):
+        if (
+            skill is None or not skill.initiative or not (skill.class_id or skill.battle_model == 1)
+            or self.engine.validate(actor, action)
+        ):
             return 0
         return skill.initiative
 
@@ -313,15 +325,13 @@ class BattleSkills:
         basic = self._basic_expectation(actor)
         best = None
         for skill_id in actor.skill_table_ids:
-            if getattr(engine, "is_skill_banned", lambda _sid: False)(skill_id):
-                continue
             rule = self.rules.get(skill_id)
             if rule is None or not rule.class_id:
                 continue
             probe = engine.protocol.message("BattleAction", action_type=2, skill_table_id=skill_id)
             if engine.validate(actor, probe):
                 continue
-            rank, cost = actor.skill_ranks[skill_id], mana_cost(actor, rule)
+            rank, cost = actor.skill_ranks[skill_id], engine.configured.skill_mana_cost(actor, rule, skill_id)[0]
             candidates = self._candidates(actor, rule, rank, cost, basic)
             for purpose, gain, target in candidates:
                 if gain <= 0:
@@ -337,7 +347,8 @@ class BattleSkills:
         if not hostile:
             targets = self._class_targets(actor, rule, 0)
             if targets and health_ratio(targets[0]) <= 0.70:
-                gain = sum(landed_heal(target, self._heal_amount(actor, target, rule, rank)) for target in targets)
+                gain = sum(self.engine.configured._landed_heal(target, self._heal_amount(actor, target, rule, rank))
+                           for target in targets)
                 yield (0 if health_ratio(targets[0]) < 0.30 else 2), gain, 0
         if rule.target_team == SELF:
             primary = [actor]
@@ -345,6 +356,7 @@ class BattleSkills:
             primary = [other for other in self.engine.actors.values() if active(other)
                        and (other.team_index != actor.team_index) == hostile]
         base = self._base_damage(actor, rule) if hostile else 0.0
+        effects = self.engine.effects
         for candidate in primary:
             targets = self._class_targets(actor, rule, candidate.actor_id)
             if hostile:
@@ -353,13 +365,14 @@ class BattleSkills:
                 if damage > basic:
                     yield 5, damage, candidate.actor_id
             else:
-                dispel = [min(rule.dispel_count, sum(self.engine.effects.is_debuff(buff) for buff in target.buffs))
-                          for target in targets]
+                dispel = [min(rule.dispel_count, sum(effects.is_debuff(buff) and not effects.is_listener(buff)
+                                                     for buff in target.buffs)) for target in targets]
                 if dispel and dispel[0]:
                     yield 1, sum(dispel), candidate.actor_id
                 if any(mana_ratio(target) <= 0.30 for target in targets):
-                    mana = sum(restored_mana(target, rule, rank, max(0, target.attributes.mana -
-                                               (cost if target.actor_id == actor.actor_id else 0))) for target in targets)
+                    mana = sum(self._restored_mana(target, rule, rank, max(0, target.attributes.mana -
+                                                   (cost if target.actor_id == actor.actor_id else 0)))
+                               for target in targets)
                     yield 3, min(U64_MAX, mana) - cost, candidate.actor_id
             yield 4, self._stat_gain(rule, rank, targets), candidate.actor_id
 

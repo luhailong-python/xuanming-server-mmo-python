@@ -47,6 +47,7 @@ from xuanming.trade import (
     COMMERCE_DELIVERED,
     COMMERCE_DELIVERY_SECRET_ENV,
     COMMERCE_GATEWAY_SECRET_ENV,
+    COMMERCE_KIND_CONSIGNMENT,
     COMMERCE_KIND_OFFICIAL,
     COMMERCE_KIND_RMB_CONSIGNMENT,
     COMMERCE_MANUAL,
@@ -73,6 +74,7 @@ from xuanming.trade import (
     GrpcRoleTradeDirectory,
     MANUAL_REASON_PAYMENT_REVERSAL,
     MANUAL_RESOLUTION_CALLER,
+    ManualRequest,
     MallAdapter,
     MallPoller,
     MarketLimits,
@@ -103,6 +105,14 @@ from xuanming.trade import (
     decode_workflow,
     mall_order_answer,
     verify_commerce_signature,
+)
+from xuanming.trade.errors import ManualNotAllowedError
+from xuanming.trade.mall_adapter import (
+    official_delivery_state,
+    official_reversal_state,
+    plan_official,
+    plan_official_close_as_is,
+    plan_official_refund,
 )
 
 PROTOCOL = Protocol()
@@ -992,7 +1002,6 @@ class MallRmbTestRig:
         )
         policy = TradePolicy(
             items=(1001, 1002),
-            item_titles={1001: "Spirit Herb", 1002: "Dragon Scale"},
             pets=(2001,),
             currencies=(CURRENCY_GOLD, CURRENCY_DIAMOND),
             allow_instances=True,
@@ -1174,6 +1183,8 @@ def test_mall_hmac_cross_language_golden_and_distinct_secret_checks():
         release_track="stable",
         data_service="127.0.0.1:50100",
         redis="redis://127.0.0.1:6379/0",
+        scene_control_redis="redis://127.0.0.1:6381/0",
+        redis_cluster=False,
         etcd="127.0.0.1:2379",
         trade_node={
             "node_id": 109,
@@ -1993,3 +2004,133 @@ async def test_sql_trade_store_persists_official_and_rmb_workflows():
     sql_stmt, args = inserts[0]
     assert sql_stmt.count("UNHEX(%s)") == 2
     assert bytes.fromhex(args[18]) == raw_wf
+
+
+# -- 官方订单合同：没到账退款、人工 refund 与 close-as-is、换主之后的处置 ------------------------------------
+
+def _official(legs: list[tuple[str, int, int]], *, revision: int = 0, stage: str = "official_deliver", status: int = 4):
+    """造一张官方合同。legs 是 (角色, 流, 结局)，结局 0 表示还没发出。"""
+    rec = PROTOCOL.message(
+        "trade.TradeCommerceRecord", commerce_id=700, request_key="official-700", kind=1, status=status,
+        buyer_player_id=3001, version=1,
+    )
+    w = PROTOCOL.message(
+        "trade.TradeCommerceWorkflow", stage=stage, payment_revision=revision, payment_revoked=revision % 2 == 1
+    )
+    w.buyer_identity.account = "first_owner"
+    w.buyer_identity.owner_revision = 1
+    for index, (role, stream, outcome) in enumerate(legs):
+        w.legs.add(role=role, player_id=3001, stream=stream, outcome=outcome, op_id=index + 1 if outcome else 0)
+    return rec, w
+
+
+def test_official_contract_ends_and_answers():
+    credit, reverse, regrant = ("official_credit", 4), ("official_reverse_1", 3), ("official_regrant_2", 4)
+    applied, rejected = 2, 3
+    for legs, revision, stage, status, delivery, reversal in (
+        ([(*credit, rejected)], 0, "official_refund", 7, "REFUND_PENDING", "REFUND_PENDING"),
+        ([(*credit, applied)], 0, "done", 11, "DELIVERED", "DELIVERED"),
+        ([(*credit, applied), (*reverse, applied)], 1, "official_reversed", 7, "DELIVERED", "REVERSED"),
+        # 补发被拒：发过又扣回，钱还有效 —— 商城退款；交付待办问的是原发放，照旧回 DELIVERED
+        ([(*credit, applied), (*reverse, applied), (*regrant, rejected)], 2, "official_refund", 7, "DELIVERED", "REFUND_PENDING"),
+        # 扣回被拒：东西已经用掉，转人工
+        ([(*credit, applied), (*reverse, rejected)], 1, "manual", 10, "MANUAL", "MANUAL"),
+        # 还没发过就撤销
+        ([], 1, "official_reversed", 7, "VOIDED", "REVERSED"),
+    ):
+        rec, w = _official(legs, revision=revision)
+        plan_official(rec, w, 1)
+        assert (w.stage, rec.status) == (stage, status), legs
+        assert (official_delivery_state(rec, w), official_reversal_state(rec, w)) == (delivery, reversal), legs
+
+
+def test_official_refund_and_close_as_is_follow_the_facts():
+    credit, reverse, reissue = ("official_credit", 4), ("official_reverse_1", 3), ("official_reverse_1#2", 3)
+    applied, rejected, partial = 2, 3, 5
+
+    rec, w = _official([(*credit, rejected)])
+    plan_official_refund(rec, w)
+    assert (w.stage, rec.status) == ("official_refund", 7)
+    for legs, revision in (
+        ([(*credit, applied)], 0),  # 已经到账
+        ([(*credit, partial)], 0),  # 部分到账
+        ([(*credit, 0)], 0),  # 还没有结局
+        ([], 1),  # 钱已经被渠道退了
+    ):
+        with pytest.raises(ManualNotAllowedError):
+            plan_official_refund(*_official(legs, revision=revision))
+
+    # 就地结案：买家是否持有 × 付款是否有效，四格各有终局；核销那一格只回 MANUAL
+    for legs, revision, stage, status, answer in (
+        ([(*credit, applied)], 0, "done", 11, "DELIVERED"),
+        ([(*credit, rejected)], 0, "official_refund", 7, "REFUND_PENDING"),
+        ([(*credit, applied), (*reverse, applied)], 1, "official_reversed", 7, "REVERSED"),
+        ([(*credit, applied), (*reverse, rejected), (*reissue, 0)], 1, "official_written_off", 7, "MANUAL"),
+    ):
+        rec, w = _official(legs, revision=revision)
+        superseded = plan_official_close_as_is(rec, w)
+        assert (w.stage, rec.status) == (stage, status), legs
+        assert official_reversal_state(rec, w) == answer
+        # 加了却从没发出的腿标成被取代，以后也不发
+        assert superseded == [leg.role for leg in w.legs if leg.superseded_by == "close-as-is"]
+    assert superseded == ["official_reverse_1#2"] and official_delivery_state(rec, w) == "MANUAL"
+    rec, w = _official([(*credit, partial)])
+    with pytest.raises(ManualNotAllowedError):
+        plan_official_close_as_is(rec, w)
+    rec.kind = COMMERCE_KIND_CONSIGNMENT
+    with pytest.raises(ManualNotAllowedError):
+        plan_official_close_as_is(rec, w)
+
+
+@_async_test
+async def test_official_contract_of_a_former_owner_can_be_closed_and_never_blocks_the_new_one():
+    store = MemoryTradeStore(PROTOCOL, clock_ms=lambda: 9_000)
+    engine = CommerceEngine(
+        PROTOCOL, store, commerce_ids=None, op_ids=None, policy=TradePolicy(), clock_ms=lambda: 9_000
+    )
+
+    def fence(account: str, revision: int):
+        return PROTOCOL.message(
+            "rolefence.RoleFenceState", player_id=3001, account=account, owner_revision=revision,
+            version=revision, home_zone=1,
+        )
+
+    # 付款被撤销、发放已经用掉，扣回一直不成；这时角色换了主人
+    rec, w = _official([("official_credit", 4, 2), ("official_reverse_1", 3, 3)], revision=1, stage="manual", status=10)
+    w.quarantine.stage, w.quarantine.status = "official_deliver", 4
+    w.quarantine.reason = MANUAL_REASON_PAYMENT_REVERSAL
+    rec.workflow_proto = w.SerializeToString()
+
+    async def seed(tx) -> None:
+        await tx.upsert_role_fence(fence("first_owner", 1), 1)
+        await tx.insert_commerce(rec)
+        await tx.insert_asset_op(
+            PROTOCOL.message(
+                "trade.TradeAssetOpRecord", op_id=2, player_id=3001, stream=3, seq=1, stream_epoch=1, status=3,
+                ref_kind=2, ref_id=700, created_ms=1,
+            )
+        )
+
+    await store.run_tx(seed)
+
+    async def blocker(state) -> str:
+        return await store.run_tx(lambda tx: tx.role_pending_blocker(state))
+
+    # 还是原主人时，这张合同挡着他过户
+    assert await blocker(fence("first_owner", 1)) != ""
+    await store.merge_role_fence(fence("second_owner", 2), 2)
+    assert await blocker(fence("second_owner", 2)) == ""
+
+    def request(action: str, **fields) -> ManualRequest:
+        return ManualRequest(700, 1, action, "alice.w", "ticket", **fields)
+
+    for req in (request("resume"), request("reissue"), request("redirect", party="buyer", to_player_id=3001), request("refund")):
+        with pytest.raises(ManualNotAllowedError):
+            await engine.resolve_manual(req, execute=True)
+    done = await engine.resolve_manual(request("close-as-is"), execute=True)
+    assert (done.stage, done.status) == ("official_written_off", 7)
+    # 从人工直接到终局，资产指令行也要标成可以清理
+    assert store.get_asset_op_record(2).business_consumed
+    # 付款再被修订时照样回到收敛阶段重新判
+    reopened = await engine.apply_payment_revision(700, 2)
+    assert (decode_workflow(PROTOCOL, reopened).stage, reopened.status) == ("official_deliver", 4)

@@ -24,8 +24,10 @@ from xuanming.robot import (
     PortalHttpClient,
     RobotError,
     SMOKE_SCENARIOS,
+    GateRobotClient,
     cli,
     decode_gate_ticket,
+    run_craft_proxy_smoke,
     run_local_smoke,
     run_local_stress,
 )
@@ -47,6 +49,37 @@ def test_local_smoke_websocket():
     failed = [f"{r.name}: {r.error}" for r in results if not r.passed]
     assert not failed, f"WebSocket local smoke failed: {failed}"
     assert all(r.duration_ms >= 0 for r in results)
+
+
+def test_craft_proxy_smoke_against_local_runtime(tmp_path, monkeypatch):
+    monkeypatch.setenv("GATE_RUN_MODE", "test")
+    monkeypatch.setenv("SCENE_RUN_MODE", "test")
+    defaults = Settings()
+    settings = replace(
+        defaults, database=tmp_path / "players.sqlite3", gate=replace(defaults.gate, port=0),
+        scene=replace(defaults.scene, port=0, grpc_port=0), battle=replace(defaults.battle, port=0, grpc_port=0),
+    )
+    token = secrets.token_hex(16)
+
+    async def scenario() -> str:
+        async with Runtime(settings, "local", dev_token=token) as runtime:
+            async def login(account: str) -> GateRobotClient:
+                client = GateRobotClient(runtime.protocol)
+                endpoint, ticket = runtime.gate.info.endpoint, runtime.gate.issue_ticket()
+                await client.connect_tcp(endpoint.ip, endpoint.port)
+                await client.verify_ticket(ticket.payload, ticket.signature)
+                player_id = await client.login_and_enter(account, token, role_name=account[-12:])
+                # 差两本到宗师：场景自己会制满，用例不必真等 60 本。
+                player = runtime.scene.locations[player_id].players[player_id]
+                async with runtime.scene.player_lock(player_id):
+                    data = runtime.scene.rows.assemble(player.snapshot)
+                    data.craft_component.scroll_mastery_exp = max(58, data.craft_component.scroll_mastery_exp)
+                    await runtime.scene.commit_player_data(player, data)
+                return client
+
+            return await run_craft_proxy_smoke(login)
+
+    assert "self_crafts=2" in asyncio.run(scenario())
 
 
 def test_local_stress():

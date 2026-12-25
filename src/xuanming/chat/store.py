@@ -8,13 +8,14 @@ import hashlib
 import logging
 import secrets
 import time
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, replace
 from typing import Protocol as TypingProtocol, TypeVar
 
 from google.protobuf.message import DecodeError, Message
 
 from ..grpc_runtime import sign_service_call
+from ..metrics import Gauge
 from ..protocol import Protocol
 from .errors import (
     ERR_CONTACT_REJECTED,
@@ -77,14 +78,26 @@ from .world_window import WorldSnapshot, WorldWindow
 
 logger = logging.getLogger(__name__)
 
+_RECHECK_LAG = Gauge(
+    "chat_world_platform_recheck_lag_seconds",
+    "Age in seconds of the oldest world chat message still waiting for its platform recheck outcome; 0 when none is waiting.")
+
 # 平台补审待办常量（与 Go chat/internal/authority/platform_recheck.go 对齐）
-PLATFORM_RECHECK_WINDOW_MS = 15 * 60 * 1000
+PLATFORM_RECHECK_LOOKBACK_MS = 24 * 3600 * 1000  # 刚起来的副本不知道做到哪儿了，从这么久以前找起
+PLATFORM_RECHECK_LATE_COMMIT_MS = 60 * 1000  # 待办的时刻早于提交，最近这么久的每轮都重看，晚提交的才不会漏
+PLATFORM_RECHECK_PAGE_ROWS = 256
+PLATFORM_RECHECK_MAX_PAGES = 40
 PLATFORM_RECHECK_LEASE_MS = 20 * 1000
 PLATFORM_RECHECK_MAX_ATTEMPTS = 3
+PLATFORM_RECHECK_LAG_ALERT_MS = 180 * 1000  # 平台不可用时一条最多等一分钟多，更久说明做不过来
 
 RECHECK_PASSED = 1
 RECHECK_RETRACTED = 2
 RECHECK_GAVE_UP = 3
+
+
+# 认一条待办：发送时刻在前，排序就是先发的先做
+RecheckKey = tuple[int, int]  # (accepted_ms, sender_player_id)
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +117,8 @@ _CONTENT_GUARD_PREFIX = "/content_guard.ContentGuard/"
 _ROLE_FENCE_CALLER = "chat"
 _ROLE_FENCE_TIMEOUT_SEC = 2.0
 _PROFILE_TIMEOUT_SEC = 2.0
+# 没带等级的档案（存档库当时读不到）只缓存这么久：故障期间不逐条消息去查，恢复后很快就能判等级。
+_PROFILE_WITHOUT_LEVEL_TTL_SEC = 2.0
 _WORLD_PUSH_TIMEOUT_SEC = 0.5
 _PLATFORM_CHECK_MIN_TIMEOUT_SEC = 3.0
 _ACTOR_VERIFY_MAX_ENTRIES = 1 << 16
@@ -251,6 +266,7 @@ class GrpcProfileReader:
         self,
         protocol: Protocol,
         call: Callable[..., Awaitable[bytes]],
+        role_fence_secret: bytes,
         *,
         ttl_sec: float = 30.0,
         max_entries: int = _PROFILE_CACHE_MAX_ENTRIES,
@@ -258,6 +274,7 @@ class GrpcProfileReader:
     ) -> None:
         self._protocol = protocol
         self._call = call
+        self._secret = role_fence_secret  # 应答里有账号，data_service 只认带证明的调用；和读角色护栏用同一把
         self._ttl_sec = max(30.0, float(ttl_sec))
         self._max_entries = max_entries
         self._now = monotonic_clock
@@ -270,6 +287,7 @@ class GrpcProfileReader:
             return cached[0]
         path = _DATA_SERVICE_PREFIX + "GetPlayerChannelIdentity"
         req = self._protocol.message("data_service.GetPlayerChannelIdentityRequest", player_id=player_id)
+        sign_service_call(path, req, _ROLE_FENCE_CALLER, time.time_ns() // 1_000_000, self._secret)
         try:
             raw = await self._call(path, req.SerializeToString(deterministic=True), timeout=_PROFILE_TIMEOUT_SEC)
         except Exception as exc:
@@ -279,7 +297,7 @@ class GrpcProfileReader:
             raise StoreUnavailableError(f"GetPlayerChannelIdentity requested retry player={player_id}")
         profile = (
             PlayerProfile(
-                level=int(resp.player_level),
+                level=int(resp.player_level) if resp.HasField("player_level") else None,
                 account_created_ms=int(resp.account_created_ms),
                 bubble_skin_id=int(resp.chat_bubble_skin_id),
                 share_card_skin_id=int(resp.share_card_skin_id),
@@ -289,7 +307,8 @@ class GrpcProfileReader:
         )
         if player_id not in self._cache and len(self._cache) >= self._max_entries:
             self._cache.clear()
-        self._cache[player_id] = (profile, started + self._ttl_sec)
+        ttl_sec = self._ttl_sec if profile.level is not None else _PROFILE_WITHOUT_LEVEL_TTL_SEC
+        self._cache[player_id] = (profile, started + ttl_sec)
         return profile
 
 
@@ -528,6 +547,30 @@ class ChatTx(TypingProtocol):
         accepted_at: str,
     ) -> None: ...
 
+    # 世界频道平台补审待办：三张表都只追加，键都是 (发送者, 发送时刻)
+
+    async def enqueue_platform_recheck(self, sender_player_id: int, accepted_ms: int, accepted_at: str) -> None: ...
+
+    async def list_platform_rechecks(self, after: RecheckKey, limit: int) -> list[RecheckKey]: ...
+
+    async def finished_platform_rechecks(self, keys: Sequence[RecheckKey]) -> set[RecheckKey]: ...
+
+    async def leased_platform_rechecks(self, keys: Sequence[RecheckKey], claimed_after_ms: int) -> set[RecheckKey]: ...
+
+    async def read_platform_recheck_claims(self, key: RecheckKey) -> tuple[int, int]: ...  # (认领次数, 最近一次的时刻)
+
+    async def insert_platform_recheck_claim(
+        self, key: RecheckKey, attempt: int, claimed_ms: int, accepted_at: str
+    ) -> bool: ...
+
+    async def is_world_retracted(self, key: RecheckKey) -> bool: ...
+
+    async def read_accepted_request(self, key: RecheckKey, stream_key_bytes: bytes) -> bytes | None: ...
+
+    async def insert_platform_recheck_done(
+        self, key: RecheckKey, outcome: int, done_ms: int, accepted_at: str
+    ) -> None: ...
+
 
 class ChatDriver(TypingProtocol):
     """聊天存储驱动协议（抽象事务生命周期与事务外只读回查）。"""
@@ -558,6 +601,9 @@ class ChatStoreCore:
         self._rules = rules
         self._reviewer = reviewer
         self._profile_reader = profile_reader
+        # 发送时刻在它之前的补审待办都有结局了，下一轮从这里找起。0 = 刚起来，还不知道。
+        self._recheck_scan_from_ms = 0
+        self._recheck_alert_after_ms = 0
         self._world_window: WorldWindow | None = (
             WorldWindow(
                 rules.world_history_cache_ms / 1000.0,
@@ -757,8 +803,12 @@ class ChatStoreCore:
             return SendResult(tip=tip)
 
         profile, has_profile = await self._load_profile_if_needed(actor, peer)
-        if peer == 0 and self._rules.world_min_level > 0 and has_profile and profile.level < self._rules.world_min_level:
-            return await reject_or_replay(ERR_LEVEL_TOO_LOW)
+        if peer == 0 and self._rules.world_min_level > 0 and has_profile:
+            if profile.level is None:
+                # 不能说成「等级不足」：满级玩家会以为自己被限制了，而等级不足是正常拒绝，没人会去查。
+                raise StoreUnavailableError(f"player level cannot be read now player={actor}")
+            if profile.level < self._rules.world_min_level:
+                return await reject_or_replay(ERR_LEVEL_TOO_LOW)
 
         raw_trimmed = request.message.content.strip()
         content, reject_tip, pending_platform = await self._review_content(
@@ -833,14 +883,12 @@ class ChatStoreCore:
                 raise _TxRollbackReturn(replay(winner))
 
             if peer == 0 and pending_platform:
-                enqueue = getattr(tx, "enqueue_platform_recheck", None)
-                if callable(enqueue):
-                    await enqueue(actor, now_ms, accepted_at_utc(now_ms))
+                # 和消息原件同一笔提交：进程在送平台之前崩了，待办还在库里，别的副本接着做
+                await tx.enqueue_platform_recheck(actor, now_ms, accepted_at_utc(now_ms))
 
             return SendResult(
                 message=canonical_msg,
                 pending_platform_review=(peer == 0 and pending_platform),
-                platform_review_content=raw_trimmed if (peer == 0 and pending_platform) else "",
             )
 
         result = await self._driver.run_tx(tx_work)
@@ -1035,21 +1083,104 @@ class ChatStoreCore:
         return await self._driver.run_tx(tx_work)
 
     async def claim_platform_rechecks(self, limit: int) -> list[PlatformRecheckTask]:
-        """认领至多 ``limit`` 条回看窗口内未结案且租期已过的世界频道平台补审待办。"""
+        """认领至多 limit 条该做的世界频道平台补审待办，先发的先做：还没有结局、上一次认领已过租期（或从没被认领过）的。
+
+        做完的待办删不掉，所以每个副本记着还没有结局的最早一条在哪儿，从那里往后一页一页读，读多少行不随历史涨。
+        在租期里的跳过去、接着往后读：平台不可用时前面压着一大片等重试的，不能让它们把后面的新消息挡在外面。
+        """
         if limit <= 0:
             raise InvalidChatError("platform recheck claim limit must be positive")
-        claimer = getattr(self._driver, "claim_platform_rechecks", None)
-        if not callable(claimer):
-            return []
-        return await claimer(self._protocol, int(limit))
+        now = await self._driver.run_tx(lambda tx: tx.now_ms())
+        after: RecheckKey = (self._recheck_scan_from_ms or max(0, now - PLATFORM_RECHECK_LOOKBACK_MS), 0)
+        tasks: list[PlatformRecheckTask] = []
+        oldest_unfinished_ms = 0  # 0 = 读过的都有结局
+        read_to_end = False
+        try:
+            for _ in range(PLATFORM_RECHECK_MAX_PAGES):
+                if read_to_end or len(tasks) >= limit:
+                    break
+                keys, finished, leased = await self._driver.run_tx(lambda tx: self._recheck_page(tx, after, now))
+                for key in keys:
+                    if key in finished:
+                        continue
+                    oldest_unfinished_ms = oldest_unfinished_ms or key[0]
+                    if key in leased:
+                        continue
+                    task = await self._driver.run_tx(lambda tx: self._claim_platform_recheck(tx, key))
+                    if task is not None:
+                        tasks.append(task)
+                        if len(tasks) >= limit:
+                            break
+                read_to_end = len(keys) < PLATFORM_RECHECK_PAGE_ROWS
+                if not read_to_end:
+                    after = keys[-1]
+        except Exception as exc:
+            if not tasks:
+                raise
+            logger.error("chat platform recheck scan stopped early, doing the %d already claimed: %s", len(tasks), exc)
+            return tasks  # 已经认领到的照样要做，不然白白用掉它们的一次尝试
+        _RECHECK_LAG.set((now - oldest_unfinished_ms) / 1000 if oldest_unfinished_ms else 0)
+        if oldest_unfinished_ms:
+            scan_from_ms = oldest_unfinished_ms
+            waited_ms = now - oldest_unfinished_ms
+            if waited_ms > PLATFORM_RECHECK_LAG_ALERT_MS and now >= self._recheck_alert_after_ms:
+                self._recheck_alert_after_ms = now + 60_000  # 每秒扫一轮，日志一分钟最多一条
+                logger.error(
+                    "[chat] world platform recheck backlog: the oldest message without a verdict has waited %ds",
+                    waited_ms // 1000,
+                )
+        else:
+            scan_from_ms = now if read_to_end else after[0]  # 页数用完还没翻到头：翻过的都有结局，下一轮接着翻
+        self._recheck_scan_from_ms = min(scan_from_ms, max(0, now - PLATFORM_RECHECK_LATE_COMMIT_MS))
+        return tasks
+
+    @staticmethod
+    async def _recheck_page(
+        tx: ChatTx, after: RecheckKey, now_ms: int
+    ) -> tuple[list[RecheckKey], set[RecheckKey], set[RecheckKey]]:
+        """after 之后的一页待办，以及其中哪些已有结局、哪些还在租期里。三条语句各按索引定位，不写成一条 NOT EXISTS 看优化器怎么选。"""
+        keys = await tx.list_platform_rechecks(after, PLATFORM_RECHECK_PAGE_ROWS)
+        if not keys:
+            return [], set(), set()
+        return (
+            keys,
+            await tx.finished_platform_rechecks(keys),
+            await tx.leased_platform_rechecks(keys, max(0, now_ms - PLATFORM_RECHECK_LEASE_MS)),
+        )
+
+    async def _claim_platform_recheck(self, tx: ChatTx, key: RecheckKey) -> PlatformRecheckTask | None:
+        """认领一条待办的下一次尝试；None = 这一次不归本副本（在租期里，或别的副本先认领了）。"""
+        now = await tx.now_ms()
+        accepted_ms, sender = key
+        attempts, last_claim_ms = await tx.read_platform_recheck_claims(key)
+        if attempts > 0 and last_claim_ms + PLATFORM_RECHECK_LEASE_MS > now:
+            return None
+        task = PlatformRecheckTask(sender_player_id=sender, accepted_ms=accepted_ms, attempt=attempts)
+        if attempts >= PLATFORM_RECHECK_MAX_ATTEMPTS:
+            return replace(task, exhausted=True)
+        if not await tx.insert_platform_recheck_claim(key, attempts, now, accepted_at_utc(accepted_ms)):
+            return None
+        if await tx.is_world_retracted(key):
+            return replace(task, already_retracted=True)
+        raw = await tx.read_accepted_request(key, world_stream_key(sender).encode("utf-8"))
+        if raw is None:
+            return replace(task, missing=True)
+        try:
+            request = self._protocol.parse("chatpb.SendChatRequest", raw)
+        except DecodeError as exc:
+            raise StoreUnavailableError("chat permanent original record is corrupt") from exc
+        return replace(task, content=str(request.message.content).strip())
 
     async def finish_platform_recheck(self, sender_player_id: int, accepted_ms: int, outcome: int) -> None:
         """幂等记录一条世界频道平台补审待办的终态结局（1=通过，2=已撤回，3=放弃）。"""
         if sender_player_id <= 0 or accepted_ms <= 0 or outcome not in (RECHECK_PASSED, RECHECK_RETRACTED, RECHECK_GAVE_UP):
             raise InvalidChatError("invalid platform recheck outcome")
-        finisher = getattr(self._driver, "finish_platform_recheck", None)
-        if callable(finisher):
-            await finisher(int(sender_player_id), int(accepted_ms), int(outcome))
+        key = (int(accepted_ms), int(sender_player_id))
+
+        async def work(tx: ChatTx) -> None:
+            await tx.insert_platform_recheck_done(key, int(outcome), await tx.now_ms(), accepted_at_utc(key[0]))
+
+        await self._driver.run_tx(work)
 
 
 # ---------------------------------------------------------------------------
@@ -1185,8 +1316,47 @@ class _MemoryTx:
             self._d.reports[key] = (reason, detail, reported_ms)
 
     async def enqueue_platform_recheck(self, sender_player_id: int, accepted_ms: int, accepted_at: str) -> None:
-        del accepted_at
-        self._d.recheck_queue[(int(sender_player_id), int(accepted_ms))] = int(accepted_ms)
+        self._d.recheck_queue.add((accepted_ms, sender_player_id))
+
+    async def list_platform_rechecks(self, after: RecheckKey, limit: int) -> list[RecheckKey]:
+        return sorted(key for key in self._d.recheck_queue if key > after)[:limit]
+
+    async def finished_platform_rechecks(self, keys: Sequence[RecheckKey]) -> set[RecheckKey]:
+        return {key for key in keys if key in self._d.recheck_done}
+
+    async def leased_platform_rechecks(self, keys: Sequence[RecheckKey], claimed_after_ms: int) -> set[RecheckKey]:
+        return {key for key in keys if max(self._d.recheck_claims.get(key, (0,))) > claimed_after_ms}
+
+    async def read_platform_recheck_claims(self, key: RecheckKey) -> tuple[int, int]:
+        claims = self._d.recheck_claims.get(key, ())
+        return len(claims), max(claims, default=0)
+
+    async def insert_platform_recheck_claim(
+        self, key: RecheckKey, attempt: int, claimed_ms: int, accepted_at: str
+    ) -> bool:
+        claims = self._d.recheck_claims.get(key, ())
+        if attempt != len(claims):
+            return False
+        self._d.recheck_claims[key] = (*claims, claimed_ms)
+        return True
+
+    async def is_world_retracted(self, key: RecheckKey) -> bool:
+        return (key[1], key[0]) in self._d.retracted
+
+    async def read_accepted_request(self, key: RecheckKey, stream_key_bytes: bytes) -> bytes | None:
+        return next(
+            (
+                row.request
+                for (player_id, _), row in self._d.send_rows.items()
+                if (row.accepted_ms, player_id) == key and row.state == ACCEPTED_STATE and row.stream == stream_key_bytes
+            ),
+            None,
+        )
+
+    async def insert_platform_recheck_done(
+        self, key: RecheckKey, outcome: int, done_ms: int, accepted_at: str
+    ) -> None:
+        self._d.recheck_done.setdefault(key, (outcome, done_ms))
 
 
 class _MemoryDriver:
@@ -1200,119 +1370,32 @@ class _MemoryDriver:
         self.reports: dict[tuple[int, int, int, int], tuple[int, bytes, int]] = {}
         self.repeat_events: set[tuple[bytes, int, int]] = set()
         self.private_targets: set[tuple[int, int, int]] = set()
-        self.recheck_queue: dict[tuple[int, int], int] = {}
-        self.recheck_claims: dict[tuple[int, int], list[int]] = {}
-        self.recheck_done: dict[tuple[int, int], tuple[int, int]] = {}
+        self.recheck_queue: set[RecheckKey] = set()
+        self.recheck_claims: dict[RecheckKey, tuple[int, ...]] = {}
+        self.recheck_done: dict[RecheckKey, tuple[int, int]] = {}
         self.policy_digest: bytes | None = None
 
     async def run_tx(self, work: Callable[[ChatTx], Awaitable[T]]) -> T:
         async with self._lock:
-            snap_send = self.send_rows.copy()
-            snap_retracted = self.retracted.copy()
-            snap_reports = self.reports.copy()
-            snap_repeat = self.repeat_events.copy()
-            snap_private = self.private_targets.copy()
-            snap_recheck = self.recheck_queue.copy()
+            before = {
+                name: getattr(self, name).copy()
+                for name in (
+                    "send_rows", "retracted", "reports", "repeat_events", "private_targets",
+                    "recheck_queue", "recheck_claims", "recheck_done",
+                )
+            }
             try:
                 return await work(_MemoryTx(self))
-            except _TxRollbackReturn as ret:
-                self.send_rows = snap_send
-                self.retracted = snap_retracted
-                self.reports = snap_reports
-                self.repeat_events = snap_repeat
-                self.private_targets = snap_private
-                self.recheck_queue = snap_recheck
-                return ret.value
-            except BaseException:
-                self.send_rows = snap_send
-                self.retracted = snap_retracted
-                self.reports = snap_reports
-                self.repeat_events = snap_repeat
-                self.private_targets = snap_private
-                self.recheck_queue = snap_recheck
+            except BaseException as exc:
+                for name, rows in before.items():
+                    setattr(self, name, rows)
+                if isinstance(exc, _TxRollbackReturn):
+                    return exc.value
                 raise
 
     async def read_receipt_direct(self, player_id: int, request_id: bytes) -> ReceiptRow | None:
         row = self.send_rows.get((player_id, request_id))
         return validate_receipt(row) if row is not None else None
-
-    async def claim_platform_rechecks(self, protocol: Protocol, limit: int) -> list[PlatformRecheckTask]:
-        async with self._lock:
-            now = int(self.clock_ms())
-            since = max(0, now - PLATFORM_RECHECK_WINDOW_MS)
-            candidates = sorted(
-                (accepted_ms, sender)
-                for (sender, accepted_ms) in self.recheck_queue
-                if accepted_ms >= since and (sender, accepted_ms) not in self.recheck_done
-            )
-            tasks: list[PlatformRecheckTask] = []
-            for accepted_ms, sender in candidates:
-                if len(tasks) >= limit:
-                    break
-                key = (sender, accepted_ms)
-                claims = self.recheck_claims.get(key, [])
-                attempts = len(claims)
-                if attempts > 0 and claims[-1] + PLATFORM_RECHECK_LEASE_MS > now:
-                    continue
-                if attempts >= PLATFORM_RECHECK_MAX_ATTEMPTS:
-                    tasks.append(
-                        PlatformRecheckTask(
-                            sender_player_id=sender,
-                            accepted_ms=accepted_ms,
-                            attempt=attempts,
-                            exhausted=True,
-                        )
-                    )
-                    continue
-                self.recheck_claims.setdefault(key, []).append(now)
-                if key in self.retracted:
-                    tasks.append(
-                        PlatformRecheckTask(
-                            sender_player_id=sender,
-                            accepted_ms=accepted_ms,
-                            attempt=attempts,
-                            already_retracted=True,
-                        )
-                    )
-                    continue
-                stream_bytes = world_stream_key(sender).encode("utf-8")
-                matched_row = next(
-                    (
-                        row
-                        for (pid, _), row in self.send_rows.items()
-                        if pid == sender
-                        and row.state == ACCEPTED_STATE
-                        and row.accepted_ms == accepted_ms
-                        and row.stream == stream_bytes
-                    ),
-                    None,
-                )
-                if matched_row is None:
-                    tasks.append(
-                        PlatformRecheckTask(
-                            sender_player_id=sender,
-                            accepted_ms=accepted_ms,
-                            attempt=attempts,
-                            missing=True,
-                        )
-                    )
-                    continue
-                req = protocol.parse("chatpb.SendChatRequest", matched_row.request)
-                tasks.append(
-                    PlatformRecheckTask(
-                        sender_player_id=sender,
-                        accepted_ms=accepted_ms,
-                        attempt=attempts,
-                        content=str(req.message.content).strip(),
-                    )
-                )
-            return tasks
-
-    async def finish_platform_recheck(self, sender_player_id: int, accepted_ms: int, outcome: int) -> None:
-        async with self._lock:
-            key = (int(sender_player_id), int(accepted_ms))
-            if key not in self.recheck_done:
-                self.recheck_done[key] = (int(outcome), int(self.clock_ms()))
 
 
 class MemoryChatStore(ChatStoreCore):

@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import functools
 from contextlib import AsyncExitStack
+from pathlib import Path
 
 import grpc
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from guild_war_harness import RecordingNotifier
 
 from xuanming.grpc_runtime import GrpcClient, serve_grpc, session_metadata, sign_service_call
 from xuanming.guild import (
@@ -64,7 +66,6 @@ from xuanming.guild import (
     SERVICE_ROLE_FENCE,
     SqlGuildStore,
     guild_name_norm,
-    load_schema_statements,
     removal_token,
     role_rank,
     zone_rank_key,
@@ -72,8 +73,10 @@ from xuanming.guild import (
     zone_rank_version_key,
 )
 from xuanming.guild.errors import RoleFenceUnavailableError
-from xuanming.guild.model import MS_PER_DAY
+from xuanming.guild.model import EMBLEM_REFUND_OWED, MS_PER_DAY, EmblemRefundOwed, FinalizedAssetOp
+from xuanming.guild.service import _finalized_change_kind
 from xuanming.guild.sql_store import (
+    PLAYER_ROW_TABLES,
     SQL_APPLY_ROLE_FENCE,
     SQL_DEBIT_MEMBER_CONTRIBUTION,
     SQL_INSERT_ASSET_OP,
@@ -82,6 +85,7 @@ from xuanming.guild.sql_store import (
     SQL_UPDATE_MEMBER_ROLE,
     _SqlTx,
 )
+from xuanming.guild.war_rules import ALERT_FEUD_ENDED
 from xuanming.login.caller_auth import CallerVerifier
 from xuanming.protocol import Protocol
 
@@ -613,6 +617,39 @@ async def test_applications_visibility_members_and_expected_guild_id():
             "DisbandGuild", "guildpb.DisbandGuildRequest", "guildpb.DisbandGuildResponse", player_id=102, expected_guild_id=gid1
         )
         assert disband_ok.error_message.id == ERR_OK
+
+
+@_async_test
+async def test_disbanding_mid_feud_tells_the_other_guild_it_is_over():
+    async with GuildTestHarness() as h:
+        notifier = h.service.war.notifier = RecordingNotifier()
+        guild_ids = {}
+        for leader, name in ((101, "约战甲"), (102, "约战乙")):
+            h.register_player(leader)
+            created = await h.call_guild(
+                "CreateGuild", "guildpb.CreateGuildRequest", "guildpb.CreateGuildResponse", player_id=leader, name=name
+            )
+            guild_ids[leader] = created.guild.guild_id
+        issued = await h.call_guild(
+            "IssueGuildWarFeud",
+            "guildpb.IssueGuildWarFeudRequest",
+            "guildpb.IssueGuildWarFeudResponse",
+            player_id=101,
+            target_guild_id=guild_ids[102],
+        )
+        await h.call_guild(
+            "RespondGuildWarFeud",
+            "guildpb.RespondGuildWarFeudRequest",
+            "guildpb.RespondGuildWarFeudResponse",
+            player_id=102,
+            feud_id=issued.feud.feud_id,
+            accept=True,
+        )
+        await h.call_guild(
+            "DisbandGuild", "guildpb.DisbandGuildRequest", "guildpb.DisbandGuildResponse", player_id=101
+        )
+        ((alert, told),) = notifier.sent(ALERT_FEUD_ENDED)
+        assert (alert.feud_id, told) == (issued.feud.feud_id, (102,))
 
 
 # -- 3. 按区分榜（合服映射 + 忽略 req.zone_id + 解散墓碑拦截旧写入） ----------------------------
@@ -1283,8 +1320,7 @@ def test_config_and_domain_invariants():
 
 @_async_test
 async def test_sql_guild_store_ddl_and_bindings():
-    statements = load_schema_statements()
-    joined = "\n".join(statements)
+    joined = (Path(__file__).resolve().parents[1] / "config" / "guild_schema.sql").read_text("utf-8")
     for tbl in REQUIRED_TABLES:
         assert f"CREATE TABLE IF NOT EXISTS `{tbl}`" in joined or f"CREATE TABLE IF NOT EXISTS {tbl}" in joined
     assert "UNIQUE KEY `uk_guild` (`name_norm`)" in joined
@@ -1364,3 +1400,94 @@ async def test_sql_guild_store_ddl_and_bindings():
     )
     assert executed[-1][1][11] == "00ffab"
     assert isinstance(SqlGuildStore, type)
+
+
+@_async_test
+async def test_sql_refund_due_lobby_and_purge_statements_bind_and_lock_in_order():
+    executed: list[tuple[str, tuple]] = []
+
+    class ScriptedCursor:
+        """按脚本回结果；每条语句的占位符数量必须与实参一致。"""
+
+        rowcount = 1
+
+        def __init__(self, *replies) -> None:
+            self.replies = list(replies)
+            executed.clear()
+
+        async def execute(self, sql, params=()):
+            assert sql.count("%s") == len(params), sql
+            executed.append((sql, tuple(params)))
+
+        async def fetchall(self):
+            return self.replies.pop(0) if self.replies else ()
+
+        async def fetchone(self):
+            rows = await self.fetchall()
+            return rows[0] if rows else None
+
+    # 解散：捐献与在途买断合成一趟，按 (op_id, player_id) 升序取锁。
+    await _SqlTx(ScriptedCursor([(5, 101)], [(4, 202)], [(4,)], [(5,)])).accelerate_donation_deadlines(
+        1, [101], 1_000, emblem_unlocks=True
+    )
+    assert [params[:2] for sql, params in executed if sql.endswith("FOR UPDATE")] == [(4, 202), (5, 101)]
+    assert sum(sql.startswith("UPDATE") for sql, _ in executed) == 2
+
+    # 清个人数据：碰到第一张有数据的表就停，一行一删，让调用方先提交这一批。
+    assert await _SqlTx(ScriptedCursor([], [(7, 1, 2, 3), (7, 1, 2, 4)])).purge_player_rows(7, 200) is True
+    assert [params for sql, params in executed if sql.startswith("DELETE")] == [(7, 1, 2, 3), (7, 1, 2, 4)]
+    assert await _SqlTx(ScriptedCursor()).purge_player_rows(7, 200) is False
+    assert len(executed) == len(PLAYER_ROW_TABLES)
+
+    # 新开一期才清旧期；命中已有行不清。
+    cursor = ScriptedCursor([(11, 20250601)], [(1, 0, 0)])
+    await _SqlTx(cursor).upsert_and_lock_activity_progress(1, 11, 20250610, increment=True, now_ms=10**12)
+    assert [params for sql, params in executed if sql.startswith("DELETE")] == [(1, 11, 20250601)]
+    cursor = ScriptedCursor([(2, 0, 0)])
+    cursor.rowcount = 2
+    await _SqlTx(cursor).upsert_and_lock_activity_progress(1, 11, 20250610, increment=False, now_ms=10**12)
+    assert len(executed) == 2
+
+    owed = EmblemRefundOwed(101, 9, 1, 2, b"\x00\xff", 5)
+    tx = _SqlTx(ScriptedCursor([(1,)], [(3,)], []))
+    assert await tx.list_guild_zones() == [1, 3]
+    assert await _SqlTx(ScriptedCursor([(101, 9, 1, 2, b"\x00\xff", 5)])).list_emblem_refund_owed((0, 0, 0), 50) == [owed]
+    tx = _SqlTx(ScriptedCursor())
+    assert await tx.war_insert(EMBLEM_REFUND_OWED, owed) and executed[-1][1][4] == "00ff"
+    assert await tx.emblem_unlock_pending(1, 2) is False
+    await tx.set_asset_op_reason_tip(9, 101, 14001)
+    await tx.list_due_trial_lobbies((1, 2), 1_000, 32, oldest_first=True)
+    assert "ORDER BY `due_ms`,`lobby_id` LIMIT %s" in executed[-1][0]
+    await tx.list_due_trial_lobbies((4,), 1_000, 50, oldest_first=False)
+    assert "ORDER BY" not in executed[-1][0]
+    assert await tx.claim_due_trial_lobby(9, 1_000, 31_000) is True
+    await tx.delete_ended_trial(9, 90)
+
+
+def test_finalized_asset_op_push_kinds():
+    applied, rejected, aborted, partial, abandoned = 2, 3, 4, 5, 6
+    expected = {
+        (1, applied): 9,  # 捐献
+        (1, rejected): 9,
+        (2, applied): 13,  # 兑换、活动奖励：没进成也推，重拉的页面会列出结局
+        (2, rejected): 13,
+        (3, aborted): 13,
+        (5, applied): 13,  # 帮战入账：没有全部到账要说清
+        (5, partial): 20,
+        (7, abandoned): 20,
+        (6, applied): 18,  # 追杀令托管
+        (6, partial): 19,
+        (6, rejected): 19,
+        (8, rejected): 17,  # 帮徽买断没扣成；只扣到一部分由人工联系
+        (8, abandoned): 17,
+        (8, partial): 0,
+        (9, applied): 13,  # 买断退款：没送到不能说「到账」
+        (9, partial): 13,
+        (9, rejected): 0,
+        (99, applied): 0,
+    }
+    for (kind, status), change_kind in expected.items():
+        ev = FinalizedAssetOp(op_id=1, player_id=2, guild_id=3, kind=kind, status=status)
+        assert _finalized_change_kind(ev) == change_kind, (kind, status)
+    refunding = FinalizedAssetOp(op_id=1, player_id=2, guild_id=3, kind=8, status=applied, emblem_refund_owed=True)
+    assert _finalized_change_kind(refunding) == 21

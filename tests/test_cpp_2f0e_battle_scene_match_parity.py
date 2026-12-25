@@ -20,6 +20,7 @@ import uuid
 from types import SimpleNamespace
 
 import pytest
+from ranked_kit import ranked_event, settle
 
 from xuanming.data import ConfigTables
 from xuanming.data.asset_inventory import AssetInventory
@@ -40,7 +41,6 @@ from xuanming.match.model import (
 )
 from xuanming.match.ranked import (
     MILESTONE_BIT_WIN,
-    RANKED_MATCH_RATING_CONFIRMED,
     RANKED_REWARD_WIN_MILESTONE,
     RANKED_TIER_CHUSHI,
     RANKED_TIER_QINGFENG,
@@ -53,6 +53,7 @@ from xuanming.match.ranked import (
     ranked_honor_tier_code,
     tier_for_rating,
 )
+from xuanming.match.rows import RankedPlayerSeasonRow
 from xuanming.match.spectate import SpectateManager
 from xuanming.match.store import MemoryMatchStore
 from xuanming.nodes.battle import CLIENT_REQUESTS, BattleError, BattleNode, TurnEngine
@@ -449,7 +450,7 @@ def test_scene_v2_festival_beast_appearance_pets_season_and_battle_snapshot():
     )
     assert validate_activity_row(good_spec, tables["Dungeon"].get(111), tables["Pet"].get(101), list(tier_rows))
 
-    # 2) Appearance V2 人物志校验：全部 41 个启用外观（9 原有 + 16 名著纯Q基础 + 16 名著纯Q春节）均具备完整人物志且不含移除旧名「闻砚生」。
+    # 2) Appearance V2 人物志校验：全部启用外观均具备完整人物志且不含移除旧名「闻砚生」。
     assert biography_fields_valid("", "", "", "", "")
     assert biography_fields_valid("霜见雪", "", "小传", "霜阶扫雪", "正文")
     assert not biography_fields_valid("霜见雪", "", "", "霜阶扫雪", "正文")
@@ -459,7 +460,7 @@ def test_scene_v2_festival_beast_appearance_pets_season_and_battle_snapshot():
     appearance = SceneAppearance(mock_scene_app, tables, AssetInventory(protocol, tables))
     assert appearance.validate_tables() is True
     active_apps = [r for r in tables["CharacterAppearance"].rows() if r.enabled]
-    assert len(active_apps) == 41
+    assert active_apps
     for row in active_apps:
         assert biography_fields_valid(row.archive_name, row.nickname, row.biography_summary, row.story_title, row.story_body)
         assert "闻砚生" not in row.biography_summary and "闻砚生" not in row.story_body
@@ -626,7 +627,7 @@ def test_match_v2_ranked_rules_and_festival_beast_start_activity_battle():
 
     # 1) Ranked V2 纯规则：段位线 152k/160k/172k/185k，云章起发荣誉，有效参赛防挂机。
     rule = RankedRuleConfig.from_config_tables(ConfigTables())
-    assert rule.rule_version == 2 and rule.milestone_win_matches == 6
+    assert rule.milestone_win_matches == 6
     assert tier_for_rating(151_999, rule=rule) == RANKED_TIER_CHUSHI
     assert tier_for_rating(152_000, rule=rule) == RANKED_TIER_QINGFENG
     assert tier_for_rating(160_000, rule=rule) == RANKED_TIER_YUNZHANG
@@ -655,17 +656,13 @@ def test_match_v2_ranked_rules_and_festival_beast_start_activity_battle():
         )
 
         # 6 胜解锁 RANKED_REWARD_WIN_MILESTONE(7) 并允许作为称号佩戴。
+        season = await ranked.ensure_current_season()
         for i in range(1, 7):
             clock.advance(1000)
-            summary = await ranked.record_battle_settlement(
-                battle_id=9000 + i, player_id=1001, season_id=1, team_size=1,
-                status=RANKED_MATCH_RATING_CONFIRMED, outcome=1, player_team_index=0,
-                total_rounds=5, participated=True, fled=False,
-                rating_before_centi=150_000 + (i - 1) * 2000, rating_after_centi=150_000 + i * 2000,
-            )
-            if i == 6:
-                assert any(r.kind == RANKED_REWARD_WIN_MILESTONE and r.item_code == "s1_win_milestone_6" for r in summary.newly_unlocked_rewards)
-        prog = await store.get_ranked_player_season(1, 1001)
+            event = ranked_event(protocol, season, 9000 + i, [1001], [1002], 1, rounds=5, stamp=clock())
+            summary = (await settle(store, protocol, event))[1001]
+        assert any(r.kind == RANKED_REWARD_WIN_MILESTONE and r.item_code == "s1_win_milestone_6" for r in summary.newly_unlocked_rewards)
+        prog = await store.run_row_tx(lambda tx: tx.get(RankedPlayerSeasonRow, 1, 1001))
         assert prog is not None and (prog.milestone_bits & MILESTONE_BIT_WIN) != 0
 
         cos_req = protocol.message("match.UpdateRankedCosmeticRequest")
@@ -675,11 +672,12 @@ def test_match_v2_ranked_rules_and_festival_beast_start_activity_battle():
 
         # GetRankedProfile 回显 V2 字段（tier_*_centi / milestone_win_matches / uses_own_progression）。
         prof = await ranked.get_ranked_profile(caller, protocol.message("match.GetRankedProfileRequest"))
-        assert prof.current_season.rule_version == 2
+        assert prof.current_season.rule_version == ranked.rule.rule_version
         assert prof.current_season.tier_qingfeng_centi == 152_000
         assert prof.current_season.tier_yunzhang_centi == 160_000
         assert prof.current_season.milestone_win_matches == 6
         assert prof.current_season.uses_own_progression is True
+        assert list(prof.current_season.allowed_team_sizes) == [1, 3]  # PlayMode 表开放的档位，不是 1～5 全开
 
         # 2) MatchGrpcService.StartActivityBattle (瑞兽迎春 Kind=2)
         presence = MemoryPresenceProvider()

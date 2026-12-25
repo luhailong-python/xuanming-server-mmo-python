@@ -516,6 +516,8 @@ GOOGLE_CERTS_TTL_MS = 3600 * 1000
 GOOGLE_CERTS_MIN_REFETCH_MS = 60 * 1000
 GOOGLE_HISTORY_MAX_PAGES = 50
 GOOGLE_HISTORY_KEPT_MS = 29 * 24 * 3600 * 1000
+# Google 明确不认这个购买令牌，不是一时查不通。
+GOOGLE_TOKEN_REJECTED_STATUSES = (400, 404, 410)
 
 
 def google_transaction_id(purchase_token: str) -> str:
@@ -717,7 +719,7 @@ class GoogleChannel:
         try:
             bought, _ = await self._fetch_purchase(receipt.purchase_token)
         except ChannelCallError as exc:
-            if exc.status in (400, 404, 410):
+            if exc.status in GOOGLE_TOKEN_REJECTED_STATUSES:
                 return ChannelQueryResult(state=TradeState.CLOSED)
             raise
 
@@ -806,17 +808,21 @@ class GoogleChannel:
     async def refund(self, req: ChannelRefundRequest) -> ChannelRefundResult:
         if not req.channel_order_id:
             return ChannelRefundResult(state=ChannelRefundState.FAILED, detail="NO_ORDER_ID")
+        # 已经整笔退掉的单沿用，不再发起。一时查不通就往外抛，由补跑稍后重试：
+        # 退过的单再发起会被拒，被拒要转人工处理，而钱其实已经退了。
+        purchase_state = ""
         try:
             bought, _ = await self._fetch_purchase(req.channel_token)
-            state = (bought.get("purchaseStateContext") or {}).get("purchaseState", "")
-            if state == "CANCELLED":
-                return ChannelRefundResult(
-                    state=ChannelRefundState.SUCCEEDED,
-                    refund_id=req.out_refund_no,
-                    at_ms=self._clock_ms(),
-                )
-        except Exception:
-            pass
+            purchase_state = (bought.get("purchaseStateContext") or {}).get("purchaseState", "")
+        except ChannelCallError as exc:
+            if exc.status not in GOOGLE_TOKEN_REJECTED_STATUSES:
+                raise
+        if purchase_state == "CANCELLED":
+            return ChannelRefundResult(
+                state=ChannelRefundState.SUCCEEDED,
+                refund_id=req.out_refund_no,
+                at_ms=self._clock_ms(),
+            )
 
         path = "/orders/" + quote(req.channel_order_id, safe="") + ":refund?revoke=false"
         status, _ = await self._api("POST", path, None)

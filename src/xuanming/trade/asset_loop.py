@@ -9,12 +9,15 @@ import random
 import secrets
 import time
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from enum import IntEnum
 from typing import Protocol as TypingProtocol
 
 from google.protobuf.message import Message
 
+from ..asset_metrics import ABANDONED, OUTCOME_FLIP, PARTIAL, UNKNOWN, AssetOpMetrics
+from ..asset_redelivery import ABANDON_AFTER_MS, ABANDON_PAGE_SIZE, LandingWake, next_retry_ms, scene_never_saw
 from ..cluster import SCENE
 from ..data.asset_ledger import (
     Outcome,
@@ -168,6 +171,8 @@ def verify_ledger_receipt(
     protocol: Protocol,
     ledger: Message,
     op: PendingAssetOp,
+    *,
+    caller: str = ASSET_OP_CALLER,
 ) -> tuple[int, bool, int, Message | None] | None:
     """核对 SQL 已提交账本中的位图、收据身份与托管快照；不满足时返回 None。"""
     streams = [st for st in ledger.streams if int(st.stream) == op.stream]
@@ -181,7 +186,7 @@ def verify_ledger_receipt(
     if len(matching) != 1:
         return None
     receipt = matching[0]
-    identity_req = build_asset_op_request(protocol, op, caller=ASSET_OP_CALLER)
+    identity_req = build_asset_op_request(protocol, op, caller=caller)
     if not receipt_matches(receipt, identity_req):
         return None
 
@@ -246,20 +251,6 @@ def carry_partial_reason(op: PendingAssetOp, res: AssetCallResult) -> AssetCallR
     return res
 
 
-def next_backoff_ms(
-    now_ms: int,
-    attempts: int,
-    base_ms: int,
-    max_ms: int,
-    *,
-    rnd: Callable[[], float] | None = None,
-) -> int:
-    shift = min(max(attempts, 0), 16)
-    delay = min(base_ms << shift, max_ms)
-    jitter = 0.5 if rnd is None else min(max(rnd(), 0.0), 0.999999)
-    return now_ms + int(delay * (0.8 + 0.4 * jitter))
-
-
 class GrpcDataServiceLedgerReader:
     """经 data_service.DataService/GetPlayerAssetOpLedger 强读 SQL 已提交账本。"""
 
@@ -275,6 +266,10 @@ class GrpcDataServiceLedgerReader:
         self._timeout_sec = timeout_sec
 
     async def read_sql_committed_ledger(self, player_id: int) -> Message | None:
+        return (await self.read_store_ledger(player_id))[0]
+
+    async def read_store_ledger(self, player_id: int) -> tuple[Message | None, bool]:
+        """(账本, 写权行是否已释放)，两样出自同一条语句。没有写权行时账本是 None；已释放 = 持有者存完盘下线了，或没人认领过。"""
         req = self._protocol.message("data_service.GetPlayerAssetOpLedgerRequest", player_id=player_id)
         raw = await self._call(
             _LEDGER_PATH,
@@ -282,9 +277,7 @@ class GrpcDataServiceLedgerReader:
             timeout=self._timeout_sec,
         )
         resp = self._protocol.parse("data_service.GetPlayerAssetOpLedgerResponse", raw)
-        if not resp.found:
-            return None
-        return resp.ledger
+        return (resp.ledger if resp.found else None), bool(resp.player_released)
 
 
 class RedisEtcdSceneResolver:
@@ -462,7 +455,10 @@ async def acknowledge_receipt(
 
 
 class AssetOpLoop:
-    """trade 资产通道重投循环（2s 间隔，两段 ListDue，强制 SQL 已提交账本门禁）。"""
+    """资产通道重投循环（2s 间隔，两段 ListDue，强制 SQL 已提交账本门禁）。GM 回收也用它，见 ``data_service/recall_channel.py``。"""
+
+    name = "trade"  # 只进日志
+    metrics_of = "trade", (ASSET_STREAM_TRADE_DEBIT, ASSET_STREAM_TRADE_CREDIT)  # 指标上的服务名和流
 
     def __init__(
         self,
@@ -482,7 +478,10 @@ class AssetOpLoop:
         ledger_read_min_attempts: int = 3,
         clock_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000,
         rnd: Callable[[], float] | None = None,
+        owned: Callable[[], Awaitable[frozenset[int] | None]] | None = None,
+        wake: LandingWake | None = None,
     ) -> None:
+        """``owned`` 给出本副本负责的片，不给就扫全部。接了 ``wake``，离线玩家的指令才会停放。"""
         if ledger_reader is None:
             raise ValueError("AssetOpLoop requires a SqlCommittedLedgerReader")
         self._protocol = protocol
@@ -501,61 +500,114 @@ class AssetOpLoop:
         self._clock_ms = clock_ms
         self._rnd = rnd if rnd is not None else random.random
         self._slots = asyncio.Semaphore(workers)
+        self._owned, self._wake = owned, wake
+        self._abandon_cursor = 0
+        self.metrics = AssetOpMetrics(*self.metrics_of)
 
     async def run(self, *, stop_event: asyncio.Event | None = None) -> None:
-        while stop_event is None or not stop_event.is_set():
-            try:
-                await self.tick()
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.error("trade asset op loop tick failed", exc_info=True)
-            if stop_event is None:
-                await asyncio.sleep(self._interval_sec)
-            else:
+        wake = self._wake.listening(self._store.list_pending_ops, self._deliver) if self._wake else nullcontext()
+        async with wake:
+            while stop_event is None or not stop_event.is_set():
                 try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=self._interval_sec)
-                except asyncio.TimeoutError:
-                    pass
+                    await self.tick()
+                    self.metrics.round_done()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.error("%s asset op loop tick failed", self.name, exc_info=True)
+                if stop_event is None:
+                    await asyncio.sleep(self._interval_sec)
+                else:
+                    try:
+                        await asyncio.wait_for(stop_event.wait(), timeout=self._interval_sec)
+                    except asyncio.TimeoutError:
+                        pass
 
-    async def tick(self, *, owned_shards: frozenset[int] | None = None) -> int:
+    async def tick(self) -> int:
         now = self._clock_ms()
         try:
-            op_ids = await self._store.list_due_ops(now, self._batch, owned_shards=owned_shards)
+            owned = await self._owned() if self._owned else None
+            self.metrics.owned(owned)
+            keys = await self._store.list_due_ops(now, self._batch, owned_shards=owned)
         except Exception:
-            logger.error("trade asset loop failed to list due ops", exc_info=True)
+            self.metrics.store_error("list")
+            logger.error("%s asset loop failed to list due ops", self.name, exc_info=True)
             return 0
-        if not op_ids:
+        if not keys:
             return 0
 
-        async def _handle(oid: int) -> bool:
-            async with self._slots:
-                return await self.claim_and_process(oid)
-
-        results = await asyncio.gather(*(_handle(oid) for oid in op_ids), return_exceptions=False)
+        results = await asyncio.gather(*(self._deliver(*key) for key in keys), return_exceptions=False)
         return sum(1 for done in results if done)
 
-    async def claim_and_process(self, op_id: int) -> bool:
+    async def _deliver(self, op_id: int, player_id: int) -> bool:
+        async with self._slots:
+            return await self.claim_and_process(op_id, player_id)
+
+    async def claim_and_process(self, op_id: int, player_id: int) -> bool:
+        op = await self._claim(op_id, player_id)
+        if op is None:
+            return False
+        await self.process_one(op)
+        return True
+
+    async def _claim(self, op_id: int, player_id: int) -> PendingAssetOp | None:
         now = self._clock_ms()
         token = secrets.randbits(64) | 1
         try:
-            op = await self._store.claim_op(
+            return await self._store.claim_op(
                 op_id,
+                player_id,
                 now,
                 now + self._lease_ms,
                 now + self._poison_delay_ms,
                 token,
             )
         except AssetOpPoisonRowError:
-            logger.error("trade asset op poison payload postponed op_id=%d", op_id)
-            return False
+            self.metrics.store_error("decode")
+            logger.error("%s asset op poison payload postponed op_id=%d", self.name, op_id)
         except Exception:
-            logger.error("trade asset op claim failed op_id=%d", op_id, exc_info=True)
-            return False
-        if op is None:
-            return False
-        await self.process_one(op)
-        return True
+            self.metrics.store_error("claim")
+            logger.error("%s asset op claim failed op_id=%d", self.name, op_id, exc_info=True)
+        return None
+
+    async def abandon_once(self) -> int:
+        """自动放弃一轮，返回放弃了几行。
+
+        放弃不可逆，合同读到它按「没扣到」走补偿，所以逐行认领之后证据齐全才放弃，缺一条就只还租约。
+        按 op_id 翻页，翻到底再从头来：前面一批若一直不满足（比如玩家在线），后面的也轮得到。
+        """
+        keys = await self._store.list_abandon_candidates(
+            self._clock_ms() - ABANDON_AFTER_MS, self._abandon_cursor, ABANDON_PAGE_SIZE
+        )
+        self._abandon_cursor = keys[-1][0] if len(keys) == ABANDON_PAGE_SIZE else 0
+        abandoned = 0
+        for key in keys:
+            op = await self._claim(*key)
+            if op is None:
+                continue
+            now = self._clock_ms()
+            try:
+                if not await scene_never_saw(op, now, self._ledger_reader.read_store_ledger):
+                    await self._store.release_op_lease(op, now)
+                    continue
+                await self._store.abandon_op(op, now)
+            except AssetOpLeaseLostError:
+                continue  # 判定期间被别人接管，可能已经发出请求
+            except Exception:
+                self.metrics.store_error("abandon")
+                logger.error("%s asset op abandon failed op_id=%d", self.name, op.op_id, exc_info=True)
+                continue  # 租约自己会过期，这一行晚一轮再判
+            abandoned += 1
+            self.metrics.count(ABANDONED, op.stream)
+            logger.warning(
+                "%s asset op abandoned: player offline too long and the ledger has no trace of it "
+                "op_id=%d player=%d stream=%d seq=%d created_ms=%d last_send_ms=%d",
+                self.name, op.op_id, op.player_id, op.stream, op.seq, op.created_ms, op.last_send_ms,
+            )
+        return abandoned
+
+    def _verify_receipt(self, ledger: Message, op: PendingAssetOp) -> tuple[int, bool, int, Message | None] | None:
+        return verify_ledger_receipt(self._protocol, ledger, op)
 
     def _select_rpc(self, op: PendingAssetOp, now_ms: int) -> str | None:
         if op.stream not in (ASSET_STREAM_TRADE_DEBIT, ASSET_STREAM_TRADE_CREDIT):
@@ -568,7 +620,8 @@ class AssetOpLoop:
         now = self._clock_ms()
         rpc = self._select_rpc(op, now)
         if rpc is None:
-            logger.error("trade asset op invalid stream op_id=%d stream=%d", op.op_id, op.stream)
+            self.metrics.count(UNKNOWN, op.stream)
+            logger.error("%s asset op invalid stream op_id=%d stream=%d", self.name, op.op_id, op.stream)
             await self._reschedule(op, now + self._max_backoff_ms, AssetCallResult(), now)
             return AssetCallResult()
 
@@ -585,7 +638,7 @@ class AssetOpLoop:
         if action == LoopAction.FINALIZE:
             final_status = determine_final_status(rpc, res, op)
             if final_status is None:
-                logger.error("trade asset op could not determine final status op_id=%d", op.op_id)
+                logger.error("%s asset op could not determine final status op_id=%d", self.name, op.op_id)
                 await self._reschedule(op, now + self._max_backoff_ms, res, now)
                 return res
             finalized = await self._store.finalize_op(
@@ -599,8 +652,10 @@ class AssetOpLoop:
                 now_ms=now,
             )
             if finalized and final_status == OP_STATUS_APPLIED_PARTIAL:
+                self.metrics.count(PARTIAL, op.stream)
                 logger.error(
-                    "trade partial asset op finalized to APPLIED_PARTIAL op_id=%d player=%d seq=%d",
+                    "%s partial asset op finalized to APPLIED_PARTIAL op_id=%d player=%d seq=%d",
+                    self.name,
                     op.op_id,
                     op.player_id,
                     op.seq,
@@ -612,15 +667,18 @@ class AssetOpLoop:
             return res
 
         if action == LoopAction.RETRY:
-            next_ms = next_backoff_ms(
-                now, op.attempts, self._base_backoff_ms, self._max_backoff_ms, rnd=self._rnd
+            next_ms = next_retry_ms(
+                now, op.attempts, self._base_backoff_ms, self._max_backoff_ms, self._rnd,
+                can_park=self._wake is not None and res.absent,
             )
             stored = AssetCallResult(outcome=int(Outcome.RETRY)) if err is not None else res
             await self._reschedule(op, next_ms, stored, now)
             return res
 
+        self.metrics.count(OUTCOME_FLIP if isinstance(err, AssetOpOutcomeFlipError) else UNKNOWN, op.stream)
         logger.error(
-            "trade asset op alert, staying pending op_id=%d seq=%d outcome=%d reason=%d err=%s",
+            "%s asset op alert, staying pending op_id=%d seq=%d outcome=%d reason=%d err=%s",
+            self.name,
             op.op_id,
             op.seq,
             res.outcome,
@@ -634,16 +692,18 @@ class AssetOpLoop:
         try:
             ledger = await self._ledger_reader.read_sql_committed_ledger(op.player_id)
         except Exception:
-            logger.error("trade offline ledger read failed op_id=%d", op.op_id, exc_info=True)
+            self.metrics.store_error("ledger_read")
+            logger.error("%s offline ledger read failed op_id=%d", self.name, op.op_id, exc_info=True)
             return res
         if ledger is None:
             return res
-        verified = verify_ledger_receipt(self._protocol, ledger, op)
+        verified = self._verify_receipt(ledger, op)
         if verified is None:
             return res
         outcome, partial, reason, snap = verified
         logger.info(
-            "trade offline ledger outcome recovered op_id=%d seq=%d outcome=%d partial=%s",
+            "%s offline ledger outcome recovered op_id=%d seq=%d outcome=%d partial=%s",
+            self.name,
             op.op_id,
             op.seq,
             outcome,
@@ -665,11 +725,12 @@ class AssetOpLoop:
         try:
             ledger = await self._ledger_reader.read_sql_committed_ledger(op.player_id)
         except Exception:
-            logger.error("trade SQL commit ledger verification failed op_id=%d", op.op_id, exc_info=True)
+            self.metrics.store_error("ledger_read")
+            logger.error("%s SQL commit ledger verification failed op_id=%d", self.name, op.op_id, exc_info=True)
             return unproved, None
         if ledger is None:
             return unproved, None
-        verified = verify_ledger_receipt(self._protocol, ledger, op)
+        verified = self._verify_receipt(ledger, op)
         if verified is None:
             return unproved, None
         outcome, ledger_partial, ledger_reason, snap = verified
@@ -708,4 +769,4 @@ class AssetOpLoop:
                 now_ms,
             )
         except AssetOpLeaseLostError:
-            logger.info("trade asset op lease taken over op_id=%d seq=%d", op.op_id, op.seq)
+            logger.info("%s asset op lease taken over op_id=%d seq=%d", self.name, op.op_id, op.seq)

@@ -10,21 +10,28 @@ from dataclasses import dataclass
 from ..data import StoreRejected, StoreUnavailable, client_request
 from ..data.asset_inventory import (
     BAG_FULL, BAG_INSUFFICIENT, BLOCKED, FEATURE_UNAVAILABLE, INVALID,
-    INVALID_DATA, UNAVAILABLE, bag_capacity, carries_unknown, clone, held_item_count,
+    INVALID_DATA, UNAVAILABLE, bag_capacity, carries_unknown, clone,
 )
+from ..localization import encode, encode_table
+from .battle_dropin_effects import maximum_effective_source_bps
 from .scene_mission import effective_level, now_ms
 from .scene_player import _bag, _fill_item
-from .scene_season import valid_artifact_definition
+from .scene_season import collect_season_effects, valid_artifact_definition
 from .scene_skill_craft import (
+    CURRENCY_GOLD,
+    EQUIP_PROXY_FEE_CHANGED,
+    EQUIP_PROXY_MASTER_UNAVAILABLE,
     MASTERY_APPRENTICE,
     MASTERY_ARTISAN,
     MASTERY_MASTER,
+    active_craft_title_id,
     forge_top_quality_rate_bps,
-    get_proxy_stall_directory,
     mastery_next_exp,
     mastery_tier_for_exp,
     mastery_tier_name,
+    player_name_of,
     proxy_net_gold,
+    read_proxy_terms,
     record_proxy_order_reputation,
     valid_proxy_fee,
 )
@@ -52,7 +59,12 @@ EQUIP_AFFIX_REFORGE_SAME = 28026
 EQUIP_BIND_CONFIRM_REQUIRED = 28027
 EQUIP_POLISH_PITY_CHANGED = 28028
 EQUIP_CRAFT_GOLD_NOT_ENOUGH = 28029
-EQUIP_PROXY_MASTER_UNAVAILABLE = 28030
+
+# ServerText 文本号
+_TEXT_SUPPORT_CAP_TRUNCATED = 202121
+_TEXT_REWARD_WEEKLY, _TEXT_REWARD_STARTER_POOL = 202146, 202147
+_TEXT_REWARD_IN_BATTLE, _TEXT_REWARD_UNAVAILABLE = 202148, 202149
+_TEXT_SUPPORT_SOURCE_FMT = 202214
 
 # 材料自选与游戏日/周契约（UTC+8 05:00 换日，UTC+8 周一 05:00 换周，与 C++ PlayerEquipmentMaterialRewardSystem 一致）。
 DAY_MS = 86_400_000
@@ -277,10 +289,6 @@ def default_quality_ratio_pct(tier: int) -> int:
     return {1: 80, 2: 85, 3: 90, 4: 95}.get(tier, 100)
 
 
-def default_quality_name(tier: int) -> str:
-    return {1: "凡品", 2: "良品", 3: "上品", 4: "珍品"}.get(tier, "极品")
-
-
 def scale_value_by_quality(max_value_bps: int, ratio_pct: int) -> int:
     clamped = max(1, min(100, int(ratio_pct)))
     return (int(max_value_bps) * clamped) // 100
@@ -333,8 +341,6 @@ def upgrade_tier_gold_cost(equip_profile: int, source_level: int, target_level: 
 def _fill_affix_info(row, out) -> None:
     out.affix_id = row.id
     out.pool = row.pool
-    out.name = row.name
-    out.description = row.description
     out.value_bps = row.value_permyriad
     out.source_cap_bps = row.source_cap
     out.effect = row.effect
@@ -346,14 +352,198 @@ def _fill_affix_info(row, out) -> None:
 
 def _fill_artifact_info(row, out) -> None:
     out.effect_id = row.id
-    out.name = row.name
-    out.description = row.description
     out.bonus_bps = row.bonus_bps
     out.cap_bps = row.cap_bps
     out.per_round_limit = row.per_round_limit
     out.battle_limit = row.battle_limit
     out.active_rounds = row.active_rounds
     out.health_threshold_bps = row.health_threshold_bps
+
+
+def _item_profile(row) -> int:
+    return int(getattr(row, "equip_profile", 0))
+
+
+def _valid_selections(tables, item, profile: int) -> bool:
+    if not item.HasField("equip") or len(item.equip.fixed_affixes) > 2:
+        return False
+    slots, ids = set(), set()
+    for selected in item.equip.fixed_affixes:
+        affix = tables["EquipV1Affix"].get(selected.affix_id)
+        if (
+            affix is None
+            or not valid_affix_row(affix)
+            or pool_for(profile, selected.slot) != affix.pool
+            or selected.slot in slots
+            or selected.affix_id in ids
+        ):
+            return False
+        slots.add(selected.slot)
+        ids.add(selected.affix_id)
+    return True
+
+
+def _quality_row(tables, tier: int):
+    if "EquipAffixQuality" not in tables.tables:
+        return None
+    return tables["EquipAffixQuality"].get(tier)
+
+
+def _quality_ratio_pct(tables, tier: int) -> int:
+    row = _quality_row(tables, tier)
+    if row is not None and row.ratio_pct:
+        return int(row.ratio_pct)
+    return default_quality_ratio_pct(tier)
+
+
+def _v1_item_enhance_bonus(tables, item, row) -> int:
+    if (
+        _item_profile(row) != 1
+        or not item.HasField("equip")
+        or not item.equip.enhance_level
+    ):
+        return 0
+    from .scene_player import _enhance_row_for_profile, _max_enhance_level_for_profile
+    max_lvl = _max_enhance_level_for_profile(tables, 1)
+    if not max_lvl:
+        return 0
+    lvl = min(int(item.equip.enhance_level), max_lvl)
+    cur = _enhance_row_for_profile(tables, 1, lvl)
+    if cur is None or cur.bonus_permyriad > V1_TOP_ENHANCE_BONUS_PERMYRIAD:
+        return 0
+    return int(cur.bonus_permyriad)
+
+
+def collect_equip_effects(tables, data, effects, stamp: int) -> None:
+    """汇总已穿戴 V1 装备固定词条（含品相与控辅强化克制缩放、动态上限）、法宝效果及当季赛季印轻属性。"""
+    effects.Clear()
+    effects.support_sources_complete = True
+    values: dict[tuple[int, int], list[int]] = {}
+    artifacts: list[tuple[int, object]] = []
+    for entry in data.bag_component.items:
+        item = entry.instance
+        if entry.bag_type != 2 or item.size != 1:
+            continue
+        row = tables["Item"].get(item.config_id)
+        if row is None:
+            effects.support_sources_complete = False
+            continue
+        profile = _item_profile(row)
+        if not 1 <= profile <= 3:
+            continue
+        if not item.HasField("equip") or not _valid_selections(tables, item, profile):
+            effects.support_sources_complete = False
+            continue
+        item_enhance_bonus = _v1_item_enhance_bonus(tables, item, row) if profile == 1 else 0
+        for selected in item.equip.fixed_affixes:
+            affix = tables["EquipV1Affix"].get(selected.affix_id)
+            if affix is None:
+                effects.support_sources_complete = False
+                continue
+            exempt = is_polish_exempt(affix.effect)
+            tier = effective_quality_tier(int(selected.quality_tier), exempt)
+            quality_scaled = scale_value_by_quality(affix.value_permyriad, _quality_ratio_pct(tables, tier))
+            scaled_val = scale_v1_fixed_affix_by_enhance(
+                profile, affix.effect, quality_scaled, item_enhance_bonus,
+            )
+            chan_enhance = (
+                item_enhance_bonus
+                if v1_fixed_affix_enhance_share_permyriad(profile, affix.effect) > 0
+                else 0
+            )
+            key = (int(affix.effect), int(affix.effect_param))
+            if key not in values:
+                values[key] = [scaled_val, int(affix.source_cap), chan_enhance]
+            else:
+                values[key][0] += scaled_val
+                values[key][1] = min(values[key][1], int(affix.source_cap))
+                values[key][2] = max(values[key][2], chan_enhance)
+            if affix.effect in (5, 6):
+                src = effects.support_sources.add()
+                src.kind = 1
+                src.item_id = int(item.item_id)
+                src.affix_id = int(affix.id)
+                src.name = encode(_TEXT_SUPPORT_SOURCE_FMT, encode_table("Item", row.id, "name"),
+                                  encode_table("EquipV1Affix", affix.id, "name"))
+                src.effect_kind = 2 if affix.effect == 6 else 1
+                src.raw_bonus_bps = scaled_val
+                src.source_cap_bps = int(affix.source_cap)
+        if profile == 3:
+            artifacts.append((int(item.item_id), row))
+
+    support_effective_caps = {1: 3200, 2: 3200}
+    for (eff, param), (total_val, cap_val, max_enh) in values.items():
+        effective_cap = min(
+            scale_v1_fixed_affix_by_enhance(1, eff, cap_val, max_enh), maximum_effective_source_bps(eff),
+        )
+        capped = min(total_val, effective_cap)
+        if eff == 1:
+            effects.physical_attack_bps = capped
+        elif eff == 2:
+            effects.magic_attack_bps = capped
+        elif eff == 3:
+            effects.max_health_bps = capped
+        elif eff == 4:
+            effects.speed_bps = capped
+        elif eff == 5:
+            effects.outgoing_heal_bps = capped
+            support_effective_caps[1] = effective_cap
+        elif eff == 6:
+            effects.shield_capacity_bps = capped
+            support_effective_caps[2] = effective_cap
+        elif eff == 7:
+            effects.physical_crit_bps = capped
+        elif eff == 8:
+            effects.magic_crit_bps = capped
+        elif eff == 9:
+            effects.physical_resist_bps = capped
+        elif eff == 10:
+            effects.magic_resist_bps = capped
+        elif eff == 11:
+            effects.ailment_hit_bps[param] = capped
+        elif eff == 12:
+            effects.ailment_resist_bps[param] = capped
+        elif eff == 13:
+            effects.mana_reduction_bps[param] = capped
+
+    support_list = sorted(effects.support_sources, key=lambda s: (s.item_id, s.affix_id))
+    if support_list:
+        del effects.support_sources[:]
+        healing_left = int(effects.outgoing_heal_bps)
+        shield_left = int(effects.shield_capacity_bps)
+        for s in support_list:
+            out_s = effects.support_sources.add()
+            out_s.CopyFrom(s)
+            out_s.source_cap_bps = support_effective_caps[2 if out_s.effect_kind == 2 else 1]
+            if out_s.effect_kind == 2:
+                contrib = min(shield_left, int(out_s.raw_bonus_bps))
+                shield_left -= contrib
+            else:
+                contrib = min(healing_left, int(out_s.raw_bonus_bps))
+                healing_left -= contrib
+            out_s.effective_bonus_bps = contrib
+            if contrib < out_s.raw_bonus_bps:
+                out_s.reason = encode(_TEXT_SUPPORT_CAP_TRUNCATED)
+
+    artifacts.sort(key=lambda pair: pair[0])
+    if "EquipArtifact" in tables.tables:
+        for item_id, row in artifacts:
+            art = tables["EquipArtifact"].get(getattr(row, "artifact_id", 0))
+            if art is None or not _valid_artifact_row(art):
+                effects.support_sources_complete = False
+                continue
+            effects.artifacts.add(
+                item_id=item_id,
+                effect_id=art.id,
+                bonus_bps=art.bonus_bps,
+                cap_bps=art.cap_bps,
+                per_round_limit=art.per_round_limit,
+                battle_limit=art.battle_limit,
+                active_rounds=art.active_rounds,
+                health_threshold_bps=art.health_threshold_bps,
+            )
+
+    collect_season_effects(tables, data, effects, stamp)
 
 
 class SceneEquipCraft:
@@ -366,9 +556,6 @@ class SceneEquipCraft:
         self.assets = assets if assets is not None else getattr(scene, "assets", None)
         self.clock = clock
         self._roll_fn = roll_fn
-        self._explicit_profiles = any(
-            getattr(row, "equip_profile", 0) > 0 for row in tables["Item"].rows()
-        )
         self._craft_rules_cache = None
         self._forge_revisions: dict[int, int] = {}
         self._material_rewards: dict[int, _MaterialRewardState] = {}
@@ -387,20 +574,6 @@ class SceneEquipCraft:
         self.scene.register(_SERVICE, "ClaimEquipmentMaterialReward", self.claim_material_reward, mutating=True)
 
     # ── 配置规则解析与展示补充 ──
-
-    def _item_profile(self, row) -> int:
-        explicit = getattr(row, "equip_profile", 0)
-        if explicit:
-            return explicit
-        if self._explicit_profiles or row.max_stack_size != 1:
-            return 0
-        if 11 <= row.equip_kind <= 14:
-            return 1
-        if row.equip_kind == 15:
-            return 2
-        if row.equip_kind == 16:
-            return 3
-        return 0
 
     def _item_forge_material(self, row) -> tuple[int, int]:
         mat_id = getattr(row, "forge_material_id", 0) or CRAFTING_MATERIAL_ID
@@ -424,13 +597,13 @@ class SceneEquipCraft:
         return config_id in (CRAFTING_MATERIAL_ID, ENHANCEMENT_STONE_ID)
 
     def _valid_template(self, row) -> bool:
-        profile = self._item_profile(row)
+        profile = _item_profile(row)
         if not profile or row.max_stack_size != 1:
             return False
         mat_id, mat_count = self._item_forge_material(row)
         if not self._valid_material(mat_id, mat_count):
             return False
-        if self._explicit_profiles and (row.affix_pool or row.affix_rule):
+        if row.affix_pool or row.affix_rule:
             return False
         artifact_id = getattr(row, "artifact_id", 0)
         if profile == 1:
@@ -442,47 +615,12 @@ class SceneEquipCraft:
             return row.equip_kind == 16 and artifact is not None and _valid_artifact_row(artifact)
         return False
 
-    def _valid_selections(self, item, profile: int) -> bool:
-        if not item.HasField("equip") or len(item.equip.fixed_affixes) > 2:
-            return False
-        slots, ids = set(), set()
-        for selected in item.equip.fixed_affixes:
-            affix = self.tables["EquipV1Affix"].get(selected.affix_id)
-            if (
-                affix is None
-                or not valid_affix_row(affix)
-                or pool_for(profile, selected.slot) != affix.pool
-                or selected.slot in slots
-                or selected.affix_id in ids
-            ):
-                return False
-            slots.add(selected.slot)
-            ids.add(selected.affix_id)
-        return True
-
-    def _quality_row(self, tier: int):
-        if "EquipAffixQuality" not in self.tables.tables:
-            return None
-        return self.tables["EquipAffixQuality"].get(tier)
-
-    def _quality_ratio_pct(self, tier: int) -> int:
-        row = self._quality_row(tier)
-        if row is not None and row.ratio_pct:
-            return int(row.ratio_pct)
-        return default_quality_ratio_pct(tier)
-
-    def _quality_name(self, tier: int) -> str:
-        row = self._quality_row(tier)
-        if row is not None and row.name:
-            return row.name
-        return default_quality_name(tier)
-
     def _roll_quality_for_mastery(self, mastery_tier: int) -> int:
         if self._roll_fn is not None:
             return max(MIN_QUALITY_TIER, min(MAX_QUALITY_TIER, int(self._roll_fn(mastery_tier))))
         weights = []
         for tier in range(MIN_QUALITY_TIER, MAX_QUALITY_TIER + 1):
-            row = self._quality_row(tier)
+            row = _quality_row(self.tables, tier)
             if row is not None:
                 if mastery_tier >= MASTERY_MASTER:
                     weights.append(int(row.master_weight))
@@ -495,30 +633,13 @@ class SceneEquipCraft:
             return roll_quality_tier(tuple(weights), random.randrange(total))
         return MAX_QUALITY_TIER
 
-    def _v1_item_enhance_bonus(self, item, row) -> int:
-        if (
-            self._item_profile(row) != 1
-            or not item.HasField("equip")
-            or not item.equip.enhance_level
-        ):
-            return 0
-        from .scene_player import _enhance_row_for_profile, _max_enhance_level_for_profile
-        max_lvl = _max_enhance_level_for_profile(self.tables, 1)
-        if not max_lvl:
-            return 0
-        lvl = min(int(item.equip.enhance_level), max_lvl)
-        cur = _enhance_row_for_profile(self.tables, 1, lvl)
-        if cur is None or cur.bonus_permyriad > V1_TOP_ENHANCE_BONUS_PERMYRIAD:
-            return 0
-        return int(cur.bonus_permyriad)
-
     def _fill_affix_instance(
         self, affix_row, selected, out, *, equip_profile: int = 0, enhance_bonus: int = 0,
     ) -> None:
         _fill_affix_info(affix_row, out)
         exempt = is_polish_exempt(affix_row.effect)
         tier = effective_quality_tier(int(selected.quality_tier), exempt)
-        ratio = self._quality_ratio_pct(tier)
+        ratio = _quality_ratio_pct(self.tables, tier)
         quality_scaled = scale_value_by_quality(affix_row.value_permyriad, ratio)
         effective_val = scale_v1_fixed_affix_by_enhance(
             equip_profile, affix_row.effect, quality_scaled, enhance_bonus,
@@ -530,7 +651,6 @@ class SceneEquipCraft:
                 equip_profile, affix_row.effect, int(affix_row.source_cap), enhance_bonus,
             )
         out.quality_tier = tier
-        out.quality_name = self._quality_name(tier)
         out.quality_ratio_pct = ratio
         out.polish_pity_count = 0 if (exempt or tier >= MAX_QUALITY_TIER) else int(selected.polish_pity_count)
         out.polish_pity_limit = 0 if exempt else POLISH_PITY_LIMIT
@@ -551,13 +671,13 @@ class SceneEquipCraft:
         row = self.tables["Item"].get(item.config_id)
         if row is None:
             return
-        profile = self._item_profile(row)
+        profile = _item_profile(row)
         info.equip_profile = profile
         info.ClearField("fixed_affix_slots")
         info.ClearField("artifact")
         if profile in (1, 2):
-            valid = self._valid_selections(item, profile)
-            enhance_bonus = self._v1_item_enhance_bonus(item, row) if (valid and profile == 1) else 0
+            valid = _valid_selections(self.tables, item, profile)
+            enhance_bonus = _v1_item_enhance_bonus(self.tables, item, row) if (valid and profile == 1) else 0
             for slot in (1, 2):
                 shown = info.fixed_affix_slots.add(slot=slot, pool=pool_for(profile, slot))
                 if not valid:
@@ -576,139 +696,7 @@ class SceneEquipCraft:
                 _fill_artifact_info(artifact, info.artifact)
 
     def collect_effects(self, data, effects) -> None:
-        """汇总已穿戴 V1 装备固定词条（含品相与控辅强化克制缩放、动态上限）、法宝效果及当季赛季印轻属性。"""
-        effects.Clear()
-        if self.assets is None:
-            return
-        effects.support_sources_complete = True
-        values: dict[tuple[int, int], list[int]] = {}
-        artifacts: list[tuple[int, object]] = []
-        for _, item in self.assets.entries(data.bag_component, 2):
-            if item.size != 1:
-                continue
-            row = self.tables["Item"].get(item.config_id)
-            if row is None:
-                effects.support_sources_complete = False
-                continue
-            profile = self._item_profile(row)
-            if not 1 <= profile <= 3:
-                continue
-            if not item.HasField("equip") or not self._valid_selections(item, profile):
-                effects.support_sources_complete = False
-                continue
-            item_enhance_bonus = self._v1_item_enhance_bonus(item, row) if profile == 1 else 0
-            for selected in item.equip.fixed_affixes:
-                affix = self.tables["EquipV1Affix"].get(selected.affix_id)
-                if affix is None:
-                    effects.support_sources_complete = False
-                    continue
-                exempt = is_polish_exempt(affix.effect)
-                tier = effective_quality_tier(int(selected.quality_tier), exempt)
-                quality_scaled = scale_value_by_quality(affix.value_permyriad, self._quality_ratio_pct(tier))
-                scaled_val = scale_v1_fixed_affix_by_enhance(
-                    profile, affix.effect, quality_scaled, item_enhance_bonus,
-                )
-                chan_enhance = (
-                    item_enhance_bonus
-                    if v1_fixed_affix_enhance_share_permyriad(profile, affix.effect) > 0
-                    else 0
-                )
-                key = (int(affix.effect), int(affix.effect_param))
-                if key not in values:
-                    values[key] = [scaled_val, int(affix.source_cap), chan_enhance]
-                else:
-                    values[key][0] += scaled_val
-                    values[key][1] = min(values[key][1], int(affix.source_cap))
-                    values[key][2] = max(values[key][2], chan_enhance)
-                if affix.effect in (5, 6):
-                    src = effects.support_sources.add()
-                    src.kind = 1
-                    src.item_id = int(item.item_id)
-                    src.affix_id = int(affix.id)
-                    src.name = f"{row.name} · {affix.name}"
-                    src.effect_kind = 2 if affix.effect == 6 else 1
-                    src.raw_bonus_bps = scaled_val
-                    src.source_cap_bps = int(affix.source_cap)
-            if profile == 3:
-                artifacts.append((int(item.item_id), row))
-
-        support_effective_caps = {1: 3200, 2: 3200}
-        for (eff, param), (total_val, cap_val, max_enh) in values.items():
-            effective_cap = (
-                scale_v1_fixed_affix_by_enhance(1, eff, cap_val, max_enh)
-                if max_enh > 0 else cap_val
-            )
-            capped = min(total_val, effective_cap)
-            if eff == 1:
-                effects.physical_attack_bps = capped
-            elif eff == 2:
-                effects.magic_attack_bps = capped
-            elif eff == 3:
-                effects.max_health_bps = capped
-            elif eff == 4:
-                effects.speed_bps = capped
-            elif eff == 5:
-                effects.outgoing_heal_bps = capped
-                support_effective_caps[1] = effective_cap
-            elif eff == 6:
-                effects.shield_capacity_bps = capped
-                support_effective_caps[2] = effective_cap
-            elif eff == 7:
-                effects.physical_crit_bps = capped
-            elif eff == 8:
-                effects.magic_crit_bps = capped
-            elif eff == 9:
-                effects.physical_resist_bps = capped
-            elif eff == 10:
-                effects.magic_resist_bps = capped
-            elif eff == 11:
-                effects.ailment_hit_bps[param] = capped
-            elif eff == 12:
-                effects.ailment_resist_bps[param] = capped
-            elif eff == 13:
-                effects.mana_reduction_bps[param] = capped
-
-        support_list = sorted(effects.support_sources, key=lambda s: (s.item_id, s.affix_id))
-        if support_list:
-            del effects.support_sources[:]
-            healing_left = int(effects.outgoing_heal_bps)
-            shield_left = int(effects.shield_capacity_bps)
-            for s in support_list:
-                out_s = effects.support_sources.add()
-                out_s.CopyFrom(s)
-                out_s.source_cap_bps = support_effective_caps[2 if out_s.effect_kind == 2 else 1]
-                if out_s.effect_kind == 2:
-                    contrib = min(shield_left, int(out_s.raw_bonus_bps))
-                    shield_left -= contrib
-                else:
-                    contrib = min(healing_left, int(out_s.raw_bonus_bps))
-                    healing_left -= contrib
-                out_s.effective_bonus_bps = contrib
-                if contrib < out_s.raw_bonus_bps:
-                    out_s.reason = "装备同类来源上限已截取"
-
-        artifacts.sort(key=lambda pair: pair[0])
-        if "EquipArtifact" in self.tables.tables:
-            for item_id, row in artifacts:
-                art = self.tables["EquipArtifact"].get(getattr(row, "artifact_id", 0))
-                if art is None or not _valid_artifact_row(art):
-                    effects.support_sources_complete = False
-                    continue
-                effects.artifacts.add(
-                    item_id=item_id,
-                    effect_id=art.id,
-                    bonus_bps=art.bonus_bps,
-                    cap_bps=art.cap_bps,
-                    per_round_limit=art.per_round_limit,
-                    battle_limit=art.battle_limit,
-                    active_rounds=art.active_rounds,
-                    health_threshold_bps=art.health_threshold_bps,
-                    name=art.name,
-                )
-
-        season = getattr(self.scene, "season", None)
-        if season is not None and hasattr(season, "collect_effects"):
-            season.collect_effects(data, effects, now_ms_val=self.clock())
+        collect_equip_effects(self.tables, data, effects, self.clock())
 
     def _fill_product(self, item, info) -> None:
         info.Clear()
@@ -724,6 +712,7 @@ class SceneEquipCraft:
             info.enhance_pity_count = int(item.equip.enhance_pity_count)
             info.crafter_name = item.equip.crafter_name
             info.crafter_player_id = int(item.equip.crafter_player_id)
+            info.crafter_title_id = item.equip.crafter_title_id
         self.fill_v1_display(item, info)
 
     def _build_rules(self):
@@ -732,7 +721,7 @@ class SceneEquipCraft:
         rules = self.protocol.message("GetEquipmentCraftRulesResponse")
         recipes = []
         for row in self.tables["Item"].rows():
-            profile = self._item_profile(row)
+            profile = _item_profile(row)
             if not profile:
                 continue
             if not self._valid_template(row):
@@ -770,7 +759,6 @@ class SceneEquipCraft:
             for row in sorted(self.tables["EquipAffixQuality"].rows(), key=lambda r: r.id):
                 rules.quality_tiers.add(
                     quality_tier=row.id,
-                    name=row.name,
                     ratio_pct=row.ratio_pct,
                     apprentice_rate_bps=row.apprentice_weight,
                     artisan_rate_bps=row.artisan_weight,
@@ -801,13 +789,6 @@ class SceneEquipCraft:
             ledger.forge_revision = revision
         else:
             self._forge_revisions[player_id] = revision
-
-    def _online_player_data(self, player_id: int):
-        for location in getattr(self.scene, "locations", {}).values():
-            player = location.players.get(player_id)
-            if player is not None:
-                return self.scene.rows.assemble(player.snapshot)
-        return None
 
     def _get_reward_state(self, player_id: int, data) -> _MaterialRewardState:
         ledger = data.client_request_ledger
@@ -1001,56 +982,6 @@ class SceneEquipCraft:
             self._save_reward_state(player_id, data, state)
         return add_total, add_tradable
 
-    def credit_battle_material_reward(
-        self,
-        player_id: int,
-        *,
-        now_ms_val: int | None = None,
-        units: int = MATERIAL_REWARD_BATTLE_UNITS,
-        eligible: bool = True,
-        data=None,
-    ) -> int:
-        """向玩家入账权威战斗结算产出的材料自选额度，返回实际入账份数。"""
-        if not eligible or units <= 0:
-            return 0
-        stamp = self.clock() if now_ms_val is None else now_ms_val
-        day = resolve_game_day(stamp)
-        if day is None:
-            return 0
-        start_ms, _ = day
-        if data is not None:
-            state = self._get_reward_state(player_id, data)
-        else:
-            state = self._material_rewards.get(player_id)
-            if state is None:
-                online = self._online_player_data(player_id)
-                if online is not None and hasattr(online.client_request_ledger, "material_reward"):
-                    mr = online.client_request_ledger.material_reward
-                    state = _MaterialRewardState(
-                        day_starts_at_ms=mr.day_starts_at_ms,
-                        earned_today=mr.earned_today,
-                        available_units=mr.available_units,
-                        revision=mr.revision,
-                    )
-                else:
-                    state = _MaterialRewardState()
-                self._material_rewards[player_id] = state
-        # 时钟回拨不重新开放旧日额度；向前换日仅重置当日计数，未领余额跨日保留。
-        if start_ms < state.day_starts_at_ms:
-            return 0
-        earned = 0 if start_ms > state.day_starts_at_ms else state.earned_today
-        if earned >= MATERIAL_REWARD_DAILY_LIMIT:
-            return 0
-        added = min(units, MATERIAL_REWARD_DAILY_LIMIT - earned)
-        if state.available_units > _MAX_UINT64 - added:
-            return 0
-        state.day_starts_at_ms = start_ms
-        state.earned_today = earned + added
-        state.available_units += added
-        if data is not None:
-            self._save_reward_state(player_id, data, state)
-        return added
-
     # ── 背包材料读/扣/发辅助（协作 scene.assets，兼容表未同步的 3001/3002） ──
 
     def _owned_material(self, data, config_id: int) -> int:
@@ -1068,45 +999,7 @@ class SceneEquipCraft:
 
     def _consume_material_tb(self, data, config_id: int, count: int, *, tradable_only: bool = False) -> tuple[int, bool]:
         """按 T/B 隔离扣减打造/解封/继承材料，返回 (error, consumed_bound)。"""
-        if self.tables["Item"].get(config_id) is not None and hasattr(self.assets, "consume_items_tb"):
-            return self.assets.consume_items_tb(data, {config_id: count}, tradable_only=tradable_only)
-        bag = clone(data.bag_component)
-        entries = self.assets.entries(bag, 0)
-        if not self.assets._usable(entries, bag_capacity(bag, 0)):
-            return INVALID_DATA, False
-        held = held_item_count(data, config_id)
-        known = sum(
-            item.size for _, item in entries
-            if item.config_id == config_id and self.assets.countable(item)
-            and (not tradable_only or not item.bound)
-        )
-        if known < count or (held and count > max(0, known - held)):
-            return BAG_INSUFFICIENT, False
-        ordered = sorted(
-            (
-                (entry, item) for entry, item in entries
-                if item.config_id == config_id and self.assets.countable(item)
-                and (not tradable_only or not item.bound)
-            ),
-            key=lambda pair: (1 if pair[1].bound else 0, pair[0].pos, pair[1].acquire_seq, pair[1].item_id),
-        )
-        remaining = count
-        consumed_bound = False
-        for entry, item in ordered:
-            if remaining <= 0:
-                break
-            take = min(remaining, item.size)
-            if take:
-                if item.bound:
-                    consumed_bound = True
-                item.size -= take
-                remaining -= take
-                self.assets.write_entry(entry, item)
-        if remaining:
-            return BAG_INSUFFICIENT, False
-        self.assets._drop_empty(bag.items, 0)
-        data.bag_component.CopyFrom(bag)
-        return 0, consumed_bound
+        return self.assets.consume_items_tb(data, {config_id: count}, tradable_only=tradable_only)
 
     def _consume_material(self, data, config_id: int, count: int) -> int:
         err, _ = self._consume_material_tb(data, config_id, count, tradable_only=False)
@@ -1179,21 +1072,15 @@ class SceneEquipCraft:
         data.bag_component.CopyFrom(staged.bag_component)
         return 0
 
-    def _fill_material_display(self, data, config_id: int, count: int, out) -> None:
+    def _fill_material_display(self, data, config_id: int, count: int, out, *, tradable_only: bool = False) -> None:
         out.config_id = config_id
         out.count = count
         row = self.tables["Item"].get(config_id)
         if row is not None:
-            out.name = row.name
             out.icon_key = row.icon_key
-        elif config_id == CRAFTING_MATERIAL_ID:
-            out.name = "打造材料"
-            out.icon_key = "UI/Items/3001"
-        elif config_id == ENHANCEMENT_STONE_ID:
-            out.name = "强化石"
-            out.icon_key = "UI/Items/3002"
         out.owned = self._owned_material(data, config_id)
-        out.available = self._available_material(data, config_id)
+        out.available = (self.assets.removable_tradable_count(data, config_id) if tradable_only
+                         else self._available_material(data, config_id))
 
     def _writable_error(self, player) -> int:
         if not self.scene.mutable(player):
@@ -1222,45 +1109,33 @@ class SceneEquipCraft:
                     return item, bag_type
         return None, 0
 
-    def _find_online_player(self, player_id: int):
-        for location in getattr(self.scene, "locations", {}).values():
-            target = location.players.get(player_id)
-            if target is not None:
-                return target
-        return None
+    async def _read_proxy(self, player, choice):
+        """点名了宗师才现读本单条款；回（摊位或 None，同队免不免手工费）。"""
+        master_id = int(choice.proxy_master_player_id)
+        return await read_proxy_terms(self.scene, player, master_id) if master_id else (None, False)
 
-    @staticmethod
-    def _display_name(data, player_id: int) -> str:
-        name = getattr(data.profile_component, "name", "") if data.HasField("profile_component") else ""
-        return name or f"宗师#{player_id}"
-
-    def _resolve_proxy_master(self, buyer_id: int, buyer_data, proxy_master_id: int, prepared: dict) -> int:
+    def _resolve_proxy_master(self, data, proxy_master_id: int, proxy, prepared: dict) -> int:
+        """定下这一单的手艺档位、每手代打费与署名；proxy 是为这条请求现读的条款。"""
         if not proxy_master_id:
-            exp = int(buyer_data.craft_component.forge_mastery_exp) if buyer_data.HasField("craft_component") else 0
-            prepared["effective_mastery_tier"] = mastery_tier_for_exp(exp)
+            craft = data.craft_component
+            prepared["effective_mastery_tier"] = mastery_tier_for_exp(int(craft.forge_mastery_exp))
+            prepared["signer_title_id"] = active_craft_title_id(craft)
             return 0
-        if proxy_master_id == buyer_id:
-            return EQUIP_PROXY_MASTER_UNAVAILABLE
-        stall = get_proxy_stall_directory(self.scene).find(proxy_master_id, scene=self.scene)
+        stall, team_free = proxy
         if (
             stall is None
             or stall.forge_mastery_tier < MASTERY_MASTER
             or not valid_proxy_fee(int(stall.proxy_forge_fee_gold))
         ):
             return EQUIP_PROXY_MASTER_UNAVAILABLE
-        fee = int(stall.proxy_forge_fee_gold)
-        net_fee = proxy_net_gold(fee)
-        outbox = getattr(self.scene, "mail_outbox", None)
-        if net_fee > 0 and (
-            outbox is None
-            or not outbox.can_accept(buyer_data)
-            or (hasattr(self.assets, "currency_globally_blocked") and self.assets.currency_globally_blocked(0))
-        ):
+        fee = 0 if team_free else int(stall.proxy_forge_fee_gold)
+        if proxy_net_gold(fee) > 0 and CURRENCY_GOLD in self.assets.global_blocks["currency"]:
             return EQUIP_PROXY_MASTER_UNAVAILABLE
-        prepared["proxy_master_player_id"] = proxy_master_id
-        prepared["proxy_fee_gold"] = fee
-        prepared["proxy_master_name"] = stall.master_name or f"宗师#{proxy_master_id}"
-        prepared["effective_mastery_tier"] = MASTERY_MASTER
+        prepared.update(
+            proxy_master_player_id=proxy_master_id, proxy_fee_gold=fee, proxy_master_name=stall.master_name,
+            signer_title_id=stall.equipped_craft_title_id, team_free_proxy_applied=team_free,
+            effective_mastery_tier=MASTERY_MASTER,
+        )
         return 0
 
     def _plan_bound_policy(self, data, choice, *, is_create_new: bool, prepared: dict) -> None:
@@ -1317,7 +1192,7 @@ class SceneEquipCraft:
         prepared["tradable_only"] = False
         prepared["will_bind_item"] = any_countable_bound
 
-    def _prepare_choice(self, buyer_id: int, data, choice):
+    def _prepare_choice(self, data, choice, proxy):
         if carries_unknown(choice):
             return FEATURE_UNAVAILABLE, None
         op = choice.operation
@@ -1357,7 +1232,7 @@ class SceneEquipCraft:
                 "reroll_quality_on_reforge": False,
                 "bind_on_consumed_bound": True,
             }
-            if err := self._resolve_proxy_master(buyer_id, data, int(choice.proxy_master_player_id), prepared):
+            if err := self._resolve_proxy_master(data, int(choice.proxy_master_player_id), proxy, prepared):
                 return err, None
             self._plan_bound_policy(data, choice, is_create_new=True, prepared=prepared)
             return 0, prepared
@@ -1375,11 +1250,11 @@ class SceneEquipCraft:
             affix = self.tables["EquipV1Affix"].get(choice.affix_id)
             if item_row is None or affix is None or not valid_affix_row(affix):
                 return INVALID, None
-            profile = self._item_profile(item_row)
+            profile = _item_profile(item_row)
             if (
                 pool_for(profile, choice.affix_slot) != affix.pool
                 or found_item.size != 1
-                or not self._valid_selections(found_item, profile)
+                or not _valid_selections(self.tables, found_item, profile)
             ):
                 return INVALID, None
             if carries_unknown(found_item) or carries_unknown(found_item.equip):
@@ -1410,7 +1285,7 @@ class SceneEquipCraft:
                 "reroll_quality_on_reforge": False,
                 "bind_on_consumed_bound": True,
             }
-            if err := self._resolve_proxy_master(buyer_id, data, int(choice.proxy_master_player_id), prepared):
+            if err := self._resolve_proxy_master(data, int(choice.proxy_master_player_id), proxy, prepared):
                 return err, None
             self._plan_bound_policy(data, choice, is_create_new=False, prepared=prepared)
             return 0, prepared
@@ -1429,11 +1304,11 @@ class SceneEquipCraft:
             new_affix = self.tables["EquipV1Affix"].get(choice.affix_id)
             if item_row is None or new_affix is None or not valid_affix_row(new_affix):
                 return INVALID, None
-            profile = self._item_profile(item_row)
+            profile = _item_profile(item_row)
             if (
                 pool_for(profile, choice.affix_slot) != new_affix.pool
                 or found_item.size != 1
-                or not self._valid_selections(found_item, profile)
+                or not _valid_selections(self.tables, found_item, profile)
             ):
                 return INVALID, None
             if carries_unknown(found_item) or carries_unknown(found_item.equip):
@@ -1494,11 +1369,11 @@ class SceneEquipCraft:
             item_row = self.tables["Item"].get(found_item.config_id)
             if item_row is None:
                 return INVALID, None
-            profile = self._item_profile(item_row)
+            profile = _item_profile(item_row)
             if (
                 pool_for(profile, choice.affix_slot) == 0
                 or found_item.size != 1
-                or not self._valid_selections(found_item, profile)
+                or not _valid_selections(self.tables, found_item, profile)
             ):
                 return INVALID, None
             if carries_unknown(found_item) or carries_unknown(found_item.equip):
@@ -1557,7 +1432,7 @@ class SceneEquipCraft:
                 "reroll_quality_on_reforge": False,
                 "bind_on_consumed_bound": True,
             }
-            if err := self._resolve_proxy_master(buyer_id, data, int(choice.proxy_master_player_id), prepared):
+            if err := self._resolve_proxy_master(data, int(choice.proxy_master_player_id), proxy, prepared):
                 return err, None
             self._plan_bound_policy(data, choice, is_create_new=False, prepared=prepared)
 
@@ -1629,6 +1504,7 @@ class SceneEquipCraft:
             del result.equip.fixed_affixes[:]
             result.equip.crafter_name = ""
             result.equip.crafter_player_id = 0
+            result.equip.crafter_title_id = 0
             return 0, {
                 "result": result,
                 "original": found_item,
@@ -1673,7 +1549,7 @@ class SceneEquipCraft:
             if (
                 target_row is None or source_row is None or not target_row.equip_kind
                 or target_row.equip_kind != source_row.equip_kind
-                or self._item_profile(target_row) != self._item_profile(source_row)
+                or _item_profile(target_row) != _item_profile(source_row)
                 or target_row.equip_level != source_row.equip_level
                 or found_item.size != 1 or source_item.size != 1
                 or not found_item.HasField("equip") or not source_item.HasField("equip")
@@ -1731,13 +1607,13 @@ class SceneEquipCraft:
                 source_row is None or target_row is None
                 or not self._valid_template(source_row) or not self._valid_template(target_row)
                 or not can_upgrade_tier(
-                    self._item_profile(source_row), source_row.equip_kind, source_row.equip_level,
+                    _item_profile(source_row), source_row.equip_kind, source_row.equip_level,
                     getattr(source_row, "equip_class", 0),
-                    self._item_profile(target_row), target_row.equip_kind, target_row.equip_level,
+                    _item_profile(target_row), target_row.equip_kind, target_row.equip_level,
                     getattr(target_row, "equip_class", 0),
                 )
                 or found_item.size != 1
-                or not self._valid_selections(found_item, self._item_profile(source_row))
+                or not _valid_selections(self.tables, found_item, _item_profile(source_row))
             ):
                 return INVALID, None
             if carries_unknown(found_item) or carries_unknown(found_item.equip):
@@ -1754,7 +1630,7 @@ class SceneEquipCraft:
                 "extra_material_count": 0,
                 "consumed": {},
                 "base_gold_cost": upgrade_tier_gold_cost(
-                    self._item_profile(source_row), source_row.equip_level, target_row.equip_level,
+                    _item_profile(source_row), source_row.equip_level, target_row.equip_level,
                 ),
                 "proxy_fee_gold": 0,
                 "proxy_master_player_id": 0,
@@ -1838,7 +1714,7 @@ class SceneEquipCraft:
         self._fill_forge_mastery(data, response.forge_mastery)
         return response
 
-    def preview_craft(self, _world, player, _route, request):
+    async def preview_craft(self, _world, player, _route, request):
         """试算装备打造、装条、重铸、打磨、解封、继承或无损升档结果与所需材料，不落盘不扣料。"""
         response = self.protocol.message("PreviewEquipmentCraftResponse")
         if self.assets is None:
@@ -1852,7 +1728,8 @@ class SceneEquipCraft:
             response.error_message.id = err
             return response
         data = self.scene.rows.assemble(player.snapshot)
-        err, prepared = self._prepare_choice(player.player_id, data, request.choice)
+        proxy = await self._read_proxy(player, request.choice)
+        err, prepared = self._prepare_choice(data, request.choice, proxy)
         if err:
             response.error_message.id = err
             return response
@@ -1870,16 +1747,23 @@ class SceneEquipCraft:
                 target.polish_pity_count = 0
         preview.will_bind_item = bool(prepared.get("will_bind_item"))
         self._fill_product(preview_item, preview.result)
+        tradable_only = bool(prepared.get("tradable_only"))
         if prepared["material_id"] and prepared["material_count"]:
-            self._fill_material_display(data, prepared["material_id"], prepared["material_count"], preview.material)
+            self._fill_material_display(
+                data, prepared["material_id"], prepared["material_count"], preview.material, tradable_only=tradable_only,
+            )
         if prepared["extra_material_id"] and prepared["extra_material_count"]:
             self._fill_material_display(
                 data, prepared["extra_material_id"], prepared["extra_material_count"], preview.extra_material,
+                tradable_only=tradable_only,
             )
         preview.gold_cost = int(prepared.get("base_gold_cost", 0))
         preview.proxy_fee_gold = int(prepared.get("proxy_fee_gold", 0))
-        if prepared.get("proxy_master_name"):
+        if prepared["proxy_master_player_id"]:
+            preview.proxy_master_player_id = prepared["proxy_master_player_id"]
+            preview.proxy_master_title_id = prepared["signer_title_id"]
             preview.proxy_master_name = prepared["proxy_master_name"]
+            preview.team_free_proxy_applied = prepared["team_free_proxy_applied"]
         preview.max_polish_attempts = int(prepared.get("max_polish_attempts", 1))
         preview.max_polish_sand_cost = int(prepared.get("max_polish_sand_cost", 0))
         preview.max_polish_gold_cost = int(prepared.get("max_polish_gold_cost", 0))
@@ -1977,9 +1861,13 @@ class SceneEquipCraft:
             return reject(INVALID)
 
         op = request.choice.operation
-        err, prepared = self._prepare_choice(player.player_id, data, request.choice)
+        proxy = await self._read_proxy(player, request.choice)
+        err, prepared = self._prepare_choice(data, request.choice, proxy)
         if err:
             return reject(err)
+        # 买家只同意付到预览里看到的每手代打费：此刻更贵（宗师调了价、已经不同队）就不成交，更便宜照实际收。
+        if prepared["proxy_fee_gold"] > request.max_proxy_fee_gold:
+            return reject(EQUIP_PROXY_FEE_CHANGED)
         err = self._check_availability(player, data, op, prepared)
         if err:
             return reject(err)
@@ -2047,14 +1935,11 @@ class SceneEquipCraft:
             and res_quality_tier == MAX_QUALITY_TIER
         )
         if supreme_produced and prepared["effective_mastery_tier"] == MASTERY_MASTER:
-            signer_id = prepared["proxy_master_player_id"] or player.player_id
-            signer_name = (
-                prepared["proxy_master_name"]
-                if prepared["proxy_master_player_id"]
-                else self._display_name(data, signer_id)
-            )
-            prepared["result"].equip.crafter_player_id = signer_id
-            prepared["result"].equip.crafter_name = signer_name
+            proxy_id = prepared["proxy_master_player_id"]
+            signed = prepared["result"].equip
+            signed.crafter_player_id = proxy_id or player.player_id
+            signed.crafter_title_id = prepared["signer_title_id"]
+            signed.crafter_name = prepared["proxy_master_name"] if proxy_id else player_name_of(data)
 
         staged = clone(data)
         consumed_bound = False
@@ -2145,9 +2030,9 @@ class SceneEquipCraft:
                     recipient_player_id=prepared["proxy_master_player_id"],
                     net_gold=net_fee,
                     source_id=request.client_request_id,
-                    buyer_name=self._display_name(staged, player.player_id),
+                    buyer_name=player_name_of(staged),
                 ):
-                    return reject(EQUIP_PROXY_MASTER_UNAVAILABLE)
+                    return reject(UNAVAILABLE, known=False)
 
         client_request.remember(
             staged.client_request_ledger,
@@ -2176,7 +2061,7 @@ class SceneEquipCraft:
                 supreme_delta=1 if supreme_produced else 0,
                 rare_delta=0,
                 net_gold_earned=proxy_net_gold(total_proxy_fee),
-                buyer_name=self._display_name(staged, player.player_id),
+                buyer_name=player_name_of(staged),
             )
 
         self._set_forge_revision(player.player_id, staged, next_rev)
@@ -2205,10 +2090,10 @@ class SceneEquipCraft:
 
     def _fill_material_reward_snapshot(self, player, data, stamp: int, out) -> int:
         out.Clear()
-        day = resolve_game_day(stamp)
-        if day is None:
+        day, week = resolve_game_day(stamp), resolve_game_week(stamp)
+        if day is None or week is None:
             return INVALID
-        start_ms, next_reset_ms = day
+        (start_ms, next_reset_ms), (week_start, next_week) = day, week
         state = self._get_reward_state(player.player_id, data)
         out.available = True
         out.day_starts_at_ms = start_ms
@@ -2219,52 +2104,42 @@ class SceneEquipCraft:
         out.batch_units = min(MATERIAL_REWARD_DAILY_LIMIT, state.available_units)
         out.revision = state.revision
 
-        if state.migrated_to_v2:
-            week = resolve_game_week(stamp)
-            week_start, next_week = week if week is not None else (0, 0)
-            avail_tradable = min(state.available_tradable_units, state.available_units)
-            batch_tradable = min(out.batch_units, avail_tradable)
-            weekly_phase = state.lifetime_earned >= MATERIAL_REWARD_LIFETIME_LIMIT
-            earned_week, pool_cap, _ = (
-                resolve_stage2_week_state(state, week_start)
-                if weekly_phase
-                else (0, MATERIAL_REWARD_WEEKLY_LIMIT, False)
-            )
-            out.lifetime_earned = state.lifetime_earned
-            out.lifetime_limit = MATERIAL_REWARD_LIFETIME_LIMIT
-            out.tradable_earned_total = self.known_account_stage1_tradable_used(player.player_id, data)
-            out.tradable_lifetime_limit = MATERIAL_REWARD_TRADABLE_LIFETIME_LIMIT
-            out.available_tradable_units = avail_tradable
-            out.batch_tradable_units = batch_tradable
-            out.weekly_phase_active = weekly_phase
-            out.week_starts_at_ms = week_start
-            out.next_week_reset_at_ms = next_week
-            out.earned_this_week = earned_week
-            out.weekly_limit = pool_cap
-        else:
-            weekly_phase = False
+        lifetime = state.lifetime_earned if state.migrated_to_v2 else 0
+        avail_tradable = min(state.available_tradable_units, state.available_units) if state.migrated_to_v2 else 0
+        weekly_phase = lifetime >= MATERIAL_REWARD_LIFETIME_LIMIT
+        earned_week, pool_cap, _ = (
+            resolve_stage2_week_state(state, week_start)
+            if weekly_phase
+            else (0, MATERIAL_REWARD_WEEKLY_LIMIT, False)
+        )
+        out.lifetime_earned = lifetime
+        out.lifetime_limit = MATERIAL_REWARD_LIFETIME_LIMIT
+        out.tradable_earned_total = self.known_account_stage1_tradable_used(player.player_id, data)
+        out.tradable_lifetime_limit = MATERIAL_REWARD_TRADABLE_LIFETIME_LIMIT
+        out.available_tradable_units = avail_tradable
+        out.batch_tradable_units = min(out.batch_units, avail_tradable)
+        out.weekly_phase_active = weekly_phase
+        out.week_starts_at_ms = week_start
+        out.next_week_reset_at_ms = next_week
+        out.earned_this_week = earned_week
+        out.weekly_limit = pool_cap
 
-        self._fill_material_display(data, CRAFTING_MATERIAL_ID, 0, out.crafting_material)
-        self._fill_material_display(data, self._enhancement_stone_id(), 0, out.enhancement_stone)
-        if weekly_phase:
-            talisman_row = self.tables["Item"].get(REFINE_TALISMAN_ID)
-            if talisman_row is not None and not talisman_row.equip_kind and not talisman_row.battle_usable:
-                self._fill_material_display(data, REFINE_TALISMAN_ID, 0, out.refine_talisman)
+        for config_id, shown in (
+            (CRAFTING_MATERIAL_ID, out.crafting_material),
+            (self._enhancement_stone_id(), out.enhancement_stone),
+            (REFINE_TALISMAN_ID, out.refine_talisman),
+        ):
+            if not self._valid_material(config_id, 1):
+                return INVALID_DATA
+            self._fill_material_display(data, config_id, 0, shown)
         writable = self._writable_error(player)
         out.can_claim = out.batch_units > 0 and writable == 0 and state.revision < _MAX_UINT64
         if out.batch_units == 0:
-            if state.migrated_to_v2:
-                out.unavailable_reason = (
-                    "完成主要战斗可获得材料自选份数（每周一 05:00 +150 滚存蓄水，最多存 4 周至 600 份，全绑定自用；支持百炼石/天工淬灵符自选）。"
-                    if weekly_phase else
-                    "完成主要战斗可获得首套材料自选份数（首套总池660份，全绑定自用，无每日限制）。"
-                )
-            else:
-                out.unavailable_reason = "完成主要战斗可获得材料自选份数，每日最多20份。"
+            out.unavailable_reason = encode(_TEXT_REWARD_WEEKLY if weekly_phase else _TEXT_REWARD_STARTER_POOL)
         elif writable == EQUIP_IN_BATTLE:
-            out.unavailable_reason = "战斗中暂不能领取，请在结算完成后重试。"
+            out.unavailable_reason = encode(_TEXT_REWARD_IN_BATTLE)
         elif writable or not out.can_claim:
-            out.unavailable_reason = "当前状态暂不能领取，请稍后重试。"
+            out.unavailable_reason = encode(_TEXT_REWARD_UNAVAILABLE)
         return 0
 
     def get_material_reward(self, _world, player, _route, _request):
@@ -2343,12 +2218,8 @@ class SceneEquipCraft:
         total = request.crafting_material_count + request.enhancement_stone_count + talisman_count
         if total == 0 or total != response.snapshot.batch_units:
             return reject(INVALID)
-        if talisman_count > 0:
-            if not response.snapshot.weekly_phase_active:
-                return reject(INVALID)
-            talisman_row = self.tables["Item"].get(REFINE_TALISMAN_ID)
-            if talisman_row is None or talisman_row.equip_kind or talisman_row.battle_usable:
-                return reject(INVALID_DATA)
+        if talisman_count > 0 and not response.snapshot.weekly_phase_active:
+            return reject(INVALID)
         if writable_err := self._writable_error(player):
             return reject(writable_err)
         if state.revision == _MAX_UINT64:

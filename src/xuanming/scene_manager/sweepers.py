@@ -4,6 +4,9 @@
 - ``IdleInstanceSweeper`` -> ``instance_lifecycle.go``（mirror 30s vs instance 300s，Lua CAS 绝不误拆有人副本）；
 - ``TeardownJobSweeper`` -> ``scene_teardown_job.go``（按租期接手 pending 拆除任务并幂等重试至 finish）；
 - ``DeadNodeSweeper`` -> ``reentry_barrier.go`` + ``load_reporter.go``（20s 再入屏障后清理死节点孤儿副本，保留大世界频道）。
+
+三个循环都只在领导者上做事（``service.is_leader()``）。换主重叠时两个副本会同时动手一小会儿，靠每次写各自的条件兜住：
+认领按属主与令牌核对，死节点收尾另核任务身份。
 """
 
 from __future__ import annotations
@@ -106,6 +109,8 @@ class IdleInstanceSweeper:
                 return
             except asyncio.TimeoutError:
                 pass
+            if not self.service.is_leader():
+                continue
             try:
                 await self.sweep_once()
             except Exception as exc:
@@ -135,6 +140,8 @@ class TeardownJobSweeper:
         batch = max(1, int(self.config.teardown_sweep_batch))
 
         due = await self.control_store.list_due_teardown_jobs(target_zone, now_sec - lease_sec, batch)
+        self.service.metrics.set("scene_teardown_oldest_pending_seconds", max(
+            (now_sec - int(claimed_at) for _, claimed_at in due), default=0), zone_id=target_zone)
         finished = 0
         for scene_str, claimed_at in due:
             if not scene_str.isascii() or not scene_str.isdigit():
@@ -173,6 +180,8 @@ class TeardownJobSweeper:
                 return
             except asyncio.TimeoutError:
                 pass
+            if not self.service.is_leader():
+                continue
             try:
                 await self.sweep_once()
             except Exception as exc:
@@ -198,37 +207,48 @@ class DeadNodeSweeper:
         self._clock_ms = clock_ms or service._clock_ms
         self._retry_since_ms: dict[str, int] = {}
 
-    async def _withdraw_if_instance_back(self, task: DeadNodeReconcileTask) -> str:
-        """检查判死实例是否已重新注册；返回 'cancelled' / 'unknown' / 'not_back'。"""
+    async def _withdraw_if_instance_back(self, task: DeadNodeReconcileTask, *, from_etcd: bool = False) -> str:
+        """检查判死实例是否已重新注册；返回 'cancelled' / 'unknown' / 'not_back'。
+
+        缺省看本副本的镜像；``from_etcd`` 时对 etcd 现读，读不到就是 'unknown'、本轮不动手。
+        """
         try:
-            nodes = await self.node_registry.list_scene_nodes(task.zone_id)
+            if from_etcd:
+                instances = [e.instance for e in await self.node_registry.read_own_zone() if e.node_id == task.node_id]
+            else:
+                instances = [
+                    str(info.node_uuid) for info in await self.node_registry.list_scene_nodes(task.zone_id)
+                    if str(info.node_id) == task.node_id
+                ]
         except Exception as exc:
             logger.error(
                 "dead node cleanup paused: registry read failed zone=%d node=%s error=%s",
                 task.zone_id, task.node_id, exc,
             )
             return "unknown"
-        for info in nodes:
-            if str(info.node_id) != task.node_id or not getattr(info, "node_uuid", ""):
-                continue
+        for instance in filter(None, instances):
             try:
                 verdict = await self.control_store.withdraw_dead_node_for_returning_instance(
-                    task.zone_id, task.node_id, str(info.node_uuid),
+                    task.zone_id, task.node_id, instance,
                 )
             except Exception as exc:
                 logger.error(
                     "dead node cleanup paused: withdraw check failed zone=%d node=%s uuid=%s error=%s",
-                    task.zone_id, task.node_id, info.node_uuid, exc,
+                    task.zone_id, task.node_id, instance, exc,
                 )
                 return "unknown"
             if verdict == 1:
                 self._retry_since_ms.pop(task.member, None)
+                self._count(task, "instance_back")
                 logger.info(
                     "dead node cleanup cancelled: returning instance re-registered zone=%d node=%s uuid=%s",
-                    task.zone_id, task.node_id, info.node_uuid,
+                    task.zone_id, task.node_id, instance,
                 )
                 return "cancelled"
         return "not_back"
+
+    def _count(self, task: DeadNodeReconcileTask, outcome: str) -> None:
+        self.service.metrics.inc("dead_node_reconcile_total", zone_id=task.zone_id, outcome=outcome)
 
     async def _reentry_barrier_blocks(self, zone_id: int, node_id: str) -> bool:
         barrier_sec = self.config.reentry_barrier_sec
@@ -293,6 +313,7 @@ class DeadNodeSweeper:
 
             if withdrawn:
                 self._retry_since_ms.pop(task.member, None)
+                self._count(task, "instance_back")
                 logger.info(
                     "dead node cleanup stopped mid-pass: task withdrawn zone=%d node=%s scene=%d",
                     task.zone_id, task.node_id, scene_id,
@@ -322,11 +343,13 @@ class DeadNodeSweeper:
                 )
                 if finished:
                     self._retry_since_ms.pop(task.member, None)
+                    self._count(task, "abandoned")
                     logger.error(
                         "dead node cleanup abandoned after give-up deadline zone=%d node=%s failed=%d",
                         task.zone_id, task.node_id, len(failed),
                     )
                 return finished
+            self._count(task, "retry")
             return False
 
         finished = await self.control_store.finish_dead_node_reconcile(
@@ -334,6 +357,7 @@ class DeadNodeSweeper:
         )
         if finished:
             self._retry_since_ms.pop(task.member, None)
+            self._count(task, "completed")
             logger.info(
                 "dead node cleanup finished zone=%d node=%s destroyed=%d world_skipped=%d stale=%d",
                 task.zone_id, task.node_id, destroyed, skipped_world, stale,
@@ -367,9 +391,17 @@ class DeadNodeSweeper:
             if await self._reentry_barrier_blocks(task.zone_id, task.node_id):
                 continue
 
-            # 3. 动手销毁孤儿副本并清理死节点计数
+            # 3. 动手之前对 etcd 现读一次：镜像停住期间按原实例登记回来的节点，它名下的副本都是活的
+            status = await self._withdraw_if_instance_back(task, from_etcd=True)
+            if status == "cancelled":
+                done += 1
+            if status != "not_back":
+                continue
+
+            # 4. 动手销毁孤儿副本并清理死节点计数
             if await self._reconcile_task(task):
                 done += 1
+        self.service.metrics.set("dead_node_reconcile_pending", len(tasks) - done, zone_id=target_zone)
         return done
 
     async def run(self, stop: asyncio.Event) -> None:
@@ -387,6 +419,8 @@ class DeadNodeSweeper:
                 return
             except asyncio.TimeoutError:
                 pass
+            if not self.service.is_leader():
+                continue
             try:
                 await self.sweep_once()
             except Exception as exc:

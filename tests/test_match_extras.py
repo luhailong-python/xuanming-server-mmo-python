@@ -9,6 +9,7 @@ import re
 import time
 import uuid
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
 
 import grpc
@@ -41,7 +42,7 @@ from xuanming.match import (
     SpectateManager,
     StaticBattleNodeResolver,
     TeamGrpcService,
-    apply_battle_result,
+    apply_rated_result,
 )
 from xuanming.match.battle_scripts import (
     MAX_BATTLE_SCRIPTS_PER_PLAYER,
@@ -59,8 +60,6 @@ from xuanming.match.battle_scripts import (
 from xuanming.match.config import OPS_CALLER_SECRET_ENV, RANK_PRODUCER_SECRET_ENV
 from xuanming.match.errors import (
     BattleOutcomeOriginalError,
-    ERR_INVALID_PARAMETER,
-    ERR_MATCH_BATTLE_REPORT_NOT_FOUND,
     ERR_MATCH_BATTLE_SCRIPT_INVALID,
     ERR_MATCH_BATTLE_SCRIPT_LOADOUT_INVALID,
     ERR_MATCH_BATTLE_SCRIPT_NOT_APPROVED,
@@ -76,13 +75,14 @@ from xuanming.match.model import MODE_1V1, MODE_PVE_SOLO, MODE_PVE_TEAM, MODE_PV
 from xuanming.match.ranked import (
     DEFAULT_CHARACTER_PRESET_ID,
     DEFAULT_PET_PRESET_ID,
-    RANKED_MATCH_RATING_CONFIRMED,
     RANKED_REWARD_AVATAR_PATTERN,
     RANKED_SEASON_CLOSED,
     RANKED_SEASON_SETTLING,
     RANKED_TIER_QINGFENG,
     RANKED_TIER_UNSPECIFIED,
     RANKED_TIER_YUNZHANG,
+    ROLLOVER_ADMISSION_STOPPED,
+    ROLLOVER_DONE,
 )
 from xuanming.match.rating import (
     DEFAULT_RATING_CENTI,
@@ -97,6 +97,8 @@ from xuanming.match.sql_store import REQUIRED_TABLES
 from xuanming.protocol import Protocol
 from xuanming.rank import MemoryRankStore, RankService
 from xuanming.settings import Settings
+
+from ranked_kit import ranked_event, rating_of, set_rating, settle
 
 BATTLE_SECRET = b"battle-outcome-secret-32-bytes-!!"
 SCENE_SECRET = b"scene-directory-secret-32-bytes-!"
@@ -550,23 +552,23 @@ def test_elo_rating_idempotency_and_rank_outbox_publisher_e2e():
 
             # 1) 非计分模式（PVE_SOLO）忽略
             pve_ev = _build_battle_result_event(p, battle_id=5001, mode=MODE_PVE_SOLO, outcome=1, team_a=[1001], team_b=[1002])
-            res_pve = await apply_battle_result(store, p, pve_ev)
+            res_pve = await apply_rated_result(store, p, pve_ev)
             assert res_pve.outcome == RATING_OUTCOME_IGNORED
 
             # 2) 首场 1v1 计分局：1001 胜 1002 -> 等分 150000 变化 +1600 / -1600
             ev1 = _build_battle_result_event(
                 p, battle_id=6401, mode=MODE_1V1, outcome=1, team_a=[1001], team_b=[1002], finished_at_ms=clock()
             )
-            r1 = await apply_battle_result(store, p, ev1)
+            r1 = await apply_rated_result(store, p, ev1)
             assert r1.outcome == RATING_OUTCOME_APPLIED and r1.source_cursor == 1
-            assert (await store.get_rating(1001, MODE_1V1))[0] == DEFAULT_RATING_CENTI + 1600
-            assert (await store.get_rating(1002, MODE_1V1))[0] == DEFAULT_RATING_CENTI - 1600
-            assert (await store.get_rating(1001, MODE_1V1))[1] == 1  # games = score_version
+            assert (await rating_of(store, 1001, MODE_1V1))[0] == DEFAULT_RATING_CENTI + 1600
+            assert (await rating_of(store, 1002, MODE_1V1))[0] == DEFAULT_RATING_CENTI - 1600
+            assert (await rating_of(store, 1001, MODE_1V1))[1] == 1  # games = score_version
 
             # 同 battle_id 同载荷幂等重放 -> duplicate，不重复加分也不追加 outbox
-            r1_dup = await apply_battle_result(store, p, ev1)
+            r1_dup = await apply_rated_result(store, p, ev1)
             assert r1_dup.outcome == RATING_OUTCOME_DUPLICATE
-            assert (await store.get_rating(1001, MODE_1V1))[0] == DEFAULT_RATING_CENTI + 1600
+            assert (await rating_of(store, 1001, MODE_1V1))[0] == DEFAULT_RATING_CENTI + 1600
 
             # 同 battle_id 篡改载荷 -> 抛 BattleOutcomeOriginalError
             ev1_tampered = _build_battle_result_event(
@@ -574,7 +576,7 @@ def test_elo_rating_idempotency_and_rank_outbox_publisher_e2e():
                 side_a_alive=False, side_b_alive=True, finished_at_ms=clock(),
             )
             with pytest.raises(BattleOutcomeOriginalError):
-                await apply_battle_result(store, p, ev1_tampered)
+                await apply_rated_result(store, p, ev1_tampered)
 
             # 3) RankOutboxPublisher 投递至真实 Python RankService（OpenRankGeneration + SubmitRankScores）
             st1 = await publisher.run_once()
@@ -600,12 +602,12 @@ def test_elo_rating_idempotency_and_rank_outbox_publisher_e2e():
                 p, battle_id=6465, mode=MODE_1V1, outcome=2, team_a=[1001], team_b=[1002],
                 side_a_alive=True, side_b_alive=True, finished_at_ms=clock(),
             )
-            r2 = await apply_battle_result(store, p, ev2)
+            r2 = await apply_rated_result(store, p, ev2)
             assert r2.outcome == RATING_OUTCOME_APPLIED
             assert r2.shard == rank_source_shard(6401) and r2.source_cursor == 2
             # 1001 原分更高，平局小幅扣分，1002 小幅涨分
-            score_1001_after = (await store.get_rating(1001, MODE_1V1))[0]
-            score_1002_after = (await store.get_rating(1002, MODE_1V1))[0]
+            score_1001_after = (await rating_of(store, 1001, MODE_1V1))[0]
+            score_1002_after = (await rating_of(store, 1002, MODE_1V1))[0]
             assert score_1001_after < 151_600 and score_1002_after > 148_400
 
             st2 = await publisher.run_once()
@@ -613,15 +615,11 @@ def test_elo_rating_idempotency_and_rank_outbox_publisher_e2e():
 
             # 5) 模拟本地游标回退后幂等重投：RankService 返回 duplicated=True 且 committed_cursor=2，本地游标安全追平
             shard_key = (1, MODE_1V1, rank_source_shard(6401))
-            src = store._state.rank_sources[shard_key]
-            store._state.rank_sources[shard_key] = type(src)(
-                source_epoch=src.source_epoch, mode=src.mode, shard=src.shard,
-                produced_cursor=src.produced_cursor, committed_cursor=0,
-                board_id=src.board_id, stopped=src.stopped,
-            )
+            sources = store._state.rows["match_rank_source"]
+            sources[shard_key].committed_cursor = 0
             st_replay = await publisher.run_once()
             assert st_replay.batches_duplicated == 1 and st_replay.errors == 0
-            assert store._state.rank_sources[shard_key].committed_cursor == 2
+            assert store._state.rows["match_rank_source"][shard_key].committed_cursor == 2
 
             page_resp2 = await _call(
                 rank_client, p, page_path, page_req, "rankpb.GetRankPageResponse", metadata=md(1001, page_path)
@@ -639,6 +637,7 @@ def test_ranked_v1_profile_presets_cosmetics_battle_result_and_team_confirm():
         async with _extras_harness() as h:
             p, c, md, clock = h["protocol"], h["client"], h["gate_md"], h["clock"]
             ranked: RankedManager = h["ranked"]
+            rule_version = ranked.rule.rule_version
             store: MemoryMatchStore = h["store"]
 
             prof_path = "/match.MatchService/GetRankedProfile"
@@ -646,14 +645,14 @@ def test_ranked_v1_profile_presets_cosmetics_battle_result_and_team_confirm():
             cos_path = "/match.MatchService/UpdateRankedCosmetic"
             res_path = "/match.MatchService/GetRankedBattleResult"
 
-            # 1) GetRankedProfile：默认 S1 赛季 + 6 套正式预设 + 默认 101/203 + 未亮段
+            # 1) GetRankedProfile：默认 S1 赛季 + 6 套正式预设 + 默认 101/201 + 未亮段
             prof = await _call(
                 c, p, prof_path, p.message("match.GetRankedProfileRequest"),
                 "match.GetRankedProfileResponse", metadata=md(1001, prof_path),
             )
             assert prof.error_message.id == 0
             assert prof.current_season.season_id == 1 and prof.current_season.season_key == "s1"
-            assert prof.current_season.rule_version == 2 and prof.current_season.battle_config_id == 5
+            assert prof.current_season.rule_version == rule_version and prof.current_season.battle_config_id == 5
             assert prof.current_season.wait_prompt_seconds == 120
             assert (
                 prof.current_season.spread_tier1_points,
@@ -668,7 +667,7 @@ def test_ranked_v1_profile_presets_cosmetics_battle_result_and_team_confirm():
             # 2) SaveRankedPreset 边界校验与成功落库
             r_bad_preset = await _call(
                 c, p, save_path,
-                p.message("match.SaveRankedPresetRequest", character_preset_id=999, pet_preset_id=201, rule_version=2),
+                p.message("match.SaveRankedPresetRequest", character_preset_id=999, pet_preset_id=201, rule_version=rule_version),
                 "match.SaveRankedPresetResponse", metadata=md(1001, save_path),
             )
             assert r_bad_preset.error_message.id == ERR_MATCH_RANKED_PRESET_INVALID
@@ -682,7 +681,7 @@ def test_ranked_v1_profile_presets_cosmetics_battle_result_and_team_confirm():
 
             r_saved = await _call(
                 c, p, save_path,
-                p.message("match.SaveRankedPresetRequest", character_preset_id=102, pet_preset_id=201, rule_version=2),
+                p.message("match.SaveRankedPresetRequest", character_preset_id=102, pet_preset_id=201, rule_version=rule_version),
                 "match.SaveRankedPresetResponse", metadata=md(1001, save_path),
             )
             assert r_saved.error_message.id == 0
@@ -694,38 +693,30 @@ def test_ranked_v1_profile_presets_cosmetics_battle_result_and_team_confirm():
             r_cos_bad = await _call(
                 c, p, cos_path, bad_cos, "match.UpdateRankedCosmeticResponse", metadata=md(1001, cos_path),
             )
-            assert r_cos_bad.error_message.id == ERR_INVALID_PARAMETER
+            assert r_cos_bad.error_message.id == ERR_MATCH_RANKED_PRESET_INVALID
 
-            # 无战绩时 GetRankedBattleResult 回 NOT_FOUND
+            # 无战绩时 GetRankedBattleResult 回成功、不带摘要
             r_no_res = await _call(
                 c, p, res_path, p.message("match.GetRankedBattleResultRequest", battle_id=0),
                 "match.GetRankedBattleResultResponse", metadata=md(1001, res_path),
             )
-            assert r_no_res.error_message.id == ERR_MATCH_BATTLE_REPORT_NOT_FOUND
+            assert r_no_res.error_message.id == 0 and not r_no_res.HasField("result")
 
             # 4) 落账 4 场有效排位：首场亮段、跨 160000 进云章、第 4 场解锁头像纹样且保持最高段位云章
+            season = await ranked.ensure_current_season()
             matches = [
-                (8001, 150_000, 151_600, 1),
-                (8002, 151_600, 156_000, 1),
-                (8003, 156_000, 161_000, 1),  # 进云章 (V2 >= 160000)
-                (8004, 161_000, 154_000, 2),  # 回青锋 (V2 >= 152000)，但 peak_tier 保留云章 + 解锁 4 场头像纹样
+                (8001, 150_000, 1),
+                (8002, 151_600, 1),
+                (8003, 159_900, 1),  # 进云章 (V2 >= 160000)
+                (8004, 154_000, 2),  # 回青锋 (V2 >= 152000)，但 peak_tier 保留云章 + 解锁 4 场头像纹样
             ]
-            for bid, before, after, outcome in matches:
+            for bid, before, outcome in matches:
                 clock.advance(1000)
-                await ranked.record_battle_settlement(
-                    battle_id=bid, player_id=1001, season_id=1, team_size=1,
-                    status=RANKED_MATCH_RATING_CONFIRMED, outcome=outcome, player_team_index=0,
-                    total_rounds=6, participated=True, fled=False,
-                    rating_before_centi=before, rating_after_centi=after,
-                    character_preset_id=102, pet_preset_id=201,
-                )
+                await set_rating(store, 1001, before)
+                ranked_ev = ranked_event(p, season, bid, [1001], [1002], outcome, stamp=clock())
+                await settle(store, p, ranked_ev)
             # 幂等重放第 4 场：不重复累加场次
-            await ranked.record_battle_settlement(
-                battle_id=8004, player_id=1001, season_id=1, team_size=1,
-                status=RANKED_MATCH_RATING_CONFIRMED, outcome=2, player_team_index=0,
-                total_rounds=6, participated=True, fled=False,
-                rating_before_centi=155_600, rating_after_centi=154_000,
-            )
+            await settle(store, p, ranked_ev)
 
             # GetRankedBattleResult（指定 battle_id=8001 与最新 battle_id=0）
             r_b1 = await _call(
@@ -753,13 +744,12 @@ def test_ranked_v1_profile_presets_cosmetics_battle_result_and_team_confirm():
             assert r_cos_ok.loadout.equipped_avatar_pattern_code == "s1_avatar_pattern"
 
             # 再查 GetRankedProfile（含往季记录）验证进度、最高段位、权益与佩戴均持久
-            await store.upsert_ranked_season(
+            await store.run_row_tx(lambda tx: tx.put(
                 RankedSeasonRow(
-                    season_id=0, season_key="s0", season_name="季前测试", rank_generation=1,
-                    source_epoch=1, rule_version=1, state=RANKED_SEASON_CLOSED, rollover_stage=8,
-                    start_ms=1000, end_ms=2000,
-                )
-            )
+                    season_id=0, season_key="s0", rank_generation=1, source_epoch=1, rule_version=1,
+                    state=RANKED_SEASON_CLOSED, rollover_stage=ROLLOVER_DONE, start_ms=1000, end_ms=2000,
+                ),
+            ))
             prof2 = await _call(
                 c, p, prof_path, p.message("match.GetRankedProfileRequest", include_history=True),
                 "match.GetRankedProfileResponse", metadata=md(1001, prof_path),
@@ -782,7 +772,7 @@ def test_ranked_v1_profile_presets_cosmetics_battle_result_and_team_confirm():
             # 无队成员确认被拒
             r_noteam = await _call(
                 c, p, confirm_path,
-                p.message("teampb.ConfirmRankedPresetRequest", expected_team_id=1, character_preset_id=101, pet_preset_id=203, rule_version=2, request_id=str(uuid.uuid4())),
+                p.message("teampb.ConfirmRankedPresetRequest", expected_team_id=1, character_preset_id=101, pet_preset_id=203, rule_version=rule_version, request_id=str(uuid.uuid4())),
                 "teampb.TeamResponse", metadata=md(1001, confirm_path),
             )
             assert r_noteam.error_message.id == ERR_TEAM_NO_TEAM
@@ -796,7 +786,7 @@ def test_ranked_v1_profile_presets_cosmetics_battle_result_and_team_confirm():
             # 非法预设 / 规则版本不符拒绝
             r_bad_tp = await _call(
                 c, p, confirm_path,
-                p.message("teampb.ConfirmRankedPresetRequest", expected_team_id=tid, character_preset_id=101, pet_preset_id=999, rule_version=2, request_id=str(uuid.uuid4())),
+                p.message("teampb.ConfirmRankedPresetRequest", expected_team_id=tid, character_preset_id=101, pet_preset_id=999, rule_version=rule_version, request_id=str(uuid.uuid4())),
                 "teampb.TeamResponse", metadata=md(1001, confirm_path),
             )
             assert r_bad_tp.error_message.id == ERR_TEAM_RANKED_PRESET_INVALID
@@ -812,15 +802,15 @@ def test_ranked_v1_profile_presets_cosmetics_battle_result_and_team_confirm():
             c1_req_id = str(uuid.uuid4())
             r_c1 = await _call(
                 c, p, confirm_path,
-                p.message("teampb.ConfirmRankedPresetRequest", expected_team_id=tid, character_preset_id=102, pet_preset_id=201, rule_version=2, request_id=c1_req_id),
+                p.message("teampb.ConfirmRankedPresetRequest", expected_team_id=tid, character_preset_id=102, pet_preset_id=201, rule_version=rule_version, request_id=c1_req_id),
                 "teampb.TeamResponse", metadata=md(1001, confirm_path),
             )
             assert r_c1.error_message.id == 0 and r_c1.team.ranked_presets_all_confirmed is False
-            assert r_c1.team.ranked_season_id == 1 and r_c1.team.ranked_rule_version == 2
+            assert r_c1.team.ranked_rule_version == rule_version
 
             r_c2 = await _call(
                 c, p, confirm_path,
-                p.message("teampb.ConfirmRankedPresetRequest", expected_team_id=tid, character_preset_id=103, pet_preset_id=203, rule_version=2, request_id=str(uuid.uuid4())),
+                p.message("teampb.ConfirmRankedPresetRequest", expected_team_id=tid, character_preset_id=103, pet_preset_id=203, rule_version=rule_version, request_id=str(uuid.uuid4())),
                 "teampb.TeamResponse", metadata=md(1002, confirm_path),
             )
             assert r_c2.error_message.id == 0 and r_c2.team.ranked_presets_all_confirmed is True
@@ -837,19 +827,15 @@ def test_ranked_v1_profile_presets_cosmetics_battle_result_and_team_confirm():
             assert r_kicked.error_message.id == 0 and r_kicked.team.ranked_presets_all_confirmed is False
             assert r_kicked.team.members[0].ranked_preset_confirmed is False
 
-            # 赛季进入 SETTLING 态时，SaveRankedPreset 与 ConfirmRankedPreset 均返回 SETTLING
-            s1 = await store.get_active_ranked_season()
-            await store.upsert_ranked_season(
-                RankedSeasonRow(
-                    season_id=s1.season_id, season_key=s1.season_key, season_name=s1.season_name,
-                    rank_generation=s1.rank_generation, source_epoch=s1.source_epoch,
-                    rule_version=s1.rule_version, state=RANKED_SEASON_SETTLING, rollover_stage=1,
-                    start_ms=s1.start_ms, end_ms=s1.end_ms,
-                )
-            )
+            # 赛季进入 SETTLING 态时，SaveRankedPreset 返回 SETTLING
+            await store.run_row_tx(lambda tx: tx.put(
+                replace(season, state=RANKED_SEASON_SETTLING, rollover_stage=ROLLOVER_ADMISSION_STOPPED)
+            ))
             r_settle = await _call(
                 c, p, save_path,
-                p.message("match.SaveRankedPresetRequest", character_preset_id=101, pet_preset_id=203, rule_version=1),
+                p.message(
+                    "match.SaveRankedPresetRequest", character_preset_id=101, pet_preset_id=203, rule_version=rule_version,
+                ),
                 "match.SaveRankedPresetResponse", metadata=md(1001, save_path),
             )
             assert r_settle.error_message.id == ERR_MATCH_RANKED_SEASON_SETTLING

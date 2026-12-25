@@ -14,10 +14,18 @@ GZIP_CODEC = 1
 MAX_RAW_BYTES = 1 << 20
 MAX_PAYLOAD_BYTES = 512 << 10
 RECORD_BUDGET_BYTES = MAX_RAW_BYTES - (16 << 10)
+# 只供引擎判定的单位字段：装备概率、修炼、法宝与用量计数，任何视角都不下发（对照 C++ `StripEngineOnlyState`）。
+ENGINE_ONLY_ACTOR_FIELDS = (
+    "combat", "ability_use_counts", "round_effect_usage", "equipment_effects", "pet_cultivation",
+    "artifact_states", "season_seal_state", "entry_max_health", "entry_max_mana",
+)
+# 只给本人与本人宝宝：冷却、被动清单与技能等级是配装强度。
+OWNER_ONLY_ACTOR_FIELDS = ("skill_cooldown_rounds", "runtime_skills", "skill_ranks")
 
 
 def _strip_live(state: Message) -> None:
     state.ClearField("action_deadline_ms")
+    state.ClearField("action_window_start_ms")
     state.ClearField("pending_actor_ids")
     state.ClearField("self_items")
     state.ClearField("surrender_vote")
@@ -27,10 +35,8 @@ def _strip_live(state: Message) -> None:
         if field_name in state.DESCRIPTOR.fields_by_name:
             state.ClearField(field_name)
     for actor in state.actors:
-        actor.ClearField("combat")
-        actor.ClearField("skill_cooldown_rounds")
-        actor.ClearField("support_effects")
-        actor.ClearField("season_seal_state")
+        for field_name in (*ENGINE_ONLY_ACTOR_FIELDS, *OWNER_ONLY_ACTOR_FIELDS, "support_effects"):
+            actor.ClearField(field_name)
 
 
 class BattleReplayRecorder:

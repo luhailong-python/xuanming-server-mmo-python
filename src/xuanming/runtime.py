@@ -6,19 +6,22 @@ import time
 import uuid
 from contextlib import AsyncExitStack
 
-from .cluster import BATTLE, GATE, LOGIN, SCENE, EtcdDirectory, KafkaCommands, LocalDirectory
+from .cluster import BATTLE, COMMANDS_CONSUMED, GATE, LOGIN, SCENE, EtcdDirectory, KafkaCommands, LocalDirectory
 from .data import ConfigTables, PlayerRowCodec, StoreRejected, StoreUnavailable, create_player_store
 from .data.id_segments import IdSegments
 from .data.navigation import load_navigation
 from .grpc_runtime import GrpcClient, GrpcUnavailable, gate_signing_key, serve_grpc, sign_service_call
 from .kill_switch import EtcdKillSwitch, KillSwitch
+from .metrics import on_scrape
 from .match_client import MatchClient
 from .node_link import GateLinks, SceneLinks
+from .nodes.appearance_directory_sync import AppearanceDirectorySync
 from .nodes.battle import BattleNode
 from .nodes.battle_agones import BattleAgones
 from .nodes.battle_tcp import BattleClients
 from .nodes.battle_settlement import BattleSettlement
 from .nodes.gate import GateNode, RouterForwarder
+from .nodes.gate_scene_loss import GateSceneLoss
 from .nodes.gate_spectate import GateSpectate
 from .nodes.monopoly import Monopoly
 from .nodes.player_inbox import BATTLE as INBOX_BATTLE, InboxPeer, LocalInbox, SceneInbox
@@ -30,19 +33,24 @@ from .nodes.scene_afk_pass import SceneAfkPass
 from .nodes.scene_appearance import SceneAppearance
 from .nodes.scene_assets import SceneAssets
 from .nodes.scene_attributes import SceneAttributes, initialize_attribute_schemes
+from .nodes.scene_audit_snapshot import SceneAuditSnapshots
 from .nodes.scene_battle import SceneBattle
 from .nodes.scene_connection_hold import afk_pass_key
 from .nodes.scene_equip_craft import SceneEquipCraft
 from .nodes.scene_equip_loadout import SceneEquipLoadout
 from .nodes.scene_festival_beast import SceneFestivalBeast
 from .nodes.scene_gm_commands import SceneGmCommands
+from .nodes.scene_identity import SceneIdentityGuard
 from .nodes.scene_jianghu import SceneJianghu
 from .nodes.scene_landing import SceneLanding
-from .nodes.scene_mail_outbox import MailSender, SceneMailOutbox
+from .nodes.scene_cosmetic_gift import CosmeticGiftRemote, SceneCosmeticGifts
+from .nodes.scene_mail_outbox import DiscoveredClient, MailSender, SceneMailOutbox
 from .nodes.scene_merchant import SceneMerchant, redis_key
 from .nodes.scene_mission import Missions
+from .nodes.scene_ownership import SceneOwnership
 from .nodes.scene_pets import ScenePets
 from .nodes.scene_planned_drain import budget_from_env, planned_drain
+from .nodes.scene_ranked_presets import ranked_table_problem
 from .nodes.scene_rename import SceneRename
 from .nodes.scene_rewarded_ad import SceneRewardedAd
 from .nodes.scene_season import SceneSeason
@@ -56,7 +64,8 @@ from .nodes.scene_travel import create_scene_travel
 from .nodes.scene_trial_journal import SceneTrialJournal
 from .protocol import Protocol
 from .settings import Settings, secret
-from .transport.client_endpoint import ClientEndpointSettings
+from .transport.accept_admission import LISTEN_BACKLOG, admitted_websocket, defer_accept
+from .transport.client_endpoint import ClientEndpointSettings, websocket_url
 
 logger = logging.getLogger(__name__)
 _ADMISSION_OPEN = 1
@@ -90,6 +99,7 @@ class Runtime:
         self._scene_agones = None
         self.battle_info = None
         self.login_info = None
+        self._claimed = None
         self._local_outcomes: dict[int, asyncio.Task] = {}
         self._local_notices: set[asyncio.Task] = set()
         self._kill_switches: dict[str, KillSwitch] = {}
@@ -119,6 +129,7 @@ class Runtime:
                 self.local_services.bind_runtime(
                     local_login=self.local_login, gate=self.gate, scene=self.scene, battle=self.battle,
                 )
+                self._spawn(self.local_services.run_background(), "local-match-driver")
             else:
                 self.directory = EtcdDirectory(self.protocol, self.settings.etcd)
                 self._stack.push_async_callback(self.directory.close)
@@ -127,9 +138,12 @@ class Runtime:
                     generation=self.settings.kafka_generation,
                 )
                 self._stack.push_async_callback(self.kafka.close)
-                node_settings = getattr(self.settings, self.role)
+                kind = {"gate": GATE, "scene": SCENE, "battle": BATTLE, "login": LOGIN}[self.role]
+                self._claimed = self._info(self.role, kind)
+                await self.directory.claim_node_id(self._claimed)
+                # 命令分区按节点号定，占到号才知道该订哪一个。
                 consumes = self.role in ("gate", "scene")
-                await self.kafka.start(self.role if consumes else None, node_settings.node_id)
+                await self.kafka.start(self.role if consumes else None, self._claimed.node_id)
                 await {"gate": self._gate, "scene": self._scene, "battle": self._battle,
                        "login": self._login}[self.role]()
         except BaseException:
@@ -197,6 +211,8 @@ class Runtime:
         self._shutdown_requested.set()
 
     def _info(self, role, kind):
+        if self._claimed is not None:  # 集群模式一个进程只有一种节点，节点号在订阅命令之前就占好了
+            return self._claimed
         options = getattr(self.settings, role)
         return self.protocol.message(
             "NodeInfo", node_id=options.node_id, node_type=kind, zone_id=self.settings.zone_id,
@@ -206,20 +222,31 @@ class Runtime:
             scene_node_type=self.settings.scene_node_type if kind == SCENE else 0,
         )
 
+    def _registered_host(self, options) -> str:
+        """登记给其他节点连的地址：副本各用各的 POD_IP；advertise_host 写的是几个副本共用的服务名。"""
+        pod_ip = "" if self.local else os.environ.get("POD_IP", "").strip()
+        return pod_ip or options.advertise_host or options.host
+
     async def _listen_tcp(self, role, info, handler) -> None:
         options = getattr(self.settings, role)
-        server = await asyncio.start_server(handler, options.host, options.port)
+        server = await asyncio.start_server(handler, options.host, options.port, backlog=LISTEN_BACKLOG)
         self._servers.append(server)
+        if role != "scene":  # 场景的口只有网关来连，连上先由场景说话
+            defer_accept(server.sockets)
         host = options.advertise_host or options.host
         port = server.sockets[0].getsockname()[1]
-        info.endpoint.ip, info.endpoint.port = host, port
-        if options.client_host or options.client_port:
+        info.endpoint.ip, info.endpoint.port = self._registered_host(options), port
+        # 给客户端的地址不跟着换成 Pod IP。
+        if options.client_host or options.client_port or role != "scene" and info.endpoint.ip != host:
             info.client_endpoint.ip = options.client_host or host
             info.client_endpoint.port = options.client_port or port
 
-    async def _listen_websocket(self, role, handler) -> None:
+    async def _listen_websocket(self, role, info, handler, admission) -> None:
         options = getattr(self.settings, role)
+        environ = {} if self.local else os.environ
         if options.websocket_port is None:
+            if environ.get("CLIENT_WS_BASE_URL"):
+                raise ValueError(f"CLIENT_WS_BASE_URL requires websocket_port in [{role}]")
             return
         from websockets.asyncio.server import serve
         from .transport import DEFAULT_GATE_FRAME_SIZE
@@ -227,9 +254,12 @@ class Runtime:
         server = await serve(
             handler, options.host, options.websocket_port,
             max_size=DEFAULT_GATE_FRAME_SIZE + 4, max_queue=128, compression=None,
-            ping_interval=20, ping_timeout=30,
+            ping_interval=20, ping_timeout=30, backlog=LISTEN_BACKLOG,
+            create_connection=admitted_websocket(admission),
         )
         self._websocket_servers.append(server)
+        defer_accept(server.sockets)
+        info.client_ws_url = websocket_url(environ, self._registered_host(options), server.sockets[0].getsockname()[1])
 
     async def _listen_grpc(self, role, info, services, **options) -> None:
         node = getattr(self.settings, role)
@@ -237,7 +267,7 @@ class Runtime:
         server, port = await serve_grpc(self.protocol, address, services,
                                         kill_switch=self._kill_switches.get(info.node_uuid), **options)
         self._stack.push_async_callback(server.stop, 3)
-        info.grpc_endpoint.ip = node.advertise_host or node.host
+        info.grpc_endpoint.ip = self._registered_host(node)
         info.grpc_endpoint.port = port
 
     async def _publish(self, info, load=None) -> None:
@@ -297,7 +327,7 @@ class Runtime:
         gate.scene = links
         self._stack.push_async_callback(gate.close)
         await self._listen_tcp("gate", info, gate.handle_client)
-        await self._listen_websocket("gate", gate.handle_websocket)
+        await self._listen_websocket("gate", info, gate.handle_websocket, gate.admission)
         if self.settings.gate.rpc_port is not None:
             from .nodes.gate_rpc import GateRpcService
 
@@ -310,6 +340,7 @@ class Runtime:
             info.endpoint.port = server.sockets[0].getsockname()[1]
         self._resolve_client_endpoint(info, endpoint)
         if not self.local:
+            self._spawn(GateSceneLoss(gate, links.registered).run(), "gate-scene-loss")
             self._spawn(self.kafka.consume(gate.command), "gate-commands")
             await self.kafka.start_world_chat()
             self._spawn(self.kafka.consume_world_chat(gate.world_chat), "gate-world-chat")
@@ -367,12 +398,16 @@ class Runtime:
         control_redis=None,
         content_guard_call=None,
         password_auth_pool=None,
+        satoken_redis=None,
         environ=None,
     ):
         """装配生产完整版 Login ``ServiceContext``（排队、防沉迷、注销、内容安全与口令认证）。"""
         from .login.account_deletion import AccountDeletionService
-        from .login.anti_addiction import AntiAddictionService, PlayCalendar, RealNameService, SandboxNppaVerifier
+        from .login.anti_addiction import AntiAddictionService, PlayCalendar, RealNameService
+        from .login.auth_providers import AuthProviders
         from .login.directory import DataService
+        from .login.nppa import NppaQuota, SessionLedger, client_from_env
+        from .login.passport import PassportSessionEnforcer
         from .login.password_auth import (
             CompositePasswordProvider,
             DevPasswordProvider,
@@ -405,14 +440,17 @@ class Runtime:
         extra_days = tuple(item.strip() for item in extra_days_raw.split(",") if item.strip())
         platform_raw = env.get("LOGIN_ANTI_ADDICTION_PLATFORM_MANAGED", "").strip()
         platform_managed = frozenset(item.strip() for item in platform_raw.split(",") if item.strip())
-        real_name = RealNameService(login_redis, SandboxNppaVerifier(), data)
+        real_name = RealNameService(login_redis, client_from_env(env), data, quota=NppaQuota(login_redis))
         anti_addiction = AntiAddictionService(
             protocol,
             real_name,
+            SessionLedger(login_redis, config.session_ttl_ms),
             calendar=PlayCalendar(extra_days),
             platform_managed=platform_managed,
         )
-        account_deletion = AccountDeletionService(protocol, data, tokens, locator, publish)
+        providers = AuthProviders.from_env(env, login_redis, satoken_redis=satoken_redis)
+        account_deletion = AccountDeletionService(
+            protocol, data, tokens, locator, publish, providers.apple_revoker, providers.passport_admin)
         password_provider = None
         if password_auth_pool is not None:
             quota = RedisPasswordFailureQuota(queue_redis)
@@ -422,7 +460,7 @@ class Runtime:
                 password_provider = CompositePasswordProvider(production, dev)
             else:
                 password_provider = production
-        return ServiceContext(
+        context = ServiceContext(
             protocol=protocol,
             config=config,
             login_redis=login_redis,
@@ -438,8 +476,13 @@ class Runtime:
             password_provider=password_provider,
             anti_addiction=anti_addiction,
             account_deletion=account_deletion,
+            auth_providers=providers,
             content_guard_call=content_guard_call,
         )
+        if providers.passport_admin is not None:
+            context.passport_sessions = PassportSessionEnforcer(
+                providers.passport_admin, tokens, context.kick_account_players)
+        return context
 
     @staticmethod
     async def _refresh_merged_zones_once(context) -> bool:
@@ -463,6 +506,7 @@ class Runtime:
 
         from .login.caller_auth import CallerVerifier
         from .login.config import LoginConfig
+        from .login.nppa import LoginoutReporter
         from .login.password_auth import open_password_auth_pool
         from .login.service import LoginService
 
@@ -512,6 +556,14 @@ class Runtime:
 
             self._stack.push_async_callback(_close_password_pool)
 
+        satoken_redis = None
+        if satoken_url := os.getenv("LOGIN_SATOKEN_REDIS", "").strip():
+            satoken_redis = Redis.from_url(
+                satoken_url, decode_responses=False, socket_connect_timeout=3, socket_timeout=3,
+            )
+            self._stack.push_async_callback(satoken_redis.aclose)
+            await satoken_redis.ping()
+
         async def publish(gate_node_id, command, key):
             await self.kafka.publish("gate", gate_node_id, command, key=key)
 
@@ -528,12 +580,19 @@ class Runtime:
             control_redis=control_redis,
             content_guard_call=content_guard_call,
             password_auth_pool=password_pool,
+            satoken_redis=satoken_redis,
         )
         self._stack.push_async_callback(context.close)
         await self._refresh_merged_zones_once(context)
         self._spawn(self._refresh_merged_zones_loop(context), "login-merged-zones")
+        self._spawn(context.account_deletion.run_executor(), "account-deletion-executor")
+        watched = context.anti_addiction
+        self._stack.push_async_callback(watched.real_name.verifier.close)
+        self._spawn(
+            LoginoutReporter(watched.real_name.verifier, watched.ledger, watched.real_name.quota).run(), "nppa-reporter")
         service = LoginService(context, CallerVerifier.from_env(), kill_switch=switch)
         await self._listen_grpc("login", info, service.services(), pass_context=True)
+        self._stack.push_async_callback(self.directory.withdraw)  # 停机先撤登记，再停 gRPC
         info.endpoint.CopyFrom(info.grpc_endpoint)
         self.login_info = info
         await self._publish(info)
@@ -653,6 +712,12 @@ class Runtime:
         scene = SceneNode(self.protocol, info, store, PlayerRowCodec(self.protocol), links.emit,
                           emit_many=links.emit_many, tick_interval=self.settings.scene_tick_seconds)
         scene.kill_switch = switch
+        if not self.local:
+            scene.audit_snapshots = SceneAuditSnapshots(
+                self.protocol, info.zone_id, IdSegments.remote(self.protocol, data_service.call, "snapshot"),
+                login=self.settings.audit_snapshot_login, logout=self.settings.audit_snapshot_logout,
+                sample_per_mille=self.settings.audit_snapshot_sample_per_mille,
+            )
         scene.tables = tables
         scene.navigation = load_navigation(tables)
         self.scene = scene
@@ -662,7 +727,9 @@ class Runtime:
         account_secret = b""
         if self.local:
             peer = self.local_inbox = LocalInbox(self.protocol, self.settings.database)
-            scene.create(self.protocol.message("CreateSceneRequest", config_id=1, scene_id=1))
+            # 单进程没有 SceneManager 分配分线：World 表里的图各建一条，场景号就用地图号
+            for row in tables["World"].rows():
+                scene.create(self.protocol.message("CreateSceneRequest", config_id=row.scene_id, scene_id=row.scene_id))
             scene.register("SceneSceneClientPlayer", "EnterScene", scene.local_scene_entry)
             scene.register("SceneSceneClientPlayer", "TravelToZone", scene.local_zone_travel)
             if self.local_services is not None:
@@ -689,9 +756,11 @@ class Runtime:
         scene.team.register()
         self._stack.push_async_callback(scene.team.close)
         scene.battle = SceneBattle(scene, tables, redis=redis, match_call=match_call, terminal_secret=account_secret)
-        methods.update(PrepareBattle=scene.battle.prepare, CancelBattlePrepare=scene.battle.cancel)
+        methods.update(PrepareBattle=scene.battle.prepare, CancelBattlePrepare=scene.battle.cancel,
+                       CaptureGarrisonSnapshot=scene.battle.capture_garrison)
         scene.assets = SceneAssets(
-            scene, tables, allow_gm=self.local and os.getenv("SCENE_RUN_MODE", "") in ("dev", "test"),
+            scene, tables, secrets={"guild": account_secret} if self.local else None,
+            allow_gm=self.local and os.getenv("SCENE_RUN_MODE", "") in ("dev", "test"),
             allocate_item_id=allocate_item_id,
             emit_audit=audit, allocate_tx_id=allocate_tx_id, emit_anomaly=anomaly,
             anomaly_journal_path=(self.settings.anomaly_journal
@@ -704,12 +773,9 @@ class Runtime:
         methods.update(scene.assets.grpc_methods())
         merchant_reader = control_redis = None
         if self.settings.scene_control_redis:
-            from redis.asyncio import Redis
+            from .player_locator.store import open_player_redis
 
-            control_redis = Redis.from_url(
-                self.settings.scene_control_redis, decode_responses=False,
-                socket_connect_timeout=3, socket_timeout=3,
-            )
+            control_redis = open_player_redis(self.settings.scene_control_redis, cluster=self.settings.redis_cluster)
             self._stack.push_async_callback(control_redis.aclose)
 
             async def merchant_reader():
@@ -731,8 +797,19 @@ class Runtime:
         scene.pets.register()
         scene.afk_pass = SceneAfkPass(scene, tables, scene.assets, player_redis=redis)
         scene.afk_pass.register()
-        scene.appearance = SceneAppearance(scene, tables, scene.assets)
+        # 单机模式没有角色目录要同步；收件箱只收战斗结算，送礼一律回服务不可用。
+        appearance_sync = gift_remote = None
+        if not self.local:
+            appearance_sync = AppearanceDirectorySync(self.protocol, data_service.call, account_secret)
+            self._stack.push_async_callback(appearance_sync.close)
+            friend = DiscoveredClient(self.directory, 27)
+            self._stack.push_async_callback(friend.close)
+            gift_remote = CosmeticGiftRemote(self.protocol, friend.call, inbox_client.call, account_secret)
+        scene.appearance = SceneAppearance(scene, tables, scene.assets, directory_sync=appearance_sync,
+                                           gift_send_enabled=self.settings.cosmetic_gift_send_enabled)
         scene.appearance.register()
+        scene.cosmetic_gifts = SceneCosmeticGifts(scene.appearance, gift_remote)
+        scene.cosmetic_gifts.register()
         scene.season = SceneSeason(scene, tables, scene.assets)
         scene.season.register()
         scene.trial_journal = SceneTrialJournal(scene, tables, scene.assets)
@@ -756,7 +833,9 @@ class Runtime:
             )
         scene.skill_craft = SceneSkillCraft(scene, tables, scene.assets)
         scene.skill_craft.register()
-        scene.festival_beast = SceneFestivalBeast(scene, tables, scene.assets)
+        scene.festival_beast = SceneFestivalBeast(
+            scene, tables, scene.assets, match_call=match_call, match_secret=account_secret,
+        )
         scene.festival_beast.register()
         scene.spirit_shop = SceneSpiritShop(scene, tables, scene.assets)
         scene.spirit_shop.register()
@@ -790,6 +869,7 @@ class Runtime:
             content_guard_call=scene_cg_call,
         )
         scene.rename.register()
+        scene.pets.content_guard_call = scene_cg_call
         self._stack.push_async_callback(scene.rename.close)
         scene.gm_commands = SceneGmCommands(scene)
         methods.update(scene.gm_commands.grpc_methods())
@@ -813,17 +893,31 @@ class Runtime:
         def initialize(data):
             if self.local:
                 self.local_login.initialize_role(data)
+            scene.assets.restore_bag(data)
             data.level_component.SetInParent()
             initialize_attribute_schemes(data)
             scene.pets.initialize_on_load(data)
+            scene.appearance.initialize_on_load(data)
             initialize_skill_list(tables, data)
             initialize_base(self.protocol, tables, data)
 
         scene.initialize_player = initialize
+        # 与 C++ scene 同一道启动闸：配表过不了各系统自己的校验就不启动，不能等玩家撞上之后静默拒收。
+        invalid_tables = [type(system).__name__ for system in (
+            scene.assets, merchant, scene.travel_pass, scene.rename, scene.appearance, scene.afk_pass, scene.season,
+            scene.trial_journal, scene.skill_craft, scene.spirit_shop, scene.rewarded_ad, scene.attributes,
+        ) if not system.validate_tables()]
+        if problem := ranked_table_problem(tables):
+            invalid_tables.append(f"RankedPreset ({problem})")
+        if invalid_tables:
+            raise RuntimeError(f"场景配表校验不通过，拒绝启动: {', '.join(invalid_tables)}")
         await self._listen_tcp("scene", info, links.serve)
         await self._listen_grpc("scene", info, {"scene_node.SceneNodeGrpc": methods})
         if not self.local:
             self._spawn(self.kafka.consume(self._scene_command), "scene-commands")
+            self._spawn(SceneOwnership(scene, control_redis or redis, self.directory.identity_confirmed).run(), "scene-ownership")
+            scene.identity_guard = SceneIdentityGuard(scene, redis, self.directory.identity_confirmed)
+            self._spawn(scene.identity_guard.run(), "scene-identity")
         self._spawn(self._scene_loop(), "scene-tick")
         await self._publish(info)
         if not self.local:
@@ -847,8 +941,9 @@ class Runtime:
     async def _scene_command(self, data: bytes) -> None:
         try:
             command = self.protocol.parse("contracts.kafka.SceneCommand", data)
-            if (command.target_scene_id != self.scene.info.node_id
-                    or command.target_instance_id != self.scene.info.node_uuid or not command.payload):
+            own = command.target_scene_id == self.scene.info.node_id
+            COMMANDS_CONSUMED.inc(node_type="scene", topic="scene-cmd", target="own" if own else "foreign")
+            if not own or command.target_instance_id != self.scene.info.node_uuid or not command.payload:
                 return
             if command.event_id == self.protocol.event_ids["ContractsKafkaPlayerLeaseExpiredEvent"]:
                 event = self.protocol.parse("contracts.kafka.PlayerLeaseExpiredEvent", command.payload)
@@ -954,6 +1049,7 @@ class Runtime:
             tables=self._config_tables(),
         )
         battle.kill_switch = switch
+        on_scrape(battle.collect_metrics_text)
         if control is not None:
             control.bind(battle)
         battle.admitting = False
@@ -985,11 +1081,12 @@ class Runtime:
         if self.local:
             self._stack.push_async_callback(self._finish_local_outcomes)
         await self._listen_tcp("battle", info, clients.serve)
-        await self._listen_websocket("battle", clients.serve_websocket)
+        await self._listen_websocket("battle", info, clients.serve_websocket, clients.admission)
         agones_endpoint = await lifecycle.client_endpoint() if endpoint.source == "agones" else None
         self._resolve_client_endpoint(info, endpoint, agones=agones_endpoint)
         battle.host = info.client_endpoint.ip or info.endpoint.ip
         battle.port = info.client_endpoint.port or info.endpoint.port
+        battle.ws_url = info.client_ws_url
         await self._listen_grpc("battle", info, {"BattleNode": {
             "CreateBattle": create_battle, "QueryBattleCreation": query_creation,
             "DestroyBattle": destroy_battle, "AddObserver": battle.add_observer,
@@ -1018,11 +1115,15 @@ class Runtime:
                 self._battle_agones.touch_heartbeat()
 
     async def _battle_admission_loop(self, info, lifecycle) -> None:
+        published = info.admission
         while True:
-            desired = _ADMISSION_OPEN if lifecycle.admitting and self.battle.admitting else _ADMISSION_CLOSED
-            if info.admission != desired:
-                info.admission = desired
-                await self.directory.update(info)
+            info.admission = _ADMISSION_OPEN if lifecycle.admitting and self.battle.admitting else _ADMISSION_CLOSED
+            if info.admission != published:
+                try:
+                    await self.directory.update(info)
+                    published = info.admission
+                except Exception:  # etcd 一时够不着，不能让正在打的战斗跟着节点一起退出
+                    logger.warning("更新 Battle 准入登记失败，稍后重试", exc_info=True)
             await asyncio.sleep(1)
 
     async def _local_commit(self, battle_id) -> None:
@@ -1037,6 +1138,7 @@ class Runtime:
             self.battle.decide_outcome(battle_id, committed=True)
             for settlement in result.settlements:
                 self.scene.inbox.wake(settlement.player_id, INBOX_BATTLE)
+            await self.local_services.commit_battle_outcome(outcome)
         except Exception:
             logger.exception("本地战斗终局保存失败，将保留原件重试 battle_id=%s", battle_id)
         finally:

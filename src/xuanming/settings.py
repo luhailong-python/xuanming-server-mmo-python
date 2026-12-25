@@ -50,6 +50,13 @@ class Settings:
     redis_cluster: bool = False
     scene_control_redis: str = ""
     match: str = ""
+    cosmetic_gift_send_enabled: bool = False  # 本区好友赠礼的发行开关；关着也照常走完已经扣款的单
+    # 进场、离场各拍一份整档供 GM 回看，只影响审计证据；抽样是千分比，按玩家号稳定抽，进场和离场成对。
+    audit_snapshot_login: bool = True
+    audit_snapshot_logout: bool = True
+    audit_snapshot_sample_per_mille: int = 1000
+    # 各进程 /metrics 的监听地址（host:port），键是子命令或 run 的角色名；没写就不开，环境变量 MMORPG_METRICS_PORT 优先
+    metrics_listen_addr: dict = field(default_factory=dict)
     data_service_node: dict = field(default_factory=dict)  # raw [data_service_node], parsed by data_service.config
     router_node: dict = field(default_factory=dict)  # raw [router_node], parsed by client_rpc_router.config
     db_node: dict = field(default_factory=dict)  # raw [db_node], parsed by db.config
@@ -70,6 +77,13 @@ class Settings:
     config_node: dict = field(default_factory=dict)  # raw [config_node], parsed by config_node.node
     satoken_auth_node: dict = field(default_factory=dict)  # raw [satoken_auth_node], parsed by satoken_auth.config
 
+    def __post_init__(self) -> None:
+        # topic 的代号与分区数是寻址契约：写错就拒绝启动，不按猜的值起来，否则命令会发进没人读的分区。
+        for name in ("kafka_generation", "audit_generation", "kafka_partitions"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{name} 必须是正整数，现在是 {value!r}")
+
     @classmethod
     def load(cls, path: Path | None):
         if path is None:
@@ -81,6 +95,8 @@ class Settings:
             if role in values:
                 settings = getattr(defaults, role)
                 merged = {field.name: getattr(settings, field.name) for field in fields(settings)}
+                if values.get("etcd"):
+                    merged["node_id"] = 0  # 登记到 etcd 的节点没写节点号就自动占号；本地模式仍用固定号
                 values[role] = NodeSettings(**(merged | values[role]))
         for name in ("database", "local_player_store", "anomaly_journal"):
             if name in values and values[name] is not None:
@@ -94,13 +110,18 @@ class Settings:
     def validate(self, role: str) -> None:
         if (self.zone_id < 1 or self.release_track not in ("stable", "canary")
                 or self.max_gate_connections < 1 or not 1 <= self.max_battle_connections <= 65535
-                or not 0.01 <= self.scene_tick_seconds <= 1
-                or self.kafka_generation < 1 or self.audit_generation < 1 or self.kafka_partitions < 1):
+                or not 0.01 <= self.scene_tick_seconds <= 1):
             raise ValueError("区服或节点公共配置无效")
+        if not isinstance(self.cosmetic_gift_send_enabled, bool):  # 写成带引号的 "false" 会被当成开
+            raise ValueError("cosmetic_gift_send_enabled 只能是 true 或 false")
+        if (not isinstance(self.audit_snapshot_login, bool) or not isinstance(self.audit_snapshot_logout, bool)
+                or type(self.audit_snapshot_sample_per_mille) is not int
+                or not 0 <= self.audit_snapshot_sample_per_mille <= 1000):
+            raise ValueError("audit_snapshot_login / logout 只能是 true 或 false，audit_snapshot_sample_per_mille 要在 0..1000")
         active = ("gate", "scene", "battle") if role == "local" else (role,)
         for name in active:
             node = getattr(self, name)
-            if not 0 < node.node_id < (1 << (15 if name == "gate" else 17)):
+            if not int(role == "local") <= node.node_id < (1 << (15 if name == "gate" else 17)):
                 raise ValueError(f"{name} 节点号无效")
             ports = [node.port, node.grpc_port, node.client_port, node.rpc_port or 0]
             if node.websocket_port is not None:

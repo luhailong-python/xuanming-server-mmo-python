@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
@@ -64,5 +65,7 @@ def create_player_store(
         timeout=_PLAYER_STORE_RPC_TIMEOUT_SECONDS,
         receive_limit=_PLAYER_STORE_MAX_RECEIVE_BYTES,
     )
-    store = DataServicePlayerStore(protocol, client.call, store_secret)
+    store = DataServicePlayerStore(  # 只有位置变了的定时存盘最多推迟这么多秒；0 = 不推迟
+        protocol, client.call, store_secret,
+        piggyback_fallback=int(os.getenv("SCENE_PLAYER_PIGGYBACK_FALLBACK_SECONDS") or 300))
     return store, client.close

@@ -23,7 +23,7 @@ from .errors import (
     MatchBusinessError,
     set_tip,
 )
-from .gather import EndpointCaller, PresenceProvider
+from .gather import BattleNodeResolver, EndpointCaller, PresenceProvider
 from .model import (
     FORMATION_STATE_CREATED,
     SPECTATE_DELIVERY_DIRECT,
@@ -32,11 +32,16 @@ from .model import (
     SPECTATE_TIER_DIRECT,
     SPECTATE_VISIBILITY_PUBLIC,
     SPECTATOR_STATE_ACTIVE,
+    SPECTATOR_STATE_CLOSED,
+    TERMINAL_OUTCOME_GRACE_MS,
     CallerIdentity,
     formation_outcome_decided,
+    is_valid_uuid,
+    session_superseded,
     sign_spectate_ticket,
 )
 from .store import MatchStore
+from .watch_intents import conclude_watch_intent, open_watch_intent
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +121,56 @@ class SpectateManager:
         self.presence = presence
         self.lobby_cache = SpectateLobbyCache(ttl_sec=lobby_cache_ttl_sec)
         self.on_battle_forgotten = on_battle_forgotten
+        self.on_battle_unreachable: Callable[[int], None] | None = None  # 补签问不到原战斗实例的局
+        self.battle_nodes: BattleNodeResolver | None = None
+
+    async def leave(self, player_id: int, *, only_if_over: bool = False) -> bool:
+        """他正直连观战时先退出来，返回现在是不是没在观战了。战斗服确认撤掉他的观众席、或那一局已经不在了才算。
+
+        ``only_if_over``：只收那一局已经不在了的旧记录，还在看的不动。
+        """
+        record = await self.store.get_spectator(player_id)
+        if record is None or int(record.state) == SPECTATOR_STATE_CLOSED:
+            return True
+        removed = not only_if_over and await self._observer_removed(record)
+        if not removed and not await self._watched_battle_over(record):
+            return False
+        await self.store.close_spectator(player_id, record.operation_id)
+        return True
+
+    async def _observer_removed(self, record: Message) -> bool:
+        """按原登记撤观众席：战斗服对得上同一次登记的确认才作数，迟到的登记也不会再生效。"""
+        added = self.protocol.parse("AddObserverRequest", record.add_request)
+        request = self.protocol.message(
+            "RemoveObserverRequest", battle_id=record.battle_id, observer_player_id=record.player_id,
+            reason="player_queued", spectator_operation_id=record.operation_id, admit_before_ms=added.admit_before_ms,
+            target_instance_id=record.target_instance_id,
+        )
+        try:
+            raw = await self.rpc.call(
+                record.target_endpoint, REMOVE_OBSERVER_PATH, request.SerializeToString(deterministic=True), timeout=3.0
+            )
+        except Exception:
+            logger.warning("match spectator not removed battle_id=%d player_id=%d", int(record.battle_id),
+                           int(record.player_id), exc_info=True)
+            self._report_unreachable(int(record.battle_id))  # 战斗服要是崩了，等这一局作废他就出得来
+            return False
+        reply = self.protocol.parse("RemoveObserverResponse", raw)
+        return reply.cancelled and (reply.spectator_operation_id, reply.target_instance_id) == (
+            record.operation_id, record.target_instance_id
+        )
+
+    async def _watched_battle_over(self, record: Message) -> bool:
+        """那一局有了终局、过了截止，或它的战斗节点号已经登记成另一个实例：观众席不可能还在。"""
+        formation = await self.store.get_formation(int(record.battle_id))
+        if (
+            formation is None or formation_outcome_decided(formation)
+            or await self.store.now_ms() >= int(formation.deadline_ms) + TERMINAL_OUTCOME_GRACE_MS
+        ):
+            return True
+        return self.battle_nodes is not None and await self.battle_nodes.is_replaced(
+            int(formation.target_node_id), record.target_instance_id
+        )
 
     def forget_battle(self, battle_id: int) -> None:
         """通知观战列表缓存摘除已结束或不再公开的对局，并联动关闭观战交流室。"""
@@ -173,11 +228,28 @@ class SpectateManager:
         return resp
 
     async def watch_battle(self, caller: CallerIdentity, req: Message, *, force_lobby: bool = False) -> Message:
+        """同一个 ``request_id`` 只算一次观战：重试回原结论、随机观战也回到原来那一局，迟到的旧请求不能清退后来的。"""
+        if not is_valid_uuid(req.request_id):
+            return await self._watch(caller, req, force_lobby=force_lobby)
+        try:
+            replay = await self.store.run_row_tx(lambda tx: open_watch_intent(tx, self.protocol, caller, req))
+        except MatchBusinessError as exc:
+            return set_tip(self.protocol.message("match.WatchBattleResponse"), exc.code)
+        if replay.tip_code:
+            return set_tip(self.protocol.message("match.WatchBattleResponse"), replay.tip_code)
+        target = type(req)()
+        target.CopyFrom(req)
+        target.battle_id = replay.battle_id or req.battle_id
+        resp = await self._watch(caller, target, force_lobby=force_lobby or replay.lobby)
+        await self.store.run_row_tx(lambda tx: conclude_watch_intent(tx, self.protocol, caller.player_id, req, resp))
+        return resp
+
+    async def _watch(self, caller: CallerIdentity, req: Message, *, force_lobby: bool) -> Message:
         resp = self.protocol.message("match.WatchBattleResponse")
         pres = await self.presence.get_presence(caller.player_id)
         if pres.in_battle:
             return set_tip(resp, ERR_MATCH_SPECTATE_WHILE_IN_BATTLE)
-        if not caller.gate_instance_id:
+        if not caller.gate_instance_id or session_superseded(caller, pres):
             return set_tip(resp, ERR_MATCH_SPECTATE_OFFLINE)
 
         target_battle_id = int(req.battle_id)
@@ -321,6 +393,10 @@ class SpectateManager:
             spectate_ticket=ticket_bytes,
         )
 
+    def _report_unreachable(self, battle_id: int) -> None:
+        if self.on_battle_unreachable is not None:
+            self.on_battle_unreachable(battle_id)
+
     async def request_battle_ticket(self, caller: CallerIdentity, battle_id: int) -> Message:
         """丢票补签：按 SQL 成局定位 Battle 节点，透传 BattleNode.IssueBattleTicket。"""
         resp = self.protocol.message("RequestBattleTicketResponse")
@@ -360,8 +436,10 @@ class SpectateManager:
             issue_resp = self.protocol.parse("IssueBattleTicketResponse", raw)
         except Exception:
             logger.warning("match RequestBattleTicket rpc failed battle_id=%d player_id=%d", battle_id, caller.player_id, exc_info=True)
+            self._report_unreachable(battle_id)
             return set_tip(resp, ERR_MATCH_INTERNAL)
         if int(issue_resp.error_message.id) != 0:
+            self._report_unreachable(battle_id)  # 地址上换了实例也会这样拒；原实例还在的话，取证一问就撤掉怀疑
             resp.error_message.CopyFrom(issue_resp.error_message)
             return resp
         resp.assignment.CopyFrom(issue_resp.assignment)

@@ -16,6 +16,7 @@ from ..data.id_segments import IdSegments
 from ..grpc_runtime import GrpcClient, serve_grpc
 from ..kill_switch import EtcdKillSwitch, KillSwitch
 from ..login.caller_auth import CallerVerifier
+from ..ops.schemamigrate import require_schema
 from ..protocol import Protocol
 from ..settings import Settings
 from .config import RankConfig
@@ -75,9 +76,7 @@ async def open_service(
         item_exists=check_item,
     )
     store.configure_reward_mail_window(config.reward_mail_window_ms())
-    if config.bootstrap_schema:
-        await store.bootstrap()
-    await store.verify_schema()
+    await require_schema(pool, "rank")
 
     service = RankService(
         protocol,
@@ -107,7 +106,7 @@ async def _stop_worker(task: asyncio.Task, stop_event: asyncio.Event) -> None:
 
 
 async def run(settings: Settings) -> None:
-    """运行 rank 节点直至收到 SIGTERM 或 etcd 租约失效。"""
+    """运行 rank 节点直至收到 SIGTERM，或节点号被别的进程接走。"""
     protocol = Protocol()
     config = RankConfig.from_settings(settings)
     loop = asyncio.get_running_loop()
@@ -164,7 +163,7 @@ async def run(settings: Settings) -> None:
 
             logger.info(
                 "rank ready node_id=%d zone=%d grpc=%s:%d ttl=%d release_track=%s",
-                config.node_id,
+                info.node_id,
                 config.zone_id,
                 config.advertise_host,
                 port,

@@ -8,13 +8,20 @@ import signal
 import time
 import uuid
 from contextlib import AsyncExitStack
+from functools import partial
 
-from ..cluster import EtcdDirectory, KafkaCommands
+from redis.asyncio import Redis
+
+from ..cluster import EtcdDirectory, KafkaCommands, owned_work_shards
 from ..grpc_runtime import GrpcClient, serve_grpc
 from ..kill_switch import EtcdKillSwitch, KillSwitch
+from ..ops.schemamigrate import require_schema
 from ..protocol import Protocol
+from ..scene_manager.leader import LeaderElector
 from ..settings import Settings
 from .config import PlayerInboxConfig
+from .loops import LEADER_KEY, MaintenanceLoops
+from .metrics import watch_pool
 from .model import PLAYER_INBOX_NODE_TYPE
 from .notify import KafkaInboxNotifier, NullInboxNotifier, RedisLocationReader
 from .registry import InboxRegistry
@@ -51,17 +58,17 @@ async def open_service(
         minsize=config.min_open_conn,
     )
     stack.push_async_callback(close_pool, pool)
+    watch_pool(pool)
 
     ds_client = GrpcClient(config.data_service, timeout=config.request_budget_sec)
     stack.push_async_callback(ds_client.close)
     directory = GrpcDataServiceDirectory(protocol, ds_client.call, config.role_fence_secret)
 
     notifier = NullInboxNotifier()
-    if config.kafka and config.redis and etcd_directory is not None:
-        from redis.asyncio import Redis
-
-        redis_client = Redis.from_url(config.redis, decode_responses=False)
-        stack.push_async_callback(redis_client.aclose)
+    redis_client = Redis.from_url(config.redis, decode_responses=False)
+    stack.push_async_callback(redis_client.aclose)
+    locations = RedisLocationReader(redis_client)
+    if config.kafka and etcd_directory is not None:
         kafka = KafkaCommands(
             config.kafka,
             partitions=config.kafka_partitions,
@@ -71,7 +78,7 @@ async def open_service(
         stack.push_async_callback(kafka.close)
         notifier = KafkaInboxNotifier(
             protocol,
-            RedisLocationReader(redis_client),
+            locations,
             etcd_directory,
             kafka,
         )
@@ -83,12 +90,9 @@ async def open_service(
         directory,
         allowed_types=allowed_types,
         notifier=notifier,
+        owner_epoch=locations.owner_epoch,
     )
-    if config.bootstrap_schema:
-        await store.bootstrap()
-    await store.verify_schema()
-    await store.check_authority_indexes()
-    await store.check_row_shards()
+    await require_schema(pool, "player_inbox")
 
     return PlayerInboxService(
         protocol,
@@ -102,8 +106,13 @@ async def open_service(
     )
 
 
+async def _stop_task(task: asyncio.Task) -> None:
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+
 async def run(settings: Settings) -> None:
-    """运行 player_inbox 节点直至收到 SIGTERM 或 etcd 租约失效。"""
+    """运行 player_inbox 节点直至收到 SIGTERM，或节点号被别的进程接走。"""
     protocol = Protocol()
     config = PlayerInboxConfig.from_settings(settings, protocol)
     loop = asyncio.get_running_loop()
@@ -151,10 +160,26 @@ async def run(settings: Settings) -> None:
             await directory.register(info)
             keepalive = asyncio.create_task(directory.maintain(info), name="player-inbox-etcd-lease")
             stack.callback(keepalive.cancel)
+            background = {keepalive}
+            if config.release_track == "stable":  # 全局的后台活只由 stable 副本承担
+                leader_redis = Redis.from_url(config.redis, decode_responses=False)
+                stack.push_async_callback(leader_redis.aclose)
+                elector = LeaderElector(leader_redis, LEADER_KEY, elector_id=info.node_uuid)
+                loops = MaintenanceLoops(
+                    service.store,
+                    is_leader=elector.is_leader,
+                    owned=partial(owned_work_shards, directory, PLAYER_INBOX_NODE_TYPE, info.node_uuid),
+                    payload_retention_days=config.terminal_payload_retention_days,
+                    clock_ms=lambda: time.time_ns() // 1_000_000,
+                )
+                for work in (elector.run(), loops.run()):
+                    task = asyncio.create_task(work)
+                    stack.push_async_callback(_stop_task, task)
+                    background.add(task)
 
             logger.info(
                 "player_inbox ready node_id=%d zone=%d grpc=%s:%d ttl=%d admin=%s battle_producer=%s",
-                config.node_id,
+                info.node_id,
                 config.zone_id,
                 config.advertise_host,
                 port,
@@ -163,10 +188,10 @@ async def run(settings: Settings) -> None:
                 bool(config.match_secret),
             )
             done, _ = await asyncio.wait(
-                {keepalive, asyncio.ensure_future(stop.wait())},
+                {*background, asyncio.ensure_future(stop.wait())},
                 return_when=asyncio.FIRST_COMPLETED,
             )
-            if keepalive in done:
-                keepalive.result()
+            for task in done & background:
+                task.result()
     finally:
         signal.signal(signal.SIGTERM, previous)

@@ -5,9 +5,12 @@ from __future__ import annotations
 import asyncio
 import uuid
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import pytest
 
+from ranked_kit import ranked_event, set_rating, settle
+from tournament_harness import tournament_harness
 from xuanming.data import ConfigTables
 from xuanming.grpc_runtime import session_metadata
 from xuanming.login.caller_auth import CallerVerifier
@@ -20,7 +23,6 @@ from xuanming.match.errors import (
     ERR_TEAM_NOT_LEADER,
 )
 from xuanming.match.gather import GatherPipeline, MemoryPresenceProvider, StaticBattleNodeResolver
-from xuanming.match.match_service import MatchGrpcService
 from xuanming.match.model import (
     MODE_1V1,
     MODE_PVE_SOLO,
@@ -32,11 +34,16 @@ from xuanming.match.model import (
     validate_custom_duel_rules,
 )
 from xuanming.match.ranked import (
-    RANKED_MATCH_RATING_CONFIRMED,
+    is_rivalry_revenge_target,
     RankedManager,
     RankedRuleConfig,
 )
-from xuanming.match.spectate import SpectateManager
+from xuanming.match.ranked_ledger import (
+    FEATURED_BUILD_MERGE_BATTLES,
+    is_featured_replay,
+    merge_featured_builds,
+    rivalry_encounters,
+)
 from xuanming.match.store import MemoryMatchStore
 from xuanming.match.team_service import (
     MSG_NOTIFY_TEAM_EVENT,
@@ -44,7 +51,7 @@ from xuanming.match.team_service import (
     SERVICE_CLIENT_TEAM,
     TeamGrpcService,
 )
-from xuanming.match.tournament import (
+from xuanming.match.tournament_rules import (
     HONOR_BIT_CHAMPION,
     HONOR_BIT_DEBUT,
     HONOR_BIT_SWEEP,
@@ -53,17 +60,6 @@ from xuanming.match.tournament import (
     LEYLINE_METAL,
     LEYLINE_WATER,
     LEYLINE_WOOD,
-    MATCH_FINISHED,
-    MATCH_IN_BATTLE,
-    MATCH_WAITING_OPPONENT,
-    OUTCOME_SIDE_A_WIN,
-    OUTCOME_SIDE_B_WIN,
-    PHASE_KNOCKOUT,
-    PHASE_QUALIFIER,
-    STAGE_KNOCKOUT,
-    STAGE_QUALIFIER,
-    TournamentCatalog,
-    TournamentManager,
     draw_leylines_with_bans,
 )
 from xuanming.nodes.battle import CLIENT_REQUESTS, BattleError, BattleNode, TurnEngine
@@ -125,7 +121,7 @@ class _RecordingNotifier:
         self.refreshes.append(player_id)
 
 
-def _seal(protocol: Protocol, seal_id: int, effect_id: int, name: str, **extra):
+def _seal(protocol: Protocol, seal_id: int, effect_id: int, **extra):
     params = dict(
         season_id=1,
         seal_id=seal_id,
@@ -136,7 +132,6 @@ def _seal(protocol: Protocol, seal_id: int, effect_id: int, name: str, **extra):
         battle_limit=2,
         active_rounds=2 if effect_id == 6 else 0,
         health_threshold_bps=4000 if effect_id == 4 else 0,
-        name=name,
     )
     params.update(extra)
     return protocol.message("SeasonSealEffect", **params)
@@ -754,7 +749,7 @@ def test_battle_v5_settlement_win_streak_rivalry_revenge_and_keep_on_death():
     outcomes: list = []
     node = _make_node(protocol, tables, clock, lobby_pushes, outcomes)
 
-    seal101 = _seal(protocol, 101, 1, "破阵锐印")
+    seal101 = _seal(protocol, 101, 1)  # 破阵锐印
     p101 = _player(protocol, 101, 0, name="青衫", hp=6000, equipped_seal=seal101, skills=(10002,))
     p201 = _player(protocol, 201, 1, name="剑心", hp=1, skills=(10002,))
     req = _create_ranked_request(
@@ -834,131 +829,58 @@ def test_battle_v5_settlement_win_streak_rivalry_revenge_and_keep_on_death():
 
 
 def test_match_v4_tournament_534_535_honor_bits_and_gather_captain():
-    asyncio.run(_run_match_v4_tournament_534_535_honor_bits_and_gather_captain())
+    async def run():
+        clock = [1_750_000_000_000]
+        async with tournament_harness(clock) as h:
+            call, authority = h.call, h.manager.authority
+            assert h.manager.catalog.rule.leyline_ban_enabled and h.manager.catalog.rule.skill_ban_slots_per_team == 3
+            assert h.gather.on_tournament_captains == authority.squad_captains
+            squad_ids = [
+                await h.form_squad(cap, f"仙盟{idx}", emblem_id=idx, register=True) for idx, cap in ((1, 1001), (2, 2001))
+            ]
+            assert await authority.squad_captains(*squad_ids) == (1001, 2001)
 
+            # 海选打满 2 场，拿到「问道初成」
+            clock[0] = (await call(1, "GetTournamentOverview")).current_season.qualifier_start_ms + 1000
+            await h.manager.run_tick()
+            for _ in range(2):
+                await h.start(1001)
+                clock[0] += 1000
+                started = await h.start(2001)
+                assert h.rpc.create_reqs[-1].tournament_context.skill_ban_slots_per_team == 3
+                await h.finish(started.battle_id)
+            assert (await call(1001, "GetTournamentOverview")).my_squad.honor_bits & HONOR_BIT_DEBUT
 
-async def _run_match_v4_tournament_534_535_honor_bits_and_gather_captain():
-    protocol = Protocol()
-    tables = ConfigTables()
-    clock = _FakeClock(1_750_000_000_000)
-    catalog = TournamentCatalog.from_tables(tables)
-    assert catalog.rule.leyline_ban_enabled is True
-    assert catalog.rule.skill_ban_slots_per_team == 3
+            # 2 队 BO3 总决赛：队长各禁一条灵脉，重抽的 3 局不含禁掉的，与纯规则一致
+            clock[0] = (await call(1, "GetTournamentOverview")).current_season.knockout_start_ms + 1000
+            await h.manager.run_tick()
+            final = (await call(1, "ListTournamentStandings")).knockout_bracket[0]
+            assert final.best_of == 3
 
-    mgr = TournamentManager(protocol, catalog=catalog, clock_ms=clock)
-    store = MemoryMatchStore(protocol, clock_ms=clock)
-    presence = MemoryPresenceProvider()
-    nodes = StaticBattleNodeResolver([BattleNodeEntry(1, "battle-1", "127.0.0.1:19002", 1)])
-    gather = GatherPipeline(protocol, store, MatchConfig(), rpc=None, presence=presence, battle_nodes=nodes)  # type: ignore[arg-type]
-    svc = MatchGrpcService(
-        protocol, store, MatchConfig(),
-        gate_verifier=None, presence=presence, battle_nodes=nodes,
-        gather=gather, spectate=SpectateManager(protocol, store, MatchConfig(), presence, nodes),
-        tournament=mgr, clock_ms=clock,
-    )
-    match_rpcs = svc.services()["match.MatchService"]
-    assert "BanTournamentLeyline" in match_rpcs
-    assert "GetTournamentHighlights" in match_rpcs
-    assert gather.on_tournament_captains == mgr.load_squad_captains
+            async def ban(player, element):
+                return await call(player, "BanTournamentLeyline", match_id=final.match_id, leyline_element=element)
 
-    def _caller(pid: int) -> CallerIdentity:
-        return CallerIdentity(pid, f"acc-{pid}", 1, pid * 10, 1, "gate-1", 1)
+            assert (await ban(1002, LEYLINE_METAL)).error_message.id == ERR_MATCH_TOURNAMENT_NOT_CAPTAIN
+            assert (await ban(1001, LEYLINE_METAL)).match.banned_leyline_a == LEYLINE_METAL
+            banned = await ban(2001, LEYLINE_FIRE)
+            assert not banned.error_message.id and banned.match.banned_leyline_b == LEYLINE_FIRE
+            expected = draw_leylines_with_bans(1, final.match_id, 3, LEYLINE_METAL, LEYLINE_FIRE)
+            assert tuple(banned.match.leyline_sequence) == expected
+            assert set(expected) == {LEYLINE_WOOD, LEYLINE_WATER, LEYLINE_EARTH}
 
-    # 建 2 支满编 3 人战队并报名进入海选 -> 淘汰赛（BO3 决赛）
-    squad_ids = []
-    captains = [1001, 2001]
-    for idx, cap in enumerate(captains):
-        cr = await mgr.create_tournament_squad(
-            _caller(cap),
-            protocol.message("match.CreateTournamentSquadRequest", squad_name=f"仙盟{idx + 1}", emblem_id=idx + 1),
-        )
-        assert not cr.error_message.id
-        sq_id = cr.squad.squad_id
-        squad_ids.append(sq_id)
-        for offset in (1, 2):
-            mid = cap + offset
-            inv = await mgr.invite_tournament_member(
-                _caller(cap),
-                protocol.message("match.InviteTournamentMemberRequest", target_player_id=mid),
-            )
-            assert not inv.error_message.id
-            acc = await mgr.respond_tournament_invite(
-                _caller(mid),
-                protocol.message("match.RespondTournamentInviteRequest", squad_id=sq_id, accept=True),
-            )
-            assert not acc.error_message.id
-        reg = await mgr.register_tournament_squad(_caller(cap), protocol.message("match.RegisterTournamentSquadRequest"))
-        assert not reg.error_message.id
+            # 就绪之后不能再改；2:0 完胜拿零封与冠军铭牌，名局录收录总决赛
+            started = await h.start(1001, 2001, match_id=final.match_id)
+            assert (await ban(1001, LEYLINE_WOOD)).error_message.id == ERR_MATCH_TOURNAMENT_MATCH_NOT_READY
+            await h.finish(started.battle_id)
+            await h.finish((await h.start(1001, 2001, match_id=final.match_id)).battle_id)
+            done = await call(1001, "GetTournamentOverview")
+            assert done.my_squad.honor_bits & HONOR_BIT_SWEEP and done.my_squad.honor_bits & HONOR_BIT_CHAMPION
+            assert done.current_season.champion_honor_bits == done.my_squad.honor_bits
+            shown = (await call(9999, "GetTournamentHighlights")).highlights
+            assert [e.tag for e in shown] == [1] and shown[0].match.banned_leyline_a == LEYLINE_METAL
+            assert shown[0].match.banned_leyline_b == LEYLINE_FIRE
 
-    assert mgr.load_squad_captains(squad_ids[0], squad_ids[1]) == {1001, 2001}
-
-    # 推进至海选赛并打满 2 场，验证海选荣耀铭牌 HONOR_BIT_DEBUT
-    season = mgr._ensure_season(clock())
-    clock.now = season.qualifier_start_ms + 1000
-    assert mgr.advance_season() == STAGE_QUALIFIER
-    for g in range(2):
-        r1 = await mgr.start_tournament_match(_caller(1001), protocol.message("match.StartTournamentMatchRequest"))
-        r2 = await mgr.start_tournament_match(_caller(2001), protocol.message("match.StartTournamentMatchRequest"))
-        assert r2.battle_id > 0
-        ctx = mgr.battle_context_for(r2.battle_id)
-        assert ctx is not None and ctx.skill_ban_slots_per_team == 3
-        assert mgr.apply_battle_result(r2.battle_id, OUTCOME_SIDE_A_WIN)
-    assert mgr._squads[squad_ids[0]].honor_bits & HONOR_BIT_DEBUT
-
-    # 推进至淘汰赛（2 队 BO3 总决赛）
-    clock.now = season.knockout_start_ms + 1000
-    assert mgr.advance_season() == STAGE_KNOCKOUT
-    ko_match = next(m for m in mgr._matches.values() if m.phase == PHASE_KNOCKOUT)
-    assert ko_match.best_of == 3
-
-    # 非队长禁灵脉被拒
-    non_cap = mgr.ban_tournament_leyline(
-        _caller(1002),
-        protocol.message("match.BanTournamentLeylineRequest", match_id=ko_match.match_id, leyline_element=LEYLINE_METAL),
-    )
-    assert non_cap.error_message.id == ERR_MATCH_TOURNAMENT_NOT_CAPTAIN
-
-    # 两队队长各禁 1 条灵脉（金/火）-> 重算 3 局序列绝对不含金、火且与纯规则一致
-    ban_a = mgr.ban_tournament_leyline(
-        _caller(1001),
-        protocol.message("match.BanTournamentLeylineRequest", match_id=ko_match.match_id, leyline_element=LEYLINE_METAL),
-    )
-    assert not ban_a.error_message.id and ban_a.match.banned_leyline_a == LEYLINE_METAL
-    ban_b = mgr.ban_tournament_leyline(
-        _caller(2001),
-        protocol.message("match.BanTournamentLeylineRequest", match_id=ko_match.match_id, leyline_element=LEYLINE_FIRE),
-    )
-    assert not ban_b.error_message.id and ban_b.match.banned_leyline_b == LEYLINE_FIRE
-    expected_seq = draw_leylines_with_bans(season.season_id, ko_match.match_id, 3, LEYLINE_METAL, LEYLINE_FIRE)
-    assert tuple(ban_b.match.leyline_sequence) == expected_seq
-    assert LEYLINE_METAL not in expected_seq and LEYLINE_FIRE not in expected_seq
-    assert set(expected_seq) == {LEYLINE_WOOD, LEYLINE_WATER, LEYLINE_EARTH}
-
-    # 开战 2:0 完胜后：禁止再改灵脉禁选、触发 SWEEP+CHAMPION 荣耀铭牌、名局录(535) 收录总决赛巅峰局
-    await mgr.start_tournament_match(_caller(1001), protocol.message("match.StartTournamentMatchRequest", match_id=ko_match.match_id))
-    g1 = await mgr.start_tournament_match(_caller(2001), protocol.message("match.StartTournamentMatchRequest", match_id=ko_match.match_id))
-    assert g1.battle_id > 0
-    late_ban = mgr.ban_tournament_leyline(
-        _caller(1001),
-        protocol.message("match.BanTournamentLeylineRequest", match_id=ko_match.match_id, leyline_element=LEYLINE_WOOD),
-    )
-    assert late_ban.error_message.id == ERR_MATCH_TOURNAMENT_MATCH_NOT_READY
-    assert mgr.apply_battle_result(g1.battle_id, OUTCOME_SIDE_A_WIN)
-
-    await mgr.start_tournament_match(_caller(1001), protocol.message("match.StartTournamentMatchRequest", match_id=ko_match.match_id))
-    g2 = await mgr.start_tournament_match(_caller(2001), protocol.message("match.StartTournamentMatchRequest", match_id=ko_match.match_id))
-    assert mgr.apply_battle_result(g2.battle_id, OUTCOME_SIDE_A_WIN)
-
-    champ_sq = mgr._squads[squad_ids[0]]
-    assert (champ_sq.honor_bits & HONOR_BIT_SWEEP) and (champ_sq.honor_bits & HONOR_BIT_CHAMPION)
-    assert season.champion_honor_bits == champ_sq.honor_bits
-
-    hl = mgr.get_tournament_highlights(_caller(9999), protocol.message("match.GetTournamentHighlightsRequest", season_id=0))
-    assert not hl.error_message.id
-    assert len(hl.highlights) == 1
-    assert hl.highlights[0].tag == 1 and hl.highlights[0].tag_label == "总决赛巅峰局"
-    assert hl.highlights[0].match.banned_leyline_a == LEYLINE_METAL
-    assert hl.highlights[0].match.banned_leyline_b == LEYLINE_FIRE
+    asyncio.run(run())
 
 
 # ===========================================================================
@@ -983,34 +905,37 @@ async def _run_match_v4_ranked_streaks_rivalry_and_featured_builds():
     season = await ranked.ensure_current_season()
     caller_a = CallerIdentity(301, "acc-301", 1, 3010, 1, "gate-1", 1)
 
-    st_a = protocol.message(
-        "BattleSettlementData",
-        final_season_seal_id=101,
-        starter_pet_table_id=18,
-        core_skill_ids=[10025, 10002, 10035, 10039],
-        player_display_name="剑仙甲",
-    )
+    fighters = {
+        301: dict(
+            final_season_seal_id=101, starter_pet_table_id=18, core_skill_ids=[10025, 10002, 10035, 10039],
+            player_display_name="剑仙甲",
+        ),
+        302: dict(player_display_name="宿敌乙"),
+    }
+
+    async def fight(battle_id: int, rating: int, outcome: int, rounds: int, **mine):
+        """301（开打前评分 ``rating``）对 302 打一局，返回 301 的单局摘要。"""
+        await set_rating(store, 301, rating)
+        member = {**fighters, 301: {**fighters[301], **mine}}
+        event = ranked_event(
+            protocol, season, battle_id, [301], [302], outcome, rounds=rounds, stamp=clock(), member=member
+        )
+        # 正文存在的战报才会被流派引用
+        store._state.reports[battle_id] = SimpleNamespace(battle_id=battle_id, ref_count=2)
+        return (await settle(store, protocol, event))[301]
 
     # 第 1 局：301 负于 302 -> 宿敌账本 0胜1负，进入复仇目标
-    r1 = await ranked.record_battle_settlement(
-        battle_id=88001, player_id=301, season_id=season.season_id, team_size=1,
-        status=RANKED_MATCH_RATING_CONFIRMED, outcome=2, player_team_index=0, total_rounds=5,
-        participated=True, fled=False, rating_before_centi=155_000, rating_after_centi=153_000,
-        opponents=[(302, "宿敌乙")], settlement_data=st_a,
-    )
+    r1 = await fight(88001, 155_000, 2, 5)
     assert r1.win_streak_after == 0 and not r1.revenged_rival
 
-    encounters = await store.load_rivalry_encounters(season.season_id, [(301, 0), (302, 1)])
-    assert len(encounters) == 1
-    assert encounters[0].player_id == 301 and encounters[0].opponent_id == 302 and encounters[0].revenge_target is True
+    members = [protocol.message("match.MatchFormationMember", player_id=pid, team_index=side) for pid, side in ((301, 0), (302, 1))]
+    encounters = await store.run_row_tx(lambda tx: rivalry_encounters(tx, season.season_id, members))
+    assert [(e.player_id, e.opponent_id, is_rivalry_revenge_target(e)) for e in encounters] == [
+        (301, 302, True), (302, 301, False),
+    ]
 
     # 第 2 局：301 复仇战胜 302 -> 触发 revenged_rival + 连胜 1 + 高段热门流派入榜
-    r2 = await ranked.record_battle_settlement(
-        battle_id=88002, player_id=301, season_id=season.season_id, team_size=1,
-        status=RANKED_MATCH_RATING_CONFIRMED, outcome=1, player_team_index=0, total_rounds=6,
-        participated=True, fled=False, rating_before_centi=153_000, rating_after_centi=158_000,
-        ended_opponent_streak=3, opponents=[(302, "宿敌乙")], settlement_data=st_a,
-    )
+    r2 = await fight(88002, 158_000, 1, 6, ended_opponent_streak=3)
     assert r2.win_streak_after == 1
     assert r2.ended_opponent_streak == 3
     assert r2.revenged_rival is True
@@ -1018,17 +943,14 @@ async def _run_match_v4_ranked_streaks_rivalry_and_featured_builds():
     assert r2.revenged_wins_after == 1 and r2.revenged_losses_after == 1
 
     # 第 3 局：再胜一场 -> current_win_streak=2, best_win_streak=2
-    r3 = await ranked.record_battle_settlement(
-        battle_id=88003, player_id=301, season_id=season.season_id, team_size=1,
-        status=RANKED_MATCH_RATING_CONFIRMED, outcome=1, player_team_index=0, total_rounds=4,
-        participated=True, fled=False, rating_before_centi=158_000, rating_after_centi=162_000,
-        opponents=[(302, "宿敌乙")], settlement_data=st_a,
-    )
+    r3 = await fight(88003, 162_000, 1, 4)
     assert r3.win_streak_after == 2
 
-    # 热门代表战报公开观摩鉴权仅放行 featured_battle_id=88003
-    assert await store.is_featured_ranked_replay_allowed(88003) is True
-    assert await store.is_featured_ranked_replay_allowed(88001) is False
+    # 结算只留本局汇总，后台合并之后流派表才有；代表战报公开观摩仅放行 featured_battle_id=88003
+    assert not await store.run_row_tx(lambda tx: is_featured_replay(tx, 88003))
+    await store.run_row_tx(lambda tx: merge_featured_builds(tx, protocol, 0, FEATURED_BUILD_MERGE_BATTLES))
+    assert await store.run_row_tx(lambda tx: is_featured_replay(tx, 88003))
+    assert not await store.run_row_tx(lambda tx: is_featured_replay(tx, 88001))
 
     prof = await ranked.get_ranked_profile(caller_a, protocol.message("match.GetRankedProfileRequest"))
     assert not prof.error_message.id
@@ -1211,6 +1133,7 @@ async def _run_gather_marks_tournament_captains_and_forwards_boss_weekly_affix()
                 req = protocol.parse("QueryBattleCreationRequest", data)
                 return protocol.message(
                     "QueryBattleCreationResponse",
+                    state=2,
                     target_instance_id=req.target_instance_id,
                     supported_outcome_protocol_version=1,
                 ).SerializeToString(deterministic=True)
@@ -1232,9 +1155,12 @@ async def _run_gather_marks_tournament_captains_and_forwards_boss_weekly_affix()
     for pid in (601, 602):
         presence.set_presence(PlayerPresence(player_id=pid, online=True, scene_grpc_endpoint="127.0.0.1:19001"))
 
+    async def _captains_of(squad_a: int, squad_b: int) -> tuple[int, int]:
+        return 601, 0
+
     gather = GatherPipeline(
         protocol, store, MatchConfig(), rpc=_FakeRpc(), presence=presence, battle_nodes=nodes,
-        on_tournament_captains=lambda sa, sb: {601},
+        on_tournament_captains=_captains_of,
     )
     tctx = protocol.message("TournamentBattleContext", season_id=1, match_id=77, squad_a_id=10, squad_b_id=20)
     tickets_for_claim: list[tuple[int, str, int, bool]] = []

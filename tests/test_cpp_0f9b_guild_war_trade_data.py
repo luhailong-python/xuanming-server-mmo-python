@@ -2,22 +2,23 @@
 
 覆盖四大领域：
 1. DataService.SyncAccountStage1Tradable (498)：鉴权、参数校验、跨角色终身 60 份硬上限与删角不重置；
-2. TradeAdmin.RecordSellerEnvironment (496) & RecordSellerViolation (497)：环境信号、仅换 IP 不清零、异地换机清 0 保黑历史、生产态鉴权；
+2. TradeAdmin.ResolveManualContract 的卖家信用动作：登记 / 撤销违约、补回误清的信用，双人复核、不改合同行；
 3. MatchInternal.StartGuildWarBattle (495) + Mode 9/10：无匹配池真人直打、守旗 AI 快照强制托管、公开观战与并发占坑返回 offender_battle_id；
-4. GuildService 全天帮战 V2 (485..494, 499)：三灵脉每帮限占 1 座、守旗阵、4 层奖励与防互刷递减、追杀令/追踪/反杀撕单、换帮不重领周箱与分红，以及 Runtime("local") Gate TCP 端到端贯通。
+4. GuildService 全天帮战 V2 (485..494, 499) 的两个真入口：签名 gRPC，以及 Runtime("local") 里从 Gate 打完一局；规则与结算见 test_guild_war。
 """
 
 from __future__ import annotations
 
 import asyncio
-import time
 from contextlib import AsyncExitStack
+from itertools import count
 
 import grpc
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from data_service_fakes import MemoryStore as BaseDataMemoryStore
+from guild_war_harness import WarHarness, actor
 from test_monopoly import TOKEN, _enter, _settings
 from xuanming.data_service.errors import Invalid
 from xuanming.data_service.model import (
@@ -26,37 +27,14 @@ from xuanming.data_service.model import (
 )
 from xuanming.data_service.service import DataService
 from xuanming.grpc_runtime import GrpcClient, serve_grpc, session_metadata, sign_service_call
-from xuanming.guild.errors import (
-    ERR_GUILD_WAR_BOUNTY_ALREADY_ACTIVE,
-    ERR_GUILD_WAR_BOUNTY_LIMIT,
-    ERR_GUILD_WAR_GARRISON_COOLDOWN,
-    ERR_GUILD_WAR_MILESTONE_CLAIMED,
-    ERR_GUILD_WAR_MILESTONE_LOCKED,
-    ERR_GUILD_WAR_PEACE_COOLDOWN,
-    ERR_GUILD_WAR_SAME_GUILD,
-    ERR_GUILD_WAR_SELF_PEACE_MODE,
-    ERR_GUILD_WAR_TARGET_IN_BATTLE,
-    ERR_GUILD_WAR_TARGET_PROTECTED,
-    ERR_GUILD_WAR_TRACK_COOLDOWN,
-)
-from xuanming.guild.model import BATTLE_OUTCOME_SIDE_A_WIN, BATTLE_OUTCOME_SIDE_B_WIN
+from xuanming.guild.model import BATTLE_OUTCOME_SIDE_A_WIN
 from xuanming.guild.service import GuildService
-from xuanming.guild.store import MemoryGuildStore
-from xuanming.guild.war import (
-    BATTLE_KIND_BOUNTY_HUNT,
-    BATTLE_KIND_GARRISON_SIEGE,
+from xuanming.guild.war_rules import (
     BATTLE_KIND_PANEL_PVP,
-    BOUNTY_STATUS_COMPLETED,
-    BOUNTY_STATUS_TORN_BY_TARGET,
-    BOUNTY_TAG_BANNER_BREAK,
-    BOUNTY_TAG_COUNTER_TEAR,
-    BOUNTY_TAG_HUNT_WIN,
-    BOUNTY_TAG_STREAK_END,
-    BOUNTY_TIER_GUILD_PUBLIC,
+    BOUNTY_STATUS_ESCROW_FAILED,
     BOUNTY_TIER_NORMAL_SILVER,
-    TARGET_KIND_BOUNTY,
+    TARGET_KIND_FIELD_PLAYER,
     TARGET_KIND_LEYLINE_GARRISON,
-    TARGET_KIND_LIVE_PLAYER,
     TARGET_KIND_QUICK_AUTO,
 )
 from xuanming.login.caller_auth import CallerVerifier
@@ -81,8 +59,9 @@ from xuanming.match.spectate import SpectateManager
 from xuanming.match.store import MemoryMatchStore
 from xuanming.protocol import Protocol
 from xuanming.runtime import Runtime
-from xuanming.trade.economy_credit import SELLER_RISK_TIER_RESTRICTED
-from xuanming.trade.model import MANUAL_RESOLUTION_CALLER
+from xuanming.trade.commerce_engine import CommerceEngine
+from xuanming.trade.economy_credit import SellerCreditService, SellerEnvironmentEvent
+from xuanming.trade.model import MANUAL_RESOLUTION_CALLER, TradePolicy
 from xuanming.trade.service import TradeService
 from xuanming.trade.store import MemoryTradeStore
 
@@ -213,7 +192,7 @@ def test_data_service_sync_account_stage1_tradable():
 
 
 # ==================================================================================================
-# 2. TradeAdmin.RecordSellerEnvironment (496) & RecordSellerViolation (497)
+# 2. TradeAdmin.ResolveManualContract 的三个卖家信用动作：登记违约、撤销违约、补回误清的信用
 # ==================================================================================================
 
 
@@ -221,162 +200,121 @@ def test_trade_admin_seller_credit_ops():
     async def scenario():
         protocol = Protocol()
         now_ms = 1_760_000_000_000
-        signer = Ed25519PrivateKey.generate()
-        verifier = CallerVerifier([signer.public_key()], allowed_callers=("gate",))
-        coord_secret = b"trade-coordinator-secret-01234567"
         manual_secret = b"trade-manual-admin-secret-0123456"
+        path = "/trade.TradeAdmin/ResolveManualContract"
+        store = MemoryTradeStore(protocol, clock_ms=lambda: now_ms)
+        credits = SellerCreditService(store)
+        engine = CommerceEngine(
+            protocol, store, commerce_ids=None, op_ids=None, policy=TradePolicy(), credits=credits, clock_ms=lambda: now_ms
+        )
+        svc = TradeService(
+            protocol,
+            store,
+            caller_verifier=None,
+            coordinator_secret=b"trade-coordinator-secret-01234567",
+            commerce=engine,
+            credits=credits,
+            manual_resolution_secret=manual_secret,
+            manual_resolution_environment="staging",
+            manual_resolution_allow_unapproved=False,
+            clock_ms=lambda: now_ms,
+        )
+        assert "RecordSellerViolation" not in svc.services()["trade.TradeAdmin"]
 
-        async def _serve(mode: str, *, with_manual_secret: bool = False):
-            store = MemoryTradeStore(protocol)
-            svc = TradeService(
-                protocol,
-                store,
-                caller_verifier=verifier,
-                coordinator_secret=coord_secret,
-                mode=mode,
-                manual_resolution_secret=manual_secret if with_manual_secret else b"",
-                manual_resolution_environment="staging" if with_manual_secret else "",
-                clock_ms=lambda: now_ms,
+        # 一张早已结案的寄售单（kind 3）与一张没有卖家的官方订单（kind 1）
+        settled = protocol.message(
+            "trade.TradeCommerceRecord", commerce_id=9001, request_key="k-9001", kind=3, status=11,
+            seller_player_id=7010, buyer_player_id=7020, created_ms=now_ms - 9_000, updated_ms=now_ms - 5_000, version=4,
+        )
+        workflow = protocol.message("trade.TradeCommerceWorkflow", stage="done")
+        workflow.seller_identity.account = "acct-7010"
+        workflow.seller_identity.owner_revision = 1
+        settled.workflow_proto = workflow.SerializeToString()
+        official = protocol.message(
+            "trade.TradeCommerceRecord", commerce_id=9002, request_key="k-9002", kind=1, status=11,
+            buyer_player_id=7020, version=1,
+        )
+
+        async def seed(tx) -> None:
+            for player_id in (7010, 7020):
+                await tx.upsert_role_fence(
+                    protocol.message(
+                        "rolefence.RoleFenceState", player_id=player_id, account=f"acct-{player_id}",
+                        owner_revision=1, version=1, home_zone=1,
+                    ),
+                    now_ms,
+                )
+            await tx.insert_commerce(settled)
+            await tx.insert_commerce(official)
+
+        await store.run_tx(seed)
+        for ip, device in (("203.0.113.5", "phone-a"), ("192.0.2.99", "stranger-pc")):
+            await credits.record_seller_environment(
+                SellerEnvironmentEvent(7010, "acct-7010", 1, ip, device, observed_at_ms=now_ms)
             )
-            server, port = await serve_grpc(protocol, "127.0.0.1:0", svc.services(), pass_context=True)
-            client = GrpcClient(f"127.0.0.1:{port}")
-            return server, client
+        assert (await store.get_credit_profile(7010)).env_reset_count == 1
 
+        server, port = await serve_grpc(protocol, "127.0.0.1:0", svc.services(), pass_context=True)
+        client = GrpcClient(f"127.0.0.1:{port}")
         async with AsyncExitStack() as stack:
-            dev_server, dev_client = await _serve("dev")
-            stack.push_async_callback(dev_server.stop, 0)
-            stack.push_async_callback(dev_client.close)
+            stack.push_async_callback(server.stop, 0)
+            stack.push_async_callback(client.close)
 
-            env_path = "/trade.TradeAdmin/RecordSellerEnvironment"
-            vio_path = "/trade.TradeAdmin/RecordSellerViolation"
-
-            # 1) 记录常用设备与 IP
-            r1_raw = await dev_client.call(
-                env_path,
-                protocol.message(
-                    "trade.RecordSellerEnvironmentRequest",
-                    seller_player_id=7010,
-                    owner_account="acct-7010",
-                    owner_revision=1,
-                    client_ip="203.0.113.5",
-                    device_id="phone-a",
-                ).SerializeToString(deterministic=True),
-            )
-            r1 = protocol.parse("trade.RecordSellerEnvironmentResponse", r1_raw)
-            assert not r1.error_message.id and not r1.env_credit_cleared
-
-            # 2) 仅换 IP（同设备）不扣分、不清零
-            r2_raw = await dev_client.call(
-                env_path,
-                protocol.message(
-                    "trade.RecordSellerEnvironmentRequest",
-                    seller_player_id=7010,
-                    owner_account="acct-7010",
-                    owner_revision=1,
-                    client_ip="198.51.100.88",
-                    device_id="phone-a",
-                ).SerializeToString(deterministic=True),
-            )
-            r2 = protocol.parse("trade.RecordSellerEnvironmentResponse", r2_raw)
-            assert not r2.error_message.id and not r2.env_credit_cleared
-
-            # 3) 记录违约黑历史（按 case_id 幂等）
-            vio_req = protocol.message(
-                "trade.RecordSellerViolationRequest",
-                case_id="DISPUTE-9001",
-                order_id="commerce:9001",
-                seller_player_id=7010,
-                seller_account="acct-7010",
-                seller_owner_revision=1,
-                reason="verified_chargeback",
-            )
-            v1 = protocol.parse(
-                "trade.RecordSellerViolationResponse",
-                await dev_client.call(vio_path, vio_req.SerializeToString(deterministic=True)),
-            )
-            v1_dup = protocol.parse(
-                "trade.RecordSellerViolationResponse",
-                await dev_client.call(vio_path, vio_req.SerializeToString(deterministic=True)),
-            )
-            assert not v1.error_message.id and v1.profile.violation_count == 1
-            assert v1_dup.profile.violation_count == 1
-
-            # 4) 异地新 IP + 陌生新设备同时命中 -> 清 0 正面信用并永久保留违约黑历史
-            r3 = protocol.parse(
-                "trade.RecordSellerEnvironmentResponse",
-                await dev_client.call(
-                    env_path,
-                    protocol.message(
-                        "trade.RecordSellerEnvironmentRequest",
-                        seller_player_id=7010,
-                        owner_account="acct-7010",
-                        owner_revision=1,
-                        client_ip="192.0.2.99",
-                        device_id="stranger-pc",
-                    ).SerializeToString(deterministic=True),
-                ),
-            )
-            assert not r3.error_message.id
-            assert r3.env_credit_cleared
-            assert r3.profile.credit_score == 0
-            assert r3.profile.violation_count == 1
-            assert r3.profile.risk_tier == SELLER_RISK_TIER_RESTRICTED
-
-            # 5) 携带客户端会话头一律拒绝
-            details = protocol.message(
-                "SessionDetails", player_id=7010, authenticated_account="acct-7010", owner_revision=1
-            )
-            md = session_metadata(details.SerializeToString(), env_path, signer)
-            with pytest.raises(grpc.aio.AioRpcError) as exc_info:
-                await dev_client.call(
-                    env_path,
-                    protocol.message(
-                        "trade.RecordSellerEnvironmentRequest",
-                        seller_player_id=7010,
-                        owner_account="acct-7010",
-                        owner_revision=1,
-                        client_ip="203.0.113.5",
-                        device_id="phone-a",
-                    ).SerializeToString(deterministic=True),
-                    metadata=md,
+            async def resolve(action: str = "", *, mode: int = 3, approval: str = "", **fields):
+                req = protocol.message(
+                    "trade.ResolveManualContractRequest",
+                    **{
+                        "commerce_id": 9001, "expect_version": 4, "action": action, "mode": mode,
+                        "expect_target": "staging", "operator": "alice.w", "reason": "ticket-77", **fields,
+                    },
                 )
-            assert exc_info.value.code() == grpc.StatusCode.PERMISSION_DENIED
-
-            # 6) 生产模式无签名必拒；配置 manual_secret 后带合法签名放行
-            prod_server, prod_client = await _serve("pro", with_manual_secret=False)
-            stack.push_async_callback(prod_server.stop, 0)
-            stack.push_async_callback(prod_client.close)
-            with pytest.raises(grpc.aio.AioRpcError) as exc_info:
-                await prod_client.call(
-                    env_path,
-                    protocol.message(
-                        "trade.RecordSellerEnvironmentRequest",
-                        seller_player_id=7010,
-                        owner_account="acct-7010",
-                        owner_revision=1,
-                        client_ip="203.0.113.5",
-                        device_id="phone-a",
-                    ).SerializeToString(deterministic=True),
+                if approval:
+                    req.approval.approval_id = approval
+                    req.approval.proposer = "alice.w"
+                    req.approval.approver = "bob.k"
+                    req.approval.approved_at_ms = now_ms
+                sign_service_call(path, req, MANUAL_RESOLUTION_CALLER, now_ms, manual_secret)
+                return protocol.parse(
+                    "trade.ResolveManualContractResponse", await client.call(path, req.SerializeToString())
                 )
-            assert exc_info.value.code() == grpc.StatusCode.PERMISSION_DENIED
 
-            signed_server, signed_client = await _serve("pro", with_manual_secret=True)
-            stack.push_async_callback(signed_server.stop, 0)
-            stack.push_async_callback(signed_client.close)
-            s_req = protocol.message(
-                "trade.RecordSellerEnvironmentRequest",
-                seller_player_id=7011,
-                owner_account="acct-7011",
-                owner_revision=1,
-                client_ip="203.0.113.9",
-                device_id="phone-z",
-            )
-            sign_service_call(env_path, s_req, MANUAL_RESOLUTION_CALLER, now_ms, manual_secret)
-            s_resp = protocol.parse(
-                "trade.RecordSellerEnvironmentResponse",
-                await signed_client.call(env_path, s_req.SerializeToString(deterministic=True)),
-            )
-            assert not s_resp.error_message.id and not s_resp.env_credit_cleared
+            # SHOW：不收转人工之外的合同的动作照旧拒绝，三个信用动作给出试算；补回要带的清 0 次数在说明里
+            shown = {row.action: row for row in (await resolve(mode=1)).actions}
+            assert not shown["refund"].allowed and not shown["close-as-is"].allowed
+            assert shown["seller-violation"].allowed and "violations=0->1" in shown["seller-violation"].detail
+            assert not shown["seller-violation-revoke"].allowed
+            assert shown["seller-credit-restore"].allowed
+            assert "env_reset_count=1" in shown["seller-credit-restore"].detail
+
+            # 没有批准记录不许执行；试算不写
+            refused = await resolve("seller-violation")
+            assert refused.verdict == 3 and refused.refusal == "dual_control_approval_required"
+            assert (await resolve("seller-violation", mode=2)).verdict == 1
+            assert (await store.get_credit_profile(7010)).violation_count == 0
+
+            done = await resolve("seller-violation", approval="7001")
+            assert done.verdict == 1 and not done.already_executed
+            assert done.plan.party == "seller" and done.plan.from_player_id == 7010 and done.plan.version_before == 4
+            assert "violations=0->1" in done.plan.credit_change and "credit_change=" in done.audit_line
+            replay = await resolve("seller-violation", approval="7001", expect_version=3)
+            assert replay.verdict == 1 and replay.already_executed and replay.plan.approval_id == "7001"
+            assert (await resolve("seller-violation", approval="7002")).verdict == 3
+            assert (await resolve("seller-violation-revoke", approval="7003", expect_version=3)).verdict == 4
+            assert (await store.get_credit_profile(7010)).violation_count == 1
+
+            # 补回：不带看过的清 0 次数拒绝，次数对不上是「版本已变」
+            assert (await resolve("seller-credit-restore", approval="7004")).verdict == 3
+            assert (await resolve("seller-credit-restore", approval="7004", linked_version=9)).verdict == 4
+            assert (await resolve("seller-credit-restore", approval="7004", linked_version=1)).verdict == 1
+            assert (await resolve("seller-violation-revoke", approval="7005")).verdict == 1
+            profile = await store.get_credit_profile(7010)
+            assert profile.violation_count == 0 and not profile.env_credit_cleared
+
+            # 合同一个字段都没改：updated_ms 是评价窗口的起点
+            after = await store.get_commerce(9001)
+            assert (after.version, after.updated_ms) == (4, now_ms - 5_000)
+            # 没有卖家的合同不收
+            assert (await resolve("seller-violation", mode=2, commerce_id=9002, expect_version=1)).verdict == 3
 
     asyncio.run(scenario())
 
@@ -407,7 +345,7 @@ class _FakeGatherRpc:
             return resp.SerializeToString(deterministic=True)
         if path.endswith("/QueryBattleCreation"):
             resp = self.protocol.message(
-                "QueryBattleCreationResponse",
+                "QueryBattleCreationResponse", state=2,
                 target_instance_id=self.battle_uuid,
                 supported_outcome_protocol_version=1,
                 rejects_new_battles=False,
@@ -568,531 +506,68 @@ def test_match_internal_start_guild_war_battle_pvp_and_siege():
 
 
 # ==================================================================================================
-# 4. GuildService 全天帮战 V2 (485..494, 499) 规则与状态机完整回归
+# 4. 全天帮战的两个真入口
 # ==================================================================================================
 
 
-class _StaticGuildEnv:
-    def __init__(self, protocol: Protocol, zone_id: int = 1) -> None:
-        self.protocol = protocol
-        self.zone_id = zone_id
-        self.online: dict[int, bool] = {}
-
-    async def get_role_fence_state(self, player_id: int):
-        return self.protocol.message(
-            "rolefence.RoleFenceState",
-            player_id=int(player_id),
-            account=f"acct-{int(player_id)}",
-            owner_revision=1,
-            freeze_token=0,
-            version=1,
-            home_zone=self.zone_id,
-            freeze_final=False,
-        )
-
-    async def get_home_zone(self, player_id: int) -> int:
-        return self.zone_id
-
-    async def batch_get_names(self, player_ids):
-        return {int(pid): f"侠客{int(pid)}" for pid in player_ids}
-
-    async def batch_online(self, player_ids, *, strict: bool = False):
-        return {int(pid): self.online.get(int(pid), True) for pid in player_ids}
-
-
-def test_guild_war_v2_full_rules_and_invariants():
+def test_guild_war_calls_travel_over_signed_grpc():
     async def scenario():
-        protocol = Protocol()
-        now = [1_760_000_000_000]  # 可推进虚拟时钟
+        h = WarHarness()
+        await h.guild("青云", 101)
+        await h.guild("烈火", 201)
         signer = Ed25519PrivateKey.generate()
-        verifier = CallerVerifier([signer.public_key()], allowed_callers=("gate",))
-        env = _StaticGuildEnv(protocol, zone_id=1)
-        store = MemoryGuildStore(protocol, role_directory=env)
-        svc = GuildService(
-            protocol,
-            store,
-            caller_verifier=verifier,
-            coordinator_secret=b"guild-war-coordinator-secret-0123",
-            home_zones=env,
-            player_names=env,
-            online_resolver=env,
-            clock_ms=lambda: now[0],
+        service = GuildService(
+            h.war.protocol,
+            h.store,
+            war=h.war,
+            caller_verifier=CallerVerifier([signer.public_key()], allowed_callers=("gate",)),
+            clock_ms=h.clock,
         )
+        protocol = service.protocol
 
         async with AsyncExitStack() as stack:
-            server, port = await serve_grpc(protocol, "127.0.0.1:0", svc.services(), pass_context=True)
+            server, port = await serve_grpc(protocol, "127.0.0.1:0", service.services(), pass_context=True)
             stack.push_async_callback(server.stop, 0)
             client = GrpcClient(f"127.0.0.1:{port}")
             stack.push_async_callback(client.close)
 
-            async def call_guild(pid: int, method: str, req_type: str, resp_type: str, **fields):
+            async def call(method: str, request_type: str, response_type: str, **fields):
                 path = f"/guildpb.GuildService/{method}"
+                caller = actor(101)
                 details = protocol.message(
                     "SessionDetails",
-                    session_id=pid * 10 + 1,
+                    session_id=1011,
                     gate_instance_id="gate-1",
                     session_incarnation=1,
-                    player_id=pid,
-                    authenticated_account=f"acct-{pid}",
-                    owner_revision=1,
+                    player_id=caller.player_id,
+                    authenticated_account=caller.account,
+                    owner_revision=caller.owner_revision,
                 )
-                md = session_metadata(details.SerializeToString(deterministic=True), path, signer)
-                req = protocol.message(f"guildpb.{req_type}", **fields)
-                raw = await client.call(path, req.SerializeToString(deterministic=True), metadata=md)
-                return protocol.parse(f"guildpb.{resp_type}", raw)
+                metadata = session_metadata(details.SerializeToString(deterministic=True), path, signer)
+                request = protocol.message(request_type, **fields).SerializeToString(deterministic=True)
+                return protocol.parse(response_type, await client.call(path, request, metadata=metadata))
 
-            # 创建青云阁 (101, 102) 与沧澜盟 (201, 202, 203)
-            g1 = await call_guild(101, "CreateGuild", "CreateGuildRequest", "CreateGuildResponse", name="青云阁")
-            g2 = await call_guild(201, "CreateGuild", "CreateGuildRequest", "CreateGuildResponse", name="沧澜盟")
-            assert not g1.error_message.id and not g2.error_message.id
-            gid1, gid2 = int(g1.guild.guild_id), int(g2.guild.guild_id)
+            async def war_call(method: str, **fields):
+                reply = await call(method, f"guildpb.{method}Request", f"guildpb.{method}Response", **fields)
+                assert not reply.error_message.id, reply.error_message
+                return reply
 
-            for applicant, target_gid, leader in ((102, gid1, 101), (202, gid2, 201), (203, gid2, 201)):
-                ap = await call_guild(
-                    applicant, "ApplyJoinGuild", "ApplyJoinGuildRequest", "ApplyJoinGuildResponse", guild_id=target_gid
-                )
-                assert not ap.error_message.id
-                rv = await call_guild(
-                    leader,
-                    "ReviewGuildApplication",
-                    "ReviewGuildApplicationRequest",
-                    "ReviewGuildApplicationResponse",
-                    applicant_player_id=applicant,
-                    approve=True,
-                )
-                assert not rv.error_message.id
+            overview = await war_call("GetGuildWarOverview")
+            assert [leyline.leyline_id for leyline in overview.leylines] == [1, 2, 3]
+            assert [stone.required_merit for stone in overview.milestones] == [200, 600, 1200, 2000]
 
-            # 1) 总览读取配表：3 灵脉 + 4 档周战功里程碑 (200/600/1200/2000)
-            ov = await call_guild(101, "GetGuildWarOverview", "GetGuildWarOverviewRequest", "GetGuildWarOverviewResponse")
-            assert not ov.error_message.id
-            assert len(ov.leylines) == 3
-            assert [m.required_merit for m in ov.milestones] == [200, 600, 1200, 2000]
-            assert 1 <= ov.gold_leyline_id <= 3
-            assert ov.public_bounty_daily_limit == 2
+            started = await war_call("StartGuildWarBattle", target_kind=TARGET_KIND_FIELD_PLAYER, target_player_id=201)
+            assert not (await war_call("GetGuildWarBattleResult", battle_id=started.battle_id)).settled
+            await service.handle_battle_result_event(h.result(started.battle_id))
+            result = await war_call("GetGuildWarBattleResult", battle_id=started.battle_id)
+            assert (result.settled, result.contribution_gain, result.silver_gain) == (True, 80, 3_000)
 
-            # 2) 守旗阵上阵、60s 刷新冷却与长老/帮主置顶
-            gr1 = await call_guild(
-                101, "RegisterGuildWarGarrison", "RegisterGuildWarGarrisonRequest", "RegisterGuildWarGarrisonResponse", action=1
-            )
-            assert not gr1.error_message.id and len(gr1.garrison_slots) == 1
-            gr_cd = await call_guild(
-                101, "RegisterGuildWarGarrison", "RegisterGuildWarGarrisonRequest", "RegisterGuildWarGarrisonResponse", action=1
-            )
-            assert gr_cd.error_message.id == ERR_GUILD_WAR_GARRISON_COOLDOWN
-            gr2 = await call_guild(
-                102, "RegisterGuildWarGarrison", "RegisterGuildWarGarrisonRequest", "RegisterGuildWarGarrisonResponse", action=1
-            )
-            assert not gr2.error_message.id and len(gr2.garrison_slots) == 2
-            gr_top = await call_guild(
-                101,
-                "RegisterGuildWarGarrison",
-                "RegisterGuildWarGarrisonRequest",
-                "RegisterGuildWarGarrisonResponse",
-                action=3,
-                target_player_id=102,
-            )
-            assert not gr_top.error_message.id and gr_top.garrison_slots[0].player_id == 102
-
-            # 3) 201 开启挂牌迎战；101 真人直打 + 并发抢点返回 offender_battle_id
-            st201 = await call_guild(
-                201, "SetGuildWarStance", "SetGuildWarStanceRequest", "SetGuildWarStanceResponse", set_open_challenge=True
-            )
-            assert not st201.error_message.id and st201.my_stance.open_challenge is True
-
-            # 同帮互打拒绝
-            same_g = await call_guild(
-                101,
-                "StartGuildWarBattle",
-                "StartGuildWarBattleRequest",
-                "StartGuildWarBattleResponse",
-                target_kind=TARGET_KIND_LIVE_PLAYER,
-                target_player_id=102,
-            )
-            assert same_g.error_message.id == ERR_GUILD_WAR_SAME_GUILD
-
-            # 正常开战 + 幂等重放
-            b1 = await call_guild(
-                101,
-                "StartGuildWarBattle",
-                "StartGuildWarBattleRequest",
-                "StartGuildWarBattleResponse",
-                target_kind=TARGET_KIND_LIVE_PLAYER,
-                target_player_id=201,
-                leyline_id=1,
-                client_request_id=77001,
-            )
-            assert not b1.error_message.id and b1.battle_id > 0 and b1.war_battle_kind == BATTLE_KIND_PANEL_PVP
-            b1_dup = await call_guild(
-                101,
-                "StartGuildWarBattle",
-                "StartGuildWarBattleRequest",
-                "StartGuildWarBattleResponse",
-                target_kind=TARGET_KIND_LIVE_PLAYER,
-                target_player_id=201,
-                leyline_id=1,
-                client_request_id=77001,
-            )
-            assert b1_dup.battle_id == b1.battle_id
-
-            # 102 抢点已在战中的 201 -> 返回 TARGET_IN_BATTLE + offender_battle_id
-            b_busy = await call_guild(
-                102,
-                "StartGuildWarBattle",
-                "StartGuildWarBattleRequest",
-                "StartGuildWarBattleResponse",
-                target_kind=TARGET_KIND_LIVE_PLAYER,
-                target_player_id=201,
-            )
-            assert b_busy.error_message.id == ERR_GUILD_WAR_TARGET_IN_BATTLE
-            assert b_busy.offender_player_id == 201 and b_busy.offender_battle_id == b1.battle_id
-
-            # 4) 结算 b1（101 胜 201；检验幂等重放、脱战 60s 切和平拦截、战后 10s 保护）
-            await svc.war.settle_battle(b1.battle_id, outcome=BATTLE_OUTCOME_SIDE_A_WIN, rounds=6, manual_rounds=4)
-            await svc.war.settle_battle(b1.battle_id, outcome=BATTLE_OUTCOME_SIDE_A_WIN, rounds=6, manual_rounds=4)
-            res_win = await call_guild(
-                101, "GetGuildWarBattleResult", "GetGuildWarBattleResultRequest", "GetGuildWarBattleResultResponse", battle_id=b1.battle_id
-            )
-            assert res_win.settled and res_win.material_units_added == 15 and res_win.material_tradable_added == 1
-            # r2-gw#1：野外活人点杀（TARGET_KIND_LIVE_PLAYER）不采信客户端传入的 leyline_id，不直接扣灵脉旗势
-            assert res_win.diminish_percent == 100 and res_win.banner_hp_before == 0 and res_win.banner_hp_after == 0
-
-            res_loss = await call_guild(
-                201, "GetGuildWarBattleResult", "GetGuildWarBattleResultRequest", "GetGuildWarBattleResultResponse", battle_id=b1.battle_id
-            )
-            assert res_loss.settled and res_loss.material_units_added == 10 and res_loss.can_post_bounty
-            assert res_loss.bounty_candidate_player_id == 101
-
-            # 脱战 60 秒冷却期内切和平被拒；推进 61 秒后成功切和平，和平态无法开战
-            p_cd = await call_guild(
-                201, "SetGuildWarStance", "SetGuildWarStanceRequest", "SetGuildWarStanceResponse", set_peace_mode=True
-            )
-            assert p_cd.error_message.id == ERR_GUILD_WAR_PEACE_COOLDOWN
-
-            # 战后 10s 保护期内点 201 被拒
-            prot = await call_guild(
-                102,
-                "StartGuildWarBattle",
-                "StartGuildWarBattleRequest",
-                "StartGuildWarBattleResponse",
-                target_kind=TARGET_KIND_LIVE_PLAYER,
-                target_player_id=201,
-            )
-            assert prot.error_message.id == ERR_GUILD_WAR_TARGET_PROTECTED
-
-            now[0] += 61_000
-            p_ok = await call_guild(
-                201, "SetGuildWarStance", "SetGuildWarStanceRequest", "SetGuildWarStanceResponse", set_peace_mode=True
-            )
-            assert not p_ok.error_message.id and p_ok.my_stance.peace_mode and not p_ok.my_stance.open_challenge
-            self_peace = await call_guild(
-                201,
-                "StartGuildWarBattle",
-                "StartGuildWarBattleRequest",
-                "StartGuildWarBattleResponse",
-                target_kind=TARGET_KIND_QUICK_AUTO,
-            )
-            assert self_peace.error_message.id == ERR_GUILD_WAR_SELF_PEACE_MODE
-            # 切回战意 0 秒生效
-            await call_guild(
-                201, "SetGuildWarStance", "SetGuildWarStanceRequest", "SetGuildWarStanceResponse", set_peace_mode=False
-            )
-
-            # 5) 同对手 30 分钟递减验证 (100% -> 50% -> 20% -> 0%)
-            await call_guild(
-                201, "SetGuildWarStance", "SetGuildWarStanceRequest", "SetGuildWarStanceResponse", set_open_challenge=True
-            )
-            diminishes = []
-            for idx in range(3):
-                now[0] += 15_000
-                bi = await call_guild(
-                    101,
-                    "StartGuildWarBattle",
-                    "StartGuildWarBattleRequest",
-                    "StartGuildWarBattleResponse",
-                    target_kind=TARGET_KIND_LIVE_PLAYER,
-                    target_player_id=201,
-                )
-                assert not bi.error_message.id
-                await svc.war.settle_battle(bi.battle_id, outcome=BATTLE_OUTCOME_SIDE_A_WIN, rounds=4, manual_rounds=3)
-                ri = await call_guild(
-                    101, "GetGuildWarBattleResult", "GetGuildWarBattleResultRequest", "GetGuildWarBattleResultResponse", battle_id=bi.battle_id
-                )
-                diminishes.append(ri.diminish_percent)
-            assert diminishes == [50, 20, 0]
-
-            # 6) 连胜悬赏 (>=3 连胜且击败 >=2 不同对手) + 终结悬赏暴击
-            await call_guild(
-                202, "SetGuildWarStance", "SetGuildWarStanceRequest", "SetGuildWarStanceResponse", set_open_challenge=True
-            )
-            await call_guild(
-                203, "SetGuildWarStance", "SetGuildWarStanceRequest", "SetGuildWarStanceResponse", set_open_challenge=True
-            )
-            for opp in (202, 203):
-                now[0] += 15_000
-                bs = await call_guild(
-                    101,
-                    "StartGuildWarBattle",
-                    "StartGuildWarBattleRequest",
-                    "StartGuildWarBattleResponse",
-                    target_kind=TARGET_KIND_LIVE_PLAYER,
-                    target_player_id=opp,
-                )
-                await svc.war.settle_battle(bs.battle_id, outcome=BATTLE_OUTCOME_SIDE_A_WIN, rounds=5, manual_rounds=3)
-            # 此时 101 已有 3 连胜且击败 201/202/203 (3 名不同对手)，202 击败 101 触发终结连胜悬赏
-            await call_guild(
-                101, "SetGuildWarStance", "SetGuildWarStanceRequest", "SetGuildWarStanceResponse", set_open_challenge=True
-            )
-            now[0] += 15_000
-            b_end = await call_guild(
-                202,
-                "StartGuildWarBattle",
-                "StartGuildWarBattleRequest",
-                "StartGuildWarBattleResponse",
-                target_kind=TARGET_KIND_LIVE_PLAYER,
-                target_player_id=101,
-            )
-            await svc.war.settle_battle(b_end.battle_id, outcome=BATTLE_OUTCOME_SIDE_A_WIN, rounds=5, manual_rounds=3)
-            r_end = await call_guild(
-                202, "GetGuildWarBattleResult", "GetGuildWarBattleResultRequest", "GetGuildWarBattleResultResponse", battle_id=b_end.battle_id
-            )
-            assert r_end.bounty_outcome_tag == BOUNTY_TAG_STREAK_END
-            assert r_end.bounty_jackpot_contribution == 100 and r_end.bounty_jackpot_silver == 3000
-
-            # 7) 灵脉占领、15 分钟护盾与「每帮限占 1 座」硬约束
-            # 先把灵脉 1 旗势打空 -> 青云阁占领灵脉 1，初始旗势 600 + 15 分钟护盾
-            svc.war._ensure_leyline(1, 1, now[0]).banner_hp = 35
-            b_cap1 = await call_guild(
-                101,
-                "StartGuildWarBattle",
-                "StartGuildWarBattleRequest",
-                "StartGuildWarBattleResponse",
-                target_kind=TARGET_KIND_LEYLINE_GARRISON,
-                leyline_id=1,
-            )
-            assert b_cap1.war_battle_kind == BATTLE_KIND_GARRISON_SIEGE
-            await svc.war.settle_battle(b_cap1.battle_id, outcome=BATTLE_OUTCOME_SIDE_A_WIN, rounds=4, manual_rounds=3)
-            r_cap1 = await call_guild(
-                101, "GetGuildWarBattleResult", "GetGuildWarBattleResultRequest", "GetGuildWarBattleResultResponse", battle_id=b_cap1.battle_id
-            )
-            assert r_cap1.bounty_outcome_tag == BOUNTY_TAG_BANNER_BREAK
-            ll1 = svc.war._ensure_leyline(1, 1, now[0])
-            assert ll1.owner_guild_id == gid1 and ll1.banner_hp == 600 and ll1.shield_until_ms == now[0] + 900_000
-
-            # 护盾内攻打灵脉 1 旗势不扣减
-            b_sh = await call_guild(
-                201,
-                "StartGuildWarBattle",
-                "StartGuildWarBattleRequest",
-                "StartGuildWarBattleResponse",
-                target_kind=TARGET_KIND_LEYLINE_GARRISON,
-                leyline_id=1,
-            )
-            await svc.war.settle_battle(b_sh.battle_id, outcome=BATTLE_OUTCOME_SIDE_A_WIN, rounds=4, manual_rounds=3)
-            r_sh = await call_guild(
-                201, "GetGuildWarBattleResult", "GetGuildWarBattleResultRequest", "GetGuildWarBattleResultResponse", battle_id=b_sh.battle_id
-            )
-            assert r_sh.banner_shielded and r_sh.banner_hp_after == 600
-
-            # 已占领灵脉 1 的青云阁再把灵脉 2 旗势打空 -> 获破旗赏金但绝不同时占 2 座，灵脉 2 归无主
-            svc.war._ensure_leyline(1, 2, now[0]).banner_hp = 35
-            b_cap2 = await call_guild(
-                101,
-                "StartGuildWarBattle",
-                "StartGuildWarBattleRequest",
-                "StartGuildWarBattleResponse",
-                target_kind=TARGET_KIND_LEYLINE_GARRISON,
-                leyline_id=2,
-            )
-            await svc.war.settle_battle(b_cap2.battle_id, outcome=BATTLE_OUTCOME_SIDE_A_WIN, rounds=4, manual_rounds=3)
-            ll2 = svc.war._ensure_leyline(1, 2, now[0])
-            assert ll2.owner_guild_id == 0 and ll2.banner_hp == 1000
-            assert ll1.owner_guild_id == gid1
-
-            # 8) 每小时灵脉分红 + 每周战功里程碑宝箱 + 换帮不重领防白嫖
-            now[0] += 2 * 3_600_000 + 1000  # 推进 2 小时 -> 灵脉 1 产出 2 份分红
-            svc.war._ensure_weekly(gid1, svc.war._ensure_player(102, 1, now[0]).weekly_week_key, now[0]).guild_merit = 900
-            svc.war._ensure_weekly(gid2, svc.war._ensure_player(102, 1, now[0]).weekly_week_key, now[0]).guild_merit = 6500
-            svc.war._ensure_player(102, 1, now[0]).weekly_merit = 50
-
-            m1 = await call_guild(
-                102, "ClaimGuildWarMilestone", "ClaimGuildWarMilestoneRequest", "ClaimGuildWarMilestoneResponse", milestone_id=1
-            )
-            assert not m1.error_message.id and m1.milestone.claimed
-            m1_again = await call_guild(
-                102, "ClaimGuildWarMilestone", "ClaimGuildWarMilestoneRequest", "ClaimGuildWarMilestoneResponse", milestone_id=1
-            )
-            assert m1_again.error_message.id == ERR_GUILD_WAR_MILESTONE_CLAIMED
-            m3_locked = await call_guild(
-                102, "ClaimGuildWarMilestone", "ClaimGuildWarMilestoneRequest", "ClaimGuildWarMilestoneResponse", milestone_id=3
-            )
-            assert m3_locked.error_message.id == ERR_GUILD_WAR_MILESTONE_LOCKED
-
-            div1 = await call_guild(
-                102, "ClaimGuildWarDividend", "ClaimGuildWarDividendRequest", "ClaimGuildWarDividendResponse"
-            )
-            assert not div1.error_message.id and div1.claimed_count == 2 and div1.dividend.claimed_this_week == 2
-
-            # 102 退青云阁转入满档沧澜盟：守旗槽自动清除，不能重领第 1 档，但可补领第 2/3/4 档
-            await call_guild(102, "LeaveGuild", "LeaveGuildRequest", "LeaveGuildResponse", expected_guild_id=gid1)
-            assert all(s.player_id != 102 for s in svc.war._garrisons.get(gid1, ()))
-            await call_guild(102, "ApplyJoinGuild", "ApplyJoinGuildRequest", "ApplyJoinGuildResponse", guild_id=gid2)
-            await call_guild(
-                201,
-                "ReviewGuildApplication",
-                "ReviewGuildApplicationRequest",
-                "ReviewGuildApplicationResponse",
-                applicant_player_id=102,
-                approve=True,
-            )
-            m1_cross = await call_guild(
-                102, "ClaimGuildWarMilestone", "ClaimGuildWarMilestoneRequest", "ClaimGuildWarMilestoneResponse", milestone_id=1
-            )
-            assert m1_cross.error_message.id == ERR_GUILD_WAR_MILESTONE_CLAIMED
-            m4_ok = await call_guild(
-                102, "ClaimGuildWarMilestone", "ClaimGuildWarMilestoneRequest", "ClaimGuildWarMilestoneResponse", milestone_id=4
-            )
-            assert not m4_ok.error_message.id and m4_ok.milestone.claimed
-
-            # 9) 江湖追杀令（10% 税、单目标限 1、15s 追踪冷却、追杀销单 + 30m 保护、反杀 2 人撕单、公费每日限 2）
-            bp = await call_guild(
-                201,
-                "PostGuildWarBounty",
-                "PostGuildWarBountyRequest",
-                "PostGuildWarBountyResponse",
-                target_player_id=101,
-                tier=BOUNTY_TIER_NORMAL_SILVER,
-                public_board=True,
-            )
-            assert not bp.error_message.id and bp.bounty.reward_silver == 4500  # 5000 扣 10% 税
-            bp_dup = await call_guild(
-                202,
-                "PostGuildWarBounty",
-                "PostGuildWarBountyRequest",
-                "PostGuildWarBountyResponse",
-                target_player_id=101,
-                tier=BOUNTY_TIER_NORMAL_SILVER,
-                public_board=False,
-            )
-            assert bp_dup.error_message.id == ERR_GUILD_WAR_BOUNTY_ALREADY_ACTIVE
-
-            tr1 = await call_guild(
-                201, "TrackGuildWarBounty", "TrackGuildWarBountyRequest", "TrackGuildWarBountyResponse", bounty_id=bp.bounty.bounty_id
-            )
-            assert not tr1.error_message.id and tr1.target_online and tr1.scene_id > 0
-            tr_cd = await call_guild(
-                201, "TrackGuildWarBounty", "TrackGuildWarBountyRequest", "TrackGuildWarBountyResponse", bounty_id=bp.bounty.bounty_id
-            )
-            assert tr_cd.error_message.id == ERR_GUILD_WAR_TRACK_COOLDOWN
-
-            # 101 连续反杀 2 名不同追兵 (201, 202) -> 直接撕毁追杀令并没收 50% 赏金
-            for hunter in (201, 202):
-                now[0] += 15_000
-                bh = await call_guild(
-                    hunter,
-                    "StartGuildWarBattle",
-                    "StartGuildWarBattleRequest",
-                    "StartGuildWarBattleResponse",
-                    target_kind=TARGET_KIND_BOUNTY,
-                    bounty_id=bp.bounty.bounty_id,
-                )
-                assert not bh.error_message.id and bh.war_battle_kind == BATTLE_KIND_BOUNTY_HUNT
-                await svc.war.settle_battle(bh.battle_id, outcome=BATTLE_OUTCOME_SIDE_B_WIN, rounds=5, manual_rounds=3)
-            assert svc.war._bounties[bp.bounty.bounty_id].status == BOUNTY_STATUS_TORN_BY_TARGET
-            r_tear = await call_guild(
-                101, "GetGuildWarBattleResult", "GetGuildWarBattleResultRequest", "GetGuildWarBattleResultResponse", battle_id=bh.battle_id
-            )
-            assert r_tear.bounty_outcome_tag == BOUNTY_TAG_COUNTER_TEAR
-            assert r_tear.bounty_jackpot_silver == 3000 + 2250
-
-            # 帮会公费追杀令：201 给沧澜盟充资金，挂单 101 后由 203 击杀销单，触发 30 分钟免再挂保护
-            await svc.war._credit_guild_funds(gid2, 10_000)
-            bp2 = await call_guild(
-                201,
-                "PostGuildWarBounty",
-                "PostGuildWarBountyRequest",
-                "PostGuildWarBountyResponse",
-                target_player_id=101,
-                tier=BOUNTY_TIER_GUILD_PUBLIC,
-                public_board=True,
-            )
-            assert not bp2.error_message.id
-            now[0] += 15_000
-            bh_win = await call_guild(
-                203,
-                "StartGuildWarBattle",
-                "StartGuildWarBattleRequest",
-                "StartGuildWarBattleResponse",
-                target_kind=TARGET_KIND_BOUNTY,
-                bounty_id=bp2.bounty.bounty_id,
-            )
-            await svc.war.settle_battle(bh_win.battle_id, outcome=BATTLE_OUTCOME_SIDE_A_WIN, rounds=5, manual_rounds=3)
-            assert svc.war._bounties[bp2.bounty.bounty_id].status == BOUNTY_STATUS_COMPLETED
-            r_hunt = await call_guild(
-                203, "GetGuildWarBattleResult", "GetGuildWarBattleResultRequest", "GetGuildWarBattleResultResponse", battle_id=bh_win.battle_id
-            )
-            assert r_hunt.bounty_outcome_tag == BOUNTY_TAG_HUNT_WIN and r_hunt.bounty_jackpot_silver == 4500
-
-            # 30 分钟免再挂保护期内对 101 再挂追杀令被拒
-            bp_prot = await call_guild(
-                201,
-                "PostGuildWarBounty",
-                "PostGuildWarBountyRequest",
-                "PostGuildWarBountyResponse",
-                target_player_id=101,
-                tier=BOUNTY_TIER_NORMAL_SILVER,
-            )
-            assert bp_prot.error_message.id == ERR_GUILD_WAR_TARGET_PROTECTED
-
-            # 公费每日限 2 张（此前已用 1 张；补创帮会 3 挂第 2 张成功，第 3 张被限）
-            g3 = await call_guild(301, "CreateGuild", "CreateGuildRequest", "CreateGuildResponse", name="天剑门")
-            assert not g3.error_message.id
-            g4 = await call_guild(302, "CreateGuild", "CreateGuildRequest", "CreateGuildResponse", name="落霞谷")
-            assert not g4.error_message.id
-            bp_pub2 = await call_guild(
-                201,
-                "PostGuildWarBounty",
-                "PostGuildWarBountyRequest",
-                "PostGuildWarBountyResponse",
-                target_player_id=301,
-                tier=BOUNTY_TIER_GUILD_PUBLIC,
-            )
-            assert not bp_pub2.error_message.id
-            bp_pub3 = await call_guild(
-                201,
-                "PostGuildWarBounty",
-                "PostGuildWarBountyRequest",
-                "PostGuildWarBountyResponse",
-                target_player_id=302,
-                tier=BOUNTY_TIER_GUILD_PUBLIC,
-            )
-            assert bp_pub3.error_message.id == ERR_GUILD_WAR_BOUNTY_LIMIT
-
-            # 10) InspectFieldWarTargets (499)
-            now[0] += 15_000
-            insp = await call_guild(
-                201,
-                "InspectFieldWarTargets",
-                "InspectFieldWarTargetsRequest",
-                "InspectFieldWarTargetsResponse",
-                player_ids=[101, 202, 301],
-            )
-            assert not insp.error_message.id
-            by_pid = {int(t.player_id): t for t in insp.targets}
-            assert by_pid[101].can_attack_now is True and by_pid[101].is_rival_guild is True
-            assert by_pid[202].can_attack_now is False  # 同帮
-            assert by_pid[301].active_bounty_id == bp_pub2.bounty.bounty_id
-
-            # 11) NotifyGuildWarAlert (494) 拒绝客户端会话直调
-            with pytest.raises(grpc.aio.AioRpcError) as exc_info:
-                await call_guild(101, "NotifyGuildWarAlert", "GuildWarAlertS2C", "Empty", kind=1)
-            assert exc_info.value.code() == grpc.StatusCode.PERMISSION_DENIED
+            # 警报只由服务端推，客户端不能直接调
+            with pytest.raises(grpc.aio.AioRpcError) as refused:
+                await call("NotifyGuildWarAlert", "guildpb.GuildWarAlertS2C", "Empty", kind=1)
+            assert refused.value.code() == grpc.StatusCode.PERMISSION_DENIED
 
     asyncio.run(scenario())
-
-
-# ==================================================================================================
-# 5. Runtime("local") Gate TCP 端到端贯通全天帮战 RPC（485..493, 499）
-# ==================================================================================================
 
 
 async def _tcp_call(client, call_id: int, message_name: str, **fields):
@@ -1103,87 +578,67 @@ async def _tcp_call(client, call_id: int, message_name: str, **fields):
 
 
 def test_guild_war_end_to_end_via_local_runtime_gate_tcp(tmp_path):
+    """单进程整服：从 Gate 开战，真开出一局；战斗节点报上结果后帮会结算、银两进背包，人也放出来接着打。
+
+    开战要先向匹配服问队伍，协议同步到 ReadPlayerTeams 之前这条会红。
+    """
+
     async def scenario():
-        settings = _settings(tmp_path)
-        async with Runtime(settings, "local", dev_token=TOKEN) as runtime:
-            async with _enter(runtime, account="war-alpha") as (client_a, player_a):
-                async with _enter(runtime, account="war-beta") as (client_b, player_b):
-                    # 双方各自建帮
-                    ga = await _tcp_call(client_a, 100, "GuildServiceCreateGuild", name="玄冥剑宗")
-                    gb = await _tcp_call(client_b, 101, "GuildServiceCreateGuild", name="太虚仙盟")
-                    assert not ga.error_message.id and not gb.error_message.id
+        async with Runtime(_settings(tmp_path), "local", dev_token=TOKEN) as runtime:
+            async with (
+                _enter(runtime, account="war-alpha") as (client_a, player_a),
+                _enter(runtime, account="war-beta") as (client_b, player_b),
+            ):
+                battle, scene, call_ids = runtime.battle, runtime.scene, count(100)
 
-                    # 485 总览
-                    ov = await _tcp_call(client_a, 102, "GuildServiceGetGuildWarOverview")
-                    assert not ov.error_message.id
-                    assert len(ov.leylines) == 3 and len(ov.milestones) == 4
+                async def rpc(client, method: str, **fields):
+                    reply = await _tcp_call(client, next(call_ids), f"GuildService{method}", **fields)
+                    assert not reply.error_message.id, (method, reply.error_message)
+                    return reply
 
-                    # 486 姿态开关（beta 挂牌迎战）
-                    st_b = await _tcp_call(client_b, 103, "GuildServiceSetGuildWarStance", set_open_challenge=True)
-                    assert not st_b.error_message.id and st_b.my_stance.open_challenge is True
+                def silver(player_id: int) -> int:
+                    data = scene.rows.assemble(scene.locations[player_id].players[player_id].snapshot)
+                    return sum(data.currency.values[:1])
 
-                    # 487 登记守旗阵
-                    gar = await _tcp_call(client_a, 104, "GuildServiceRegisterGuildWarGarrison", action=1)
-                    assert not gar.error_message.id and len(gar.garrison_slots) == 1
+                for player_id in (player_a, player_b):  # 新号 1 级，先升过帮战的参战门槛
+                    player = scene.locations[player_id].players[player_id]
+                    data = scene.rows.assemble(player.snapshot)
+                    data.level_component.level = 30
+                    await scene.commit_player_data(player, data)
 
-                    # 499 野外同屏目标探测
-                    insp = await _tcp_call(
-                        client_a, 105, "GuildServiceInspectFieldWarTargets", player_ids=[player_b]
-                    )
-                    assert not insp.error_message.id and len(insp.targets) == 1
-                    assert insp.targets[0].can_attack_now is True
+                await rpc(client_a, "CreateGuild", name="玄冥剑宗")
+                await rpc(client_b, "CreateGuild", name="太虚仙盟")
+                assert len((await rpc(client_a, "GetGuildWarOverview")).leylines) == 3
+                garrison = await rpc(client_a, "RegisterGuildWarGarrison", action=1)
+                assert [slot.player_id for slot in garrison.garrison_slots] == [player_a]
+                await rpc(client_b, "SetGuildWarStance", set_open_challenge=True)
+                (target,) = (await rpc(client_a, "InspectFieldWarTargets", player_ids=[player_b])).targets
+                assert target.can_attack_now
 
-                    # 488 一键快速开战（优先直连挂牌活人 beta）
-                    btl = await _tcp_call(
-                        client_a,
-                        106,
-                        "GuildServiceStartGuildWarBattle",
-                        target_kind=TARGET_KIND_QUICK_AUTO,
-                        client_request_id=55001,
-                    )
-                    assert not btl.error_message.id and btl.battle_id > 0
-                    assert btl.war_battle_kind == BATTLE_KIND_PANEL_PVP
+                # 一键开战先找挂牌迎战的活人
+                started = await rpc(client_a, "StartGuildWarBattle", target_kind=TARGET_KIND_QUICK_AUTO)
+                assert started.war_battle_kind == BATTLE_KIND_PANEL_PVP
+                silver_before = silver(player_a)
+                battle._propose_outcome(battle.rooms[started.battle_id], BATTLE_OUTCOME_SIDE_A_WIN, battle.now_ms())
+                async with asyncio.timeout(20):
+                    while (
+                        any(scene.battle.current(player_id) for player_id in (player_a, player_b))
+                        or silver(player_a) == silver_before
+                    ):
+                        await asyncio.sleep(0.05)
+                result = await rpc(client_a, "GetGuildWarBattleResult", battle_id=started.battle_id)
+                assert (result.settled, result.contribution_gain, result.silver_gain) == (True, 80, 3_000)
+                assert silver(player_a) == silver_before + 3_000
 
-                    # 493 未结算前查询 settled=False；结算后查询拿到权威收益
-                    res_pre = await _tcp_call(
-                        client_a, 107, "GuildServiceGetGuildWarBattleResult", battle_id=btl.battle_id
-                    )
-                    assert not res_pre.error_message.id and res_pre.settled is False
-
-                    await runtime.local_services.guild.war.settle_battle(
-                        btl.battle_id, outcome=BATTLE_OUTCOME_SIDE_A_WIN, rounds=5, manual_rounds=3
-                    )
-                    res_post = await _tcp_call(
-                        client_a, 108, "GuildServiceGetGuildWarBattleResult", battle_id=btl.battle_id
-                    )
-                    assert not res_post.error_message.id and res_post.settled is True
-                    assert res_post.material_units_added == 15 and res_post.contribution_gain >= 80
-
-                    # 491 发布追杀令 + 492 追踪行踪
-                    bounty = await _tcp_call(
-                        client_b,
-                        109,
-                        "GuildServicePostGuildWarBounty",
-                        target_player_id=player_a,
-                        tier=BOUNTY_TIER_NORMAL_SILVER,
-                        public_board=True,
-                    )
-                    assert not bounty.error_message.id and bounty.bounty.reward_silver == 4500
-
-                    track = await _tcp_call(
-                        client_b, 110, "GuildServiceTrackGuildWarBounty", bounty_id=bounty.bounty.bounty_id
-                    )
-                    assert not track.error_message.id and track.target_online is True and track.scene_id > 0
-
-                    # 489 领取里程碑 + 490 领取灵脉分红（达标校验通过）
-                    wk = runtime.local_services.guild.war._ensure_player(
-                        player_a, 1, int(time.time() * 1000)
-                    ).weekly_week_key
-                    runtime.local_services.guild.war._ensure_weekly(int(ga.guild.guild_id), wk, int(time.time() * 1000)).guild_merit = 500
-                    runtime.local_services.guild.war._ensure_weekly(int(ga.guild.guild_id), wk, int(time.time() * 1000)).dividend_pool_count = 3
-                    m_resp = await _tcp_call(client_a, 111, "GuildServiceClaimGuildWarMilestone", milestone_id=1)
-                    assert not m_resp.error_message.id and m_resp.milestone.claimed is True
-                    d_resp = await _tcp_call(client_a, 112, "GuildServiceClaimGuildWarDividend")
-                    assert not d_resp.error_message.id and d_resp.claimed_count == 3
+                # 新号没有银两：追杀令的扣款当场被场景拒掉，单子作废
+                posted = await rpc(
+                    client_b, "PostGuildWarBounty", target_player_id=player_a, tier=BOUNTY_TIER_NORMAL_SILVER
+                )
+                assert posted.bounty.status == BOUNTY_STATUS_ESCROW_FAILED
+                # 上一局的占用已经放掉，马上能去踢旗
+                siege = await rpc(
+                    client_a, "StartGuildWarBattle", target_kind=TARGET_KIND_LEYLINE_GARRISON, leyline_id=1
+                )
+                assert siege.battle_id in battle.rooms
 
     asyncio.run(scenario())

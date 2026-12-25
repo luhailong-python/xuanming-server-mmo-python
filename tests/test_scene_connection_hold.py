@@ -297,7 +297,8 @@ def test_battle_inbox_settles_while_scene_holds_disconnected_actor(tmp_path):
             assert scene.connection_holds.held(actor) and not scene.battle.frozen(1)
             saved = scene.rows.assemble(actor.snapshot)
             assert saved.currency.values[0] == 37 and saved.battle_results.entries[0].battle_id == 42
+            assert not saved.uint64_pb_component.hosted_recap_started_at  # 普通断线保留不是托管，不记收获简报
             prepare.battle_id += 1
-            assert (await scene.battle.prepare(prepare)).error_message.id == 1011
+            assert (await scene.battle.prepare(prepare)).error_message.id == 1006
 
     asyncio.run(exercise())

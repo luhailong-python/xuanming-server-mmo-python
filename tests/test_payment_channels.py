@@ -1467,6 +1467,57 @@ async def test_google_channel_jwks_caching_submit_finalize_and_poll_history() ->
     assert ch.format_ack(AckKind.REJECTED)[0] == 500
 
 
+@_async_test
+async def test_google_refund_waits_until_the_purchase_state_is_known() -> None:
+    """发起退款前先看这笔是不是已经退掉；一时查不通（503）就回错等重试，Google 不认令牌（404）才照旧发起。"""
+    purchase = (200, "PURCHASED")
+    refund_calls = 0
+
+    async def mock_transport(method: str, url: str, headers: dict, body: bytes | None) -> HttpResponseData:
+        nonlocal refund_calls
+        path = urlsplit(url).path
+        if path == "/token":
+            return HttpResponseData(200, {}, b'{"access_token":"g_tok_1","expires_in":3600}')
+        if path.endswith(":refund"):
+            refund_calls += 1
+            return HttpResponseData(204, {}, b"")
+        status, state = purchase
+        return HttpResponseData(status, {}, json.dumps({"purchaseStateContext": {"purchaseState": state}}).encode("utf-8"))
+
+    ch = GoogleChannel(
+        GoogleConfig(
+            package_name="com.xuanming.game",
+            client_email="pay@proj.iam.gserviceaccount.com",
+            private_key=_gen_rsa(),
+            push_audience="https://pay.example.com/notify/google",
+            push_service_account="pubsub@proj.iam.gserviceaccount.com",
+            api_base="https://gplay.mock",
+            token_url="https://oauth2.mock/token",
+            certs_url="https://certs.mock/jwks",
+        ),
+        clock_ms=ManualClock(BASE_NOW_MS),
+        transport=mock_transport,
+    )
+    request = ChannelRefundRequest(
+        out_trade_no="t-1",
+        transaction_id="tx-1",
+        out_refund_no="rf-1",
+        amount_minor=600,
+        currency="CNY",
+        reason="undelivered",
+        channel_token="ptok_abc",
+        channel_order_id="GPA.1234-5678",
+    )
+    for purchase, want_calls in (((200, "CANCELLED"), 0), ((404, ""), 1), ((200, "PURCHASED"), 1)):
+        refund_calls = 0
+        assert (await ch.refund(request)).state == ChannelRefundState.SUCCEEDED
+        assert refund_calls == want_calls
+    purchase, refund_calls = (503, ""), 0
+    with pytest.raises(ChannelCallError):
+        await ch.refund(request)
+    assert refund_calls == 0
+
+
 # ---------------------------------------------------------------------------
 # 8. GrpcRealNameClient + 未成年人限额闸（<8 / 8-15 / 16-17 / 成年 / 未实名 / 小游戏平台管辖）
 # ---------------------------------------------------------------------------

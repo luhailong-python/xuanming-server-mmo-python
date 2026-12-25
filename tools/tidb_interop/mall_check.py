@@ -11,10 +11,9 @@ import shutil
 import subprocess
 import time
 import uuid
-from types import SimpleNamespace
 
-from aiohttp import ClientSession, web
-from xuanming.portal_mall_admin import register_routes
+from aiohttp import ClientSession
+from xuanming.mall_game.auth import sign_v1
 from ownership import assert_owned_tidb
 
 ROOT = Path.cwd()
@@ -117,31 +116,28 @@ def setup(port, mysql, work, cpp, source):
 
 
 async def verify(upstream, secret):
-    admin_key = secrets.token_hex(32)
-    deps = SimpleNamespace(settings=SimpleNamespace(admin_api_key=admin_key, mall_admin_base_url=upstream,
-                           mall_admin_secret=secret, mall_admin_subject='mall-admin'))
-    app = web.Application(); register_routes(app, deps)
-    runner = web.AppRunner(app); await runner.setup()
-    site = web.TCPSite(runner, '127.0.0.1', 0); await site.start()
-    port = site._server.sockets[0].getsockname()[1]
+    """用 GM 后台给商城管理接口的那种签名直接调原生商城；换一把密钥要被拒。"""
+    async def call(command, body, key=secret):
+        path, raw = f'/internal/admin/{command}', json.dumps(body).encode()
+        sent_ms, nonce = str(time.time_ns() // 1_000_000), str(uuid.uuid4())
+        headers = {'Content-Type': 'application/json', 'X-Commerce-Subject': 'mall-admin', 'X-Commerce-Timestamp': sent_ms,
+                   'X-Commerce-Nonce': nonce,
+                   'X-Commerce-Signature': sign_v1(key, 'admin', 'mall-admin', sent_ms, nonce, 'POST', path, raw)}
+        async with client.post(path, data=raw, headers=headers) as response:
+            return response.status, await response.text()
+
     data = {'requestId': str(uuid.uuid4()), 'skuId':811, 'stock':5,
             'terms': {'productId':81, 'skuCode':'tidb-811', 'priceMinor':1250, 'currency':'CNY',
                       'published':True, 'itemConfigId':10, 'countPerUnit':1, 'title':'test'}}
-    try:
-        async with ClientSession(base_url=f'http://127.0.0.1:{port}') as client:
-            response = await client.post('/admin/mall/skus/create', json=data)
-            assert response.status == 401
-            response = await client.post('/admin/mall/skus/create', headers={'X-Admin-Key': admin_key}, json=data)
-            body = await response.text()
-            assert response.status == 200, f'create returned HTTP {response.status}'
-            first = json.loads(body)
-            response = await client.post('/admin/mall/skus/create', headers={'X-Admin-Key': admin_key}, json=data)
-            assert response.status == 200 and (await response.json()) == first
-            response = await client.post('/admin/mall/skus/list', headers={'X-Admin-Key': admin_key},
-                                         json={'afterSkuId':0, 'limit':10})
-            assert response.status == 200 and any(item['skuId'] == 811 for item in (await response.json())['skus'])
-    finally:
-        await runner.cleanup()
+    async with ClientSession(base_url=upstream) as client:
+        status, _ = await call('skus/create', data, key=secrets.token_hex(32))
+        assert status == 401
+        status, first = await call('skus/create', data)
+        assert status == 200, f'create returned HTTP {status}'
+        status, replay = await call('skus/create', data)
+        assert status == 200 and json.loads(replay) == json.loads(first)
+        status, listed = await call('skus/list', {'afterSkuId':0, 'limit':10})
+        assert status == 200 and any(item['skuId'] == 811 for item in json.loads(listed)['skus'])
 
 
 def main(args):
@@ -204,7 +200,7 @@ def main(args):
         asyncio.run(verify(f'http://127.0.0.1:{port}', secret))
         version = sql('SELECT VERSION();').decode().strip()
         result = {'ok':True,'tidb_version':version,'mall_run_mode':'prod','require_tidb':True,'backend':'tidb/tikv',
-                  'python_proxy_signature_verified':True,'unauthorized_rejected':True,
+                  'python_admin_signature_verified':True,'unauthorized_rejected':True,
                   'sku_create_list_and_idempotence':True}
         success = True
     finally:

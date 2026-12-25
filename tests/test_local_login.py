@@ -71,6 +71,7 @@ def test_local_login_requires_token_and_routes_with_bound_player():
         assert [slot.player.player_id for slot in reply.players] == [1]
         assert not reply.access_token
 
+        assert (await request(alice, "CreatePlayer", name="Second", gender=3)).error_message.id == 1005
         reply = await request(alice, "CreatePlayer", name="Second", gender=2)
         assert len(reply.players) == 2
         assert reply.players[1].player.name == "Second"

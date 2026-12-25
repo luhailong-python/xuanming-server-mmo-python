@@ -13,10 +13,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-import re
 import time
 from collections.abc import Awaitable, Callable
-from pathlib import Path
 from typing import TypeVar
 
 import aiomysql
@@ -73,7 +71,6 @@ from .store import (
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_FILE = Path(__file__).resolve().parents[3] / "config" / "rank_schema.sql"
 LOCK_ERRORS = (1205, 1213, 9007)  # 锁等待超时、死锁、TiDB 写冲突
 DUP_ENTRY = 1062
 TX_MAX_ATTEMPTS = 3
@@ -93,18 +90,6 @@ _AHEAD_OF_TUPLE = (
 _BEHIND_OF_TUPLE = (
     "(`order_key`>%s OR (`order_key`=%s AND `achieved_ms`>%s) "
     "OR (`order_key`=%s AND `achieved_ms`=%s AND `entity_id`>%s))"
-)
-
-_REQUIRED_TABLES = (
-    "rank_board",
-    "rank_board_shard",
-    "rank_score",
-    "rank_input_receipt",
-    "rank_settlement",
-    "rank_snapshot",
-    "rank_mail_reward",
-    "rank_mutation",
-    "rank_removed_entry",
 )
 
 T = TypeVar("T")
@@ -201,57 +186,6 @@ class SqlRankStore:
 
     def configure_reward_mail_window(self, window_ms: int) -> None:
         self._reward_mail_window_ms = validate_reward_mail_window_ms(window_ms)
-
-    # -- 建表与启动验表（fail-closed） ----------------------------------------------------------------
-
-    async def bootstrap(self, schema: Path = SCHEMA_FILE) -> None:
-        """幂等执行 ``config/rank_schema.sql`` 中的全部 9 张建表语句。"""
-        text = "\n".join(line for line in schema.read_text("utf-8").splitlines() if not line.startswith("--"))
-        async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:
-            for statement in re.split(r";\s*\n", text):
-                sql = statement.strip().rstrip(";")
-                if sql:
-                    await cursor.execute(sql)
-
-    async def verify_schema(self) -> None:
-        """启动前核对全部 9 张表、列、索引与唯一键均就位（fail-closed）。"""
-        probes = (
-            f"SELECT {_BOARD_COLUMNS} FROM `rank_board` LIMIT 0",
-            "SELECT `board_id`,`generation`,`source_shard`,`committed_cursor`,`entries` FROM `rank_board_shard` LIMIT 0",
-            f"SELECT {_SCORE_COLUMNS} FROM `rank_score` LIMIT 0",
-            "SELECT `board_id`,`generation`,`source_cursor`,`request_id`,`request_hash`,`committed_ms`,`source_shard` "
-            "FROM `rank_input_receipt` LIMIT 0",
-            "SELECT `settlement_id`,`board_id`,`generation`,`source_epoch`,`final_cursor`,`request_id`,"
-            "`request_hash`,`winner_count`,`sealed_ms` FROM `rank_settlement` LIMIT 0",
-            "SELECT `settlement_id`,`rank`,`entity_id`,`score`,`achieved_ms` FROM `rank_snapshot` LIMIT 0",
-            "SELECT `reward_id`,`settlement_id`,`player_id`,`rank`,`attachments`,`status`,`mail_id`,"
-            "`next_attempt_ms`,`lease_until_ms`,`lease_token`,`attempts`,`created_ms`,`updated_ms`,`expire_ms` "
-            "FROM `rank_mail_reward` LIMIT 0",
-            "SELECT `request_hash`,`board_id`,`generation`,`request_id`,`created_ms` FROM `rank_mutation` LIMIT 0",
-            "SELECT `board_id`,`generation`,`entity_id`,`removed_ms` FROM `rank_removed_entry` LIMIT 0",
-        )
-        required_indexes: tuple[tuple[str, list[str]], ...] = (
-            ("rank_score", ["board_id", "generation", "order_key", "achieved_ms", "entity_id"]),
-            ("rank_mail_reward", ["status", "next_attempt_ms"]),
-            ("rank_board", ["board_type", "scope", "scope_id", "period", "generation"]),
-            ("rank_settlement", ["board_id", "generation"]),
-            ("rank_mail_reward", ["settlement_id", "player_id"]),
-        )
-        async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:
-            for probe in probes:
-                await cursor.execute(probe)
-            for table, expected_cols in required_indexes:
-                await cursor.execute(
-                    "SELECT index_name, column_name FROM information_schema.statistics "
-                    "WHERE table_schema=DATABASE() AND table_name=%s "
-                    "ORDER BY index_name, seq_in_index",
-                    (table,),
-                )
-                indexes: dict[str, list[str]] = {}
-                for name, column in await cursor.fetchall():
-                    indexes.setdefault(str(name), []).append(str(column))
-                if not any(cols == expected_cols for cols in indexes.values()):
-                    raise RuntimeError(f"table {table} missing required index {expected_cols}")
 
     # -- 事务骨架 -------------------------------------------------------------------------------------
 
@@ -738,17 +672,17 @@ class SqlRankStore:
 
     # -- RewardStore 实现 -----------------------------------------------------------------------------
 
-    async def due_rewards(self, now_ms: int, limit: int) -> list[int]:
+    async def due_rewards(self, now_ms: int, limit: int) -> list[tuple[int, int]]:
         if limit <= 0 or limit > 1000:
             raise RankInvalidError("invalid due_rewards limit")
         async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:
             await cursor.execute(
-                "SELECT `reward_id` FROM `rank_mail_reward` "
+                "SELECT `reward_id`,`next_attempt_ms` FROM `rank_mail_reward` "
                 "WHERE `status`=%s AND `next_attempt_ms`<=%s AND `lease_until_ms`<%s "
                 "ORDER BY `next_attempt_ms`,`reward_id` LIMIT %s",
                 (REWARD_PENDING, now_ms, now_ms, limit),
             )
-            return [int(row[0]) for row in await cursor.fetchall()]
+            return [(int(reward_id), int(due_ms)) for reward_id, due_ms in await cursor.fetchall()]
 
     async def claim_reward(self, reward_id: int, now_ms: int, until_ms: int, token: int) -> RewardRow | None:
         async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:
@@ -968,7 +902,7 @@ async def open_pool(
     minsize: int = 1,
 ):
     """创建 ``READ-COMMITTED`` / ``autocommit`` / ``utf8mb4`` 连接池。"""
-    return await aiomysql.create_pool(
+    return portal_sql.track_pool("rank", await aiomysql.create_pool(
         host=host,
         port=port,
         user=user,
@@ -979,5 +913,5 @@ async def open_pool(
         connect_timeout=3,
         autocommit=True,
         charset="utf8mb4",
-        init_command="SET SESSION transaction_isolation='READ-COMMITTED'",
-    )
+        init_command=f"SET SESSION transaction_isolation='READ-COMMITTED', {portal_sql.STRICT_MODE}",
+    ))

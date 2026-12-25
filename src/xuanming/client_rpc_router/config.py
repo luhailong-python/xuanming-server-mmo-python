@@ -25,7 +25,7 @@ def parse_release_track(raw: str) -> str | None:
 
 @dataclass(frozen=True, slots=True)
 class RouterConfig:
-    node_id: int = 106
+    node_id: int = 0  # 0 = 登记到 etcd 时自动占号
     host: str = "0.0.0.0"
     grpc_port: int = 50600
     advertise_host: str = "127.0.0.1"
@@ -43,7 +43,7 @@ class RouterConfig:
     breaker_open_duration_ms: int = 10000
 
     def validate(self, protocol: Protocol) -> None:
-        if not 0 < self.node_id < (1 << 17):
+        if not 0 <= self.node_id < (1 << 17):
             raise ValueError(f"router node_id 无效: {self.node_id}")
         if not 0 <= self.grpc_port <= 65535:
             raise ValueError(f"router grpc_port 无效: {self.grpc_port}")
@@ -78,7 +78,7 @@ class RouterConfig:
             advertise = "127.0.0.1"
         zone_types = tuple(raw.get("zone_scoped_node_types", ("LoginNodeService",)))
         cfg = cls(
-            node_id=int(raw.get("node_id", 106)),
+            node_id=int(raw.get("node_id", 0)),
             host=str(raw.get("host", "0.0.0.0")),
             grpc_port=int(raw.get("grpc_port", 50600)),
             advertise_host=str(advertise),

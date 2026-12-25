@@ -17,14 +17,39 @@ from google.protobuf.json_format import Parse
 from google.protobuf.message import Message
 from google.protobuf.message_factory import GetMessageClass
 
+from ..localization import encode, encode_table
+
 if TYPE_CHECKING:
     from xuanming.data import ConfigTables
     from xuanming.protocol import Protocol
 
 _MASK64 = (1 << 64) - 1
 _ROUND_MS = 6_000
-_FINGERPRINT_TABLES = ("Skill", "Buff", "Cooldown", "SkillPermission", "Dungeon", "Monster", "Item")
+_PVE_MODES = (4, 5)
+_TEXT_MONSTER_FALLBACK_NAME = 202016  # ServerText 文本号
+_FINGERPRINT_TABLES = ("Skill", "Buff", "Cooldown", "SkillPermission", "Dungeon", "Monster", "Item", "Pet")
 _BINARY_OPERATORS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv}
+
+# 怪物按入场等级缩放（对照 C++ kEntryLevelScales）：(入场等级, 气血百分比, 力量百分比)。
+# Monster 表的数值是 15 级普通档的基准；锚点之间按整数线性插值，两端夹取。
+_ENTRY_LEVEL_SCALES = (
+    (1, 5, 8), (5, 30, 30), (10, 70, 70), (15, 100, 100), (20, 143, 130),
+    (30, 221, 190), (45, 343, 275), (60, 473, 370), (85, 680, 520),
+)
+_BOSS_TRIAL_HARD_HEALTH_PCT = 135
+_BOSS_TRIAL_HARD_STRENGTH_PCT = 120
+
+
+def entry_level_scale_pct(level: int, *, health: bool) -> int:
+    """按入场等级取怪物气血（或力量）的缩放百分比，与 C++ EntryLevelScalePct 逐位一致。"""
+    column = 1 if health else 2
+    anchors = _ENTRY_LEVEL_SCALES
+    if level <= anchors[0][0]:
+        return anchors[0][column]
+    for lo, hi in zip(anchors, anchors[1:]):
+        if level <= hi[0]:
+            return lo[column] + (hi[column] - lo[column]) * (level - lo[0]) // (hi[0] - lo[0])
+    return anchors[-1][column]
 
 
 def rounds_from_seconds(seconds: float) -> int:
@@ -61,7 +86,7 @@ def _expression(source: str) -> Callable[[float, float], float]:
 
 
 def battle_table_fingerprint(tables: ConfigTables) -> str:
-    """C++ BattleTableFingerprint::ComputeFrom over the seven decoded wrappers."""
+    """战斗要读的配表合起来的指纹，场景与战斗节点对不上说明两边配表版本不同（对照 `BattleTableFingerprint`，表序固定）。"""
     digest = hashlib.sha256()
     for name in _FINGERPRINT_TABLES:
         rows = tables[name].rows()
@@ -154,6 +179,8 @@ class BattleSkill:
     exclusive_group: int = 0
     ban_pool_category: int = 0
     clone_pool_mask: int = 0
+    pvp_damage_pct: int = 0  # 对人战里本技能伤害的百分比，0 = 不调整
+    pet_pvp_value_pct: int = 0  # 对人战里宝宝施放时效果数值的百分比，0 = 不调整
 
     @property
     def castable(self) -> bool:
@@ -194,6 +221,7 @@ class BattleBuff:
     health_regeneration: Callable[[float, float], float] | None = None
     sub_buffs: tuple[int, ...] = ()
     target_sub_buffs: tuple[int, ...] = ()
+    bonus_damage: float = 0.0
     battle_op: int = 0
     damage_filter: int = 0
     modifier_stat: int = 0
@@ -215,6 +243,16 @@ class BattleBuff:
     start_round: int = 0
     require_living_caster: bool = False
     keep_on_death: bool = False
+    conditional_bonus: float = 0.0
+    secondary_ratio: float = 0.0
+    effect_count: int = 0
+    target_count: int = 0
+    pet_target_count: int = 0
+    stack_key: int = 0
+    refresh_policy: int = 0
+    effect_priority: int = 0
+    tick_count: int = 0
+    tick_on_apply: bool = False
 
 
 class BattleTables:
@@ -235,7 +273,7 @@ class BattleTables:
                 infinite=bool(row.infinite_duration), interval_rounds=rounds_from_seconds(row.interval) if row.interval > 0 else 0,
                 interval_count=row.interval_count, interval_damage=next(iter(row.interval_effect), None),
                 health_regeneration=_expression(row.health_regeneration), sub_buffs=tuple(row.sub_buff),
-                target_sub_buffs=tuple(row.target_sub_buff),
+                target_sub_buffs=tuple(row.target_sub_buff), bonus_damage=_expression(row.bonus_damage)(0.0, 0.0),
                 battle_op=int(getattr(row, "battle_op", 0)),
                 damage_filter=int(getattr(row, "damage_filter", 0)),
                 modifier_stat=int(getattr(row, "modifier_stat", 0)),
@@ -257,6 +295,16 @@ class BattleTables:
                 start_round=int(getattr(row, "start_round", 0)),
                 require_living_caster=bool(getattr(row, "require_living_caster", 0)),
                 keep_on_death=bool(getattr(row, "keep_on_death", 0)),
+                conditional_bonus=float(getattr(row, "conditional_bonus", 0.0)),
+                secondary_ratio=float(getattr(row, "secondary_ratio", 0.0)),
+                effect_count=int(getattr(row, "effect_count", 0)),
+                target_count=int(getattr(row, "target_count", 0)),
+                pet_target_count=int(getattr(row, "pet_target_count", 0)),
+                stack_key=int(getattr(row, "stack_key", 0)),
+                refresh_policy=int(getattr(row, "refresh_policy", 0)),
+                effect_priority=int(getattr(row, "effect_priority", 0)),
+                tick_count=int(getattr(row, "tick_count", 0)),
+                tick_on_apply=bool(getattr(row, "tick_on_apply", 0)),
             ) for row in tables["Buff"].rows()
         }
         self.silence_permissions = {
@@ -333,6 +381,8 @@ class BattleTables:
                 exclusive_group=int(getattr(row, "exclusive_group", 0)),
                 ban_pool_category=int(getattr(row, "ban_pool_category", 0)),
                 clone_pool_mask=int(getattr(row, "clone_pool_mask", 0)),
+                pvp_damage_pct=int(getattr(row, "pvp_damage_pct", 0)),
+                pet_pvp_value_pct=int(getattr(row, "pet_pvp_value_pct", 0)),
             )
         return result
 
@@ -380,11 +430,19 @@ class BattleTables:
             int(getattr(dungeon, "round_limit", 0)),
         )
 
+    def has_monster_group(self, battle_config_id: int) -> bool:
+        """副本表是否给该配置配了怪物组。"""
+        dungeon = self.tables["Dungeon"].get(battle_config_id)
+        return dungeon is not None and any(dungeon.monster)
+
     def monsters(self, request: Message) -> Iterable[Message]:
+        # 首领试炼的分类与引擎共用一份；引擎模块经 battle_effects 引用本模块，只能在函数内引入。
+        from .battle_dropin_effects import is_boss_trial_kind, is_boss_trial_or_rescue_kind
+
         dungeon = self.tables["Dungeon"].get(request.battle_config_id)
         boss_trial_kind = int(getattr(dungeon, "boss_trial_kind", 0)) if dungeon is not None else 0
-        is_boss_trial = (1 <= boss_trial_kind <= 4) or boss_trial_kind == 8
-        is_boss_trial_or_rescue = is_boss_trial or boss_trial_kind == 5
+        is_boss_trial = is_boss_trial_kind(boss_trial_kind)
+        is_boss_trial_or_rescue = is_boss_trial_or_rescue_kind(boss_trial_kind)
         is_festival_beast = boss_trial_kind == 7
         attackers = sum(player.team_index == 0 for player in request.players)
         ids = [monster for monster in dungeon.monster if monster] if dungeon is not None else []
@@ -405,28 +463,60 @@ class BattleTables:
                     ids.append(110)
         hp_scale = max(1, attackers) if is_boss_trial_or_rescue else 1
         level = max(1, max(player.level for player in request.players))
+        # 按入场等级缩放只看副本开关，首领试炼、护卫救援和野外共用一条曲线；五行幻境有自己的层数曲线，不叠加。
+        scale_by_entry_level = bool(getattr(dungeon, "scale_by_entry_level", 0)) and not any(
+            player.tower_context.floor for player in request.players
+        )
+        is_hard_trial = int(getattr(dungeon, "difficulty", 0)) >= 2
+        entry_health_bp = entry_level_scale_pct(level, health=True) * (
+            _BOSS_TRIAL_HARD_HEALTH_PCT if is_hard_trial else 100
+        )
+        entry_strength_bp = entry_level_scale_pct(level, health=False) * (
+            _BOSS_TRIAL_HARD_STRENGTH_PCT if is_hard_trial else 100
+        )
         for monster_id in ids:
-            row = self.tables["Monster"].get(monster_id)
-            attributes = self.protocol.message("BaseAttributesComp", health=300, strength=5, armor=24, speed=60)
-            is_boss = False
-            if row is not None and row.health:
-                for field_name in ("health", "strength", "armor", "resistance", "critchance"):
-                    setattr(attributes, field_name, getattr(row, field_name))
-                attributes.speed = row.speed or 60
-                is_boss = bool(getattr(row, "is_boss", 0))
-            base_hp = attributes.health
-            is_support_guard = monster_id in (109, 110)
+            actor = self.monster_actor(request, monster_id, level)
             if not is_festival_beast:
-                if boss_trial_kind == 8 and not is_boss and not is_support_guard:
+                attributes = actor.attributes
+                base_hp = attributes.health
+                is_support_guard = monster_id in (109, 110)
+                if boss_trial_kind == 8 and not actor.is_boss and not is_support_guard:
                     base_hp = max(1, (base_hp * 75) // 100)
                 unit_hp_scale = max(1, (attackers + 1) // 2) if is_support_guard else hp_scale
                 scaled_hp = base_hp * unit_hp_scale
-                if scaled_hp != attributes.health:
-                    attributes.health = scaled_hp
-            actor = self.protocol.message("BattleActorState", level=level, monster_table_id=monster_id,
-                                          is_boss=is_boss, attributes=attributes, max_health=attributes.health)
-            actor.name = "野怪"
+                if scale_by_entry_level:
+                    scaled_hp = max(1, scaled_hp * entry_health_bp // 10_000)
+                    if attributes.strength > 0:
+                        attributes.strength = max(1, attributes.strength * entry_strength_bp // 10_000)
+                attributes.health = actor.max_health = scaled_hp
             yield actor
+
+    def monster_actor(self, request: Message, monster_id: int, level: int) -> Message:
+        """按怪物表造一个敌方单位，查不到或没填气血的行用兜底属性（对照 C++ `AppendMonsterActor`）。"""
+        row = self.tables["Monster"].get(monster_id)
+        actor = self.protocol.message(
+            "BattleActorState", level=level, monster_table_id=monster_id, name=encode(_TEXT_MONSTER_FALLBACK_NAME),
+            is_boss=row is not None and bool(row.is_boss),
+        )
+        attributes = actor.attributes
+        if row is None or not row.health:
+            attributes.health, attributes.strength, attributes.armor, attributes.speed = 300, 5, 24, 60
+        else:
+            for field_name in ("health", "strength", "armor", "resistance", "critchance"):
+                setattr(attributes, field_name, getattr(row, field_name))
+            attributes.speed = row.speed or 60
+            # 只有明确开放捕捉的野外配置能捉普通宠物，活动局一律关闭。
+            dungeon = self.tables["Dungeon"].get(request.battle_config_id)
+            pet = self.tables["Pet"].get(row.capture_pet_table_id)
+            if (
+                request.match_mode in _PVE_MODES and not request.activity_context.kind
+                and dungeon is not None and dungeon.allow_pet_capture == 1
+                and pet is not None and not pet.acquisition_tier and 0 < row.capture_rate <= 10_000
+            ):
+                actor.capture_pet_table_id, actor.capture_min_level = pet.id, pet.unlock_level
+                actor.name = encode_table("Pet", pet.id, "name")
+        actor.max_health = attributes.health
+        return actor
 
     def max_rounds(self, request: Message, default: int) -> int:
         dungeon = self.tables["Dungeon"].get(request.battle_config_id)

@@ -23,6 +23,9 @@ MATCH_NODE_TYPE = 16  # common.base.eNodeType.MatchNodeService
 SCENE_NODE_TYPE = 3   # common.base.eNodeType.SceneNodeService
 GATE_NODE_TYPE = 4    # common.base.eNodeType.GateNodeService
 BATTLE_NODE_TYPE = 28 # common.base.eNodeType.BattleNodeService
+CHAT_NODE_TYPE = 9    # common.base.eNodeType.ChatNodeService
+GUILD_NODE_TYPE = 15  # common.base.eNodeType.GuildNodeService
+FRIEND_NODE_TYPE = 27 # common.base.eNodeType.FriendNodeService
 
 MAX_TEAM_SIZE = 5
 MAX_INVITES_PER_PLAYER = 20
@@ -92,6 +95,10 @@ FORMATION_STATE_PERSISTED = 2
 FORMATION_STATE_UNKNOWN = 3
 FORMATION_STATE_CREATED = 4
 FORMATION_STATE_ABORTED = 5
+# 还没走完建房的、已经落了建房原件的
+FORMATION_UNFINISHED_STATES = (FORMATION_STATE_PREPARING, FORMATION_STATE_PERSISTED, FORMATION_STATE_UNKNOWN)
+FORMATION_BUILT_STATES = (FORMATION_STATE_PERSISTED, FORMATION_STATE_UNKNOWN, FORMATION_STATE_CREATED)
+UNKNOWN_RETRY_MS = 3000  # 建房结果不明，隔这么久去查证
 
 # TeamAuthority 状态
 TEAM_STATE_ACTIVE = 1
@@ -101,8 +108,15 @@ TEAM_STATE_DISBANDED = 2
 TEAM_LAUNCH_PENDING = 1
 TEAM_LAUNCH_QUEUED = 2
 TEAM_LAUNCH_FORMING = 3
-TEAM_LAUNCH_CREATED = 4
-TEAM_LAUNCH_CLOSED = 5
+TEAM_LAUNCH_CLOSED = 5  # 建房成功、没开成又不重排、撤单，都直接关单
+
+# teampb.TeamChangeReason：整队开战这一单的结局
+TEAM_REASON_MATCH_ENDED = 12
+TEAM_REASON_MATCH_FAILED = 13
+TEAM_REASON_MATCH_QUEUE_CANCELED = 16
+
+# 没开成、回到队列的票隔这么久才再参加撮合，免得同一组人立刻又撞上同一个坏节点
+REQUEUE_DELAY_MS = 1000
 
 # Challenge 状态
 CHALLENGE_STATE_PENDING = 1
@@ -110,6 +124,8 @@ CHALLENGE_STATE_FORMED = 2
 CHALLENGE_STATE_DECLINED = 3
 CHALLENGE_STATE_ACCEPTING = 4
 CHALLENGE_STATE_CLOSED = 5
+
+BATTLE_OUTCOME_VOID = 4  # EBattleOutcome：这一局作废
 
 # BattleOutcomeDecision
 OUTCOME_DECISION_UNKNOWN = 0
@@ -129,11 +145,15 @@ COMPLETION_SOURCE_INSTANCE_GONE_ABORT = 7
 SETTLEMENT_DISPATCH_LEGACY = 0
 SETTLEMENT_DISPATCH_PENDING = 1
 SETTLEMENT_DISPATCH_APPLIED = 2
+SETTLEMENT_DISPATCH_VOIDED = 3  # 随角色作废：他注销了，这一局他本人的结算不再执行
+# 一次当场确认最多问几行：在途的个人结算只会是占着票的一局加上接连作废的几局
+SETTLEMENT_CONFIRM_LIMIT = 8
 
 # PlayerInbox 协议常量（与 player_inbox.model 严格一致）
 INBOX_MSG_BATTLE_SETTLEMENT = 4
 INBOX_ITEM_STATE_PENDING = 1
 INBOX_ITEM_STATE_APPLIED = 2
+INBOX_ITEM_STATE_VOIDED = 3
 
 # Spectate 常量
 SPECTATE_VISIBILITY_PRIVATE = 1
@@ -154,6 +174,29 @@ SPECTATOR_STATE_CLOSED = 5
 # TrialOccupancy owner_kind
 OCCUPANCY_KIND_GUILD_TRIAL = 1
 
+# 删角清理一批最多多少条语句（要逐行更新时）、多少行（一条语句删一批时），与 Go rolefence.PurgeBatch* 一致
+PURGE_BATCH_STATEMENTS = 200
+PURGE_BATCH_ROWS = 500
+
+# match.ActivityBattleReject
+ACTIVITY_BATTLE_REJECT_NONE = 0
+ACTIVITY_BATTLE_REJECT_INVALID_ARGUMENT = 1
+ACTIVITY_BATTLE_REJECT_MEMBER_OFFLINE = 2
+ACTIVITY_BATTLE_REJECT_MEMBER_IN_BATTLE = 3
+ACTIVITY_BATTLE_REJECT_MEMBER_NOT_READY = 4
+ACTIVITY_BATTLE_REJECT_INTERNAL = 5
+ACTIVITY_BATTLE_REJECT_OUTSIDE_WINDOW = 6
+
+# 点名成局意图的种类（match_direct_intent.kind，Go authority.DirectKind*）：请求号只在一类里不重复，编号不复用
+DIRECT_KIND_PLAYER = 1  # 玩家本人发起：整队开战、五行幻境、试炼誓约单人
+DIRECT_KIND_GUILD_TRIAL = 2
+DIRECT_KIND_CHALLENGE = 3
+DIRECT_KIND_TOURNAMENT = 4
+DIRECT_KIND_FESTIVAL_BEAST = 5
+DIRECT_KIND_GUILD_WAR = 6
+DIRECT_KIND_JIANGHU_DUEL = 7
+DIRECT_KIND_TACTICAL_PUZZLE = 8
+
 # Probe 签名域（必须与 nodes/battle_tcp.py:28-29 及 Go authority/probe.go 逐字节一致）
 PROBE_GRANT_DOMAIN = b"xuanming.match.probe.grant.v1\x00"
 PROBE_RECEIPT_DOMAIN = b"xuanming.match.probe.receipt.v1\x00"
@@ -162,12 +205,18 @@ PROBE_RECEIPT_DOMAIN = b"xuanming.match.probe.receipt.v1\x00"
 BATTLE_NOT_ALLOCATABLE_MESSAGE = "battle_not_allocatable"
 
 # RoleFence 阻塞标签
-ROLE_BLOCKER_TICKET = "match_ticket"
+ROLE_BLOCKER_TICKET = "match_authority_ticket"
+ROLE_BLOCKER_SETTLEMENT = "match_battle_settlement_source"
 ROLE_BLOCKER_TEAM = "team_membership"
-ROLE_BLOCKER_TEAM_LAUNCH = "team_launch"
+ROLE_BLOCKER_TEAM_INVITE = "team_invite_index"
+ROLE_BLOCKER_TEAM_APPLICATION = "team_application_index"
+ROLE_BLOCKER_TEAM_LAUNCH = "team_launch_role"
 ROLE_BLOCKER_SPECTATOR = "match_spectator"
+ROLE_BLOCKER_CHALLENGE = "match_challenge_invitation"
 ROLE_BLOCKER_OCCUPANCY = "match_role_occupancy"
-ROLE_BLOCKER_SETTLEMENT = "match_battle_settlement"
+
+# 删角准备令牌的最高位（shared/rolefence RemovalToken）；发号器只发 63 位，过户的挂单号不会撞上
+REMOVAL_TOKEN_BIT = 1 << 63
 
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
@@ -216,6 +265,7 @@ class BattleNodeEntry:
     client_ws_url: str = ""
     release_track: str = "stable"
     admitting: bool = True
+    load: int = 0  # 选点时估计的房间数
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,6 +288,8 @@ class PlayerPresence:
     gender: int = 0
     appearance_id: str = ""
     hosted: bool = False
+    reconnecting: bool = False  # 刚断线、会话还在等他重连
+    afk_hosting_until_ms: int = 0  # Unix 毫秒；0 = 无有效挂机月卡或未知
     minor_play_deadline_ms: int = 0
 
 
@@ -355,6 +407,17 @@ def sign_internal_reply(
 
 
 # -- 地域探测 HMAC 与会话绑定（与 nodes/battle_tcp.py 及 Go authority/probe.go 逐字节一致）----------
+
+
+def session_superseded(caller: CallerIdentity, presence: PlayerPresence) -> bool:
+    """这次请求不是他现在这条会话发来的：他重连过、换了 Gate，或者已经不在线。
+
+    Gate 只在同一条会话里保序，旧会话上晚到的入队会让玩家「取消成功、实际仍在排队」。会话在 Redis、票在库里，读完之后会话
+    仍可能被换掉：这一道只缩小窗口，剩下的靠客户端重连后重新查排队状态。
+    """
+    return not presence.online or (
+        (caller.session_id, caller.gate_instance_id) != (presence.session_id, presence.gate_instance_id)
+    )
 
 
 def session_binding(caller: CallerIdentity) -> str:
@@ -508,8 +571,6 @@ def pending_settlement_delay_ms(issued_ms: int, now_ms: int) -> int:
 
 # 道友切磋坊自定义规则白名单（与 docs/design/wuxing-gameplay-expansions-v1.md 对齐）
 VALID_CUSTOM_DUEL_ROUND_LIMITS = frozenset((0, 8, 12, 20))
-DEFAULT_CUSTOM_DUEL_CHARACTER_PRESET_ID = 101
-DEFAULT_CUSTOM_DUEL_PET_PRESET_ID = 203
 
 
 def skill_clone_rule_from_boss_trial_kind(kind: int) -> int:
@@ -542,7 +603,7 @@ def has_custom_duel_rules(rules: Message | None) -> bool:
 
 
 def validate_custom_duel_rules(rules: Message | None) -> bool:
-    """校验道友切磋坊自定义规则白名单（回合上限 0/8/12/20；禁招槽位 0/3 与免费预设互斥；技能克隆须公平预设且禁禁招/再战）。"""
+    """校验道友切磋坊自定义规则白名单（回合上限 0/8/12/20；禁招与再战都不能配免费预设；技能克隆须公平预设且禁禁招/再战）。"""
     if rules is None:
         return True
     if int(getattr(rules, "round_limit_override", 0)) not in VALID_CUSTOM_DUEL_ROUND_LIMITS:
@@ -550,7 +611,7 @@ def validate_custom_duel_rules(rules: Message | None) -> bool:
     ban_slots = int(getattr(rules, "skill_ban_slots_per_team", 0))
     if ban_slots not in (0, 3):
         return False
-    if ban_slots > 0 and bool(getattr(rules, "use_free_preset", False)):
+    if rules.use_free_preset and (ban_slots > 0 or rules.rematch_source_battle_id):
         return False
     clone_rule = int(getattr(rules, "skill_clone_rule", 0))
     if clone_rule not in VALID_SKILL_CLONE_RULES:
@@ -614,6 +675,137 @@ def is_permanent_boss_trial_kind(boss_trial_kind: int) -> bool:
     """判定 Dungeon.boss_trial_kind 是否属于支持试炼誓约的常驻首领试炼（卷一/卷二/卷四）。"""
     kind = int(boss_trial_kind)
     return (1 <= kind <= 4) or kind == 8 or (12 <= kind <= 14)
+
+
+def offline_hosted_allowed(mode: int, boss_trial_kind: int, pvp_enabled: bool) -> bool:
+    """离线托管队员能否跟队开这场战（对齐 Go `OfflineHostedAllowed`）。"""
+    if int(boss_trial_kind) != 0:
+        return False
+    m = int(mode)
+    if m == MODE_PVE_TEAM:
+        return True
+    if m in (MODE_PVE_SOLO, MODE_UNSPECIFIED):
+        return False
+    return bool(pvp_enabled)
+
+
+def is_offline_hosted_presence(presence: PlayerPresence, now_ms: int) -> bool:
+    """离线托管开战预检：会话断线托管中且挂机月卡到期时刻未过（对齐 Go `IsOfflineHosted`）。"""
+    return bool(presence.hosted and int(getattr(presence, "afk_hosting_until_ms", 0)) > int(now_ms))
+
+
+def ticket_blocks_player(ticket: Message, now_ms: int) -> bool:
+    """这张票是不是还占着人。
+
+    过期的排队票不算。打完的局在个人结算入账之前都算：下一局的快照要用入账后的状态。
+    """
+    if int(ticket.state) == TICKET_STATE_QUEUED:
+        return int(ticket.expires_ms) > now_ms
+    return int(ticket.state) in (TICKET_STATE_FORMING, TICKET_STATE_READY)
+
+
+@dataclass(frozen=True, slots=True)
+class DirectBattleStart:
+    """不进排队池、直接指定名单开局的一笔请求（帮会历练、瑞兽迎春、全天帮战、生死状、残局坊共用）。"""
+
+    kind: int
+    owner_id: int  # 与 kind、request_high、request_low 一起组成幂等键
+    request_high: int
+    request_low: int
+    payload: bytes  # 请求原件；同一个幂等键重试时必须逐字节相同
+    mode: int
+    config_id: int
+    teams: tuple[tuple[int, ...], ...]  # 下标就是 team_index，每队第一人是队长
+    ticket_prefix: str
+    activity_context: bytes = b""
+    ranked_context: bytes = b""
+    jianghu_duel_context: bytes = b""
+    tactical_puzzle_context: bytes = b""
+    tournament_context: bytes = b""
+    is_wuxing_tower: bool = False
+    trial_vow_mask: int = 0
+    caller: CallerIdentity | None = None  # 玩家本人发起时的会话身份；帮会、场景代发起时为空
+    window_ms: tuple[int, int] | None = None  # 活动开放时间 [start, end)，提交时按库时钟复核
+
+    @property
+    def intent_key(self) -> tuple[int, int, int, int]:
+        return self.kind, self.owner_id, self.request_high, self.request_low
+
+    @property
+    def player_ids(self) -> list[int]:
+        return [player_id for side in self.teams for player_id in side]
+
+
+def build_direct_formation(
+    protocol: Protocol,
+    start: DirectBattleStart,
+    *,
+    battle_id: int,
+    now_ms: int,
+    owners: dict[int, tuple[str, int]],
+    battle_node: tuple[int, str, str, int, str],
+    battle_deadline_ms: int,
+) -> tuple[Message, list[Message]]:
+    """按直开请求拼出成局记录和每名玩家的票据；``owners`` 是各人票据主人的 (账号, 归属修订号)。"""
+    node_id, node_uuid, endpoint, region, track = battle_node
+    operation_id = str(uuid.uuid4())
+    formation = protocol.message(
+        "match.MatchFormationRecord",
+        battle_id=battle_id,
+        operation_id=operation_id,
+        state=FORMATION_STATE_PREPARING,
+        physical_region=region,
+        target_node_id=node_id,
+        target_instance_id=node_uuid,
+        target_endpoint=endpoint,
+        mode=start.mode,
+        config_id=start.config_id,
+        created_ms=now_ms,
+        deadline_ms=now_ms + battle_deadline_ms,
+        retry_at_ms=now_ms + 60_000,
+        requeue_on_failure=False,
+        release_track=track,
+        activity_context=start.activity_context,
+        ranked_context=start.ranked_context,
+        tactical_puzzle_context=start.tactical_puzzle_context,
+        tournament_context=start.tournament_context,
+        is_wuxing_tower=start.is_wuxing_tower,
+        trial_vow_mask=start.trial_vow_mask,
+    )
+    if start.jianghu_duel_context:
+        # 双方队长此刻的归属随成局冻结：恩怨录入账只认它，结果迟到到角色过户之后也记在对局时的主人名下。
+        # 只写进成局行，请求原件不改——它的字节是意图的幂等载荷
+        duel = protocol.parse("JianghuDuelBattleContext", start.jianghu_duel_context)
+        duel.challenger_captain_owner_revision = owners[duel.challenger_captain_id][1]
+        duel.target_captain_owner_revision = owners[duel.target_captain_id][1]
+        formation.jianghu_duel_context = duel.SerializeToString(deterministic=True)
+    tickets: list[Message] = []
+    for team_index, side in enumerate(start.teams):
+        for position, player_id in enumerate(side):
+            ticket_id = f"{start.ticket_prefix}-{battle_id}-{player_id}"
+            formation.members.add(
+                player_id=player_id, ticket=ticket_id, team_index=team_index, captain=position == 0
+            )
+            account, owner_revision = owners[player_id]
+            tickets.append(
+                protocol.message(
+                    "match.MatchAuthorityTicketRecord",
+                    player_id=player_id,
+                    ticket=ticket_id,
+                    request_id=operation_id,
+                    mode=start.mode,
+                    config_id=start.config_id,
+                    team_size=len(side),
+                    state=TICKET_STATE_FORMING,
+                    enqueued_ms=now_ms,
+                    formation_id=battle_id,
+                    expires_ms=now_ms + battle_deadline_ms,
+                    selected_region=region,
+                    owner_account=account,
+                    owner_revision=owner_revision,
+                )
+            )
+    return formation, tickets
 
 
 def formation_outcome_decided(formation: Message) -> bool:
@@ -820,6 +1012,25 @@ def classify_stranded_formation(
     except ValueError:
         return 2, "member_mismatch", create_req
     return 1, "", create_req  # AUTO
+
+
+def void_settlements(protocol: Protocol, formation: Message, stamp_ms: int) -> dict[int, Message]:
+    """这一局作废时每名成员的个人结算：只有身份、作废结局与展示字段，效果全部留空。
+
+    场景据此当场解冻、放掉战斗锁，不用等冻结到期。所在方优先取持久开局原件，没有就用成局成员上记的。
+    """
+    sides = {int(m.player_id): int(m.team_index) for m in formation.members}
+    create_req, _ = decode_outcome_original(protocol, formation)
+    if create_req is not None:
+        sides.update({int(p.player_id): int(p.team_index) for p in create_req.players if int(p.player_id) in sides})
+    return {
+        player_id: protocol.message(
+            "BattleSettlementData",
+            battle_id=formation.battle_id, player_id=player_id, outcome=BATTLE_OUTCOME_VOID, player_team_index=side,
+            finished_at_ms=stamp_ms, match_mode=formation.mode, battle_config_id=formation.config_id,
+        )
+        for player_id, side in sides.items()
+    }
 
 
 def build_battle_report_summary(

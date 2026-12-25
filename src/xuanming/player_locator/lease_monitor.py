@@ -13,17 +13,23 @@ from typing import Protocol as TypingProtocol
 import grpc
 from google.protobuf.message import DecodeError
 
+from ..grpc_retry import retry_delay_sec
 from ..grpc_runtime import GrpcClient
 from ..protocol import Protocol
 from . import keys
 from .config import (
     AFK_PASS_LEASE_TTL_SEC,
     AFK_PASS_PROBE_RETRY_SEC,
+    CLEANUP_FAILURE_RETRY_DELAY_SEC,
+    DEFAULT_CLAIM_TTL_SEC,
+    HOLDER_RELEASE_FIRST_RETRY_DELAY_SEC,
+    LEASE_EXPIRY_CONCURRENCY,
     SCENE_MANAGER_NODE_TYPE,
     PlayerLocatorConfig,
     parse_scene_manager_endpoints,
 )
 from .hosted_resume import resume_hosted_if_lost
+from .slot_share import LISTED_SEC
 from .store import (
     AfkPassState,
     CommitLeaseResult,
@@ -34,14 +40,23 @@ from .store import (
 
 logger = logging.getLogger(__name__)
 
-_WAKE_QUEUE_CAPACITY = 1024
+# 满了就丢，常规轮转兜底。一个 scene 进程没了之后，再入屏障（20 秒）里认领到的清理都排在屏障结束那一刻重试，
+# 每秒一批（缺省 100 条）就是 2000 条同时叫醒，要装得下。
+_WAKE_QUEUE_CAPACITY = 4096
 _LEAVE_SCENE_PATH = "/scene_manager.SceneManager/LeaveScene"
 _ENTER_SCENE_PATH = "/scene_manager.SceneManager/EnterScene"
 _LEASE_EXPIRED_EVENT_NAME = "ContractsKafkaPlayerLeaseExpiredEvent"
 
 
 class HolderReleasePendingError(RuntimeError):
-    """SceneManager.LeaveScene 返回 FAILED_PRECONDITION，表示持有节点尚未释放该玩家。"""
+    """SceneManager.LeaveScene 返回 FAILED_PRECONDITION，表示持有节点尚未释放该玩家。
+
+    ``retry_after_sec`` 是 scene_manager 随拒绝给的重试间隔，没给为 0。
+    """
+
+    def __init__(self, message: str, retry_after_sec: float = 0.0) -> None:
+        super().__init__(message)
+        self.retry_after_sec = retry_after_sec
 
 
 class SceneManagerClient(TypingProtocol):
@@ -250,7 +265,7 @@ class RoutingSceneManagerClient:
 
 
 class KafkaGatePublisher:
-    """经既有 KafkaCommands 向 gate-cmd_gN 指定分区投递 GateCommand（acks=all 幂等生产者）。"""
+    """经既有 KafkaCommands 向 gate-cmd_gN 指定分区投递 GateCommand（acks=all，投不动就报错，由租约重试）。"""
 
     def __init__(self, kafka_commands) -> None:
         self.kafka = kafka_commands
@@ -321,7 +336,9 @@ async def notify_scene_manager_leave(
         if _grpc_status_code(exc) == grpc.StatusCode.FAILED_PRECONDITION:
             raise HolderReleasePendingError(
                 f"location holder release pending: player={session.player_id} scene={scene_id} "
-                f"session={session.session_id} login_generation={session.login_generation}: {exc}"
+                f"session={session.session_id} login_generation={session.login_generation}: {exc}",
+                # 它来自别的服务，在信任边界上钳住：比认领超时更长没有意义，那之后任务本来也会被重新领走。
+                min(retry_delay_sec(exc), DEFAULT_CLAIM_TTL_SEC),
             ) from exc
         raise RuntimeError(
             f"SceneManager.LeaveScene failed player={session.player_id} scene={scene_id} "
@@ -391,6 +408,18 @@ async def check_afk_pass_state(store: SessionStore, player_id: int, now_unix_sec
     return AfkPassState.ACTIVE if now_unix_sec < expiry_unix_sec else AfkPassState.INACTIVE
 
 
+def hosted_lease_seconds(session, now_ms: int) -> int:
+    """月卡有效时这一次给离线托管续多久。
+
+    未成年人的会话带着当天能玩到的时刻：可玩时段之外不能以任何形式提供游戏服务，离线托管也算。所以续租不超过剩余时间，
+    到点返回 0，调用方不再托管、按普通断线收尾。记录里是 0 的（成年人、平台管的渠道、没开防沉迷的部署）不受限。
+    """
+    if session.minor_play_deadline_ms == 0:
+        return AFK_PASS_LEASE_TTL_SEC
+    remaining = (int(session.minor_play_deadline_ms) - now_ms + 999) // 1000
+    return min(max(remaining, 0), AFK_PASS_LEASE_TTL_SEC)
+
+
 class LeaseMonitor:
     """按 slot 轮转探测并清理到期断线租约及 MarkOffline 异步重试条目。"""
 
@@ -413,6 +442,7 @@ class LeaseMonitor:
         self._all_slots = tuple(range(keys.SLOT_COUNT))
         self._slot_owner = slot_owner
         self.clock = clock
+        self._ticked_at = clock()
         self._next_slot = 0
         self._wake_queue: asyncio.Queue[int] = asyncio.Queue(maxsize=_WAKE_QUEUE_CAPACITY)
         self._wake_handles: set[asyncio.TimerHandle] = set()
@@ -462,8 +492,17 @@ class LeaseMonitor:
         resume_at, budget_used = await self.process_slots(slots)
         if budget_used:
             self._next_slot = resume_at
+        self._ticked_at = self.clock()
+
+    def scan_fresh(self) -> bool:
+        """最近走完一拍离现在够近。一拍可能卡在下游（LeaveScene、Kafka），卡得比扫描登记的有效期还久，就该让别的副本来扫。"""
+        return self.clock() - self._ticked_at <= max(LISTED_SEC, 3 * self.config.poll_interval_sec)
 
     async def process_slots(self, slots: Sequence[int]) -> tuple[int, bool]:
+        """探测 slots、认领到期的租约并处理完（至多 LEASE_EXPIRY_CONCURRENCY 条同时）。
+
+        认领名额用完时返回 ``(那个 slot, True)``，调用方从它接着来。
+        """
         if not slots:
             return 0, False
         now_unix_sec = int(self.clock())
@@ -490,35 +529,74 @@ class LeaseMonitor:
         if not claims:
             return resume_at, budget_used
 
-        heartbeat = asyncio.create_task(self._heartbeat_claims(claims), name="lease-claim-heartbeat")
-        try:
-            for claim in claims:
+        # 还在处理、要心跳续期的 claim（同一批里一名玩家至多一条）。锁在一轮续期的整个 Redis 调用期间持有：
+        # 交还要等在途那一轮做完，否则它会落在排定的重试之后，把截止又续回认领超时。
+        pending = {claim.player_id: claim for claim in claims}
+        renewing = asyncio.Lock()
+        limit = asyncio.Semaphore(LEASE_EXPIRY_CONCURRENCY)
+
+        async def process(claim: LeaseClaim) -> None:
+            async with limit:
+                retry_after_sec = 0.0
                 try:
-                    await self.handle_lease_expiry(claim)
+                    retry_after_sec = await self.handle_lease_expiry(claim)
                 except Exception:
                     logger.exception("handle lease expiry unexpected error player=%d", claim.player_id)
+                async with renewing:
+                    pending.pop(claim.player_id, None)
+                if retry_after_sec > 0:
+                    await self._schedule_cleanup_retry(claim, retry_after_sec)
+
+        heartbeat = asyncio.create_task(self._heartbeat_claims(pending, renewing), name="lease-claim-heartbeat")
+        try:
+            await asyncio.gather(*(process(claim) for claim in claims))
         finally:
             heartbeat.cancel()
-            try:
-                await heartbeat
-            except asyncio.CancelledError:
-                pass
+            await asyncio.gather(heartbeat, return_exceptions=True)
         return resume_at, budget_used
 
-    async def _heartbeat_claims(self, claims: Sequence[LeaseClaim]) -> None:
+    async def _process_woken_slots(self, slots: list[int]) -> None:
+        """处理叫醒的 slots，一批的认领名额用完就从停下的那个 slot 接着来，直到走完。
+
+        叫醒已经从队列里取出来了，剩下的不接着处理就没人再提醒，那几名玩家的重登会一直被「清理中」挡到常规轮转。
+        """
+        while True:
+            resume_at, budget_used = await self.process_slots(slots)
+            if not budget_used:
+                return
+            slots = slots[slots.index(resume_at):]
+
+    async def _heartbeat_claims(self, pending: Mapping[int, LeaseClaim], renewing: asyncio.Lock) -> None:
         interval = max(0.05, self.config.claim_heartbeat_sec)
         ttl_sec = max(self.config.claim_ttl_sec, interval * 3.0)
         while True:
             await asyncio.sleep(interval)
-            try:
-                deadline = int(self.clock() + ttl_sec)
-                await self.store.renew_lease_claims(claims, deadline)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.error("renew processing claims failed error=%s", exc)
+            async with renewing:
+                try:
+                    await self.store.renew_lease_claims(tuple(pending.values()), int(self.clock() + ttl_sec))
+                except Exception as exc:
+                    logger.error("renew processing claims failed error=%s", exc)
 
-    async def handle_lease_expiry(self, claim: LeaseClaim) -> None:
+    async def _schedule_cleanup_retry(self, claim: LeaseClaim, retry_after_sec: float) -> None:
+        """把下一次重试排在 ``retry_after_sec`` 之后：截止续到那一刻，并到点叫醒本进程处理它的 slot。
+
+        不提前的话要等认领超时（30 秒）再加轮转探到这个 slot，比登录替重登玩家等的预算（25 秒）还长。
+        续不上只是退回原节拍。
+        """
+        ready_at = self.clock() + retry_after_sec
+        try:
+            renewed = await self.store.renew_lease_claims((claim,), int(ready_at))
+        except Exception as exc:
+            logger.error(
+                "schedule cleanup retry failed player=%d retry_after_sec=%.1f error=%s; retrying on the claim timeout instead",
+                claim.player_id, retry_after_sec, exc,
+            )
+            return
+        if renewed:
+            self.wake(keys.player_slot(claim.player_id), ready_at)
+
+    async def handle_lease_expiry(self, claim: LeaseClaim) -> float:
+        """处理一条到期的 claim；返回清理没做完时下一次重试的间隔（秒），0 = 已收尾或按认领超时重试。"""
         session = None
         if claim.payload:
             try:
@@ -530,7 +608,7 @@ class LeaseMonitor:
             if result == CommitLeaseResult.COMMITTED:
                 logger.error("malformed or empty session payload player=%d; notifications unavailable", claim.player_id)
             await self.store.ack_lease_claim(claim)
-            return
+            return 0.0
 
         if int(session.player_id) != claim.player_id:
             # 载荷身份不符时保留 processing 凭证不 ack，防止 SetSession 在修复前绕过清理屏障
@@ -538,14 +616,15 @@ class LeaseMonitor:
                 "claim player_id mismatch member=%d payload=%d; claim retained for retry",
                 claim.player_id, session.player_id,
             )
-            return
+            return 0.0
 
         if int(session.state) != keys.SESSION_STATE_DISCONNECTING:
             logger.info("stale lease claim player=%d state=%d; acked", claim.player_id, session.state)
             await self.store.ack_lease_claim(claim)
-            return
+            return 0.0
 
-        # 仅当活会话键仍然存在时才探测挂机月卡：MarkOffline 入队的登出清理无活会话键，不适用月卡保护
+        # 仅当活会话键仍然存在时才探测挂机月卡：MarkOffline 入队的登出清理无活会话键，不适用月卡保护。
+        # 键还在也说明这条租约是第一次被处理：下面的 commit 才删它。
         session_exists = True
         try:
             live_session = await self.store.get_session_bytes(claim.player_id)
@@ -554,34 +633,38 @@ class LeaseMonitor:
             logger.error("check live session failed player=%d error=%s", claim.player_id, exc)
             session_exists = True
 
-        if session_exists:
+        hosted_seconds = hosted_lease_seconds(session, int(self.clock() * 1000))
+        if hosted_seconds == 0:
+            logger.info("player is a minor past the play deadline player=%d; cleaning up without the afk pass probe",
+                        claim.player_id)
+        elif session_exists:
             now_unix_sec = int(self.clock())
             afk_state = await check_afk_pass_state(self.store, claim.player_id, now_unix_sec)
             if afk_state == AfkPassState.ACTIVE:
-                rearm_res = await self.store.rearm_lease_claim(claim, now_unix_sec + AFK_PASS_LEASE_TTL_SEC)
+                rearm_res = await self.store.rearm_lease_claim(claim, now_unix_sec + hosted_seconds)
                 if rearm_res == RearmLeaseResult.CLAIM_LOST:
                     logger.error("rearm afk lease failed player=%d reason=claim_lost", claim.player_id)
-                    return
+                    return 0.0
                 if rearm_res != RearmLeaseResult.REARMED:
-                    return
+                    return 0.0
                 logger.info("player has active afk pass; lease extended player=%d seconds=%d",
-                            claim.player_id, AFK_PASS_LEASE_TTL_SEC)
+                            claim.player_id, hosted_seconds)
                 await resume_hosted_if_lost(
                     self.protocol, self.store, self.scene_manager, session, self.clock(),
                 )
-                return
+                return 0.0
             if afk_state == AfkPassState.UNKNOWN:
                 rearm_res = await self.store.rearm_lease_claim(claim, now_unix_sec + AFK_PASS_PROBE_RETRY_SEC)
                 if rearm_res == RearmLeaseResult.CLAIM_LOST:
                     logger.error("defer afk probe failed player=%d reason=claim_lost", claim.player_id)
-                    return
+                    return 0.0
                 logger.error("afk pass probe failed player=%d defer_sec=%d",
                              claim.player_id, AFK_PASS_PROBE_RETRY_SEC)
-                return
+                return 0.0
 
         commit_res = await self.store.commit_lease_expiry(claim)
         if commit_res != CommitLeaseResult.COMMITTED:
-            return
+            return 0.0
 
         gate_err: Exception | None = None
         scene_err: Exception | None = None
@@ -594,21 +677,27 @@ class LeaseMonitor:
         except Exception as exc:
             scene_err = exc
 
+        if gate_err is None and isinstance(scene_err, HolderReleasePendingError):
+            # 不是故障：scene_manager 已请持有节点释放。间隔按它给的排；没给时只有第一次处理提前，之后按认领超时。
+            retry_after_sec = scene_err.retry_after_sec or (
+                HOLDER_RELEASE_FIRST_RETRY_DELAY_SEC if session_exists else 0.0
+            )
+            logger.info("waiting for location holder release player=%d retry_after_sec=%.1f (0 = claim timeout) detail=%s",
+                        claim.player_id, retry_after_sec, scene_err)
+            return retry_after_sec
         if gate_err is not None or scene_err is not None:
-            if gate_err is None and isinstance(scene_err, HolderReleasePendingError):
-                logger.info("waiting for location holder release player=%d detail=%s", claim.player_id, scene_err)
-            else:
-                logger.error(
-                    "cleanup side effects failed player=%d gate_err=%s scene_err=%s; claim retained for retry",
-                    claim.player_id, gate_err, scene_err,
-                )
-            return
+            logger.error(
+                "cleanup side effects failed player=%d gate_err=%s scene_err=%s; claim retained for retry in %.0fs",
+                claim.player_id, gate_err, scene_err, CLEANUP_FAILURE_RETRY_DELAY_SEC,
+            )
+            return CLEANUP_FAILURE_RETRY_DELAY_SEC
 
         await self.store.ack_lease_claim(claim)
         logger.info(
             "lease expired player=%d session=%d version=%d gate=%s scene=%d",
             claim.player_id, session.session_id, session.session_version, session.gate_id, session.scene_id,
         )
+        return 0.0
 
     async def run(self, stop_event: asyncio.Event | None = None) -> None:
         logger.info(
@@ -631,12 +720,16 @@ class LeaseMonitor:
                     except Exception:
                         logger.exception("lease monitor tick failed")
                     continue
+                # 此刻排着队的叫醒一次取完（至多一批）：一次只取一个会和「一拍一整批」轮流做，到期的人多时重试会积压。
+                slots = [slot]
+                while len(slots) < self.config.batch_size and not self._wake_queue.empty():
+                    slots.append(self._wake_queue.get_nowait())
                 try:
-                    await self.process_slots([slot])
+                    await self._process_woken_slots(list(dict.fromkeys(slots)))
                 except asyncio.CancelledError:
                     raise
                 except Exception:
-                    logger.exception("lease monitor wake processing failed slot=%d", slot)
+                    logger.exception("lease monitor wake processing failed slots=%s", slots)
         finally:
             for handle in list(self._wake_handles):
                 handle.cancel()

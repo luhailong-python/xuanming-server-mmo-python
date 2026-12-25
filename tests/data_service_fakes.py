@@ -1,10 +1,12 @@
 """``data_service.sql_store.SqlStore`` 的内存测试替身（接口与业务语义逐项对齐）。
 
-所有单测默认跑在 ``MemoryStore`` 上；设置 ``XUANMING_TEST_MYSQL=host:port:user:password`` 时，
-相同场景同时对真库 ``SqlStore`` 执行。
+``test_data_service.py`` 的场景同时跑 ``MemoryStore`` 与 sqlite 上真正的 ``SqlStore``（``sqlite_store``）；
+设置 ``XUANMING_TEST_MYSQL=host:port:user:password`` 时再对真库跑一遍。
 """
 
+import functools
 import hashlib
+import re
 import time
 
 from xuanming.data_service import names
@@ -79,12 +81,132 @@ from xuanming.data_service.model import (
     valid_trade_tuple,
 )
 from xuanming.data_service.recall import RECALL_STREAM_GM_RECALL, RECALL_TX_TYPE
+from xuanming.data_service.role_fence import CLEAN
+from xuanming.data_service.shards import shard_schema, slot_of_key, slot_of_player
+from xuanming.data_service.sql_store import SqlStore
 from xuanming.data_service.sql_trade import digest_player_store_rows
+
+from sqlite_mysql import SqlitePool
 
 _DEAD_HOLDER_ACK_DIGEST = hashlib.sha256(b"account-role-dead-holder-v1").digest()
 
 
+STORAGE = 1_000_000
+# player_store is owned by go/db; this is only the shape data_service needs.
+PLAYER_STORE_DDL = (
+    "CREATE TABLE player_store (player_id BIGINT UNSIGNED NOT NULL, kind INT NOT NULL,"
+    "owner_epoch BIGINT UNSIGNED NOT NULL, save_seq BIGINT UNSIGNED NOT NULL, schema_gen INT UNSIGNED NOT NULL,"
+    "holder_instance VARBINARY(64) NOT NULL, released INT UNSIGNED NOT NULL,"
+    "claim_seq BIGINT UNSIGNED NOT NULL DEFAULT 0, payload MEDIUMBLOB NOT NULL,"
+    "PRIMARY KEY(player_id,kind))")
+
+
+async def sqlite_store(protocol, shards: int = 1) -> SqlStore:
+    """空库上的一个 ``SqlStore``，目录分 ``shards`` 个库；要第二个副本用 ``another_replica``。"""
+    pools, ledger, saves = [SqlitePool() for _ in range(shards)], SqlitePool(), SqlitePool()
+    async with saves.acquire() as conn, conn.cursor() as cursor:
+        await cursor.execute(PLAYER_STORE_DDL)
+    for slot, pool in enumerate(pools):
+        await pool.apply_schema("data_service", functools.partial(shard_schema, slot=slot, k=shards))
+    await ledger.apply_schema("data_service_ledger")
+    store = SqlStore(pools, ledger, protocol, storage_pools={STORAGE: saves})
+    store.fences = FakeFences()
+    return store
+
+
+def another_replica(store: SqlStore) -> SqlStore:
+    """同一套库上的另一个副本。"""
+    replica = SqlStore(store.shards.pools, store.ledger, store.protocol, storage_pools=store.storage_pools)
+    replica.fences = FakeFences()
+    return replica
+
+
+class Databases:
+    """``SqlStore`` 用到的目录各片加流水库。用例把它当成一个库来拨时钟、注入故障、直接查改。"""
+
+    def __init__(self, store: SqlStore) -> None:
+        self._pools = [*store.shards.pools, store.ledger]
+        self.db = self
+
+    def _shared(name):
+        def assign(self, value):
+            for pool in self._pools:
+                setattr(pool, name, value)
+        return property(lambda self: getattr(self._pools[0], name), assign)
+
+    clock_skew_ms, before_execute = _shared("clock_skew_ms"), _shared("before_execute")
+
+    def now_ms(self) -> int:
+        return self._pools[0].now_ms()
+
+    def execute(self, sql: str, args=()) -> list:
+        """在每个有这张表的库上都跑一遍，结果拼在一起。插行要自己挑库：``store.shards.player(…).db``。"""
+        table = re.search(r"\b(?:FROM|INTO|UPDATE)\s+(\w+)", sql).group(1)
+        return [row for pool in self._pools
+                if pool.db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone()
+                for row in pool.db.execute(sql, args).fetchall()]
+
+
+# 目录里每张表按哪一列路由；没列在这里的表每片都有或只在第 0 片。
+_ROUTING_COLUMNS = {
+    **dict.fromkeys(("account_role", "account_role_admission", "account_role_trade", "account_role_transfer_receipt",
+                     "account_role_removal", "account_role_rename", "player_route", "player_name_owner"), "player_id"),
+    **dict.fromkeys(("account_directory", "account_role_ref", "account_channel_identity", "account_role_tradable_quota"),
+                    "account"),
+    "player_name": "name_norm",
+}
+
+
+def assert_every_row_is_in_its_shard(store: SqlStore) -> None:
+    """写进了错的片，下一次按键去读就找不到：角色凭空消失，而且不报错。"""
+    shards = store.shards.pools
+    for slot, pool in enumerate(shards):
+        for table, column in _ROUTING_COLUMNS.items():
+            for key, in pool.db.execute(f"SELECT {column} FROM {table}"):
+                key = key.decode() if isinstance(key, bytes) else key
+                expected = (slot_of_player if column == "player_id" else slot_of_key)(key, len(shards))
+                assert expected == slot, f"{table} row {key!r} is in shard {slot}, it belongs to {expected}"
+        # 持有者行没有 player_id，跟着自己的寄售
+        assert not pool.db.execute("SELECT listing_id FROM account_role_trade_holder "
+                                   "EXCEPT SELECT listing_id FROM account_role_trade").fetchall()
+
+
+class FakeFences:
+    """六个参与方的替身：缺省没有挂起、都清得掉；问过、推过、清过什么都记下来。"""
+
+    def __init__(self) -> None:
+        self.prepare, self.probe, self.purge_ok = (CLEAN, []), (CLEAN, []), True
+        self.prepared: list[dict] = []
+        self.probed: list[dict] = []
+        self.pushed: list[dict] = []
+        self.purged: list[dict] = []
+
+    async def ask(self, state, *, dry_run=False):
+        (self.probed if dry_run else self.prepared).append(dict(state))
+        return self.probe if dry_run else self.prepare
+
+    async def purge(self, state):
+        self.purged.append(dict(state))
+        return self.purge_ok
+
+    def push(self, state):
+        self.pushed.append(dict(state))
+
+    async def close(self):
+        pass
+
+
 class MemoryStore:
+    """不经协调者的简化版：别的服务拿它当 data_service 的后端。删角、寄售的两阶段在 sqlite 上跑真正的 SqlStore。"""
+
+    fences = None
+
+    async def maintain(self) -> None:
+        pass
+
+    async def close(self) -> None:
+        pass
+
     def __init__(self, protocol, *, max_roles: int = 5, storage_ids=(1_000_000,),
                  clock_ms=lambda: time.time_ns() // 1_000_000) -> None:
         self.protocol = protocol
@@ -324,21 +446,18 @@ class MemoryStore:
             raise Invalid("channel identity")
         self.channel_identities[account] = (channel, open_id, self.clock_ms())
 
-    async def player_channel_identity(self, player_id: int) -> dict | None:
+    async def account_channel_identity(self, account: str) -> dict:
+        self._check("player_channel_identity")
+        channel, open_id, _ = self.channel_identities.get(account, ("", "", 0))
+        return {"account": account, "channel": channel, "open_id": open_id,
+                "account_created_ms": self.account_meta.get(account, {}).get("created_ms", 0)}
+
+    async def player_channel_identity(self, player_id: int, with_profile: bool) -> dict | None:
         self._check("player_channel_identity")
         row = self.roles.get(player_id)
         if row is None or not row["account"]:
             return None
-        acct = row["account"]
-        created_ms = self.account_meta.get(acct, {}).get("created_ms", 1)
-        ch, oid, _ = self.channel_identities.get(acct, ("", "", 0))
-        return {
-            "account": acct,
-            "channel": ch,
-            "open_id": oid,
-            "account_created_ms": created_ms,
-            "player_level": 0,
-        }
+        return await self.account_channel_identity(row["account"]) | ({"player_level": 0} if with_profile else {})
 
     # -- account deletion ----------------------------------------------------------------------------
     async def request_deletion(self, account: str, source: int, cooling_off_ms: int) -> dict:
@@ -458,6 +577,7 @@ class MemoryStore:
         self.accounts.discard(account)
         self.account_meta.pop(account, None)
         self.refs.pop(account, None)
+        self.channel_identities.pop(account, None)
         return True, 0
 
     # -- role trade & drain ack ----------------------------------------------------------------------
@@ -747,10 +867,12 @@ class MemoryStore:
         row = self.roles.get(player_id)
         if row is None or not row["account"]:
             return False
+        saved = self.database_type.FromString(self.store_rows.get((player_id, 4), b""))
+        committed = saved.profile_component.appearance_id  # 写进目录的是存档里的值，请求只是触发
         role = self.role_type.FromString(row["role"])
-        if role.appearance_id == appearance_id:
+        if not committed or role.appearance_id == committed:
             return False
-        role.appearance_id = appearance_id
+        role.appearance_id = committed
         row["role"] = role.SerializeToString()
         return True
 
@@ -877,9 +999,14 @@ class MemoryStore:
         if role["rev"] != request.owner_revision:
             raise Conflict("revision")
         row = self.admissions.get((request.player_id, request.scene_instance_id))
-        if row is None:
-            raise Missing("admission")
-        if request.through_generation > row["highest"] or request.through_generation < row["closed"]:
+        if row is None or request.through_generation > row["highest"]:
+            if not request.HasField("identity"):
+                raise Missing("admission") if row is None else Conflict("range")
+            self.admissions[request.player_id, request.scene_instance_id] = dict(
+                highest=request.through_generation, closed=request.through_generation, identity=request.identity,
+                digest=b"", floor=(request.required_owner_epoch, request.required_save_seq), close_digest=digest)
+            return request.through_generation
+        if request.through_generation < row["closed"]:
             raise Conflict("range")
         if request.through_generation == row["closed"]:
             if row["close_digest"] not in (digest, _DEAD_HOLDER_ACK_DIGEST):
@@ -892,9 +1019,11 @@ class MemoryStore:
     # -- routing -------------------------------------------------------------------------------------
     async def register_zone(self, player_id, home, storage):
         self._check("register_zone")
+        outcome = "already_same" if player_id in self.routes_ else "inserted"
         row = self.routes_.setdefault(player_id, [home, storage])
         if row[0] != home:
             raise ZoneConflict(row[0])
+        return outcome
 
     async def routes(self, player_ids):
         self._check("routes")
@@ -919,7 +1048,6 @@ class MemoryStore:
         role = self.roles.get(player_id)
         if role is None:
             return None
-        route = self.routes_.get(player_id)
         listing = role.get("trade_listing_id", 0)
         prepare = role.get("prepare_token", 0)
         return {
@@ -928,7 +1056,7 @@ class MemoryStore:
             "owner_revision": role["rev"],
             "freeze_token": listing or prepare or role.get("freeze_token", 0),
             "version": role.get("fence_version", 1),
-            "home_zone": route[0] if route is not None else 0,
+            "home_zone": self.role_type.FromString(role["role"]).zone_id,
             "freeze_final": bool(listing or role.get("freeze_final", False)),
         }
 
@@ -1186,8 +1314,7 @@ class MemoryStore:
         return dict(op)
 
     async def resolve_recall_op_manually(
-        self, op_id: int, final_status: int, operator: str, reason: str,
-        witness_lease_ms: int, witness_last_send_ms: int, now_ms: int,
+        self, op_id: int, final_status: int, operator: str, reason: str, witness: tuple[int, int, int], now_ms: int,
     ) -> bool:
         self._check("resolve_recall_op_manually")
         op = self.recall_ops.get(op_id)
@@ -1195,7 +1322,7 @@ class MemoryStore:
             raise RecallOpNotFound(op_id)
         if op["status"] != RECALL_OP_PENDING:
             return False
-        if op["lease_until_ms"] != witness_lease_ms or op["last_send_ms"] != witness_last_send_ms:
+        if (op["lease_until_ms"], op["last_send_ms"], op["attempts"]) != witness:
             return False
         if final_status in (RECALL_OP_REJECTED, RECALL_OP_ABORTED, RECALL_OP_ROLE_GONE):
             for tx_id in [k for k, v in self.recall_sources.items() if v["op_id"] == op_id]:

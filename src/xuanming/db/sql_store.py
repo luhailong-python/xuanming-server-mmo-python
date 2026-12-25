@@ -11,21 +11,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
-from pathlib import Path
 
 import aiomysql
 
+from ..portal_sql import track_pool
+from .metrics import STORE_OPENS
 from .model import (
     AUDIT_OUTBOX_INSERT_BATCH,
-    AUDIT_OUTBOX_TABLE,
     DEFAULT_KNOWN_GEN,
     OWNER_KIND,
-    REQUIRED_AUDIT_OUTBOX_COLUMNS,
-    REQUIRED_PLAYER_STORE_COLUMNS,
     AuditRecord,
     ClaimOutcome,
     ClaimResult,
@@ -38,6 +35,7 @@ from .model import (
     audit_shard_of,
     decide_claim,
     decide_save,
+    is_fencing_release,
     prepare_snapshot_records,
     prepare_transaction_log_records,
     storage_db_name,
@@ -47,7 +45,6 @@ from .model import (
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_FILE = Path(__file__).resolve().parents[3] / "config" / "db_schema.sql"
 ACQUIRE_TIMEOUT_SEC = 3.0
 DEFAULT_SQL_TIMEOUT_SEC = 12.0
 
@@ -57,7 +54,13 @@ SQL_SELECT_OWNER = (
 )
 SQL_CLAIM_OWNER = (
     "UPDATE player_store "
-    "SET owner_epoch = %s, holder_instance = UNHEX(%s), released = 0, claim_seq = claim_seq + 1 "
+    "SET owner_epoch = %s, holder_instance = UNHEX(%s), released = 0, claim_seq = claim_seq + 1, "
+    "save_seq = GREATEST(save_seq, %s) "
+    "WHERE player_id = %s AND kind = 0"
+)
+SQL_FENCE_DETACHED_RELEASE = (
+    "UPDATE player_store "
+    "SET owner_epoch = %s, holder_instance = '', released = 1, save_seq = GREATEST(save_seq, %s) "
     "WHERE player_id = %s AND kind = 0"
 )
 SQL_SELECT_ROWS = "SELECT kind, payload FROM player_store WHERE player_id = %s AND kind > 0"
@@ -84,11 +87,6 @@ SQL_AUDIT_OUTBOX_HEAD = (
 SQL_AUDIT_OUTBOX_ROW = "(%s, %s, %s, %s, %s, %s, UNHEX(%s))"
 # 同笔请求重复记录命中主键时不报错，也不用 INSERT IGNORE 以免吞掉截断错误。
 SQL_AUDIT_OUTBOX_TAIL = " ON DUPLICATE KEY UPDATE record_id = record_id"
-
-SQL_SELECT_TABLE_COLUMNS = (
-    "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
-    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s"
-)
 
 
 def _to_hex(data: bytes | None) -> str:
@@ -212,49 +210,9 @@ class SqlPlayerStore:
     def _pool(self, storage_id: int):
         pool = self._pools.get(storage_id)
         if pool is None:
+            STORE_OPENS.inc(result="rejected")
             raise StorageUnavailableError(f"storage_id={storage_id} is not configured")
         return pool
-
-    async def bootstrap_schema(self, storage_id: int, schema_path: Path = SCHEMA_FILE) -> None:
-        """对指定地域存档库执行幂等建表脚本（用于开发/测试环境初始化）。"""
-        pool = self._pool(storage_id)
-        text = "\n".join(
-            line for line in schema_path.read_text("utf-8").splitlines() if not line.lstrip().startswith("--")
-        )
-        async with _acquire_connection(
-            pool, acquire_timeout_sec=self._acquire_timeout_sec, sql_timeout_sec=self._sql_timeout_sec
-        ) as conn, conn.cursor() as cursor:
-            for statement in re.split(r";\s*\n", text):
-                sql = statement.strip().rstrip(";").strip()
-                if sql:
-                    await cursor.execute(sql)
-
-    async def bootstrap_all(self, schema_path: Path = SCHEMA_FILE) -> None:
-        for storage_id in sorted(self._pools):
-            await self.bootstrap_schema(storage_id, schema_path)
-
-    async def verify_schema(self, storage_id: int) -> None:
-        """核对 ``player_store`` 与 ``player_audit_outbox`` 所需全部列已存在（fail-closed）。"""
-        pool = self._pool(storage_id)
-        async with _acquire_connection(
-            pool, acquire_timeout_sec=self._acquire_timeout_sec, sql_timeout_sec=self._sql_timeout_sec
-        ) as conn, conn.cursor() as cursor:
-            for table, required in (
-                ("player_store", REQUIRED_PLAYER_STORE_COLUMNS),
-                (AUDIT_OUTBOX_TABLE, REQUIRED_AUDIT_OUTBOX_COLUMNS),
-            ):
-                await cursor.execute(SQL_SELECT_TABLE_COLUMNS, (table,))
-                fetched = await cursor.fetchall()
-                have = {str(row[0]).lower() for row in fetched}
-                missing = [col for col in required if col not in have]
-                if missing:
-                    raise RuntimeError(
-                        f"storage_id={storage_id} table {table} missing required columns: {missing}"
-                    )
-
-    async def verify_all_schemas(self) -> None:
-        for storage_id in sorted(self._pools):
-            await self.verify_schema(storage_id)
 
     async def _read_owner(self, cursor, player_id: int) -> OwnerRow | None:
         await cursor.execute(SQL_SELECT_OWNER, (player_id,))
@@ -283,6 +241,7 @@ class SqlPlayerStore:
         owner_epoch: int,
         instance_id: bytes,
         binary_schema_gen: int,
+        save_seq_floor: int = 0,
     ) -> ClaimOutcome:
         pool = self._pool(storage_id)
         invalid = validate_claim_request(player_id, owner_epoch, instance_id)
@@ -307,13 +266,16 @@ class SqlPlayerStore:
                             schema_gen=owner.schema_gen,
                         )
                     assert owner is not None
-                    await cursor.execute(SQL_CLAIM_OWNER, (owner_epoch, _to_hex(instance_id), player_id))
+                    # 序号只升不降：本实例认领之前发出、当时没提交的请求晚到时，会判成 EQUAL 或 OLDER_SEQ，拼不进新实体。
+                    await cursor.execute(
+                        SQL_CLAIM_OWNER, (owner_epoch, _to_hex(instance_id), save_seq_floor, player_id)
+                    )
                     rows = await self._read_rows(cursor, player_id)
                 await conn.commit()
                 return ClaimOutcome(
                     result=ClaimResult.CLAIMED,
                     owner_epoch=owner_epoch,
-                    save_seq=owner.save_seq,
+                    save_seq=max(owner.save_seq, save_seq_floor),
                     schema_gen=owner.schema_gen,
                     rows=tuple(rows),
                 )
@@ -341,6 +303,7 @@ class SqlPlayerStore:
         *,
         transaction_logs: Sequence = (),
         audit_snapshots: Sequence = (),
+        detached: bool = False,
     ) -> SaveOutcome:
         pool = self._pool(storage_id)
         invalid = validate_save_request(player_id, owner_epoch, save_seq, instance_id, rows, self._limits)
@@ -356,6 +319,16 @@ class SqlPlayerStore:
                     decision = decide_save(
                         owner, owner_epoch, save_seq, schema_gen, len(rows) > 0, instance_id, self._known_gen
                     )
+                    if is_fencing_release(decision, rows, detached):
+                        await cursor.execute(SQL_FENCE_DETACHED_RELEASE, (owner_epoch, save_seq, player_id))
+                        await conn.commit()
+                        logger.info("[player_store] detached release of player %d at owner_epoch %d fenced holder %r "
+                                    "at owner_epoch %d", player_id, owner_epoch, owner.holder, owner.owner_epoch)
+                        return SaveOutcome(
+                            result=SaveResult.COMMITTED,
+                            row_owner_epoch=owner_epoch,
+                            row_save_seq=max(owner.save_seq, save_seq),
+                        )
                     if decision != SaveResult.COMMITTED:
                         await conn.rollback()
                         return SaveOutcome(
@@ -430,7 +403,7 @@ async def open_storage_pool(
         "sql_mode='STRICT_TRANS_TABLES', "
         f"innodb_lock_wait_timeout={int(lock_wait_timeout_sec)}"
     )
-    return await aiomysql.create_pool(
+    return track_pool("db", await aiomysql.create_pool(
         host=host,
         port=port,
         user=user,
@@ -442,4 +415,4 @@ async def open_storage_pool(
         autocommit=True,
         charset="utf8mb4",
         init_command=init_cmd,
-    )
+    ), "store")

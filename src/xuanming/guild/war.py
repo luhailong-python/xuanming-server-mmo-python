@@ -1,660 +1,258 @@
-"""帮会全天帮战 V2 核心逻辑（docs/design/guild-play-v2.md）。
+"""全天帮战对玩家和结算消息的全部操作：总览、姿态、守旗阵、开战、领奖、追杀令、约战、野外查看与结算播报。
 
-涵盖：
-- 配置表驱动（GuildWarRule / GuildWarMilestone）；
-- 三座灵脉（沧澜港/青岚镇/月汐湾）每帮限占 1 座、旗势与 15 分钟护盾、每小时金脉 1.5x 轮换与周期分红；
-- 5 槽守旗阵 AI 托管快照（60s 刷新冷却、长老/帮主置顶与下阵）；
-- 无匹配池 0 秒开战（一键快速、真人直打、守旗踢馆、追杀结单、野外现场），可选委托 MatchInternal.StartGuildWarBattle；
-- 幂等终局结算（660 材料口径、30 分钟防互刷递减、连胜悬赏、破旗首功、宿敌 +20%、仇敌录与追杀/反杀撕单）；
-- 每周战功 4 档里程碑宝箱与灵脉分红（换帮不重置个人已领位图/次数）。
+规则在 `war_rules`，落库在 `war_repo`，一局怎么分账在 `war_settlement`；这里把它们和匹配服、场景、资产投递、推送接起来。
+开战只挑对手、验规则，占人和建房由匹配服一次做完；胜负只认战斗服经匹配服发布的结果事件。
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import functools
 import logging
 import time
-from collections import deque
-from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, field
-from functools import lru_cache
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass, fields
+from typing import Protocol as TypingProtocol
 
-from google.protobuf.message import Message
+from google.protobuf.message import DecodeError, Message
 
-from ..data.config_tables import ConfigTableError, ConfigTables
+from ..data.config_tables import ConfigTables
 from ..protocol import Protocol
+from .asset_loop import GuildAssetOpLoop, sync_delivery
 from .errors import (
-    ERR_GUILD_FUNDS_INSUFFICIENT,
-    ERR_GUILD_NOT_IN_GUILD,
-    ERR_GUILD_NO_PERMISSION,
+    ERR_GUILD_BUSY_RETRY,
     ERR_GUILD_RANK_TOO_LOW,
     ERR_GUILD_WAR_BOUNTY_ALREADY_ACTIVE,
     ERR_GUILD_WAR_BOUNTY_INVALID_TARGET,
-    ERR_GUILD_WAR_BOUNTY_LIMIT,
     ERR_GUILD_WAR_BOUNTY_NOT_FOUND,
-    ERR_GUILD_WAR_DIVIDEND_EMPTY,
-    ERR_GUILD_WAR_FEUD_ALREADY_ACTIVE,
-    ERR_GUILD_WAR_FEUD_COOLDOWN,
     ERR_GUILD_WAR_FEUD_INVALID_TARGET,
-    ERR_GUILD_WAR_FEUD_NOT_FOUND,
     ERR_GUILD_WAR_GARRISON_COOLDOWN,
-    ERR_GUILD_WAR_GARRISON_FULL,
     ERR_GUILD_WAR_LEYLINE_NOT_FOUND,
-    ERR_GUILD_WAR_MILESTONE_CLAIMED,
     ERR_GUILD_WAR_MILESTONE_LOCKED,
-    ERR_GUILD_WAR_PEACE_COOLDOWN,
     ERR_GUILD_WAR_SAME_GUILD,
-    ERR_GUILD_WAR_SELF_PEACE_MODE,
     ERR_GUILD_WAR_SERVICE_BUSY,
     ERR_GUILD_WAR_TARGET_IN_BATTLE,
     ERR_GUILD_WAR_TARGET_OFFLINE,
-    ERR_GUILD_WAR_TARGET_PEACE_MODE,
-    ERR_GUILD_WAR_TARGET_PROTECTED,
-    ERR_GUILD_WAR_TRACK_COOLDOWN,
-    ERR_INVALID_PARAMETER,
+    GuildCannotTargetSelfError,
+    GuildIdGenUnavailableError,
+    GuildNoPermissionError,
+    GuildNotInGuildError,
+    GuildRankTooLowError,
+    GuildWarRejectedError,
+    tip_for_error,
 )
 from .model import (
+    AssetOpRow,
     BATTLE_ACTIVITY_KIND_GUILD_WAR,
     BATTLE_OUTCOME_DRAW,
     BATTLE_OUTCOME_SIDE_A_WIN,
     BATTLE_OUTCOME_SIDE_B_WIN,
-    CreditFenceVerdict,
+    COUNTER_KIND_WAR_BOUNTY_PAYOUT,
     GuildData,
     MATCH_MODE_GUILD_WAR_PVP,
     MATCH_MODE_GUILD_WAR_SIEGE,
     MATCH_MODE_JIANGHU_DUEL,
-    MS_PER_DAY,
-    OP_KIND_BOUNTY_PAYOUT,
-    OP_KIND_WAR_REWARD,
-    TX_GUILD_BOUNTY_PAYOUT,
-    TX_GUILD_WAR_REWARD,
-    WarCreditOwed,
-    WarCreditOwedCursor,
-    WarOwedConvertStatus,
-    MS_PER_HOUR,
     ORDER_STATUS_APPLIED,
+    PlayerGuild,
     RANK_OFFICER,
     RoleOriginal,
+    WarCreditOwedCursor,
+    WarOwedConvertStatus,
     day_key,
     next_weekly_reset_ms,
+    order_status_view,
     role_rank,
-    week_key,
 )
-from .store import GuildStoreCore, OnlineStatusResolver, PlayerNameResolver
+from .store import (
+    GuildNotifier,
+    GuildStoreCore,
+    NullGuildNotifier,
+    NullOnlineStatusResolver,
+    NullPlayerNameResolver,
+    OnlineStatusResolver,
+    PlayerNameResolver,
+)
+from .war_lookups import FriendRelations, PlayerDisplayDirectory, PlayerLevels
+from .war_repo import WAR_COUNTER_REF_ID, GuildWarRepo, WarOverviewRows
+from .war_roster import (
+    BOUNTY_GRIEVANCE_WINDOW_MS,
+    LevelGate,
+    LostBattle,
+    PlayerTeam,
+    WarPlayer,
+    WarRoster,
+    attackers_of,
+    bounty_grievance,
+    bounty_target_tip,
+    lost_battle,
+    lost_battles,
+    recent_enemies,
+    resolve_war_roster,
+    start_refusal,
+    war_self_tip,
+    war_target_tip,
+    with_teammates,
+)
+from .war_rows import (
+    BountyRow,
+    FeudRow,
+    GarrisonRow,
+    JianghuRecordRow,
+    LeylineRow,
+    PlayerStateRow,
+    WarBattleRow,
+)
+from .war_rules import (
+    ALERT_BOUNTY_COUNTER_KILL,
+    ALERT_BOUNTY_RESOLVED,
+    ALERT_FEUD_CHALLENGE,
+    ALERT_FEUD_ENDED,
+    ALERT_FEUD_STARTED,
+    ALERT_LEYLINE_CAPTURED,
+    ALERT_LEYLINE_RETURNED_UNOWNED,
+    ALERT_LEYLINE_UNDER_SIEGE,
+    ALERT_PURSUER_ENTERED_MAP,
+    ALERT_STREAK_BOUNTY,
+    BATTLE_KIND_BOUNTY_HUNT,
+    BATTLE_KIND_FIELD_ROAD,
+    BATTLE_KIND_GARRISON_SIEGE,
+    BATTLE_KIND_LEYLINE_PVP,
+    BATTLE_KIND_PANEL_PVP,
+    BOUNTY_STATUS_ACTIVE,
+    BOUNTY_STATUS_ESCROW_PENDING,
+    BattleSummary,
+    DIVIDEND_SILVER_PER_SHARE,
+    FEUD_ACCEPT_WINDOW_SEC,
+    FEUD_COOLDOWN_SEC,
+    FEUD_STATUS_ACTIVE,
+    FEUD_STATUS_PENDING,
+    GuildWarMilestoneConfig,
+    LEYLINE_BY_SCENE,
+    LEYLINE_GUARDIAN_BATTLE_CONFIG_IDS,
+    LEYLINE_SCENE_CONFIG_IDS,
+    NO_REWARD,
+    TARGET_KIND_BOUNTY,
+    TARGET_KIND_FEUD_OPPONENT,
+    TARGET_KIND_FIELD_PLAYER,
+    TARGET_KIND_LEYLINE_GARRISON,
+    TARGET_KIND_LIVE_PLAYER,
+    TARGET_KIND_QUICK_AUTO,
+    WAR_BOUNTY_TERMINAL_RETENTION_MS,
+    WORK_SHARDS,
+    WarCreditOwedStats,
+    bounty_expiry_refund,
+    bounty_huntable,
+    bounty_tier_spec,
+    claimable_dividend_shares,
+    client_war_target_hints,
+    feud_settle_at_ms,
+    field_target_bounty,
+    gold_leyline_for,
+    load_guild_war_tables,
+    streak_alert,
+    streak_jackpot,
+)
+from .war_settlement import WarBattleFacts, WarSettlement, settle_war_battle
+from .war_world import NullWarWorld, PlayerScene, WarWorld
 
 logger = logging.getLogger(__name__)
 
-# -- 帮战枚举常量（与 proto/guild/guild.proto 严格一致）----------------------------------------------
+# RegisterGuildWarGarrisonRequest.action
+_GARRISON_REGISTER = 1
+_GARRISON_WITHDRAW = 2
+_GARRISON_PROMOTE = 3
+# 正常养成快照几 KiB；超出说明场景那边的数据异常，不能让它撑大库行和攻旗的开局请求。
+_GARRISON_SNAPSHOT_MAX_BYTES = 64 * 1024
+_GARRISON_FIGHTERS = 3  # 一局攻旗里守旗阵最多出场几人
 
-TARGET_KIND_QUICK_AUTO = 1
-TARGET_KIND_LIVE_PLAYER = 2
-TARGET_KIND_LEYLINE_GARRISON = 3
-TARGET_KIND_BOUNTY = 4
-TARGET_KIND_FIELD_PLAYER = 5
+_LIVE_TARGET_LIMIT = 24
+_FIELD_TARGET_LIMIT = 30
+_QUICK_AUTO_CANDIDATES = 3  # 一键开战与约战直打最多连试几名挂牌的人，都打不成就去攻旗
+_FORMATION_STATE_TERMINAL = 5
 
-BATTLE_KIND_PANEL_PVP = 1
-BATTLE_KIND_GARRISON_SIEGE = 2
-BATTLE_KIND_FIELD_ROAD = 3
-BATTLE_KIND_LEYLINE_PVP = 4
-BATTLE_KIND_BOUNTY_HUNT = 5
-
-BOUNTY_TIER_NORMAL_SILVER = 1
-BOUNTY_TIER_HEAVY_SILVER = 2
-BOUNTY_TIER_GUILD_PUBLIC = 3
-
-BOUNTY_STATUS_ESCROW_PENDING = 1
-BOUNTY_STATUS_ACTIVE = 2
-BOUNTY_STATUS_COMPLETED = 3
-BOUNTY_STATUS_TORN_BY_TARGET = 4
-BOUNTY_STATUS_EXPIRED = 5
-
-ALERT_LEYLINE_UNDER_SIEGE = 1
-ALERT_LEYLINE_CAPTURED = 2
-ALERT_PURSUER_ENTERED_MAP = 3
-ALERT_BOUNTY_RESOLVED = 4
-ALERT_STREAK_BOUNTY = 5
-ALERT_FEUD_CHALLENGE = 6
-ALERT_FEUD_STARTED = 7
-ALERT_FEUD_ENDED = 8
-
-# 宿敌约战战书状态（GuildWarFeudStatus）与规则常量（对齐 Go war/rules.go）
-FEUD_STATUS_PENDING = 1
-FEUD_STATUS_ACTIVE = 2
-FEUD_STATUS_FINISHED = 3
-FEUD_STATUS_DECLINED = 4
-FEUD_STATUS_EXPIRED = 5
-
-FEUD_BONUS_BPS = 2500
-FEUD_ACCEPT_WINDOW_SEC = 900
-FEUD_DURATION_SEC = 7200
-FEUD_COOLDOWN_SEC = 86400
-FEUD_FREE_DIMINISH_FIGHTS = 3
-STREAK_BROADCAST_MIN = 5
-MAX_GUILD_JIANGHU_WALL_RECORDS = 20
-
-BOUNTY_TAG_NONE = 0
-BOUNTY_TAG_STREAK_END = 1
-BOUNTY_TAG_HUNT_WIN = 2
-BOUNTY_TAG_COUNTER_KILL = 3
-BOUNTY_TAG_COUNTER_TEAR = 4
-BOUNTY_TAG_BANNER_BREAK = 5
-
-LEYLINES: tuple[tuple[int, str, int], ...] = (
-    (1, "沧澜港", 6),
-    (2, "青岚镇", 4),
-    (3, "月汐湾", 3),
-)
-LEYLINE_BY_ID: dict[int, tuple[str, int]] = {lid: (name, scene_cfg) for lid, name, scene_cfg in LEYLINES}
-
-_DIVIDEND_FUNDS_PER_TICK = 600
-_RECENT_LOG_LIMIT = 30
-_ENEMY_RETENTION_MS = MS_PER_DAY
-_INSPECT_MAX_TARGETS = 30
-_RIVALRY_CLASH_THRESHOLD = 5
+_ESCROW_DEADLINE_MS = 60_000
 _SIEGE_ALERT_COOLDOWN_MS = 60_000
-_STREAK_MIN_DISTINCT = 2
-_PUBLIC_BOUNTY_REWARD_SILVER = 4500
+_UNDER_SIEGE_SHOW_MS = 120_000
+
+# 目标可能正在一局追杀战里：过期后再等这么久才退赏金，让那一局先结完。
+_BOUNTY_EXPIRY_GRACE_MS = 15 * 60_000
+_DIVIDEND_PAGE = 100
+_EXPIRY_PAGE = 100
+_PURGE_LIMIT = 200
+_ROUND_INTERVAL_SEC = 10.0
+_ROUNDS_PER_MAINTENANCE = 6
+
+_CHANGE_WAR_UPDATED = 15
+
+_NO_GUILD = PlayerGuild()
 
 
-# -- 不可变配置模型 ----------------------------------------------------------------------------------
+class WarMatchService(TypingProtocol):
+    async def start_guild_war_battle(self, request: Message) -> Message:
+        """开一局帮战，返回 StartGuildWarBattleResponse；同一 request_id 重试返回原来那一局。调用失败抛异常。"""
+        ...
 
-
-@dataclass(frozen=True, slots=True)
-class GuildWarRuleConfig:
-    """GuildWarRule 配表行（默认 id=1）。"""
-
-    id: int = 1
-    battle_config_id: int = 1
-    min_level: int = 15
-    peace_cooldown_sec: int = 60
-    post_battle_protect_sec: int = 10
-    garrison_max_slots: int = 5
-    garrison_refresh_cooldown_sec: int = 60
-    leyline_max_banner_hp: int = 1000
-    leyline_capture_init_hp: int = 600
-    leyline_shield_sec: int = 900
-    pvp_win_banner_damage: int = 100
-    pvp_defend_banner_heal: int = 60
-    siege_win_banner_damage: int = 35
-    gold_leyline_multiplier_bps: int = 15000
-    rivalry_bonus_bps: int = 2000
-    diminish_window_sec: int = 1800
-    dividend_interval_sec: int = 3600
-    dividend_guild_weekly_cap: int = 24
-    dividend_player_weekly_cap: int = 12
-    dividend_min_personal_merit: int = 15
-    bounty_normal_silver: int = 5000
-    bounty_heavy_silver: int = 15000
-    bounty_public_funds: int = 2000
-    bounty_public_daily_limit: int = 2
-    bounty_tax_bps: int = 1000
-    bounty_ttl_sec: int = 86400
-    bounty_counter_kill_tear: int = 2
-    bounty_protect_sec: int = 1800
-    bounty_daily_payout_limit: int = 5
-    track_cooldown_sec: int = 15
-    frenzy_start_round: int = 12
+    async def read_player_teams(self, player_ids: Collection[int]) -> dict[int, PlayerTeam]:
+        """这些玩家此刻各自在哪支队伍；没组队的不在结果里。读不到抛异常。"""
+        ...
 
 
 @dataclass(frozen=True, slots=True)
-class GuildWarMilestoneConfig:
-    """GuildWarMilestone 配表行（档位 1..4）。"""
+class _Fight:
+    """选定的一局：双方上哪些真人、按什么算。攻旗没有守方真人。"""
 
-    milestone_id: int
-    required_guild_merit: int
-    reward_contribution: int
-    reward_silver: int
-    reward_items: tuple[tuple[int, int], ...]
-    reward_preview: str
-
-
-@lru_cache(maxsize=1)
-def _default_config_tables() -> ConfigTables | None:
-    try:
-        return ConfigTables()
-    except (ConfigTableError, FileNotFoundError, OSError):
-        return None
-
-
-def load_guild_war_tables(
-    tables: ConfigTables | None = None,
-) -> tuple[GuildWarRuleConfig, dict[int, GuildWarMilestoneConfig]]:
-    """从配置表加载 GuildWarRule 与 GuildWarMilestone；GuildWarMilestone 缺表/空表直接抛 ConfigTableError。"""
-    source = tables if tables is not None else _default_config_tables()
-    rule = GuildWarRuleConfig()
-    milestones: dict[int, GuildWarMilestoneConfig] = {}
-
-    if source is not None and "GuildWarRule" in source.tables:
-        row = source["GuildWarRule"].get(1)
-        if row is not None:
-            rule = GuildWarRuleConfig(
-                id=int(getattr(row, "id", 1)) or 1,
-                battle_config_id=int(getattr(row, "battle_config_id", 1)) or 1,
-                min_level=int(getattr(row, "min_level", 15)),
-                peace_cooldown_sec=int(getattr(row, "peace_cooldown_sec", 60)),
-                post_battle_protect_sec=int(getattr(row, "post_battle_protect_sec", 10)),
-                garrison_max_slots=max(1, int(getattr(row, "garrison_max_slots", 5))),
-                garrison_refresh_cooldown_sec=int(getattr(row, "garrison_refresh_cooldown_sec", 60)),
-                leyline_max_banner_hp=max(1, int(getattr(row, "leyline_max_banner_hp", 1000))),
-                leyline_capture_init_hp=max(1, int(getattr(row, "leyline_capture_init_hp", 600))),
-                leyline_shield_sec=int(getattr(row, "leyline_shield_sec", 900)),
-                pvp_win_banner_damage=int(getattr(row, "pvp_win_banner_damage", 100)),
-                pvp_defend_banner_heal=int(getattr(row, "pvp_defend_banner_heal", 60)),
-                siege_win_banner_damage=int(getattr(row, "siege_win_banner_damage", 35)),
-                gold_leyline_multiplier_bps=int(getattr(row, "gold_leyline_multiplier_bps", 15000)),
-                rivalry_bonus_bps=int(getattr(row, "rivalry_bonus_bps", 2000)),
-                diminish_window_sec=int(getattr(row, "diminish_window_sec", 1800)),
-                dividend_interval_sec=max(60, int(getattr(row, "dividend_interval_sec", 3600))),
-                dividend_guild_weekly_cap=int(getattr(row, "dividend_guild_weekly_cap", 24)),
-                dividend_player_weekly_cap=int(getattr(row, "dividend_player_weekly_cap", 12)),
-                dividend_min_personal_merit=int(getattr(row, "dividend_min_personal_merit", 15)),
-                bounty_normal_silver=int(getattr(row, "bounty_normal_silver", 5000)),
-                bounty_heavy_silver=int(getattr(row, "bounty_heavy_silver", 15000)),
-                bounty_public_funds=int(getattr(row, "bounty_public_funds", 2000)),
-                bounty_public_daily_limit=int(getattr(row, "bounty_public_daily_limit", 2)),
-                bounty_tax_bps=int(getattr(row, "bounty_tax_bps", 1000)),
-                bounty_ttl_sec=int(getattr(row, "bounty_ttl_sec", 86400)),
-                bounty_counter_kill_tear=max(1, int(getattr(row, "bounty_counter_kill_tear", 2))),
-                bounty_protect_sec=int(getattr(row, "bounty_protect_sec", 1800)),
-                bounty_daily_payout_limit=int(getattr(row, "bounty_daily_payout_limit", 5)),
-                track_cooldown_sec=int(getattr(row, "track_cooldown_sec", 15)),
-                frenzy_start_round=int(getattr(row, "frenzy_start_round", 12)),
-            )
-
-    if source is not None and "GuildWarMilestone" in source.tables:
-        for row in source["GuildWarMilestone"].rows():
-            mid = int(getattr(row, "id", 0))
-            if mid <= 0:
-                continue
-            items: list[tuple[int, int]] = []
-            for idx in (1, 2):
-                item_id = int(getattr(row, f"reward_item{idx}_id", 0))
-                cnt = int(getattr(row, f"reward_item{idx}_count", 0))
-                if item_id > 0 and cnt > 0:
-                    items.append((item_id, cnt))
-            milestones[mid] = GuildWarMilestoneConfig(
-                milestone_id=mid,
-                required_guild_merit=int(getattr(row, "required_guild_merit", 0)),
-                reward_contribution=int(getattr(row, "reward_contribution", 0)),
-                reward_silver=int(getattr(row, "reward_silver", 0)),
-                reward_items=tuple(items),
-                reward_preview=str(getattr(row, "reward_preview", "")),
-            )
-
-    if not milestones:
-        # 里程碑直接发奖，缺表/空表启动即失败（fail-closed），绝不用代码常量发出与权威表不一致的奖励
-        raise ConfigTableError("GuildWarMilestone table is missing or empty")
-
-    return rule, milestones
-
-
-# -- 内部状态模型（与 guild_db.proto 表 13..19 严格对齐）---------------------------------------------
-
-
-@dataclass(slots=True)
-class _LeylineState:
-    zone_id: int
-    leyline_id: int
-    owner_guild_id: int = 0
-    banner_hp: int = 1000
-    shield_until_ms: int = 0
-    captured_at_ms: int = 0
-    last_dividend_at_ms: int = 0
-    dividend_week_key: int = 0
-    weekly_dividend_count: int = 0
-    last_siege_alert_ms: int = 0
-    active_battle_ids: set[int] = field(default_factory=set)
-    updated_ms: int = 0
-
-
-@dataclass(slots=True)
-class _GarrisonSlot:
-    slot_index: int
-    player_id: int
-    player_name: str
-    level: int = 30
-    appearance_id: str = ""
-    pet_name: str = ""
-    pet_table_id: int = 0
-    updated_ms: int = 0
-
-
-@dataclass(slots=True)
-class _GuildWeeklyState:
-    guild_id: int
-    week_key: int
-    guild_merit: int = 0
-    dividend_pool_count: int = 0
-    member_merit: dict[int, int] = field(default_factory=dict)
-    updated_ms: int = 0
-
-
-@dataclass(slots=True)
-class _PlayerWarState:
-    player_id: int
-    zone_id: int = 1
-    peace_mode: bool = False
-    peace_ready_at_ms: int = 0
-    open_challenge: bool = False
-    protect_until_ms: int = 0
-    streak_count: int = 0
-    streak_distinct_opponents: set[int] = field(default_factory=set)
-    streak_last_opponent_id: int = 0
-    weekly_week_key: int = 0
-    weekly_merit: int = 0
-    milestone_claimed_mask: int = 0  # bit 0..3 对应档位 1..4，换帮不重置
-    dividend_claimed_count: int = 0  # 本周已领分红份数，换帮不重置
-    bounty_protect_until_ms: int = 0
-    last_garrison_refresh_ms: int = 0
-    last_track_ms: int = 0
-    bounty_payout_day_key: int = 0
-    bounty_payouts_today: int = 0
-    in_battle_id: int = 0
-    updated_ms: int = 0
-
-
-@dataclass(slots=True)
-class _BountyState:
-    bounty_id: int
-    zone_id: int
-    issuer_player_id: int
-    issuer_guild_id: int
-    target_player_id: int
-    target_guild_id: int
-    tier: int
-    escrow_silver: int
-    public_board: bool
-    status: int = BOUNTY_STATUS_ACTIVE
-    escrow_guild_funds: int = 0
-    counter_kills: int = 0
-    last_counter_attacker_id: int = 0
-    hunter_player_id: int = 0
-    created_at_ms: int = 0
-    expires_at_ms: int = 0
-    resolved_at_ms: int = 0
-    last_scene_config_id: int = 0
-    last_channel_no: int = 0
-
-
-_TERMINAL_BOUNTY_STATUSES = frozenset({
-    BOUNTY_STATUS_COMPLETED,
-    BOUNTY_STATUS_TORN_BY_TARGET,
-    BOUNTY_STATUS_EXPIRED,
-    6,  # GUILD_WAR_BOUNTY_STATUS_ESCROW_FAILED
-})
-WAR_BOUNTY_TERMINAL_RETENTION_MS = 30 * MS_PER_DAY
-
-
-@dataclass(frozen=True, slots=True)
-class BannerDelta:
-    """灵脉旗势变化与事务内快照一致性比对基线（r2-gw#3，对齐 Go war.BannerDelta）。"""
-
-    hp_before: int = 0
-    owner_before: int = 0
-    shield_until_before: int = 0
-    attacker_owns_other: bool = False
-    hp_after: int = 0
-    owner_after: int = 0
-    shield_until_after: int = 0
-    broke_banner: bool = False
-    captured_by_winner: bool = False
-    break_bonus_funds: int = 0
-    break_bonus_silver: int = 0
-
-    def basis_holds(self, cur: _LeylineState | None, attacker_owns_other: bool) -> bool:
-        """校验锁内当前灵脉行是否仍与事务外计算时一致（防并发结算错扣旗势或兼并第 2 座）。"""
-        return (
-            cur is not None
-            and cur.owner_guild_id == self.owner_before
-            and cur.banner_hp == self.hp_before
-            and cur.shield_until_ms == self.shield_until_before
-            and bool(attacker_owns_other) == self.attacker_owns_other
-        )
-
-
-def find_leyline_basis(
-    rows: Sequence[_LeylineState],
-    leyline_id: int,
-    attacker_guild_id: int,
-) -> tuple[_LeylineState | None, bool]:
-    """从同区灵脉行中取出目标灵脉并判攻方是否已占领其余灵脉（r2-gw#3）。"""
-    cur = None
-    owns_other = False
-    for lr in rows:
-        if lr.leyline_id == leyline_id:
-            cur = lr
-        elif attacker_guild_id > 0 and lr.owner_guild_id == attacker_guild_id:
-            owns_other = True
-    return cur, owns_other
-
-
-def client_war_target_hints(target_kind: int, req_leyline_id: int, req_bounty_id: int) -> tuple[int, int]:
-    """按目标种类收窄允许采信的客户端字段（r2-gw#1）：仅守旗阵采信 leyline_id，仅追杀榜采信 bounty_id。"""
-    if target_kind == TARGET_KIND_LEYLINE_GARRISON:
-        return req_leyline_id, 0
-    if target_kind == TARGET_KIND_BOUNTY:
-        return 0, req_bounty_id
-    return 0, 0
-
-
-def bounty_huntable(b: _BountyState | None, zone_id: int, hunter_guild_id: int, now_ms: int) -> bool:
-    """判定追杀令此刻能否由 hunter_guild_id 在 zone_id 接单/结单/展示（r2-gw#1 / #8）。"""
-    return (
-        b is not None
-        and b.zone_id == zone_id
-        and b.status == BOUNTY_STATUS_ACTIVE
-        and b.expires_at_ms > now_ms
-        and (bool(b.public_board) or b.issuer_guild_id == hunter_guild_id)
-    )
-
-
-def field_target_bounty(
-    b: _BountyState | None, zone_id: int, viewer_guild_id: int, now_ms: int
-) -> tuple[int, int, int]:
-    """野外点选面板可见追杀令（r2-gw#8）：仅发单帮可见的单对别帮返回 (0, 0, 0)。"""
-    if not bounty_huntable(b, zone_id, viewer_guild_id, now_ms) or b is None:
-        return 0, 0, 0
-    return b.bounty_id, b.escrow_silver, b.tier
-
-
-def bounty_expiry_refund(b: _BountyState) -> tuple[int, int]:
-    """ACTIVE 追杀令到期原路退回本金（r2-gw#2）：公费档退预扣帮会资金，银两档退扣税后托管银两。"""
-    if b.tier == BOUNTY_TIER_GUILD_PUBLIC:
-        return 0, b.escrow_guild_funds
-    return b.escrow_silver, 0
-
-
-@dataclass(slots=True)
-class WarCreditOwedStats:
-    """一轮 guild_war_credit_owed 后台转换统计（r2-gw#5 / #6）。"""
-
-    scanned: int = 0
-    converted: int = 0
-    still_full: int = 0
-    frozen: int = 0
-    abandoned: int = 0
-    gone: int = 0
-    failed: int = 0
-
-
-@dataclass(slots=True)
-class _SideReward:
-    contribution: int = 0
-    silver: int = 0
-    funds: int = 0
-    merit: int = 0
-    material_units: int = 0
-    material_tradable: int = 0
-    material_pvp_loss_ineligible: bool = False
-    jackpot_contribution: int = 0
-    jackpot_silver: int = 0
-
-
-@dataclass(slots=True)
-class _WarBattleState:
-    battle_id: int
-    zone_id: int
-    war_battle_kind: int
-    match_mode: int
-    leyline_id: int
-    bounty_id: int
-    attacker_guild_id: int
-    defender_guild_id: int
-    attacker_guild_name: str
-    defender_guild_name: str
-    attacker_ids: tuple[int, ...]
-    defender_ids: tuple[int, ...]
-    attacker_names: tuple[str, ...]
-    defender_names: tuple[str, ...]
-    week_key: int
-    gold_leyline_bonus: bool
-    rivalry_bonus: bool
-    started_at_ms: int
-    feud_bonus: bool = False
-    settled: bool = False
-    outcome: int = 0
-    rounds: int = 0
-    banner_hp_before: int = 0
-    banner_hp_after: int = 0
-    banner_shielded: bool = False
-    bounty_outcome_tag: int = BOUNTY_TAG_NONE
-    diminish_percent: int = 100
-    attacker_reward: _SideReward = field(default_factory=_SideReward)
-    defender_reward: _SideReward = field(default_factory=_SideReward)
-    streak_after: dict[int, int] = field(default_factory=dict)
-    finished_at_ms: int = 0
-
-
-@dataclass(slots=True)
-class _EnemyRecord:
-    player_id: int
-    player_name: str
-    guild_id: int
-    guild_name: str
-    victim_name: str
     battle_kind: int
-    occurred_at_ms: int
+    attackers: tuple[int, ...]
+    defenders: tuple[int, ...] = ()
+    defender_guild_id: int = 0
+    leyline_id: int = 0
+    bounty_id: int = 0
+    garrison: tuple[Message, ...] = ()
+    guardian_config_id: int = 0  # 没有守旗阵时改打镇守使的副本
 
 
-@dataclass(slots=True)
-class _FeudState:
-    feud_id: int
-    zone_id: int
-    issuer_guild_id: int
-    issuer_guild_name: str
-    target_guild_id: int
-    target_guild_name: str
-    status: int = FEUD_STATUS_PENDING
-    issuer_wins: int = 0
-    target_wins: int = 0
-    issuer_merit: int = 0
-    target_merit: int = 0
-    created_at_ms: int = 0
-    accept_deadline_ms: int = 0
-    started_at_ms: int = 0
-    ends_at_ms: int = 0
-    winner_guild_id: int = 0
-    updated_ms: int = 0
+@dataclass(frozen=True, slots=True)
+class _Challenger:
+    """一名挂牌迎战、此刻真能点到的异帮玩家。"""
 
-
-@dataclass(slots=True)
-class _GuildJianghuRivalSummary:
-    rival_guild_id: int
-    rival_guild_name: str = ""
-    wins: int = 0
-    losses: int = 0
-    draws: int = 0
-    last_battle_ms: int = 0
-
-
-@dataclass(slots=True)
-class _GuildJianghuGrudgeRec:
+    state: PlayerStateRow
+    guild: PlayerGuild
     battle_id: int
-    rival_guild_id: int
-    rival_guild_name: str
-    outcome_for_guild: int
-    writ_tier: int
-    team_size: int
-    total_rounds: int
-    our_captain_name: str
-    rival_captain_name: str
-    finished_ms: int
 
 
-def _diminish_percent_for_count(prior_count: int, *, threshold: int = 0, feud_active: bool = False) -> int:
-    """30 分钟窗口内同对手/同守旗阵防互刷递减；2 小时宿敌约战期间前 3 场免递减、第 4 场 20%、第 5 场起 0%。"""
-    if feud_active:
-        if prior_count < FEUD_FREE_DIMINISH_FIGHTS:
-            return 100
-        if prior_count == FEUD_FREE_DIMINISH_FIGHTS:
-            return 20
-        return 0
-    over = prior_count - threshold
-    if over <= 0:
-        return 100
-    if over == 1:
-        return 50
-    if over == 2:
-        return 20
-    return 0
+@dataclass(frozen=True, slots=True)
+class _Seen:
+    """拼总览要用的名字、归属和在场状态，一次查齐。查不到的名字是空串。"""
+
+    names: Mapping[int, str]
+    guild_names: Mapping[int, str]
+    challengers: Sequence[_Challenger]
+    party_sizes: Mapping[int, int]  # 挂牌的人各带着几个人的队伍；匹配服问不到时是空的
+    leader_guilds: Mapping[int, PlayerGuild]
+    leader_battle_ids: Mapping[int, int]
+    players: Mapping[int, WarPlayer]  # 我、追杀榜上的目标和仇敌
+    lost: Sequence[LostBattle]  # 近一天里本帮输掉的局
+    enemies: Mapping[int, LostBattle]
 
 
-def resolve_feud_winner(
-    issuer_guild_id: int,
-    target_guild_id: int,
-    issuer_wins: int,
-    target_wins: int,
-    issuer_merit: int,
-    target_merit: int,
-) -> int:
-    """约战收官胜负判定：先比胜场，同胜场比约战战功，仍平局返回 0。"""
-    if issuer_wins > target_wins:
-        return issuer_guild_id
-    if target_wins > issuer_wins:
-        return target_guild_id
-    if issuer_merit > target_merit:
-        return issuer_guild_id
-    if target_merit > issuer_merit:
-        return target_guild_id
-    return 0
+def _rpc(response: str):
+    """业务拒绝和存储故障都换成回包里的提示码。"""
 
+    def wrap(handler):
+        @functools.wraps(handler)
+        async def call(self: GuildWarManager, *args) -> Message:
+            try:
+                return await handler(self, *args)
+            except Exception as exc:
+                return self._msg(response, error_message=tip_for_error(self.protocol, exc))
 
-def format_feud_summary(rec: _FeudState | None) -> str:
-    """生成约战收官战报碑摘要（纯服务端拼接，零玩家自由文本）。"""
-    if rec is None or rec.status != FEUD_STATUS_FINISHED:
-        return ""
-    if rec.winner_guild_id == rec.issuer_guild_id and rec.winner_guild_id != 0:
-        return f"约战大捷：{rec.issuer_guild_name} {rec.issuer_wins}:{rec.target_wins} 胜 {rec.target_guild_name}"
-    if rec.winner_guild_id == rec.target_guild_id and rec.winner_guild_id != 0:
-        return f"约战大捷：{rec.target_guild_name} {rec.target_wins}:{rec.issuer_wins} 胜 {rec.issuer_guild_name}"
-    return f"势均力敌：{rec.issuer_guild_name} {rec.issuer_wins}:{rec.target_wins} 平 {rec.target_guild_name}"
+        return call
 
-
-def should_broadcast_streak_alert(new_streak: int, ended_loser_streak: int) -> bool:
-    """达成 5/8 连胜或终结 >=5 连胜时推送非阻断捷报。"""
-    return new_streak in (5, 8) or ended_loser_streak >= STREAK_BROADCAST_MIN
-
-
-def _streak_jackpot(streak: int) -> tuple[int, int]:
-    """终结敌方连胜悬赏奖励：(bonus_contribution, bonus_silver)。"""
-    if streak >= 8:
-        return 350, 10000
-    if streak >= 5:
-        return 200, 6000
-    if streak >= 3:
-        return 100, 3000
-    return 0, 0
-
-
-def _gold_leyline_for(now_ms: int) -> tuple[int, int]:
-    """返回 (当小时 1.5x 金脉 ID 1..3, 下次轮换时刻 ms)。"""
-    hour_index = max(0, int(now_ms)) // MS_PER_HOUR
-    return (hour_index % 3) + 1, (hour_index + 1) * MS_PER_HOUR
+    return wrap
 
 
 class GuildWarManager:
-    """全天帮战 V2 权威业务协调器（供 GuildService 挂载全部 10 个帮战 RPC 与终局结算调用）。"""
-
     def __init__(
         self,
         protocol: Protocol,
@@ -663,2558 +261,1276 @@ class GuildWarManager:
         tables: ConfigTables | None = None,
         player_names: PlayerNameResolver | None = None,
         online_resolver: OnlineStatusResolver | None = None,
-        match_war_starter: Callable[[Message], Awaitable[Message]] | None = None,
-        player_locator: Callable[[int], Awaitable[tuple[bool, bool, int, int, int]]] | None = None,
+        world: WarWorld | None = None,
+        match: WarMatchService | None = None,
+        player_displays: PlayerDisplayDirectory | None = None,
+        friends: FriendRelations | None = None,
+        asset_loop: GuildAssetOpLoop | None = None,
+        notifier: GuildNotifier | None = None,
+        asset_op_lease_ms: int = 10_000,
         clock_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000,
     ) -> None:
         self.protocol = protocol
         self.store = store
         self.rule, self.milestones = load_guild_war_tables(tables)
-        self._player_names = player_names
-        self._online = online_resolver
-        self._match_war_starter = match_war_starter
-        self._player_locator = player_locator
-        self._clock_ms = clock_ms
+        self.repo = GuildWarRepo(store, self.rule)
+        self.player_names = player_names or NullPlayerNameResolver()
+        self.online_resolver = online_resolver or NullOnlineStatusResolver()
+        self.world: WarWorld = world or NullWarWorld()
+        self.match = match
+        self.levels = PlayerLevels(player_displays, self.rule.min_level, clock_ms)
+        self.friends = friends
+        self.asset_loop = asset_loop
+        self.notifier = notifier or NullGuildNotifier()
+        self.asset_op_lease_ms = asset_op_lease_ms
+        self.clock_ms = clock_ms
+        self._expiry_cursor = (0, 0)
 
-        self._lock = asyncio.Lock()
-        self._next_battle_id = 700_000
-        self._next_bounty_id = 900_000
-        self._next_feud_id = 950_000
-        self._leylines: dict[tuple[int, int], _LeylineState] = {}
-        self._garrisons: dict[int, list[_GarrisonSlot]] = {}
-        self._weekly: dict[tuple[int, int], _GuildWeeklyState] = {}
-        self._first_wins: dict[int, tuple[tuple[str, ...], int]] = {}
-        self._players: dict[int, _PlayerWarState] = {}
-        self._bounties: dict[int, _BountyState] = {}
-        self._public_bounty_day: dict[tuple[int, int], int] = {}
-        self._battles: dict[int, _WarBattleState] = {}
-        self._guild_logs: dict[int, deque[int]] = {}
-        self._rivalries: dict[tuple[int, int, int], tuple[int, bool]] = {}
-        self._enemies: dict[int, list[_EnemyRecord]] = {}
-        self._pair_clashes: dict[tuple[int, int], deque[int]] = {}
-        self._siege_clashes: dict[tuple[int, int], deque[int]] = {}
-        self._feuds: dict[int, _FeudState] = {}
-        self._jianghu_rivals: dict[int, dict[int, _GuildJianghuRivalSummary]] = {}
-        self._jianghu_records: dict[int, list[_GuildJianghuGrudgeRec]] = {}
-        self._jianghu_seen: set[tuple[int, int]] = set()
-        self._idempotency: dict[tuple[str, int, int], Message] = {}
-        self.alerts: list[Message] = []  # 记录已触发警报，便于推送/观测
-        self.war_credit_owed_backlog: int = 0  # 帮战待入账积压行数 gauge（至多数到 10000）
+    # -- 总览 ------------------------------------------------------------------------------------------
 
-    # -- 辅助方法 ------------------------------------------------------------------------------------
-
-    def _tip(self, tip_id: int, *params: str) -> Message:
-        return self.protocol.message("TipInfoMessage", id=tip_id, parameters=list(params))
-
-    def _now(self) -> int:
-        return max(0, int(self._clock_ms()))
-
-    def _ensure_player(self, player_id: int, zone_id: int, now_ms: int) -> _PlayerWarState:
-        wk = week_key(now_ms)
-        dk = day_key(now_ms)
-        st = self._players.get(player_id)
-        if st is None:
-            st = _PlayerWarState(
-                player_id=player_id,
-                zone_id=zone_id,
-                weekly_week_key=wk,
-                bounty_payout_day_key=dk,
-                updated_ms=now_ms,
-            )
-            self._players[player_id] = st
-            return st
-        st.zone_id = zone_id or st.zone_id
-        if st.weekly_week_key != wk:
-            st.weekly_week_key = wk
-            st.weekly_merit = 0
-            st.milestone_claimed_mask = 0
-            st.dividend_claimed_count = 0
-        if st.bounty_payout_day_key != dk:
-            st.bounty_payout_day_key = dk
-            st.bounty_payouts_today = 0
-        return st
-
-    def _ensure_leyline(self, zone_id: int, leyline_id: int, now_ms: int) -> _LeylineState:
-        key = (zone_id, leyline_id)
-        st = self._leylines.get(key)
-        if st is None:
-            st = _LeylineState(
-                zone_id=zone_id,
-                leyline_id=leyline_id,
-                banner_hp=self.rule.leyline_max_banner_hp,
-                dividend_week_key=week_key(now_ms),
-                updated_ms=now_ms,
-            )
-            self._leylines[key] = st
-        return st
-
-    def _ensure_weekly(self, guild_id: int, wk: int, now_ms: int) -> _GuildWeeklyState:
-        key = (guild_id, wk)
-        st = self._weekly.get(key)
-        if st is None:
-            st = _GuildWeeklyState(guild_id=guild_id, week_key=wk, updated_ms=now_ms)
-            self._weekly[key] = st
-        return st
-
-    def _rivalry_key(self, g1: int, g2: int, wk: int) -> tuple[int, int, int]:
-        return (min(g1, g2), max(g1, g2), wk)
-
-    def _is_rival(self, g1: int, g2: int, wk: int) -> bool:
-        if g1 <= 0 or g2 <= 0 or g1 == g2:
-            return False
-        clashes, bounty_marked = self._rivalries.get(self._rivalry_key(g1, g2, wk), (0, False))
-        return bounty_marked or clashes >= _RIVALRY_CLASH_THRESHOLD
-
-    def _active_bounty_for_target(self, target_player_id: int, now_ms: int) -> _BountyState | None:
-        for b in self._bounties.values():
-            if b.target_player_id == target_player_id and b.status == BOUNTY_STATUS_ACTIVE:
-                if b.expires_at_ms > now_ms:
-                    return b
-        return None
-
-    async def _resolve_names(self, player_ids: Sequence[int]) -> dict[int, str]:
-        ids = [int(pid) for pid in dict.fromkeys(player_ids) if int(pid) > 0]
-        if not ids:
-            return {}
-        if self._player_names is not None:
-            try:
-                return await self._player_names.batch_get_names(ids)
-            except Exception:
-                logger.warning("guild war player name lookup failed", exc_info=True)
-        return {}
-
-    async def _housekeep_locked(self, zone_id: int, now_ms: int) -> None:
-        """惰性清理过期追杀令并推进灵脉每小时周期分红（保证多调用幂等不重发）。"""
-        wk = week_key(now_ms)
-        for b in self._bounties.values():
-            if b.status == BOUNTY_STATUS_ACTIVE and b.expires_at_ms <= now_ms:
-                b.status = BOUNTY_STATUS_EXPIRED
-                b.resolved_at_ms = now_ms
-
-        interval_ms = self.rule.dividend_interval_sec * 1000
-        for lid, _, _ in LEYLINES:
-            ll = self._ensure_leyline(zone_id, lid, now_ms)
-            if ll.dividend_week_key != wk:
-                ll.dividend_week_key = wk
-                ll.weekly_dividend_count = 0
-            if ll.owner_guild_id == 0:
-                continue
-            if ll.last_dividend_at_ms == 0:
-                ll.last_dividend_at_ms = ll.captured_at_ms or now_ms
-                continue
-            if now_ms < ll.last_dividend_at_ms + interval_ms:
-                continue
-            ticks = (now_ms - ll.last_dividend_at_ms) // interval_ms
-            ll.last_dividend_at_ms += ticks * interval_ms
-            room = max(0, self.rule.dividend_guild_weekly_cap - ll.weekly_dividend_count)
-            grant = min(int(ticks), room)
-            if grant <= 0:
-                continue
-            ll.weekly_dividend_count += grant
-            ll.updated_ms = now_ms
-            weekly = self._ensure_weekly(ll.owner_guild_id, wk, now_ms)
-            weekly.dividend_pool_count = min(
-                self.rule.dividend_guild_weekly_cap,
-                weekly.dividend_pool_count + grant,
-            )
-            weekly.updated_ms = now_ms
-            await self._credit_guild_funds(ll.owner_guild_id, grant * _DIVIDEND_FUNDS_PER_TICK)
-
-    async def _credit_guild_funds(self, guild_id: int, delta: int) -> None:
-        if guild_id <= 0 or delta <= 0:
-            return
-        try:
-            async def work(tx):
-                await tx.credit_guild_funds(guild_id, int(delta))
-
-            await self.store._run_tx(work)
-        except Exception:
-            logger.debug("guild war credit funds skipped guild=%d delta=%d", guild_id, delta, exc_info=True)
-
-    async def _deduct_guild_funds(self, guild_id: int, cost: int) -> bool:
-        if guild_id <= 0 or cost <= 0:
-            return True
-
-        async def work(tx) -> bool:
-            lock_row = await tx.lock_guild(guild_id)
-            if lock_row is None or int(lock_row.funds) < cost:
-                return False
-            await tx.set_guild_funds(guild_id, int(lock_row.funds) - cost)
-            return True
-
-        return await self.store._run_tx(work)
-
-    async def _credit_member_contribution(self, guild_id: int, player_id: int, delta: int) -> None:
-        if guild_id <= 0 or player_id <= 0 or delta <= 0:
-            return
-        try:
-            async def work(tx):
-                await tx.credit_member_contribution(guild_id, player_id, int(delta))
-
-            await self.store._run_tx(work)
-        except Exception:
-            logger.debug(
-                "guild war credit contribution skipped guild=%d player=%d delta=%d",
-                guild_id,
-                player_id,
-                delta,
-                exc_info=True,
-            )
-
-    def _emit_alert(self, kind: int, **kwargs) -> None:
-        msg = self.protocol.message("guildpb.GuildWarAlertS2C", kind=kind, **kwargs)
-        self.alerts.append(msg)
-        if len(self.alerts) > 200:
-            del self.alerts[:100]
-
-    def _guild_zone(self, guild: GuildData) -> int:
-        return self.store.merged_zones.final_zone(guild.zone_id) or guild.zone_id or 1
-
-    # -- 成员退帮/踢出/解散钩子 ----------------------------------------------------------------------
-
-    async def on_member_removed(self, guild_id: int, player_id: int) -> None:
-        """成员退帮或被踢出时移除其守旗槽位，并清除挂牌迎战状态。"""
-        async with self._lock:
-            slots = self._garrisons.get(guild_id)
-            if slots:
-                kept = [s for s in slots if s.player_id != player_id]
-                for idx, s in enumerate(kept, start=1):
-                    s.slot_index = idx
-                self._garrisons[guild_id] = kept
-            st = self._players.get(player_id)
-            if st is not None:
-                st.open_challenge = False
-
-    async def on_guild_disbanded(self, guild_id: int) -> None:
-        """帮会解散时清空其守旗阵与已占灵脉归属（回归无主守卫）。"""
-        async with self._lock:
-            self._garrisons.pop(guild_id, None)
-            for ll in self._leylines.values():
-                if ll.owner_guild_id == guild_id:
-                    ll.owner_guild_id = 0
-                    ll.banner_hp = self.rule.leyline_max_banner_hp
-                    ll.shield_until_ms = 0
-
-    async def purge_player_war_data(self, player_id: int) -> None:
-        """注销删角收尾清理玩家个人帮战状态与全部帮会守旗快照（对齐 Go purgeWarRowsOfPlayer）。"""
-        async with self._lock:
-            for gid, slots in list(self._garrisons.items()):
-                kept = [s for s in slots if s.player_id != player_id]
-                if len(kept) != len(slots):
-                    for idx, s in enumerate(kept, start=1):
-                        s.slot_index = idx
-                    self._garrisons[gid] = kept
-            self._players.pop(player_id, None)
-
-    # -- 视图投影构建 --------------------------------------------------------------------------------
-
-    def _stance_view(self, st: _PlayerWarState) -> Message:
-        next_refresh = (
-            st.last_garrison_refresh_ms + self.rule.garrison_refresh_cooldown_sec * 1000
-            if st.last_garrison_refresh_ms > 0
-            else 0
-        )
-        next_track = (
-            st.last_track_ms + self.rule.track_cooldown_sec * 1000
-            if st.last_track_ms > 0
-            else 0
-        )
-        return self.protocol.message(
-            "guildpb.GuildWarStanceView",
-            peace_mode=st.peace_mode,
-            peace_ready_at_ms=st.peace_ready_at_ms,
-            open_challenge=st.open_challenge,
-            protect_until_ms=st.protect_until_ms,
-            my_streak=st.streak_count,
-            my_weekly_merit=st.weekly_merit,
-            my_bounty_payouts_today=st.bounty_payouts_today,
-            my_bounty_payout_limit=self.rule.bounty_daily_payout_limit,
-            bounty_protect_until_ms=st.bounty_protect_until_ms,
-            next_garrison_refresh_ms=next_refresh,
-            next_track_at_ms=next_track,
+    @_rpc("GetGuildWarOverviewResponse")
+    async def get_overview(self, actor: RoleOriginal) -> Message:
+        guild, zone_id = await self._my_guild(actor)
+        guild_id, me, now_ms = guild.guild_id, actor.player_id, self.clock_ms()
+        feud, ended_feud = await self.repo.current_feud(guild_id, now_ms)
+        await self.announce_feud_ended(ended_feud)
+        last_feud, next_feud_ms = await self.repo.feud_history(guild_id, now_ms)
+        if feud is not None and 0 < feud.ends_at_ms <= now_ms:
+            # 到点后要等结算宽限过完才收官：这段时间不再算进行中，但也还发不了新战书。
+            next_feud_ms = max(next_feud_ms, feud_settle_at_ms(feud.ends_at_ms))
+            feud = None
+        leylines = await self.repo.zone_leylines(zone_id, now_ms)
+        rows = await self.repo.overview(guild_id, me, zone_id, leylines, now_ms)
+        seen = await self._look_up(rows, leylines, guild_id, zone_id, now_ms)
+        gold_id, gold_ends_ms = gold_leyline_for(now_ms)
+        return self._msg(
+            "GetGuildWarOverviewResponse",
+            server_time_ms=now_ms,
+            week_key=rows.week.week_key,
+            next_weekly_reset_ms=next_weekly_reset_ms(now_ms),
+            gold_leyline_id=gold_id,
+            gold_leyline_ends_at_ms=gold_ends_ms,
+            my_stance=self._stance_view(rows.state, rows.bounty_payouts_today),
+            banner_honor=self._honor_view(rows, seen, leylines, guild_id),
+            leylines=[await self._leyline_view(row, rows, seen, gold_id, now_ms) for row in leylines],
+            milestones=[
+                self._milestone_view(
+                    stone,
+                    guild_merit=rows.week.guild_merit,
+                    claimed=bool(rows.state.milestone_claimed_mask >> (stone.milestone_id - 1) & 1),
+                    earned=rows.week.guild_merit >= stone.required_guild_merit
+                    and rows.state.weekly_merit >= self.rule.dividend_min_personal_merit,
+                )
+                for stone in self.milestones.values()
+            ],
+            dividend=self._dividend_view(rows.state, rows.week.dividend_pool_count),
+            streak_bounties=self._streak_views(rows, seen, guild_id),
+            live_targets=self._live_target_views(rows, seen),
+            garrison_slots=[self._row_view("GuildWarGarrisonSlotView", row) for row in rows.garrison],
+            enemies=self._enemy_views(guild, me, rows, seen),
+            bounties=[self._bounty_view(bounty, rows.state, seen, now_ms) for bounty in rows.bounties],
+            recent_logs=[self._recent_log_view(row, seen, me) for row in rows.battles],
+            active_battle_id=seen.players[me].battle_id,
+            contribution_balance=rows.contribution_balance,
+            public_bounty_used_today=rows.public_bounties_today,
+            public_bounty_daily_limit=self.rule.bounty_public_daily_limit,
+            active_feud=feud and self._row_view("GuildWarFeudView", feud),
+            next_feud_issue_at_ms=next_feud_ms,
+            last_finished_feud=last_feud and self._row_view("GuildWarFeudView", last_feud),
         )
 
-    def _garrison_views(self, guild_id: int) -> list[Message]:
+    async def _look_up(
+        self, rows: WarOverviewRows, leylines: Sequence[LeylineRow], guild_id: int, zone_id: int, now_ms: int
+    ) -> _Seen:
+        me, week, first_win = rows.state.player_id, rows.week, rows.first_win
+        challengers = await self._open_challengers(rows.challengers, guild_id, me, zone_id)
+        challengers = challengers[:_LIVE_TARGET_LIMIT]
+        challenger_ids = [challenger.state.player_id for challenger in challengers]
+        leader_ids = [state.player_id for state in rows.streak_leaders]
+        target_ids = [bounty.target_player_id for bounty in rows.bounties]
+        window_start_ms = now_ms - BOUNTY_GRIEVANCE_WINDOW_MS
+        lost = lost_battles((row for row in rows.battles if row.finished_at_ms >= window_start_ms), guild_id)
+        enemies = recent_enemies(lost)
+        return _Seen(
+            names=await self._names(
+                (
+                    *challenger_ids,
+                    *leader_ids,
+                    *target_ids,
+                    week.mvp1_player_id,
+                    week.mvp2_player_id,
+                    first_win.first_win_player1_id,
+                    first_win.first_win_player2_id,
+                )
+            ),
+            guild_names=await self.store.get_guild_names(
+                {
+                    *rows.rival_guild_ids,
+                    *(row.owner_guild_id for row in leylines),
+                    *(guild for row in rows.bounties for guild in (row.target_guild_id, row.issuer_guild_id)),
+                    *(guild for row in rows.battles for guild in (row.attacker_guild_id, row.defender_guild_id)),
+                }
+            ),
+            challengers=challengers,
+            party_sizes=await self._party_sizes(challenger_ids),
+            leader_guilds=await self.store.get_guilds_of_players(leader_ids),
+            leader_battle_ids=await self._battle_ids(leader_ids),
+            players=await self._war_players({me, *target_ids, *enemies}, zone_id, now_ms),
+            lost=lost,
+            enemies=enemies,
+        )
+
+    async def _open_challengers(
+        self, states: Sequence[PlayerStateRow], guild_id: int, me: int, zone_id: int
+    ) -> list[_Challenger]:
+        """挂着「迎战」的人里此刻真能点到的：同区异帮、在线、够等级，先后不变。等级没读到的照列，开战时还要再判。"""
+        guilds = await self.store.get_guilds_of_players([state.player_id for state in states])
+        same_zone = self.store.merged_zones.same_zone
+        rivals = [
+            player_id
+            for player_id, guild in guilds.items()
+            if player_id != me and guild.guild_id != guild_id and same_zone(guild.zone_id, zone_id)
+        ]
+        online = await self.online_resolver.batch_online(rivals, strict=True)
+        present = {player_id for player_id in rivals if online.get(player_id)}
+        gates = await self.levels.gates_of(present)
+        battle_ids = await self._battle_ids(present)
         return [
-            self.protocol.message(
-                "guildpb.GuildWarGarrisonSlotView",
-                slot_index=s.slot_index,
-                player_id=s.player_id,
-                player_name=s.player_name,
-                level=s.level,
-                appearance_id=s.appearance_id,
-                pet_name=s.pet_name,
-                pet_table_id=s.pet_table_id,
-                updated_ms=s.updated_ms,
-            )
-            for s in self._garrisons.get(guild_id, ())
+            _Challenger(state, guilds[state.player_id], battle_ids[state.player_id])
+            for state in states
+            if state.player_id in present and gates[state.player_id] is not LevelGate.TOO_LOW
         ]
 
-    def _milestone_view(self, cfg: GuildWarMilestoneConfig, guild_merit: int, st: _PlayerWarState) -> Message:
-        bit = 1 << (cfg.milestone_id - 1)
-        claimed = bool(st.milestone_claimed_mask & bit)
-        claimable = (
-            not claimed
-            and guild_merit >= cfg.required_guild_merit
-            and st.weekly_merit >= self.rule.dividend_min_personal_merit
+    async def _party_sizes(self, player_ids: Sequence[int]) -> dict[int, int]:
+        """这些人各带着几个人的队伍。问不到时是空的：总览大半用不着匹配服，人数下发 0 表示不知道，不拦整页。"""
+        if not player_ids:
+            return {}
+        try:
+            teams = await self._teams_of(player_ids)
+        except Exception as exc:
+            logger.error("guild war party sizes of open challengers are unknown: %r", exc)
+            return {}
+        return {pid: len(teams[pid].member_ids) if pid in teams else 1 for pid in player_ids}
+
+    def _stance_view(self, state: PlayerStateRow, bounty_payouts_today: int) -> Message:
+        return self._msg(
+            "GuildWarStanceView",
+            peace_mode=bool(state.peace_mode),
+            peace_ready_at_ms=state.peace_ready_at_ms,
+            open_challenge=bool(state.open_challenge),
+            protect_until_ms=state.protect_until_ms,
+            my_streak=state.streak_count,
+            my_weekly_merit=state.weekly_merit,
+            my_bounty_payouts_today=bounty_payouts_today,
+            my_bounty_payout_limit=self.rule.bounty_daily_payout_limit,
+            bounty_protect_until_ms=state.bounty_protect_until_ms,
+            next_garrison_refresh_ms=_ready_at(
+                state.last_garrison_refresh_ms, self.rule.garrison_refresh_cooldown_sec
+            ),
+            next_track_at_ms=_ready_at(state.last_track_ms, self.rule.track_cooldown_sec),
         )
-        view = self.protocol.message(
-            "guildpb.GuildWarMilestoneView",
-            milestone_id=cfg.milestone_id,
-            required_merit=cfg.required_guild_merit,
+
+    def _honor_view(
+        self, rows: WarOverviewRows, seen: _Seen, leylines: Sequence[LeylineRow], guild_id: int
+    ) -> Message:
+        """帮旗上的荣誉：占着哪座灵脉、本周功臣、建帮首胜、宿敌。"""
+        week, first_win = rows.week, rows.first_win
+        mvps = [player_id for player_id in (week.mvp1_player_id, week.mvp2_player_id) if player_id]
+        first_winners = [
+            player_id for player_id in (first_win.first_win_player1_id, first_win.first_win_player2_id) if player_id
+        ]
+        return self._msg(
+            "GuildWarBannerHonorView",
+            occupied_leyline_id=next((row.leyline_id for row in leylines if row.owner_guild_id == guild_id), 0),
+            weekly_mvp_player_ids=mvps,
+            weekly_mvps=[seen.names.get(player_id, "") for player_id in mvps],
+            first_win_at_ms=first_win.first_win_at_ms,
+            first_win_player_ids=first_winners,
+            first_win_names=[seen.names.get(player_id, "") for player_id in first_winners],
+            rival_guild_ids=rows.rival_guild_ids,
+            rival_guild_names=[seen.guild_names.get(rival, "") for rival in rows.rival_guild_ids],
+        )
+
+    async def _leyline_view(
+        self, row: LeylineRow, rows: WarOverviewRows, seen: _Seen, gold_id: int, now_ms: int
+    ) -> Message:
+        scene_config_id = LEYLINE_SCENE_CONFIG_IDS[row.leyline_id]
+        scene_id, channel_no = await self.world.recommended_channel(row.zone_id, scene_config_id)
+        return self._msg(
+            "GuildWarLeylineView",
+            leyline_id=row.leyline_id,
+            scene_config_id=scene_config_id,
+            owner_guild_id=row.owner_guild_id,
+            owner_guild_name=seen.guild_names.get(row.owner_guild_id, ""),
+            banner_hp=row.banner_hp,
+            banner_max_hp=self.rule.leyline_max_banner_hp,
+            shield_until_ms=row.shield_until_ms,
+            # 易主之前响的那次警报是上一个主人的
+            under_siege=row.owner_guild_id != 0
+            and row.last_siege_alert_ms > row.captured_at_ms
+            and now_ms < row.last_siege_alert_ms + _UNDER_SIEGE_SHOW_MS,
+            is_gold_leyline=row.leyline_id == gold_id,
+            garrison_count=rows.garrison_counts.get(row.owner_guild_id, 0),
+            recommended_scene_id=scene_id,
+            recommended_channel_no=channel_no,
+        )
+
+    def _milestone_view(
+        self, stone: GuildWarMilestoneConfig, *, guild_merit: int = 0, claimed: bool, earned: bool = False
+    ) -> Message:
+        return self._msg(
+            "GuildWarMilestoneView",
+            milestone_id=stone.milestone_id,
+            required_merit=stone.required_guild_merit,
             guild_merit=guild_merit,
             claimed=claimed,
-            claimable=claimable,
-            reward_preview=cfg.reward_preview,
-            reward_silver=cfg.reward_silver,
-            reward_contribution=cfg.reward_contribution,
+            claimable=earned and not claimed,
+            reward_items=[{"item_id": item_id, "count": count} for item_id, count in stone.reward_items],
+            reward_silver=stone.reward_silver,
+            reward_contribution=stone.reward_contribution,
         )
-        for item_id, count in cfg.reward_items:
-            view.reward_items.add(item_id=item_id, count=count)
-        return view
 
-    def _dividend_view(self, weekly: _GuildWeeklyState, st: _PlayerWarState) -> Message:
-        cap = self.rule.dividend_player_weekly_cap
-        if st.weekly_merit >= self.rule.dividend_min_personal_merit:
-            claimable = max(0, min(weekly.dividend_pool_count, cap) - st.dividend_claimed_count)
-        else:
-            claimable = 0
-        return self.protocol.message(
-            "guildpb.GuildWarDividendView",
-            claimable_count=claimable,
-            claimed_this_week=st.dividend_claimed_count,
-            weekly_cap=cap,
-            guild_produced_this_week=weekly.dividend_pool_count,
+    def _dividend_view(self, state: PlayerStateRow, produced: int) -> Message:
+        return self._msg(
+            "GuildWarDividendView",
+            claimable_count=claimable_dividend_shares(self.rule, produced, state),
+            claimed_this_week=state.dividend_claimed_count,
+            guild_produced_this_week=produced,
+            weekly_cap=self.rule.dividend_player_weekly_cap,
             guild_weekly_cap=self.rule.dividend_guild_weekly_cap,
             min_personal_merit=self.rule.dividend_min_personal_merit,
         )
 
-    def _bounty_view(
-        self,
-        b: _BountyState,
-        *,
-        target_name: str,
-        target_guild_name: str,
-        issuer_guild_name: str,
-        caller_state: _PlayerWarState,
-        target_online: bool,
-        now_ms: int,
-    ) -> Message:
-        target_st = self._players.get(b.target_player_id)
-        can_direct = (
-            b.status == BOUNTY_STATUS_ACTIVE
-            and not caller_state.peace_mode
-            and target_st is not None
-            and not target_st.peace_mode
-            and target_st.open_challenge
-            and target_st.in_battle_id == 0
-            and now_ms >= target_st.protect_until_ms
-        )
-        next_track = (
-            caller_state.last_track_ms + self.rule.track_cooldown_sec * 1000
-            if caller_state.last_track_ms > 0
-            else 0
-        )
-        return self.protocol.message(
-            "guildpb.GuildWarBountyView",
-            bounty_id=b.bounty_id,
-            target_player_id=b.target_player_id,
-            target_name=target_name,
-            target_guild_id=b.target_guild_id,
-            target_guild_name=target_guild_name,
-            issuer_guild_id=b.issuer_guild_id,
-            issuer_guild_name=issuer_guild_name,
-            tier=b.tier,
-            reward_silver=b.escrow_silver,
-            public_board=b.public_board,
-            status=b.status,
-            counter_kills=b.counter_kills,
-            counter_kills_to_tear=self.rule.bounty_counter_kill_tear,
-            expires_at_ms=b.expires_at_ms,
-            last_scene_config_id=b.last_scene_config_id,
-            last_channel_no=b.last_channel_no,
-            target_in_safe_zone=False,
-            target_online=target_online,
-            next_track_at_ms=next_track,
-            can_direct_attack=can_direct,
-        )
-
-    # -- 10 个客户端 RPC 处理器 ----------------------------------------------------------------------
-
-    async def get_overview(self, actor: RoleOriginal) -> Message:
-        """485 GetGuildWarOverview：返回三灵脉、本人姿态、里程碑、分红、悬赏、活人目标、守旗阵、仇敌与追杀榜。"""
-        now_ms = self._now()
-        guild = await self.store.get_player_guild(actor.player_id)
-        if guild is None:
-            return self.protocol.message(
-                "guildpb.GetGuildWarOverviewResponse",
-                error_message=self._tip(ERR_GUILD_NOT_IN_GUILD, "not in any guild"),
-            )
-        zone_id = self._guild_zone(guild)
-        wk = week_key(now_ms)
-        dk = day_key(now_ms)
-        gold_lid, gold_ends_ms = _gold_leyline_for(now_ms)
-
-        async with self._lock:
-            await self._housekeep_locked(zone_id, now_ms)
-            me = self._ensure_player(actor.player_id, zone_id, now_ms)
-            weekly = self._ensure_weekly(guild.guild_id, wk, now_ms)
-            leylines_snap = [self._ensure_leyline(zone_id, lid, now_ms) for lid, _, _ in LEYLINES]
-            occupied_lid = next((ll.leyline_id for ll in leylines_snap if ll.owner_guild_id == guild.guild_id), 0)
-            rival_ids = sorted(
-                g_other
-                for (g_lo, g_hi, r_wk), (clashes, b_mark) in self._rivalries.items()
-                if r_wk == wk and (b_mark or clashes >= _RIVALRY_CLASH_THRESHOLD)
-                for g_other in ((g_hi,) if g_lo == guild.guild_id else (g_lo,) if g_hi == guild.guild_id else ())
-            )
-            mvp_ids = [
-                pid
-                for pid, _ in sorted(weekly.member_merit.items(), key=lambda kv: (-kv[1], kv[0]))[:2]
-            ]
-            first_win_names, first_win_at = self._first_wins.get(guild.guild_id, ((), 0))
-            open_players = [
-                st
-                for st in self._players.values()
-                if st.zone_id == zone_id and st.player_id != actor.player_id and st.open_challenge and not st.peace_mode
-            ]
-            streak_players = [
-                st
-                for st in self._players.values()
-                if st.zone_id == zone_id
-                and st.streak_count >= 3
-                and len(st.streak_distinct_opponents) >= _STREAK_MIN_DISTINCT
-            ]
-            visible_bounties = [
-                b
-                for b in self._bounties.values()
-                if b.zone_id == zone_id
-                and b.status == BOUNTY_STATUS_ACTIVE
-                and (b.issuer_guild_id == guild.guild_id or b.public_board)
-            ]
-            raw_enemies = [
-                e for e in self._enemies.get(guild.guild_id, ()) if now_ms - e.occurred_at_ms <= _ENEMY_RETENTION_MS
-            ]
-            self._enemies[guild.guild_id] = raw_enemies
-            log_ids = list(self._guild_logs.get(guild.guild_id, ()))
-            recent_battles = [self._battles[bid] for bid in log_ids if bid in self._battles]
-            garrison_views = self._garrison_views(guild.guild_id)
-            public_used = self._public_bounty_day.get((guild.guild_id, dk), 0)
-            me_stance = self._stance_view(me)
-            active_bid = me.in_battle_id
-            dividend_view = self._dividend_view(weekly, me)
-            milestone_views = [
-                self._milestone_view(self.milestones[mid], weekly.guild_merit, me)
-                for mid in sorted(self.milestones)
-            ]
-            active_feud, just_finished = self._active_or_pending_feud_locked(guild.guild_id, now_ms)
-            if just_finished is not None:
-                self._emit_feud_alert_locked(ALERT_FEUD_ENDED, just_finished)
-            active_feud_view = self._feud_view(active_feud) if active_feud is not None else None
-            last_feud = self._last_finished_feud_locked(guild.guild_id)
-            last_feud_summary = format_feud_summary(last_feud)
-            last_issued_at = self._last_feud_issued_at_locked(guild.guild_id)
-            next_feud_at = 0
-            if last_issued_at > 0:
-                cand = last_issued_at + FEUD_COOLDOWN_SEC * 1000
-                if cand > now_ms:
-                    next_feud_at = cand
-
-        # 在锁外批量查询帮会名、玩家名与帮贡余额
-        guild_ids_needed = {ll.owner_guild_id for ll in leylines_snap if ll.owner_guild_id}
-        guild_ids_needed.update(rival_ids)
-        guild_ids_needed.update(b.target_guild_id for b in visible_bounties if b.target_guild_id)
-        guild_ids_needed.update(b.issuer_guild_id for b in visible_bounties if b.issuer_guild_id)
-        guild_name_map: dict[int, str] = {guild.guild_id: guild.name}
-        for gid in guild_ids_needed:
-            if gid not in guild_name_map:
-                g = await self.store.get_guild(gid)
-                if g is not None:
-                    guild_name_map[gid] = g.name
-
-        player_ids_needed = set(mvp_ids)
-        player_ids_needed.update(st.player_id for st in open_players)
-        player_ids_needed.update(st.player_id for st in streak_players)
-        player_ids_needed.update(b.target_player_id for b in visible_bounties)
-        name_map = await self._resolve_names(list(player_ids_needed))
-
-        player_guild_map: dict[int, GuildData | None] = {}
-        for pid in {st.player_id for st in open_players} | {st.player_id for st in streak_players}:
-            pg = await self.store.get_player_guild(pid)
-            player_guild_map[pid] = pg
-            if pg is not None:
-                guild_name_map[pg.guild_id] = pg.name
-
-        online_map: dict[int, bool] = {}
-        if self._online is not None and visible_bounties:
-            try:
-                online_map = await self._online.batch_online([b.target_player_id for b in visible_bounties])
-            except Exception:
-                online_map = {}
-
-        contrib = await self.store.get_member_contribution(guild.guild_id, actor.player_id)
-        contrib_balance = int(contrib[1]) if contrib is not None else 0
-
-        resp = self.protocol.message(
-            "guildpb.GetGuildWarOverviewResponse",
-            server_time_ms=now_ms,
-            week_key=wk,
-            next_weekly_reset_ms=next_weekly_reset_ms(now_ms),
-            gold_leyline_id=gold_lid,
-            gold_leyline_ends_at_ms=gold_ends_ms,
-            my_stance=me_stance,
-            dividend=dividend_view,
-            active_battle_id=active_bid,
-            contribution_balance=contrib_balance,
-            public_bounty_used_today=public_used,
-            public_bounty_daily_limit=self.rule.bounty_public_daily_limit,
-            last_feud_summary=last_feud_summary,
-            next_feud_issue_at_ms=next_feud_at,
-        )
-        if active_feud_view is not None:
-            resp.active_feud.CopyFrom(active_feud_view)
-        resp.banner_honor.occupied_leyline_id = occupied_lid
-        resp.banner_honor.weekly_mvps.extend(name_map.get(pid, f"player-{pid}") for pid in mvp_ids)
-        resp.banner_honor.first_win_names.extend(first_win_names)
-        resp.banner_honor.first_win_at_ms = first_win_at
-        resp.banner_honor.rival_guild_ids.extend(rival_ids)
-        resp.banner_honor.rival_guild_names.extend(guild_name_map.get(gid, f"guild-{gid}") for gid in rival_ids)
-
-        for ll in leylines_snap:
-            lname, scene_cfg = LEYLINE_BY_ID[ll.leyline_id]
-            featured_bid = min(ll.active_battle_ids) if ll.active_battle_ids else 0
-            resp.leylines.add(
-                leyline_id=ll.leyline_id,
-                name=lname,
-                scene_config_id=scene_cfg,
-                owner_guild_id=ll.owner_guild_id,
-                owner_guild_name=guild_name_map.get(ll.owner_guild_id, ""),
-                banner_hp=ll.banner_hp,
-                banner_max_hp=self.rule.leyline_max_banner_hp,
-                shield_until_ms=ll.shield_until_ms,
-                active_battle_count=len(ll.active_battle_ids),
-                under_siege=bool(ll.active_battle_ids),
-                featured_watch_battle_id=featured_bid,
-                is_gold_leyline=(ll.leyline_id == gold_lid),
-                garrison_count=len(self._garrisons.get(ll.owner_guild_id, ())) if ll.owner_guild_id else 0,
-                recommended_scene_id=scene_cfg,
-                recommended_channel_no=1,
-            )
-
-        for mv in milestone_views:
-            resp.milestones.add().CopyFrom(mv)
-        for gv in garrison_views:
-            resp.garrison_slots.add().CopyFrom(gv)
-
-        for st in streak_players:
-            pg = player_guild_map.get(st.player_id)
-            bonus_c, bonus_s = _streak_jackpot(st.streak_count)
-            resp.streak_bounties.add(
-                player_id=st.player_id,
-                player_name=name_map.get(st.player_id, f"player-{st.player_id}"),
-                guild_id=pg.guild_id if pg else 0,
-                guild_name=pg.name if pg else "",
-                streak=st.streak_count,
-                bonus_contribution=bonus_c,
-                bonus_silver=bonus_s,
-                in_battle=st.in_battle_id != 0,
-                battle_id=st.in_battle_id,
-            )
-
-        for st in open_players:
-            pg = player_guild_map.get(st.player_id)
-            if pg is None or pg.guild_id == guild.guild_id:
+    def _streak_views(self, rows: WarOverviewRows, seen: _Seen, guild_id: int) -> list[Message]:
+        views = []
+        for state in rows.streak_leaders:
+            owner = seen.leader_guilds.get(state.player_id, _NO_GUILD)
+            jackpot = streak_jackpot(state.streak_count, state.streak_distinct_count)
+            if owner.guild_id in (0, guild_id) or jackpot == NO_REWARD:
                 continue
-            ab = self._active_bounty_for_target(st.player_id, now_ms)
-            resp.live_targets.add(
-                player_id=st.player_id,
-                player_name=name_map.get(st.player_id, f"player-{st.player_id}"),
-                guild_id=pg.guild_id,
-                guild_name=pg.name,
-                level=30,
-                party_size=1,
-                streak=st.streak_count,
-                in_battle=st.in_battle_id != 0,
-                battle_id=st.in_battle_id,
-                leyline_id=0,
-                is_rival_guild=self._is_rival(guild.guild_id, pg.guild_id, wk),
-                active_bounty_id=ab.bounty_id if ab else 0,
-            )
-
-        for enemy in raw_enemies:
-            has_bounty = self._active_bounty_for_target(enemy.player_id, now_ms) is not None
-            est = self._players.get(enemy.player_id)
-            protected = est is not None and now_ms < est.bounty_protect_until_ms
-            blocked_tip = (
-                ERR_GUILD_WAR_BOUNTY_ALREADY_ACTIVE
-                if has_bounty
-                else ERR_GUILD_WAR_TARGET_PROTECTED if protected else 0
-            )
-            resp.enemies.add(
-                player_id=enemy.player_id,
-                player_name=enemy.player_name,
-                guild_id=enemy.guild_id,
-                guild_name=enemy.guild_name,
-                victim_name=enemy.victim_name,
-                battle_kind=enemy.battle_kind,
-                occurred_at_ms=enemy.occurred_at_ms,
-                can_post_bounty=(blocked_tip == 0),
-                blocked_tip_id=blocked_tip,
-            )
-
-        for b in visible_bounties:
-            resp.bounties.add().CopyFrom(
-                self._bounty_view(
-                    b,
-                    target_name=name_map.get(b.target_player_id, f"player-{b.target_player_id}"),
-                    target_guild_name=guild_name_map.get(b.target_guild_id, ""),
-                    issuer_guild_name=guild_name_map.get(b.issuer_guild_id, ""),
-                    caller_state=me,
-                    target_online=online_map.get(b.target_player_id, True),
-                    now_ms=now_ms,
+            views.append(
+                self._msg(
+                    "GuildWarStreakBountyView",
+                    player_id=state.player_id,
+                    player_name=seen.names.get(state.player_id, ""),
+                    guild_id=owner.guild_id,
+                    guild_name=owner.name,
+                    streak=state.streak_count,
+                    bonus_contribution=jackpot.contribution,
+                    bonus_silver=jackpot.silver,
+                    in_battle=bool(seen.leader_battle_ids[state.player_id]),
+                    battle_id=seen.leader_battle_ids[state.player_id],
                 )
             )
+        return views
 
-        for btl in reversed(recent_battles):
-            resp.recent_logs.add(
-                battle_id=btl.battle_id,
-                war_battle_kind=btl.war_battle_kind,
-                leyline_id=btl.leyline_id,
-                attacker_guild_name=btl.attacker_guild_name,
-                defender_guild_name=btl.defender_guild_name,
-                attacker_summary=",".join(btl.attacker_names),
-                defender_summary=",".join(btl.defender_names),
-                outcome=btl.outcome,
-                rounds=btl.rounds,
-                banner_hp_delta=int(btl.banner_hp_after) - int(btl.banner_hp_before),
-                bounty_outcome_tag=btl.bounty_outcome_tag,
-                self_participated=(actor.player_id in btl.attacker_ids or actor.player_id in btl.defender_ids),
-                finished_at_ms=btl.finished_at_ms,
+    def _live_target_views(self, rows: WarOverviewRows, seen: _Seen) -> list[Message]:
+        """此刻挂牌迎战的异帮在线玩家。"""
+        bounty_ids = {bounty.target_player_id: bounty.bounty_id for bounty in rows.bounties}
+        return [
+            self._msg(
+                "GuildWarLiveTargetView",
+                player_id=challenger.state.player_id,
+                player_name=seen.names.get(challenger.state.player_id, ""),
+                guild_id=challenger.guild.guild_id,
+                guild_name=challenger.guild.name,
+                party_size=seen.party_sizes.get(challenger.state.player_id, 0),
+                streak=challenger.state.streak_count,
+                in_battle=bool(challenger.battle_id),
+                battle_id=challenger.battle_id,
+                is_rival_guild=challenger.guild.guild_id in rows.rival_guild_ids,
+                active_bounty_id=bounty_ids.get(challenger.state.player_id, 0),
             )
+            for challenger in seen.challengers
+        ]
 
-        return resp
+    def _bounty_view(self, bounty: BountyRow, my_state: PlayerStateRow, seen: _Seen, now_ms: int) -> Message:
+        target_id = bounty.target_player_id
+        myself, target = seen.players[my_state.player_id], seen.players[target_id]
+        return self._msg(
+            "GuildWarBountyView",
+            **self._bounty_fields(bounty),
+            target_name=seen.names.get(target_id, ""),
+            target_guild_name=seen.guild_names.get(bounty.target_guild_id, ""),
+            issuer_guild_name=seen.guild_names.get(bounty.issuer_guild_id, ""),
+            last_scene_config_id=target.scene.scene_config_id,
+            last_channel_no=target.scene.channel_no,
+            target_in_safe_zone=target.scene.in_safe_zone,
+            target_online=target.scene.online,
+            next_track_at_ms=_ready_at(my_state.last_track_ms, self.rule.track_cooldown_sec),
+            can_direct_attack=bounty.status == BOUNTY_STATUS_ACTIVE
+            and not war_self_tip(myself)
+            and not war_target_tip(TARGET_KIND_BOUNTY, myself, target, now_ms),
+        )
 
+    def _bounty_fields(self, bounty: BountyRow) -> dict[str, object]:
+        """总览和发单回包都有的追杀令字段。"""
+        return {
+            "bounty_id": bounty.bounty_id,
+            "target_player_id": bounty.target_player_id,
+            "target_guild_id": bounty.target_guild_id,
+            "issuer_guild_id": bounty.issuer_guild_id,
+            "tier": bounty.tier,
+            "reward_silver": bounty.escrow_silver,
+            "public_board": bool(bounty.public_board),
+            "status": bounty.status,
+            "counter_kills": bounty.counter_kills,
+            "counter_kills_to_tear": self.rule.bounty_counter_kill_tear,
+            "expires_at_ms": bounty.expires_at_ms,
+        }
+
+    def _recent_log_view(self, row: WarBattleRow, seen: _Seen, me: int) -> Message:
+        summary = BattleSummary.decode(row.summary_payload)
+        return self._msg(
+            "GuildWarRecentLogView",
+            battle_id=row.battle_id,
+            war_battle_kind=row.war_battle_kind,
+            leyline_id=row.leyline_id,
+            attacker_guild_id=row.attacker_guild_id,
+            attacker_guild_name=summary.attacker_guild_name or seen.guild_names.get(row.attacker_guild_id, ""),
+            attacker_player_ids=summary.attacker_ids,
+            attacker_names=summary.attacker_names,
+            defender_guild_id=row.defender_guild_id,
+            defender_guild_name=summary.defender_guild_name or seen.guild_names.get(row.defender_guild_id, ""),
+            defender_player_ids=summary.defender_ids,
+            defender_names=summary.defender_names,
+            outcome=row.outcome,
+            rounds=row.total_rounds,
+            banner_hp_delta=row.banner_hp_after - row.banner_hp_before,
+            bounty_outcome_tag=row.bounty_outcome_tag,
+            self_participated=me in summary.attacker_ids or me in summary.defender_ids,
+            finished_at_ms=row.finished_at_ms,
+        )
+
+    def _enemy_views(self, guild: GuildData, me: int, rows: WarOverviewRows, seen: _Seen) -> list[Message]:
+        """近一天里打赢过本帮的人。能不能对他发追杀令在这里先告诉玩家；是不是好友、同一个账号，发布时才核。"""
+        wanted = {bounty.target_player_id for bounty in rows.bounties}
+        views = []
+        for enemy_id, battle in seen.enemies.items():
+            blocked_tip_id = bounty_target_tip(seen.players[enemy_id], guild.guild_id)
+            if enemy_id in wanted:
+                blocked_tip_id = ERR_GUILD_WAR_BOUNTY_ALREADY_ACTIVE
+            elif not blocked_tip_id and not _is_officer(guild, me):
+                _, beat_me = bounty_grievance(seen.lost, enemy_id, me)
+                blocked_tip_id = 0 if beat_me else ERR_GUILD_RANK_TOO_LOW
+            views.append(
+                self._msg(
+                    "GuildWarEnemyView",
+                    player_id=enemy_id,
+                    player_name=battle.winner.lead_name,
+                    guild_id=battle.winner.guild_id,
+                    guild_name=seen.guild_names.get(battle.winner.guild_id, ""),
+                    victim_player_id=battle.loser.lead_id,
+                    victim_name=battle.loser.lead_name,
+                    battle_kind=battle.row.war_battle_kind,
+                    occurred_at_ms=battle.row.finished_at_ms,
+                    can_post_bounty=not blocked_tip_id,
+                    blocked_tip_id=blocked_tip_id,
+                )
+            )
+        return views
+
+    # -- 姿态与守旗阵 -----------------------------------------------------------------------------------
+
+    @_rpc("SetGuildWarStanceResponse")
     async def set_stance(self, actor: RoleOriginal, request: Message) -> Message:
-        """486 SetGuildWarStance：切换和平免战（战意->和平需 60s 脱战冷却）与界面挂牌迎战。"""
-        now_ms = self._now()
-        guild = await self.store.get_player_guild(actor.player_id)
-        if guild is None:
-            return self.protocol.message(
-                "guildpb.SetGuildWarStanceResponse",
-                error_message=self._tip(ERR_GUILD_NOT_IN_GUILD, "not in any guild"),
-                server_time_ms=now_ms,
-            )
-        zone_id = self._guild_zone(guild)
-        async with self._lock:
-            st = self._ensure_player(actor.player_id, zone_id, now_ms)
-            if request.HasField("set_peace_mode"):
-                want_peace = bool(request.set_peace_mode)
-                if want_peace:
-                    if st.in_battle_id != 0 or (not st.peace_mode and now_ms < st.peace_ready_at_ms):
-                        return self.protocol.message(
-                            "guildpb.SetGuildWarStanceResponse",
-                            error_message=self._tip(ERR_GUILD_WAR_PEACE_COOLDOWN, "peace mode cooldown active"),
-                            my_stance=self._stance_view(st),
-                            server_time_ms=now_ms,
-                        )
-                    st.peace_mode = True
-                    st.open_challenge = False
-                else:
-                    st.peace_mode = False
-                st.updated_ms = now_ms
-
-            if request.HasField("set_open_challenge"):
-                want_open = bool(request.set_open_challenge)
-                if want_open and st.peace_mode:
-                    return self.protocol.message(
-                        "guildpb.SetGuildWarStanceResponse",
-                        error_message=self._tip(ERR_GUILD_WAR_SELF_PEACE_MODE, "cannot open challenge in peace mode"),
-                        my_stance=self._stance_view(st),
-                        server_time_ms=now_ms,
-                    )
-                st.open_challenge = want_open
-                st.updated_ms = now_ms
-
-            return self.protocol.message(
-                "guildpb.SetGuildWarStanceResponse",
-                my_stance=self._stance_view(st),
-                server_time_ms=now_ms,
-            )
-
-    async def register_garrison(self, actor: RoleOriginal, request: Message) -> Message:
-        """487 RegisterGuildWarGarrison：1=上阵/刷新（60s 冷却）、2=下阵、3=帮主或长老置顶槽位。"""
-        now_ms = self._now()
-        action = int(request.action)
-        target_pid = int(request.target_player_id) or actor.player_id
-        if action not in (1, 2, 3):
-            return self.protocol.message(
-                "guildpb.RegisterGuildWarGarrisonResponse",
-                error_message=self._tip(ERR_INVALID_PARAMETER, "invalid garrison action"),
-            )
-        guild = await self.store.get_player_guild(actor.player_id)
-        if guild is None or (me_member := guild.member(actor.player_id)) is None:
-            return self.protocol.message(
-                "guildpb.RegisterGuildWarGarrisonResponse",
-                error_message=self._tip(ERR_GUILD_NOT_IN_GUILD, "not in any guild"),
-            )
-        zone_id = self._guild_zone(guild)
-        names = await self._resolve_names([actor.player_id, target_pid])
-
-        async with self._lock:
-            st = self._ensure_player(actor.player_id, zone_id, now_ms)
-            slots = self._garrisons.setdefault(guild.guild_id, [])
-
-            if action == 1:
-                if (
-                    st.last_garrison_refresh_ms > 0
-                    and now_ms - st.last_garrison_refresh_ms < self.rule.garrison_refresh_cooldown_sec * 1000
-                ):
-                    return self.protocol.message(
-                        "guildpb.RegisterGuildWarGarrisonResponse",
-                        error_message=self._tip(ERR_GUILD_WAR_GARRISON_COOLDOWN, "garrison refresh cooldown"),
-                        garrison_slots=self._garrison_views(guild.guild_id),
-                        next_refresh_at_ms=st.last_garrison_refresh_ms
-                        + self.rule.garrison_refresh_cooldown_sec * 1000,
-                    )
-                existing = next((s for s in slots if s.player_id == actor.player_id), None)
-                if existing is not None:
-                    existing.player_name = names.get(actor.player_id, existing.player_name)
-                    existing.updated_ms = now_ms
-                else:
-                    if len(slots) >= self.rule.garrison_max_slots:
-                        return self.protocol.message(
-                            "guildpb.RegisterGuildWarGarrisonResponse",
-                            error_message=self._tip(ERR_GUILD_WAR_GARRISON_FULL, "garrison slots full"),
-                            garrison_slots=self._garrison_views(guild.guild_id),
-                        )
-                    slots.append(
-                        _GarrisonSlot(
-                            slot_index=len(slots) + 1,
-                            player_id=actor.player_id,
-                            player_name=names.get(actor.player_id, f"player-{actor.player_id}"),
-                            updated_ms=now_ms,
-                        )
-                    )
-                st.last_garrison_refresh_ms = now_ms
-                next_refresh = now_ms + self.rule.garrison_refresh_cooldown_sec * 1000
-
-            elif action == 2:
-                if target_pid != actor.player_id and role_rank(me_member.role) < RANK_OFFICER:
-                    return self.protocol.message(
-                        "guildpb.RegisterGuildWarGarrisonResponse",
-                        error_message=self._tip(ERR_GUILD_NO_PERMISSION, "officer permission required"),
-                    )
-                slots[:] = [s for s in slots if s.player_id != target_pid]
-                for idx, s in enumerate(slots, start=1):
-                    s.slot_index = idx
-                next_refresh = (
-                    st.last_garrison_refresh_ms + self.rule.garrison_refresh_cooldown_sec * 1000
-                    if st.last_garrison_refresh_ms > 0
-                    else 0
-                )
-
-            else:  # action == 3 置顶槽位
-                if role_rank(me_member.role) < RANK_OFFICER:
-                    return self.protocol.message(
-                        "guildpb.RegisterGuildWarGarrisonResponse",
-                        error_message=self._tip(ERR_GUILD_NO_PERMISSION, "officer permission required"),
-                    )
-                found = next((s for s in slots if s.player_id == target_pid), None)
-                if found is None:
-                    return self.protocol.message(
-                        "guildpb.RegisterGuildWarGarrisonResponse",
-                        error_message=self._tip(ERR_INVALID_PARAMETER, "target not in garrison"),
-                    )
-                slots.remove(found)
-                slots.insert(0, found)
-                for idx, s in enumerate(slots, start=1):
-                    s.slot_index = idx
-                next_refresh = (
-                    st.last_garrison_refresh_ms + self.rule.garrison_refresh_cooldown_sec * 1000
-                    if st.last_garrison_refresh_ms > 0
-                    else 0
-                )
-
-            return self.protocol.message(
-                "guildpb.RegisterGuildWarGarrisonResponse",
-                garrison_slots=self._garrison_views(guild.guild_id),
-                next_refresh_at_ms=next_refresh,
-            )
-
-    async def start_battle(self, actor: RoleOriginal, request: Message) -> Message:
-        """488 StartGuildWarBattle：无匹配池 0 秒直打真人、踢守旗阵、执行追杀或一键快速开战。"""
-        now_ms = self._now()
-        req_id = int(request.client_request_id)
-        if req_id != 0 and ("start", actor.player_id, req_id) in self._idempotency:
-            return self._idempotency[("start", actor.player_id, req_id)]
-
-        caller_guild = await self.store.get_player_guild(actor.player_id)
-        if caller_guild is None:
-            return self.protocol.message(
-                "guildpb.StartGuildWarBattleResponse",
-                error_message=self._tip(ERR_GUILD_NOT_IN_GUILD, "not in any guild"),
-            )
-        zone_id = self._guild_zone(caller_guild)
-        wk = week_key(now_ms)
-        gold_lid, _ = _gold_leyline_for(now_ms)
-        target_kind = int(request.target_kind)
-        req_leyline_id = int(request.leyline_id)
-        req_target_pid = int(request.target_player_id)
-        req_bounty_id = int(request.bounty_id)
-
-        def fail(tip_id: int, msg: str = "", *, offender: int = 0, offender_bid: int = 0) -> Message:
-            return self.protocol.message(
-                "guildpb.StartGuildWarBattleResponse",
-                error_message=self._tip(tip_id, msg or f"err:{tip_id}"),
-                offender_player_id=offender,
-                offender_battle_id=offender_bid,
-            )
-
-        if target_kind not in (
-            TARGET_KIND_QUICK_AUTO,
-            TARGET_KIND_LIVE_PLAYER,
-            TARGET_KIND_LEYLINE_GARRISON,
-            TARGET_KIND_BOUNTY,
-            TARGET_KIND_FIELD_PLAYER,
-        ):
-            return fail(ERR_INVALID_PARAMETER, "invalid target_kind")
-
-        # 预先读取目标玩家帮会（避免在锁内做异步存储查询）
-        explicit_target_guild: GuildData | None = None
-        if req_target_pid > 0:
-            explicit_target_guild = await self.store.get_player_guild(req_target_pid)
-
-        # 收集候选在线活人的帮会映射（仅 QUICK_AUTO 需要）
-        quick_candidates: list[tuple[_PlayerWarState, GuildData]] = []
-        if target_kind == TARGET_KIND_QUICK_AUTO:
-            snapshot_open = [
-                st
-                for st in list(self._players.values())
-                if st.zone_id == zone_id
-                and st.player_id != actor.player_id
-                and st.open_challenge
-                and not st.peace_mode
-                and st.in_battle_id == 0
-                and now_ms >= st.protect_until_ms
-            ]
-            for st in snapshot_open:
-                tg = await self.store.get_player_guild(st.player_id)
-                if tg is not None and tg.guild_id != caller_guild.guild_id and self._guild_zone(tg) == zone_id:
-                    quick_candidates.append((st, tg))
-
-        # 追杀令目标帮会预读
-        bounty_target_guild: GuildData | None = None
-        if target_kind == TARGET_KIND_BOUNTY and req_bounty_id in self._bounties:
-            b_pre = self._bounties[req_bounty_id]
-            bounty_target_guild = await self.store.get_player_guild(b_pre.target_player_id)
-
-        # 灵脉占领帮预读
-        leyline_guilds: dict[int, GuildData] = {}
-        for lid, _, _ in LEYLINES:
-            ll_pre = self._leylines.get((zone_id, lid))
-            if ll_pre is not None and ll_pre.owner_guild_id > 0:
-                g = await self.store.get_guild(ll_pre.owner_guild_id)
-                if g is not None:
-                    leyline_guilds[ll_pre.owner_guild_id] = g
-
-        names_cache = await self._resolve_names(
-            [actor.player_id]
-            + ([req_target_pid] if req_target_pid else [])
-            + [st.player_id for st, _ in quick_candidates]
-            + ([self._bounties[req_bounty_id].target_player_id] if req_bounty_id in self._bounties else [])
-        )
-
-        # 核心原子决策与占位
-        match_req_to_send: Message | None = None
-        pending_plan: dict | None = None
-
-        async with self._lock:
-            await self._housekeep_locked(zone_id, now_ms)
-            me = self._ensure_player(actor.player_id, zone_id, now_ms)
-            if me.peace_mode:
-                return fail(ERR_GUILD_WAR_SELF_PEACE_MODE, "caller is in peace mode")
-            if me.in_battle_id != 0:
-                return fail(
-                    ERR_GUILD_WAR_TARGET_IN_BATTLE,
-                    "caller already in battle",
-                    offender=actor.player_id,
-                    offender_bid=me.in_battle_id,
-                )
-
-            war_battle_kind = 0
-            match_mode = 0
-            leyline_id = 0
-            bounty_id = 0
-            defender_guild_id = 0
-            defender_guild_name = ""
-            defender_ids: list[int] = []
-            ai_defenders: list[_GarrisonSlot] = []
-
-            if target_kind in (TARGET_KIND_LIVE_PLAYER, TARGET_KIND_FIELD_PLAYER):
-                if req_target_pid <= 0 or req_target_pid == actor.player_id:
-                    return fail(ERR_INVALID_PARAMETER, "invalid target_player_id")
-                if explicit_target_guild is None or self._guild_zone(explicit_target_guild) != zone_id:
-                    return fail(ERR_GUILD_NOT_IN_GUILD, "target not in a guild in same zone")
-                if explicit_target_guild.guild_id == caller_guild.guild_id:
-                    return fail(ERR_GUILD_WAR_SAME_GUILD, "cannot attack same guild member")
-                tgt = self._ensure_player(req_target_pid, zone_id, now_ms)
-                if tgt.peace_mode:
-                    return fail(ERR_GUILD_WAR_TARGET_PEACE_MODE, "target in peace mode")
-                if now_ms < tgt.protect_until_ms:
-                    return fail(ERR_GUILD_WAR_TARGET_PROTECTED, "target under post-battle protection")
-                if tgt.in_battle_id != 0:
-                    return fail(
-                        ERR_GUILD_WAR_TARGET_IN_BATTLE,
-                        "target already in battle",
-                        offender=req_target_pid,
-                        offender_bid=tgt.in_battle_id,
-                    )
-                if target_kind == TARGET_KIND_LIVE_PLAYER and not tgt.open_challenge:
-                    return fail(ERR_GUILD_WAR_TARGET_OFFLINE, "target is not open for panel challenge")
-                match_mode = MATCH_MODE_GUILD_WAR_PVP
-                defender_ids = [req_target_pid]
-                defender_guild_id = explicit_target_guild.guild_id
-                defender_guild_name = explicit_target_guild.name
-                if target_kind == TARGET_KIND_LIVE_PLAYER:
-                    # r2-gw#1：直打活人不采信客户端 leyline_id。
-                    leyline_id = 0
-                    war_battle_kind = BATTLE_KIND_PANEL_PVP
-                else:
-                    leyline_id = req_leyline_id if req_leyline_id in LEYLINE_BY_ID else 0
-                    if leyline_id != 0:
-                        war_battle_kind = BATTLE_KIND_LEYLINE_PVP
-                    else:
-                        war_battle_kind = BATTLE_KIND_FIELD_ROAD
-
-            elif target_kind == TARGET_KIND_LEYLINE_GARRISON:
-                if req_leyline_id not in LEYLINE_BY_ID:
-                    return fail(ERR_GUILD_WAR_LEYLINE_NOT_FOUND, "leyline not found")
-                ll = self._ensure_leyline(zone_id, req_leyline_id, now_ms)
-                if ll.owner_guild_id == caller_guild.guild_id:
-                    return fail(ERR_GUILD_WAR_SAME_GUILD, "cannot siege own leyline")
-                leyline_id = req_leyline_id
-                war_battle_kind = BATTLE_KIND_GARRISON_SIEGE
-                match_mode = MATCH_MODE_GUILD_WAR_SIEGE
-                defender_guild_id = ll.owner_guild_id
-                if defender_guild_id > 0:
-                    dg = leyline_guilds.get(defender_guild_id)
-                    defender_guild_name = dg.name if dg is not None else f"guild-{defender_guild_id}"
-                    ai_defenders = list(self._garrisons.get(defender_guild_id, ()))
-                else:
-                    defender_guild_name = "灵脉守卫"
-
-            elif target_kind == TARGET_KIND_BOUNTY:
-                b = self._bounties.get(req_bounty_id)
-                if b is None or b.zone_id != zone_id or b.status != BOUNTY_STATUS_ACTIVE:
-                    return fail(ERR_GUILD_WAR_BOUNTY_NOT_FOUND, "bounty not found or inactive")
-                if b.issuer_guild_id != caller_guild.guild_id and not b.public_board:
-                    return fail(ERR_GUILD_WAR_BOUNTY_NOT_FOUND, "bounty not visible to caller guild")
-                if b.target_guild_id == caller_guild.guild_id or b.target_player_id == actor.player_id:
-                    return fail(ERR_GUILD_WAR_SAME_GUILD, "cannot hunt same guild member")
-                tgt = self._ensure_player(b.target_player_id, zone_id, now_ms)
-                if tgt.peace_mode:
-                    return fail(ERR_GUILD_WAR_TARGET_PEACE_MODE, "bounty target in peace mode")
-                if now_ms < tgt.protect_until_ms:
-                    return fail(ERR_GUILD_WAR_TARGET_PROTECTED, "bounty target protected")
-                if tgt.in_battle_id != 0:
-                    return fail(
-                        ERR_GUILD_WAR_TARGET_IN_BATTLE,
-                        "bounty target in battle",
-                        offender=b.target_player_id,
-                        offender_bid=tgt.in_battle_id,
-                    )
-                bounty_id = b.bounty_id
-                war_battle_kind = BATTLE_KIND_BOUNTY_HUNT
-                match_mode = MATCH_MODE_GUILD_WAR_PVP
-                defender_ids = [b.target_player_id]
-                defender_guild_id = bounty_target_guild.guild_id if bounty_target_guild else b.target_guild_id
-                defender_guild_name = bounty_target_guild.name if bounty_target_guild else f"guild-{defender_guild_id}"
-
-            else:  # TARGET_KIND_QUICK_AUTO：优先活人，无活人 0 秒打守旗阵
-                picked_live: tuple[_PlayerWarState, GuildData] | None = None
-                for st, tg in quick_candidates:
-                    cur = self._players.get(st.player_id)
-                    if (
-                        cur is not None
-                        and cur.open_challenge
-                        and not cur.peace_mode
-                        and cur.in_battle_id == 0
-                        and now_ms >= cur.protect_until_ms
-                    ):
-                        picked_live = (cur, tg)
-                        break
-                if picked_live is not None:
-                    tgt, tg = picked_live
-                    war_battle_kind = BATTLE_KIND_PANEL_PVP
-                    match_mode = MATCH_MODE_GUILD_WAR_PVP
-                    defender_ids = [tgt.player_id]
-                    defender_guild_id = tg.guild_id
-                    defender_guild_name = tg.name
-                    # r2-gw#1：一键开战命中活人时不采信客户端 leyline_id。
-                    leyline_id = 0
-                else:
-                    candidate_lids = []
-                    if req_leyline_id in LEYLINE_BY_ID:
-                        candidate_lids.append(req_leyline_id)
-                    if gold_lid not in candidate_lids:
-                        candidate_lids.append(gold_lid)
-                    for lid, _, _ in LEYLINES:
-                        if lid not in candidate_lids:
-                            candidate_lids.append(lid)
-                    chosen_ll = next(
-                        (
-                            self._ensure_leyline(zone_id, lid, now_ms)
-                            for lid in candidate_lids
-                            if self._ensure_leyline(zone_id, lid, now_ms).owner_guild_id != caller_guild.guild_id
-                        ),
-                        None,
-                    )
-                    if chosen_ll is None:
-                        return fail(ERR_GUILD_WAR_LEYLINE_NOT_FOUND, "no attackable leyline")
-                    leyline_id = chosen_ll.leyline_id
-                    war_battle_kind = BATTLE_KIND_GARRISON_SIEGE
-                    match_mode = MATCH_MODE_GUILD_WAR_SIEGE
-                    defender_guild_id = chosen_ll.owner_guild_id
-                    if defender_guild_id > 0:
-                        dg = leyline_guilds.get(defender_guild_id)
-                        defender_guild_name = dg.name if dg is not None else f"guild-{defender_guild_id}"
-                        ai_defenders = list(self._garrisons.get(defender_guild_id, ()))
-                    else:
-                        defender_guild_name = "灵脉守卫"
-
-            # 主动进攻立刻解除本人战后保护
-            me.protect_until_ms = 0
-            gold_bonus = leyline_id != 0 and leyline_id == gold_lid
-            rivalry_bonus = self._is_rival(caller_guild.guild_id, defender_guild_id, wk)
-            if bounty_id == 0 and defender_ids:
-                ab = self._active_bounty_for_target(defender_ids[0], now_ms)
-                if ab is not None and (ab.issuer_guild_id == caller_guild.guild_id or ab.public_board):
-                    bounty_id = ab.bounty_id
-
-            if self._match_war_starter is not None:
-                match_req = self.protocol.message(
-                    "match.StartGuildWarBattleRequest",
-                    battle_config_id=self.rule.battle_config_id,
-                    match_mode=match_mode,
-                    attacker_player_ids=[actor.player_id],
-                    defender_player_ids=defender_ids,
-                    request_id=req_id or (self._next_battle_id + 1),
-                )
-                match_req.activity_context.kind = BATTLE_ACTIVITY_KIND_GUILD_WAR
-                match_req.activity_context.guild_id = caller_guild.guild_id
-                match_req.activity_context.initiator_player_id = actor.player_id
-                gw_ctx = match_req.activity_context.guild_war
-                gw_ctx.zone_id = zone_id
-                gw_ctx.attacker_guild_id = caller_guild.guild_id
-                gw_ctx.defender_guild_id = defender_guild_id
-                gw_ctx.leyline_id = leyline_id
-                gw_ctx.war_battle_kind = war_battle_kind
-                gw_ctx.bounty_id = bounty_id
-                gw_ctx.week_key = wk
-                gw_ctx.attacker_player_ids.append(actor.player_id)
-                gw_ctx.defender_player_ids.extend(defender_ids or [s.player_id for s in ai_defenders])
-                gw_ctx.gold_leyline_bonus = gold_bonus
-                gw_ctx.rivalry_bonus = rivalry_bonus
-                gw_ctx.started_at_ms = now_ms
-                for slot in ai_defenders:
-                    snap = match_req.ai_defender_snapshots.add()
-                    snap.player_id = slot.player_id
-                    snap.player_name = slot.player_name
-                    snap.level = slot.level
-                    snap.team_index = 1
-                    snap.ai_controlled = True
-                match_req_to_send = match_req
-                pending_plan = dict(
-                    war_battle_kind=war_battle_kind,
-                    match_mode=match_mode,
-                    leyline_id=leyline_id,
-                    bounty_id=bounty_id,
-                    defender_guild_id=defender_guild_id,
-                    defender_guild_name=defender_guild_name,
-                    defender_ids=tuple(defender_ids),
-                    ai_defenders=tuple(ai_defenders),
-                    gold_bonus=gold_bonus,
-                    rivalry_bonus=rivalry_bonus,
-                )
-            else:
-                self._next_battle_id += 1
-                battle_id = self._next_battle_id
-                self._register_started_battle_locked(
-                    battle_id=battle_id,
-                    zone_id=zone_id,
-                    caller_guild=caller_guild,
-                    attacker_ids=(actor.player_id,),
-                    defender_ids=tuple(defender_ids),
-                    ai_defenders=tuple(ai_defenders),
-                    defender_guild_id=defender_guild_id,
-                    defender_guild_name=defender_guild_name,
-                    war_battle_kind=war_battle_kind,
-                    match_mode=match_mode,
-                    leyline_id=leyline_id,
-                    bounty_id=bounty_id,
-                    wk=wk,
-                    gold_bonus=gold_bonus,
-                    rivalry_bonus=rivalry_bonus,
-                    names_cache=names_cache,
-                    now_ms=now_ms,
-                )
-                resp = self.protocol.message(
-                    "guildpb.StartGuildWarBattleResponse",
-                    battle_id=battle_id,
-                    war_battle_kind=war_battle_kind,
-                )
-                if req_id != 0:
-                    self._idempotency[("start", actor.player_id, req_id)] = resp
-                return resp
-
-        # 外部委托 MatchInternal.StartGuildWarBattle（不在锁内发起 RPC）
-        assert match_req_to_send is not None and pending_plan is not None
-        try:
-            mresp = await self._match_war_starter(match_req_to_send)
-        except Exception:
-            logger.warning("guild war MatchInternal.StartGuildWarBattle failed", exc_info=True)
-            return fail(ERR_GUILD_WAR_SERVICE_BUSY, "match service unavailable")
-
-        rej = int(mresp.reject)
-        if rej != 0:
-            if rej == 2:
-                return fail(ERR_GUILD_WAR_TARGET_OFFLINE, "member offline", offender=int(mresp.offender_player_id))
-            if rej == 3:
-                return fail(
-                    ERR_GUILD_WAR_TARGET_IN_BATTLE,
-                    "member in battle",
-                    offender=int(mresp.offender_player_id),
-                    offender_bid=int(mresp.offender_battle_id),
-                )
-            return fail(ERR_GUILD_WAR_SERVICE_BUSY, f"match rejected={rej}", offender=int(mresp.offender_player_id))
-
-        battle_id = int(mresp.battle_id)
-        async with self._lock:
-            self._register_started_battle_locked(
-                battle_id=battle_id,
-                zone_id=zone_id,
-                caller_guild=caller_guild,
-                attacker_ids=(actor.player_id,),
-                defender_ids=pending_plan["defender_ids"],
-                ai_defenders=pending_plan["ai_defenders"],
-                defender_guild_id=pending_plan["defender_guild_id"],
-                defender_guild_name=pending_plan["defender_guild_name"],
-                war_battle_kind=pending_plan["war_battle_kind"],
-                match_mode=pending_plan["match_mode"],
-                leyline_id=pending_plan["leyline_id"],
-                bounty_id=pending_plan["bounty_id"],
-                wk=wk,
-                gold_bonus=pending_plan["gold_bonus"],
-                rivalry_bonus=pending_plan["rivalry_bonus"],
-                names_cache=names_cache,
-                now_ms=now_ms,
-            )
-            resp = self.protocol.message(
-                "guildpb.StartGuildWarBattleResponse",
-                battle_id=battle_id,
-                war_battle_kind=pending_plan["war_battle_kind"],
-            )
-            if req_id != 0:
-                self._idempotency[("start", actor.player_id, req_id)] = resp
-            return resp
-
-    def _register_started_battle_locked(
-        self,
-        *,
-        battle_id: int,
-        zone_id: int,
-        caller_guild: GuildData,
-        attacker_ids: tuple[int, ...],
-        defender_ids: tuple[int, ...],
-        ai_defenders: tuple[_GarrisonSlot, ...],
-        defender_guild_id: int,
-        defender_guild_name: str,
-        war_battle_kind: int,
-        match_mode: int,
-        leyline_id: int,
-        bounty_id: int,
-        wk: int,
-        gold_bonus: bool,
-        rivalry_bonus: bool,
-        names_cache: dict[int, str],
-        now_ms: int,
-    ) -> None:
-        if battle_id in self._battles:
-            return
-        for pid in attacker_ids:
-            self._ensure_player(pid, zone_id, now_ms).in_battle_id = battle_id
-        for pid in defender_ids:
-            self._ensure_player(pid, zone_id, now_ms).in_battle_id = battle_id
-
-        if leyline_id in LEYLINE_BY_ID:
-            ll = self._ensure_leyline(zone_id, leyline_id, now_ms)
-            ll.active_battle_ids.add(battle_id)
-            if (
-                war_battle_kind == BATTLE_KIND_GARRISON_SIEGE
-                and ll.owner_guild_id > 0
-                and now_ms - ll.last_siege_alert_ms >= _SIEGE_ALERT_COOLDOWN_MS
-            ):
-                ll.last_siege_alert_ms = now_ms
-                pct = (ll.banner_hp * 100) // max(1, self.rule.leyline_max_banner_hp)
-                self._emit_alert(
-                    ALERT_LEYLINE_UNDER_SIEGE,
-                    leyline_id=leyline_id,
-                    scene_config_id=LEYLINE_BY_ID[leyline_id][1],
-                    channel_no=1,
-                    attacker_guild_name=caller_guild.name,
-                    defender_guild_name=defender_guild_name,
-                    banner_hp_percent=pct,
-                    battle_id=battle_id,
-                )
-
-        atk_names = tuple(names_cache.get(pid, f"player-{pid}") for pid in attacker_ids)
-        if defender_ids:
-            def_names = tuple(names_cache.get(pid, f"player-{pid}") for pid in defender_ids)
-        elif ai_defenders:
-            def_names = tuple(s.player_name for s in ai_defenders)
-        else:
-            def_names = ("灵脉守卫",)
-
-        self._battles[battle_id] = _WarBattleState(
-            battle_id=battle_id,
-            zone_id=zone_id,
-            war_battle_kind=war_battle_kind,
-            match_mode=match_mode,
-            leyline_id=leyline_id,
-            bounty_id=bounty_id,
-            attacker_guild_id=caller_guild.guild_id,
-            defender_guild_id=defender_guild_id,
-            attacker_guild_name=caller_guild.name,
-            defender_guild_name=defender_guild_name,
-            attacker_ids=attacker_ids,
-            defender_ids=defender_ids,
-            attacker_names=atk_names,
-            defender_names=def_names,
-            week_key=wk,
-            gold_leyline_bonus=gold_bonus,
-            rivalry_bonus=rivalry_bonus,
-            started_at_ms=now_ms,
-        )
-
-    async def settle_battle(
-        self,
-        battle_id: int,
-        *,
-        outcome: int,
-        rounds: int = 5,
-        manual_rounds: int = 3,
-        has_effective_contribution: bool = True,
-        finished_at_ms: int | None = None,
-    ) -> _WarBattleState | None:
-        """幂等结算一场全天帮战（同一 battle_id 重放直接返回首次结果，绝不双发奖或双扣旗势）。"""
-        now_ms = int(finished_at_ms) if finished_at_ms is not None else self._now()
-        credits_to_apply: list[tuple[int, int, int]] = []  # (guild_id, player_id, contrib_delta)
-        funds_to_apply: list[tuple[int, int]] = []  # (guild_id, funds_delta)
-
-        async with self._lock:
-            btl = self._battles.get(int(battle_id))
-            if btl is None:
-                return None
-            if btl.settled:
-                return btl
-
-            wk = btl.week_key
-            dk = day_key(now_ms)
-            is_pvp = btl.match_mode == MATCH_MODE_GUILD_WAR_PVP
-            attacker_win = outcome == BATTLE_OUTCOME_SIDE_A_WIN
-            defender_win = outcome == BATTLE_OUTCOME_SIDE_B_WIN
-            qualified_loss = rounds >= 3 and manual_rounds >= 2 and has_effective_contribution
-
-            # 释放参战占位与写入脱战冷却/战后保护
-            for pid in btl.attacker_ids:
-                st = self._ensure_player(pid, btl.zone_id, now_ms)
-                if st.in_battle_id == battle_id:
-                    st.in_battle_id = 0
-                st.peace_ready_at_ms = now_ms + self.rule.peace_cooldown_sec * 1000
-                if defender_win:
-                    st.protect_until_ms = now_ms + self.rule.post_battle_protect_sec * 1000
-            for pid in btl.defender_ids:
-                st = self._ensure_player(pid, btl.zone_id, now_ms)
-                if st.in_battle_id == battle_id:
-                    st.in_battle_id = 0
-                st.peace_ready_at_ms = now_ms + self.rule.peace_cooldown_sec * 1000
-                if attacker_win:
-                    st.protect_until_ms = now_ms + self.rule.post_battle_protect_sec * 1000
-
-            # 检查两帮是否正处于 2 小时宿敌约战窗口内（前 3 场免递减 + 收益 +25% + 计入比分）
-            active_feud = self._active_feud_between_locked(btl.attacker_guild_id, btl.defender_guild_id, now_ms)
-            feud_active = active_feud is not None
-            btl.feud_bonus = feud_active
-
-            # 30 分钟窗口递减计算
-            window_ms = self.rule.diminish_window_sec * 1000
-            cutoff = now_ms - window_ms
-            if is_pvp and btl.attacker_ids and btl.defender_ids:
-                pair = (
-                    min(btl.attacker_ids[0], btl.defender_ids[0]),
-                    max(btl.attacker_ids[0], btl.defender_ids[0]),
-                )
-                hist = self._pair_clashes.setdefault(pair, deque())
-                while hist and hist[0] <= cutoff:
-                    hist.popleft()
-                prior_cnt = len(hist)
-                hist.append(now_ms)
-                dim_pct = _diminish_percent_for_count(prior_cnt, threshold=0, feud_active=feud_active)
-            elif not is_pvp and btl.attacker_ids and btl.defender_guild_id > 0:
-                skey = (btl.attacker_ids[0], btl.defender_guild_id)
-                hist = self._siege_clashes.setdefault(skey, deque())
-                while hist and hist[0] <= cutoff:
-                    hist.popleft()
-                prior_cnt = len(hist)
-                hist.append(now_ms)
-                dim_pct = _diminish_percent_for_count(prior_cnt, threshold=6, feud_active=feud_active)
-            else:
-                dim_pct = 100
-
-            btl.diminish_percent = dim_pct
-            btl.outcome = int(outcome)
-            btl.rounds = int(rounds)
-            btl.finished_at_ms = now_ms
-
-            def scale_bonus(val: int, *, apply_mult: bool) -> int:
-                v = (val * dim_pct) // 100
-                if not apply_mult or v <= 0:
-                    return v
-                if btl.gold_leyline_bonus:
-                    v = (v * self.rule.gold_leyline_multiplier_bps) // 10000
-                if btl.rivalry_bonus or feud_active:
-                    bonus_bps = max(self.rule.rivalry_bonus_bps, FEUD_BONUS_BPS) if feud_active else self.rule.rivalry_bonus_bps
-                    v = (v * (10000 + bonus_bps)) // 10000
-                return v
-
-            # 基础第 1/2 层战利品
-            atk_r = btl.attacker_reward
-            def_r = btl.defender_reward
-            if is_pvp:
-                if attacker_win:
-                    atk_r.contribution = scale_bonus(80, apply_mult=True)
-                    atk_r.silver = scale_bonus(3000, apply_mult=False)
-                    atk_r.funds = scale_bonus(400, apply_mult=False)
-                    atk_r.merit = scale_bonus(30, apply_mult=True)
-                    atk_r.material_units = 15
-                    atk_r.material_tradable = 1
-                    if qualified_loss:
-                        def_r.contribution = scale_bonus(35, apply_mult=True)
-                        def_r.silver = scale_bonus(1200, apply_mult=False)
-                        def_r.funds = scale_bonus(150, apply_mult=False)
-                        def_r.merit = scale_bonus(12, apply_mult=True)
-                        def_r.material_units = 10
-                        def_r.material_tradable = 1
-                    else:
-                        def_r.material_pvp_loss_ineligible = True
-                elif defender_win:
-                    def_r.contribution = scale_bonus(80, apply_mult=True)
-                    def_r.silver = scale_bonus(3000, apply_mult=False)
-                    def_r.funds = scale_bonus(400, apply_mult=False)
-                    def_r.merit = scale_bonus(30, apply_mult=True)
-                    def_r.material_units = 15
-                    def_r.material_tradable = 1
-                    if qualified_loss:
-                        atk_r.contribution = scale_bonus(35, apply_mult=True)
-                        atk_r.silver = scale_bonus(1200, apply_mult=False)
-                        atk_r.funds = scale_bonus(150, apply_mult=False)
-                        atk_r.merit = scale_bonus(12, apply_mult=True)
-                        atk_r.material_units = 10
-                        atk_r.material_tradable = 1
-                    else:
-                        atk_r.material_pvp_loss_ineligible = True
-                else:  # DRAW
-                    for r in (atk_r, def_r):
-                        if qualified_loss:
-                            r.contribution = scale_bonus(35, apply_mult=True)
-                            r.silver = scale_bonus(1200, apply_mult=False)
-                            r.funds = scale_bonus(150, apply_mult=False)
-                            r.merit = scale_bonus(12, apply_mult=True)
-                            r.material_units = 10
-                            r.material_tradable = 1
-                        else:
-                            r.material_pvp_loss_ineligible = True
-            else:  # GARRISON_SIEGE（守旗 AI 托管不发个人收益）
-                if attacker_win:
-                    atk_r.contribution = scale_bonus(40, apply_mult=True)
-                    atk_r.silver = scale_bonus(1500, apply_mult=False)
-                    atk_r.funds = scale_bonus(150, apply_mult=False)
-                    atk_r.merit = scale_bonus(12, apply_mult=True)
-                    atk_r.material_units = 10
-                    atk_r.material_tradable = 1
-
-            # 连胜与终结悬赏（仅真人 PVP）
-            if is_pvp and btl.attacker_ids and btl.defender_ids:
-                atk_st = self._ensure_player(btl.attacker_ids[0], btl.zone_id, now_ms)
-                def_st = self._ensure_player(btl.defender_ids[0], btl.zone_id, now_ms)
-                if attacker_win:
-                    if def_st.streak_count >= 3 and len(def_st.streak_distinct_opponents) >= _STREAK_MIN_DISTINCT:
-                        jc, js = _streak_jackpot(def_st.streak_count)
-                        atk_r.jackpot_contribution += jc
-                        atk_r.jackpot_silver += js
-                        atk_r.funds += 200
-                        atk_r.merit += 20
-                        btl.bounty_outcome_tag = BOUNTY_TAG_STREAK_END
-                        self._emit_alert(
-                            ALERT_STREAK_BOUNTY,
-                            actor_name=btl.attacker_names[0],
-                            target_name=btl.defender_names[0],
-                            streak_count=def_st.streak_count,
-                            reward_silver=js,
-                            battle_id=battle_id,
-                        )
-                    def_st.streak_count = 0
-                    def_st.streak_distinct_opponents.clear()
-                    def_st.streak_last_opponent_id = 0
-                    if dim_pct == 100:
-                        atk_st.streak_count += 1
-                        atk_st.streak_distinct_opponents.add(def_st.player_id)
-                        atk_st.streak_last_opponent_id = def_st.player_id
-                elif defender_win:
-                    if atk_st.streak_count >= 3 and len(atk_st.streak_distinct_opponents) >= _STREAK_MIN_DISTINCT:
-                        jc, js = _streak_jackpot(atk_st.streak_count)
-                        def_r.jackpot_contribution += jc
-                        def_r.jackpot_silver += js
-                        def_r.funds += 200
-                        def_r.merit += 20
-                        btl.bounty_outcome_tag = BOUNTY_TAG_STREAK_END
-                    atk_st.streak_count = 0
-                    atk_st.streak_distinct_opponents.clear()
-                    atk_st.streak_last_opponent_id = 0
-                    if dim_pct == 100:
-                        def_st.streak_count += 1
-                        def_st.streak_distinct_opponents.add(atk_st.player_id)
-                        def_st.streak_last_opponent_id = atk_st.player_id
-                btl.streak_after[atk_st.player_id] = atk_st.streak_count
-                btl.streak_after[def_st.player_id] = def_st.streak_count
-
-            # 灵脉旗势、15 分钟护盾与「每帮限占 1 座」硬约束
-            if btl.leyline_id in LEYLINE_BY_ID:
-                ll = self._ensure_leyline(btl.zone_id, btl.leyline_id, now_ms)
-                ll.active_battle_ids.discard(battle_id)
-                btl.banner_hp_before = ll.banner_hp
-                btl.banner_shielded = now_ms < ll.shield_until_ms
-                if not btl.banner_shielded:
-                    if attacker_win:
-                        dmg = self.rule.pvp_win_banner_damage if is_pvp else self.rule.siege_win_banner_damage
-                        ll.banner_hp = max(0, ll.banner_hp - dmg)
-                        if ll.banner_hp == 0:
-                            # 破旗首功奖励
-                            atk_r.jackpot_contribution += 120
-                            atk_r.jackpot_silver += 5000
-                            atk_r.funds += 800
-                            atk_r.merit += 50
-                            btl.bounty_outcome_tag = BOUNTY_TAG_BANNER_BREAK
-                            already_owns = any(
-                                other.owner_guild_id == btl.attacker_guild_id
-                                for (z, lid), other in self._leylines.items()
-                                if z == btl.zone_id and lid != ll.leyline_id
-                            )
-                            if already_owns:
-                                # 硬约束：已占灵脉的帮会不兼并第 2 座，灵脉回归无主守卫
-                                ll.owner_guild_id = 0
-                                ll.banner_hp = self.rule.leyline_max_banner_hp
-                                ll.shield_until_ms = 0
-                            else:
-                                ll.owner_guild_id = btl.attacker_guild_id
-                                ll.banner_hp = self.rule.leyline_capture_init_hp
-                                ll.shield_until_ms = now_ms + self.rule.leyline_shield_sec * 1000
-                                ll.captured_at_ms = now_ms
-                                ll.last_dividend_at_ms = now_ms
-                            self._emit_alert(
-                                ALERT_LEYLINE_CAPTURED,
-                                leyline_id=ll.leyline_id,
-                                scene_config_id=LEYLINE_BY_ID[ll.leyline_id][1],
-                                attacker_guild_name=btl.attacker_guild_name,
-                                defender_guild_name=btl.defender_guild_name,
-                                battle_id=battle_id,
-                            )
-                    elif defender_win and is_pvp and ll.owner_guild_id == btl.defender_guild_id:
-                        ll.banner_hp = min(self.rule.leyline_max_banner_hp, ll.banner_hp + self.rule.pvp_defend_banner_heal)
-                btl.banner_hp_after = ll.banner_hp
-                ll.updated_ms = now_ms
-
-            # 追杀令销单 / 反杀 / 反杀 2 人撕单（r2-gw#1 / #2：行锁内复核同区 + 接单资格 + 未过期）
-            bounty_silver_refunds: list[tuple[int, int, int, int]] = []  # (player_id, guild_id, tier, silver, bounty_id)
-            if btl.bounty_id != 0 and btl.bounty_id in self._bounties:
-                b = self._bounties[btl.bounty_id]
-                if bounty_huntable(b, btl.zone_id, btl.attacker_guild_id, now_ms):
-                    if attacker_win and btl.attacker_ids:
-                        hunter = self._ensure_player(btl.attacker_ids[0], btl.zone_id, now_ms)
-                        target_st = self._ensure_player(b.target_player_id, btl.zone_id, now_ms)
-                        b.status = BOUNTY_STATUS_COMPLETED
-                        b.hunter_player_id = hunter.player_id
-                        b.resolved_at_ms = now_ms
-                        target_st.bounty_protect_until_ms = now_ms + self.rule.bounty_protect_sec * 1000
-                        atk_r.jackpot_contribution += 100
-                        atk_r.funds += 200
-                        atk_r.merit += 25
-                        payout = 0
-                        if hunter.bounty_payouts_today < self.rule.bounty_daily_payout_limit:
-                            hunter.bounty_payouts_today += 1
-                            payout = b.escrow_silver
-                            atk_r.jackpot_silver += payout
-                        btl.bounty_outcome_tag = BOUNTY_TAG_HUNT_WIN
-                        self._emit_alert(
-                            ALERT_BOUNTY_RESOLVED,
-                            bounty_id=b.bounty_id,
-                            actor_name=btl.attacker_names[0],
-                            target_name=btl.defender_names[0] if btl.defender_names else "",
-                            reward_silver=payout,
-                            battle_id=battle_id,
-                        )
-                    elif defender_win and btl.attacker_ids and btl.defender_ids:
-                        target_st = self._ensure_player(b.target_player_id, btl.zone_id, now_ms)
-                        attacker_pid = btl.attacker_ids[0]
-                        if attacker_pid != b.last_counter_attacker_id:
-                            b.counter_kills += 1
-                            b.last_counter_attacker_id = attacker_pid
-                        def_r.jackpot_contribution += 80
-                        def_r.funds += 150
-                        def_r.merit += 20
-                        silver_bonus = 3000
-                        if b.counter_kills >= self.rule.bounty_counter_kill_tear:
-                            b.status = BOUNTY_STATUS_TORN_BY_TARGET
-                            b.resolved_at_ms = now_ms
-                            target_half = b.escrow_silver // 2
-                            silver_bonus += target_half
-                            btl.bounty_outcome_tag = BOUNTY_TAG_COUNTER_TEAR
-                            # r2-gw#2：撕单退发布者另一半（公费档退一半实付帮会资金，银两档退另一半托管银两）。
-                            if b.tier == BOUNTY_TIER_GUILD_PUBLIC:
-                                issuer_funds = b.escrow_guild_funds - (b.escrow_guild_funds // 2)
-                                if issuer_funds > 0:
-                                    funds_to_apply.append((b.issuer_guild_id, issuer_funds))
-                            else:
-                                issuer_silver = b.escrow_silver - target_half
-                                if issuer_silver > 0:
-                                    bounty_silver_refunds.append(
-                                        (b.issuer_player_id, b.issuer_guild_id, b.tier, issuer_silver)
-                                    )
-                        else:
-                            btl.bounty_outcome_tag = BOUNTY_TAG_COUNTER_KILL
-                        if target_st.bounty_payouts_today < self.rule.bounty_daily_payout_limit:
-                            target_st.bounty_payouts_today += 1
-                            def_r.jackpot_silver += silver_bonus
-                        self._emit_alert(
-                            ALERT_BOUNTY_RESOLVED,
-                            bounty_id=b.bounty_id,
-                            actor_name=btl.defender_names[0],
-                            target_name=btl.attacker_names[0],
-                            reward_silver=def_r.jackpot_silver,
-                            battle_id=battle_id,
-                        )
-
-            # 宿敌计数更新
-            if btl.attacker_guild_id > 0 and btl.defender_guild_id > 0 and btl.attacker_guild_id != btl.defender_guild_id:
-                rk = self._rivalry_key(btl.attacker_guild_id, btl.defender_guild_id, wk)
-                clashes, b_mark = self._rivalries.get(rk, (0, False))
-                self._rivalries[rk] = (clashes + 1, b_mark)
-
-            # 仇敌录登记（被异帮击败时记入败方帮会近 24 小时仇敌录）
-            if is_pvp and btl.attacker_ids and btl.defender_ids:
-                if attacker_win and btl.defender_guild_id > 0:
-                    self._record_enemy_locked(
-                        btl.defender_guild_id,
-                        _EnemyRecord(
-                            player_id=btl.attacker_ids[0],
-                            player_name=btl.attacker_names[0],
-                            guild_id=btl.attacker_guild_id,
-                            guild_name=btl.attacker_guild_name,
-                            victim_name=btl.defender_names[0],
-                            battle_kind=btl.war_battle_kind,
-                            occurred_at_ms=now_ms,
-                        ),
-                    )
-                elif defender_win and btl.attacker_guild_id > 0:
-                    self._record_enemy_locked(
-                        btl.attacker_guild_id,
-                        _EnemyRecord(
-                            player_id=btl.defender_ids[0],
-                            player_name=btl.defender_names[0],
-                            guild_id=btl.defender_guild_id,
-                            guild_name=btl.defender_guild_name,
-                            victim_name=btl.attacker_names[0],
-                            battle_kind=btl.war_battle_kind,
-                            occurred_at_ms=now_ms,
-                        ),
-                    )
-
-            # 累加双方周战功、个人周战功、建帮首胜史记与待入账帮贡/资金
-            for gid, pids, names, rew, won in (
-                (btl.attacker_guild_id, btl.attacker_ids, btl.attacker_names, atk_r, attacker_win),
-                (btl.defender_guild_id, btl.defender_ids, btl.defender_names, def_r, defender_win),
-            ):
-                if gid <= 0:
-                    continue
-                if won and gid not in self._first_wins:
-                    self._first_wins[gid] = (names[:2], now_ms)
-                gw = self._ensure_weekly(gid, wk, now_ms)
-                if rew.merit > 0:
-                    gw.guild_merit += rew.merit
-                    gw.updated_ms = now_ms
-                    for pid in pids:
-                        st = self._ensure_player(pid, btl.zone_id, now_ms)
-                        st.weekly_merit += rew.merit
-                        gw.member_merit[pid] = gw.member_merit.get(pid, 0) + rew.merit
-                total_c = rew.contribution + rew.jackpot_contribution
-                if total_c > 0:
-                    for pid in pids:
-                        credits_to_apply.append((gid, pid, total_c))
-                if rew.funds > 0:
-                    funds_to_apply.append((gid, rew.funds))
-                logs = self._guild_logs.setdefault(gid, deque(maxlen=_RECENT_LOG_LIMIT))
-                logs.append(battle_id)
-
-            # 计入 2 小时宿敌约战比分与双方战功（到点自动收官并播报战果）
-            if feud_active and active_feud is not None:
-                finished = self._record_feud_battle_locked(
-                    active_feud,
-                    btl.attacker_guild_id,
-                    btl.defender_guild_id,
-                    attacker_win,
-                    defender_win,
-                    atk_r.merit * len(btl.attacker_ids),
-                    def_r.merit * len(btl.defender_ids),
-                    now_ms,
-                )
-                if finished:
-                    self._emit_feud_alert_locked(ALERT_FEUD_ENDED, active_feud)
-
-            btl.settled = True
-
-        # 在锁外写回帮会资金与个人帮贡（帮会已解散则静默跳过），并经分流通道处理撕单银两退本
-        for gid, f_delta in funds_to_apply:
-            await self._credit_guild_funds(gid, f_delta)
-        for gid, pid, c_delta in credits_to_apply:
-            await self._credit_member_contribution(gid, pid, c_delta)
-        for issuer_pid, issuer_gid, b_tier, refund_silver in bounty_silver_refunds:
-            await self.credit_war_asset(
-                player_id=issuer_pid,
-                guild_id=issuer_gid,
-                silver=refund_silver,
-                kind=OP_KIND_BOUNTY_PAYOUT,
-                tx_type=TX_GUILD_BOUNTY_PAYOUT,
-                ref_id=b_tier,
-                source_id=btl.bounty_id or battle_id,
-                now_ms=now_ms,
-            )
-        return btl
-
-    def _record_enemy_locked(self, victim_guild_id: int, rec: _EnemyRecord) -> None:
-        lst = self._enemies.setdefault(victim_guild_id, [])
-        lst[:] = [e for e in lst if e.player_id != rec.player_id]
-        lst.insert(0, rec)
-        if len(lst) > 30:
-            del lst[30:]
-
-    async def claim_milestone(self, actor: RoleOriginal, request: Message) -> Message:
-        """489 ClaimGuildWarMilestone：领取本周全帮战功里程碑宝箱（换帮不重领已领档位）。"""
-        now_ms = self._now()
-        req_id = int(request.client_request_id)
-        if req_id != 0 and ("milestone", actor.player_id, req_id) in self._idempotency:
-            return self._idempotency[("milestone", actor.player_id, req_id)]
-
-        mid = int(request.milestone_id)
-        cfg = self.milestones.get(mid)
-        if cfg is None:
-            return self.protocol.message(
-                "guildpb.ClaimGuildWarMilestoneResponse",
-                error_message=self._tip(ERR_INVALID_PARAMETER, "invalid milestone_id"),
-            )
-        guild = await self.store.get_player_guild(actor.player_id)
-        if guild is None:
-            return self.protocol.message(
-                "guildpb.ClaimGuildWarMilestoneResponse",
-                error_message=self._tip(ERR_GUILD_NOT_IN_GUILD, "not in any guild"),
-            )
-        zone_id = self._guild_zone(guild)
-        wk = week_key(now_ms)
-        bit = 1 << (mid - 1)
-
-        async with self._lock:
-            st = self._ensure_player(actor.player_id, zone_id, now_ms)
-            weekly = self._ensure_weekly(guild.guild_id, wk, now_ms)
-            if st.milestone_claimed_mask & bit:
-                return self.protocol.message(
-                    "guildpb.ClaimGuildWarMilestoneResponse",
-                    error_message=self._tip(ERR_GUILD_WAR_MILESTONE_CLAIMED, "milestone already claimed"),
-                    milestone=self._milestone_view(cfg, weekly.guild_merit, st),
-                )
-            if (
-                weekly.guild_merit < cfg.required_guild_merit
-                or st.weekly_merit < self.rule.dividend_min_personal_merit
-            ):
-                return self.protocol.message(
-                    "guildpb.ClaimGuildWarMilestoneResponse",
-                    error_message=self._tip(ERR_GUILD_WAR_MILESTONE_LOCKED, "milestone merit requirement not met"),
-                    milestone=self._milestone_view(cfg, weekly.guild_merit, st),
-                )
-            st.milestone_claimed_mask |= bit
-            st.updated_ms = now_ms
-            mv = self._milestone_view(cfg, weekly.guild_merit, st)
-
-        if cfg.reward_contribution > 0:
-            await self._credit_member_contribution(guild.guild_id, actor.player_id, cfg.reward_contribution)
-
-        resp = self.protocol.message(
-            "guildpb.ClaimGuildWarMilestoneResponse",
-            milestone=mv,
-            asset_order_status=ORDER_STATUS_APPLIED,
-        )
-        if req_id != 0:
-            self._idempotency[("milestone", actor.player_id, req_id)] = resp
-        return resp
-
-    async def claim_dividend(self, actor: RoleOriginal, request: Message) -> Message:
-        """490 ClaimGuildWarDividend：一键领取累计灵脉周期分红（周上限 12 份，换帮不重置）。"""
-        now_ms = self._now()
-        req_id = int(request.client_request_id)
-        if req_id != 0 and ("dividend", actor.player_id, req_id) in self._idempotency:
-            return self._idempotency[("dividend", actor.player_id, req_id)]
-
-        guild = await self.store.get_player_guild(actor.player_id)
-        if guild is None:
-            return self.protocol.message(
-                "guildpb.ClaimGuildWarDividendResponse",
-                error_message=self._tip(ERR_GUILD_NOT_IN_GUILD, "not in any guild"),
-            )
-        zone_id = self._guild_zone(guild)
-        wk = week_key(now_ms)
-
-        async with self._lock:
-            await self._housekeep_locked(zone_id, now_ms)
-            st = self._ensure_player(actor.player_id, zone_id, now_ms)
-            weekly = self._ensure_weekly(guild.guild_id, wk, now_ms)
-            cap = self.rule.dividend_player_weekly_cap
-            if st.weekly_merit < self.rule.dividend_min_personal_merit:
-                return self.protocol.message(
-                    "guildpb.ClaimGuildWarDividendResponse",
-                    error_message=self._tip(ERR_GUILD_WAR_DIVIDEND_EMPTY, "personal merit below 30"),
-                    dividend=self._dividend_view(weekly, st),
-                )
-            available = max(0, min(weekly.dividend_pool_count, cap) - st.dividend_claimed_count)
-            if available <= 0:
-                return self.protocol.message(
-                    "guildpb.ClaimGuildWarDividendResponse",
-                    error_message=self._tip(ERR_GUILD_WAR_DIVIDEND_EMPTY, "no claimable dividend"),
-                    dividend=self._dividend_view(weekly, st),
-                )
-            st.dividend_claimed_count += available
-            st.updated_ms = now_ms
-            resp = self.protocol.message(
-                "guildpb.ClaimGuildWarDividendResponse",
-                claimed_count=available,
-                dividend=self._dividend_view(weekly, st),
-                asset_order_status=ORDER_STATUS_APPLIED,
-            )
-            if req_id != 0:
-                self._idempotency[("dividend", actor.player_id, req_id)] = resp
-            return resp
-
-    async def post_bounty(self, actor: RoleOriginal, request: Message) -> Message:
-        """491 PostGuildWarBounty：按配表固定小额档位发布追杀令（含 10% 销毁税、每日公费限 2、单目标限 1）。"""
-        now_ms = self._now()
-        req_id = int(request.client_request_id)
-        if req_id != 0 and ("bounty", actor.player_id, req_id) in self._idempotency:
-            return self._idempotency[("bounty", actor.player_id, req_id)]
-
-        target_pid = int(request.target_player_id)
-        tier = int(request.tier)
-        public_board = bool(request.public_board)
-
-        def fail(tip_id: int, msg: str) -> Message:
-            return self.protocol.message(
-                "guildpb.PostGuildWarBountyResponse",
-                error_message=self._tip(tip_id, msg),
-            )
-
-        if target_pid <= 0 or target_pid == actor.player_id:
-            return fail(ERR_GUILD_WAR_BOUNTY_INVALID_TARGET, "invalid bounty target")
-        if tier not in (BOUNTY_TIER_NORMAL_SILVER, BOUNTY_TIER_HEAVY_SILVER, BOUNTY_TIER_GUILD_PUBLIC):
-            return fail(ERR_INVALID_PARAMETER, "invalid bounty tier")
-
-        issuer_guild = await self.store.get_player_guild(actor.player_id)
-        if issuer_guild is None or (me_member := issuer_guild.member(actor.player_id)) is None:
-            return fail(ERR_GUILD_NOT_IN_GUILD, "not in any guild")
-        target_guild = await self.store.get_player_guild(target_pid)
-        zone_id = self._guild_zone(issuer_guild)
-        if target_guild is None or self._guild_zone(target_guild) != zone_id:
-            return fail(ERR_GUILD_WAR_BOUNTY_INVALID_TARGET, "target must belong to another guild in same zone")
-        if target_guild.guild_id == issuer_guild.guild_id:
-            return fail(ERR_GUILD_WAR_SAME_GUILD, "cannot post bounty on same guild member")
-
-        if tier == BOUNTY_TIER_GUILD_PUBLIC and role_rank(me_member.role) < RANK_OFFICER:
-            return fail(ERR_GUILD_NO_PERMISSION, "public bounty requires officer permission")
-
-        names = await self._resolve_names([target_pid])
-        wk = week_key(now_ms)
-        dk = day_key(now_ms)
-
-        async with self._lock:
-            await self._housekeep_locked(zone_id, now_ms)
-            me = self._ensure_player(actor.player_id, zone_id, now_ms)
-            tgt = self._ensure_player(target_pid, zone_id, now_ms)
-            if self._active_bounty_for_target(target_pid, now_ms) is not None:
-                return fail(ERR_GUILD_WAR_BOUNTY_ALREADY_ACTIVE, "target already has an active bounty")
-            if now_ms < tgt.bounty_protect_until_ms:
-                return fail(ERR_GUILD_WAR_TARGET_PROTECTED, "target under post-bounty protection")
-
-            if tier == BOUNTY_TIER_GUILD_PUBLIC:
-                used = self._public_bounty_day.get((issuer_guild.guild_id, dk), 0)
-                if used >= self.rule.bounty_public_daily_limit:
-                    return fail(ERR_GUILD_WAR_BOUNTY_LIMIT, "daily guild public bounty limit reached")
-                if not await self._deduct_guild_funds(issuer_guild.guild_id, self.rule.bounty_public_funds):
-                    return fail(ERR_GUILD_FUNDS_INSUFFICIENT, "insufficient guild funds for public bounty")
-                self._public_bounty_day[(issuer_guild.guild_id, dk)] = used + 1
-                escrow = _PUBLIC_BOUNTY_REWARD_SILVER
-            else:
-                gross = (
-                    self.rule.bounty_normal_silver
-                    if tier == BOUNTY_TIER_NORMAL_SILVER
-                    else self.rule.bounty_heavy_silver
-                )
-                escrow = gross - (gross * self.rule.bounty_tax_bps) // 10000
-
-            self._next_bounty_id += 1
-            b = _BountyState(
-                bounty_id=self._next_bounty_id,
-                zone_id=zone_id,
-                issuer_player_id=actor.player_id,
-                issuer_guild_id=issuer_guild.guild_id,
-                target_player_id=target_pid,
-                target_guild_id=target_guild.guild_id,
-                tier=tier,
-                escrow_silver=escrow,
-                public_board=public_board,
-                status=BOUNTY_STATUS_ACTIVE,
-                escrow_guild_funds=self.rule.bounty_public_funds if tier == BOUNTY_TIER_GUILD_PUBLIC else 0,
-                created_at_ms=now_ms,
-                expires_at_ms=now_ms + self.rule.bounty_ttl_sec * 1000,
-            )
-            self._bounties[b.bounty_id] = b
-            # 互挂追杀令直接结为本周宿敌
-            rk = self._rivalry_key(issuer_guild.guild_id, target_guild.guild_id, wk)
-            clashes, _ = self._rivalries.get(rk, (0, False))
-            self._rivalries[rk] = (clashes, True)
-
-            view = self._bounty_view(
-                b,
-                target_name=names.get(target_pid, f"player-{target_pid}"),
-                target_guild_name=target_guild.name,
-                issuer_guild_name=issuer_guild.name,
-                caller_state=me,
-                target_online=True,
-                now_ms=now_ms,
-            )
-            resp = self.protocol.message("guildpb.PostGuildWarBountyResponse", bounty=view)
-            if req_id != 0:
-                self._idempotency[("bounty", actor.player_id, req_id)] = resp
-            return resp
-
-    async def track_bounty(self, actor: RoleOriginal, request: Message) -> Message:
-        """492 TrackGuildWarBounty：15 秒冷却追踪目标所在野外图与分线（绝不暴露精确坐标或账号）。"""
-        now_ms = self._now()
-        bid = int(request.bounty_id)
-        guild = await self.store.get_player_guild(actor.player_id)
-        if guild is None:
-            return self.protocol.message(
-                "guildpb.TrackGuildWarBountyResponse",
-                error_message=self._tip(ERR_GUILD_NOT_IN_GUILD, "not in any guild"),
-            )
-        zone_id = self._guild_zone(guild)
-        cooldown_ms = self.rule.track_cooldown_sec * 1000
-
-        async with self._lock:
-            await self._housekeep_locked(zone_id, now_ms)
-            me = self._ensure_player(actor.player_id, zone_id, now_ms)
-            b = self._bounties.get(bid)
-            if (
-                b is None
-                or b.zone_id != zone_id
-                or b.status != BOUNTY_STATUS_ACTIVE
-                or (b.issuer_guild_id != guild.guild_id and not b.public_board)
-            ):
-                return self.protocol.message(
-                    "guildpb.TrackGuildWarBountyResponse",
-                    error_message=self._tip(ERR_GUILD_WAR_BOUNTY_NOT_FOUND, "bounty not found"),
-                )
-            if me.last_track_ms > 0 and now_ms - me.last_track_ms < cooldown_ms:
-                return self.protocol.message(
-                    "guildpb.TrackGuildWarBountyResponse",
-                    error_message=self._tip(ERR_GUILD_WAR_TRACK_COOLDOWN, "track cooldown active"),
-                    next_track_at_ms=me.last_track_ms + cooldown_ms,
-                )
-            me.last_track_ms = now_ms
-            next_track = now_ms + cooldown_ms
-            target_pid = b.target_player_id
-
-        # 锁外查询定位（安全区或离线时 scene_id 恒为 0）
-        online = True
-        in_safe_zone = False
-        scene_cfg = LEYLINES[0][2]
-        channel_no = 1
-        scene_id = scene_cfg
-        if self._player_locator is not None:
-            online, in_safe_zone, scene_cfg, channel_no, scene_id = await self._player_locator(target_pid)
-        elif self._online is not None:
-            try:
-                om = await self._online.batch_online([target_pid])
-                online = bool(om.get(target_pid, False))
-            except Exception:
-                online = False
-        if not online or in_safe_zone:
-            scene_id = 0
-            if not online:
-                scene_cfg = 0
-                channel_no = 0
-        else:
-            async with self._lock:
-                if bid in self._bounties:
-                    self._bounties[bid].last_scene_config_id = scene_cfg
-                    self._bounties[bid].last_channel_no = channel_no
-
-        return self.protocol.message(
-            "guildpb.TrackGuildWarBountyResponse",
-            target_online=online,
+        """切换和平 / 战意与挂牌迎战；请求没带的那一项保持不变。"""
+        _, zone_id = await self._my_guild(actor)
+        me, now_ms = actor.player_id, self.clock_ms()
+        # 回包要用的计数先读：姿态改完了再读失败，玩家会以为没切成。
+        today = day_key(now_ms)
+        payouts = await self.store.get_counter_usage(me, COUNTER_KIND_WAR_BOUNTY_PAYOUT, (today,))
+        in_safe_zone = in_battle = False
+        if request.set_peace_mode:
+            in_safe_zone = (await self.world.player_scene(me, zone_id)).in_safe_zone
+            in_battle = await self.world.battle_id_of(me) != 0
+        state = await self.repo.set_stance(
+            actor,
+            zone_id,
+            peace_mode=request.set_peace_mode if request.HasField("set_peace_mode") else None,
+            open_challenge=request.set_open_challenge if request.HasField("set_open_challenge") else None,
             in_safe_zone=in_safe_zone,
-            scene_config_id=scene_cfg,
-            channel_no=channel_no,
-            next_track_at_ms=next_track,
-            scene_id=scene_id,
+            in_battle=in_battle,
+            now_ms=now_ms,
+        )
+        return self._msg(
+            "SetGuildWarStanceResponse",
+            my_stance=self._stance_view(state, payouts.get((WAR_COUNTER_REF_ID, today), 0)),
+            server_time_ms=now_ms,
         )
 
-    async def get_battle_result(self, actor: RoleOriginal, request: Message) -> Message:
-        """493 GetGuildWarBattleResult：回查单局帮战权威结算详情与一键追杀候选。"""
-        bid = int(request.battle_id)
-        if bid <= 0:
-            return self.protocol.message(
-                "guildpb.GetGuildWarBattleResultResponse",
-                error_message=self._tip(ERR_INVALID_PARAMETER, "battle_id required"),
-            )
-        async with self._lock:
-            btl = self._battles.get(bid)
-            if btl is None or not btl.settled:
-                return self.protocol.message(
-                    "guildpb.GetGuildWarBattleResultResponse",
-                    settled=False,
-                    battle_id=bid,
-                    war_battle_kind=btl.war_battle_kind if btl else 0,
-                )
-            is_defender = actor.player_id in btl.defender_ids
-            rew = btl.defender_reward if is_defender else btl.attacker_reward
-            lost_to_human = (
-                btl.match_mode == MATCH_MODE_GUILD_WAR_PVP
-                and (
-                    (not is_defender and btl.outcome == BATTLE_OUTCOME_SIDE_B_WIN and bool(btl.defender_ids))
-                    or (is_defender and btl.outcome == BATTLE_OUTCOME_SIDE_A_WIN and bool(btl.attacker_ids))
-                )
-            )
-            cand_pid = 0
-            cand_name = ""
-            if lost_to_human:
-                cand_pid = btl.attacker_ids[0] if is_defender else btl.defender_ids[0]
-                cand_name = btl.attacker_names[0] if is_defender else btl.defender_names[0]
-            can_post = lost_to_human and cand_pid > 0 and self._active_bounty_for_target(cand_pid, self._now()) is None
-            return self.protocol.message(
-                "guildpb.GetGuildWarBattleResultResponse",
-                settled=True,
-                battle_id=btl.battle_id,
-                war_battle_kind=btl.war_battle_kind,
-                outcome=btl.outcome,
-                rounds=btl.rounds,
-                material_units_added=rew.material_units,
-                material_tradable_added=rew.material_tradable,
-                material_pvp_loss_ineligible=rew.material_pvp_loss_ineligible,
-                contribution_gain=rew.contribution,
-                silver_gain=rew.silver,
-                guild_funds_gain=rew.funds,
-                merit_gain=rew.merit,
-                streak_after=btl.streak_after.get(actor.player_id, 0),
-                bounty_jackpot_contribution=rew.jackpot_contribution,
-                bounty_jackpot_silver=rew.jackpot_silver,
-                bounty_outcome_tag=btl.bounty_outcome_tag,
-                diminish_percent=btl.diminish_percent,
-                leyline_id=btl.leyline_id,
-                banner_hp_before=btl.banner_hp_before,
-                banner_hp_after=btl.banner_hp_after,
-                banner_shielded=btl.banner_shielded,
-                can_post_bounty=can_post,
-                bounty_candidate_player_id=cand_pid,
-                bounty_candidate_name=cand_name,
-                gold_leyline_bonus=btl.gold_leyline_bonus,
-                rivalry_bonus=btl.rivalry_bonus,
-                feud_bonus=btl.feud_bonus,
-            )
-
-    async def inspect_field_targets(self, actor: RoleOriginal, request: Message) -> Message:
-        """499 InspectFieldWarTargets：批量查询野外同屏玩家（最多 30 人）的帮战头顶状态与可点战标记。"""
-        now_ms = self._now()
-        raw_ids = [int(pid) for pid in dict.fromkeys(request.player_ids) if int(pid) > 0]
-        if len(raw_ids) > _INSPECT_MAX_TARGETS:
-            return self.protocol.message(
-                "guildpb.InspectFieldWarTargetsResponse",
-                error_message=self._tip(ERR_INVALID_PARAMETER, "too many player_ids (max 30)"),
-            )
-        caller_guild = await self.store.get_player_guild(actor.player_id)
-        caller_gid = caller_guild.guild_id if caller_guild is not None else 0
-        caller_zone = self._guild_zone(caller_guild) if caller_guild is not None else 1
-        wk = week_key(now_ms)
-
-        target_guilds: dict[int, GuildData | None] = {}
-        for pid in raw_ids:
-            target_guilds[pid] = await self.store.get_player_guild(pid)
-        names = await self._resolve_names(raw_ids)
-
-        resp = self.protocol.message("guildpb.InspectFieldWarTargetsResponse")
-        async with self._lock:
-            await self._housekeep_locked(caller_zone, now_ms)
-            me = self._ensure_player(actor.player_id, caller_zone, now_ms)
-            for pid in raw_ids:
-                tg = target_guilds.get(pid)
-                tg_id = tg.guild_id if tg is not None else 0
-                tg_zone = self._guild_zone(tg) if tg is not None else 0
-                st = self._players.get(pid)
-                peace = st.peace_mode if st is not None else False
-                protect_until = st.protect_until_ms if st is not None else 0
-                streak = st.streak_count if st is not None else 0
-                bid = st.in_battle_id if st is not None else 0
-                ab = self._active_bounty_for_target(pid, now_ms)
-                b_id, b_silver, b_tier = field_target_bounty(ab, caller_zone, caller_gid, now_ms)
-                can_attack = (
-                    caller_gid > 0
-                    and tg_id > 0
-                    and tg_id != caller_gid
-                    and tg_zone == caller_zone
-                    and not me.peace_mode
-                    and not peace
-                    and now_ms >= protect_until
-                    and me.in_battle_id == 0
-                    and bid == 0
-                )
-                resp.targets.add(
-                    player_id=pid,
-                    player_name=names.get(pid, f"player-{pid}"),
-                    guild_id=tg_id,
-                    guild_name=tg.name if tg is not None else "",
-                    peace_mode=peace,
-                    protect_until_ms=protect_until,
-                    streak=streak,
-                    in_battle=bid != 0,
-                    battle_id=bid,
-                    is_rival_guild=self._is_rival(caller_gid, tg_id, wk),
-                    active_bounty_id=b_id,
-                    active_bounty_reward_silver=b_silver,
-                    active_bounty_tier=b_tier,
-                    can_attack_now=can_attack,
-                )
-        return resp
-
-    # -- 帮战 V2.5 · 宿敌约战战书（567 IssueGuildWarFeud / 568 RespondGuildWarFeud）-----------------
-
-    def _feud_view(self, rec: _FeudState) -> Message:
-        return self.protocol.message(
-            "guildpb.GuildWarFeudView",
-            feud_id=rec.feud_id,
-            issuer_guild_id=rec.issuer_guild_id,
-            issuer_guild_name=rec.issuer_guild_name,
-            target_guild_id=rec.target_guild_id,
-            target_guild_name=rec.target_guild_name,
-            status=rec.status,
-            issuer_wins=rec.issuer_wins,
-            target_wins=rec.target_wins,
-            issuer_merit=rec.issuer_merit,
-            target_merit=rec.target_merit,
-            created_at_ms=rec.created_at_ms,
-            accept_deadline_ms=rec.accept_deadline_ms,
-            started_at_ms=rec.started_at_ms,
-            ends_at_ms=rec.ends_at_ms,
-            winner_guild_id=rec.winner_guild_id,
+    @_rpc("RegisterGuildWarGarrisonResponse")
+    async def register_garrison(self, actor: RoleOriginal, request: Message) -> Message:
+        guild, zone_id = await self._my_guild(actor)
+        target_id, next_refresh_ms = request.target_player_id or actor.player_id, 0
+        if request.action == _GARRISON_REGISTER and target_id == actor.player_id:
+            entry = await self._capture_garrison(guild.guild_id, zone_id, actor.player_id)
+            slots, next_refresh_ms = await self.repo.register_garrison(actor, zone_id, entry, self.clock_ms())
+        elif request.action == _GARRISON_WITHDRAW:
+            slots = await self.repo.withdraw_garrison(actor, guild.guild_id, target_id)
+        elif request.action == _GARRISON_PROMOTE:
+            slots = await self.repo.promote_garrison(actor, guild.guild_id, target_id)
+        else:
+            raise GuildNoPermissionError("garrison action not allowed")
+        return self._msg(
+            "RegisterGuildWarGarrisonResponse",
+            garrison_slots=[self._row_view("GuildWarGarrisonSlotView", row) for row in slots],
+            next_refresh_at_ms=next_refresh_ms,
         )
 
-    def _emit_feud_alert_locked(self, kind: int, rec: _FeudState) -> None:
-        self._emit_alert(
-            kind,
-            attacker_guild_name=rec.issuer_guild_name,
-            defender_guild_name=rec.target_guild_name,
-            feud_id=rec.feud_id,
-            issuer_wins=rec.issuer_wins,
-            target_wins=rec.target_wins,
+    async def _capture_garrison(self, guild_id: int, zone_id: int, player_id: int) -> GarrisonRow:
+        """向玩家所在的场景抓拍他此刻的养成；守旗阵一直用这份快照出战，直到他重新登记。"""
+        now_ms = self.clock_ms()
+        state = (await self.repo.player_states((player_id,), zone_id, now_ms))[player_id]
+        # 冷却中就不去打扰场景；入库的事务里还会在锁内再判一次，那一次才作数。
+        if now_ms < _ready_at(state.last_garrison_refresh_ms, self.rule.garrison_refresh_cooldown_sec):
+            raise GuildWarRejectedError(ERR_GUILD_WAR_GARRISON_COOLDOWN)
+        try:
+            captured = await self.world.capture_garrison_snapshot(player_id)
+        except Exception as exc:
+            logger.error("guild war garrison capture failed player=%d err=%s", player_id, exc)
+            raise GuildWarRejectedError(ERR_GUILD_WAR_SERVICE_BUSY) from exc
+        if captured is None:
+            raise GuildWarRejectedError(ERR_GUILD_BUSY_RETRY)
+        if captured.error_message.id:
+            raise GuildWarRejectedError(captured.error_message.id)
+        snapshot = captured.snapshot
+        payload = snapshot.SerializeToString(deterministic=True)
+        if snapshot.player_id != player_id or len(payload) > _GARRISON_SNAPSHOT_MAX_BYTES:
+            logger.error(
+                "guild war garrison snapshot refused player=%d snapshot_player=%d bytes=%d",
+                player_id, snapshot.player_id, len(payload),
+            )
+            raise GuildWarRejectedError(ERR_GUILD_WAR_SERVICE_BUSY)
+        lead_pet = snapshot.pets[0] if snapshot.pets else None
+        return GarrisonRow(
+            guild_id=guild_id,
+            player_id=player_id,
+            player_name=snapshot.player_name,
+            level=snapshot.level,
+            appearance_id=snapshot.appearance_id,
+            pet_name=lead_pet.pet_name if lead_pet else "",
+            pet_table_id=lead_pet.pet_table_id if lead_pet else 0,
+            snapshot_payload=payload,
+            updated_ms=now_ms,
         )
 
-    def _active_or_pending_feud_locked(
-        self, guild_id: int, now_ms: int
-    ) -> tuple[_FeudState | None, _FeudState | None]:
-        """返回 (生效中或待应答约战, 本次惰性收官的约战)；同步收口超时战书。"""
-        candidates = [
-            f
-            for f in self._feuds.values()
-            if (f.issuer_guild_id == guild_id or f.target_guild_id == guild_id)
-            and f.status in (FEUD_STATUS_PENDING, FEUD_STATUS_ACTIVE)
-        ]
-        if not candidates:
-            return None, None
-        candidates.sort(key=lambda f: (f.created_at_ms, f.feud_id), reverse=True)
-        rec = candidates[0]
-        if rec.status == FEUD_STATUS_PENDING and rec.accept_deadline_ms > 0 and now_ms >= rec.accept_deadline_ms:
-            rec.status = FEUD_STATUS_EXPIRED
-            rec.updated_ms = now_ms
-            return None, None
-        if rec.status == FEUD_STATUS_ACTIVE and rec.ends_at_ms > 0 and now_ms >= rec.ends_at_ms:
-            rec.status = FEUD_STATUS_FINISHED
-            rec.winner_guild_id = resolve_feud_winner(
-                rec.issuer_guild_id,
-                rec.target_guild_id,
-                rec.issuer_wins,
-                rec.target_wins,
-                rec.issuer_merit,
-                rec.target_merit,
+    # -- 开战 ------------------------------------------------------------------------------------------
+
+    @_rpc("StartGuildWarBattleResponse")
+    async def start_battle(self, actor: RoleOriginal, request: Message) -> Message:
+        guild, zone_id = await self._my_guild(actor)
+        try:
+            return await self._start_battle(guild, zone_id, actor.player_id, request)
+        except GuildWarRejectedError as refused:
+            # 带上是因为谁、他在哪一局：客户端据此点名，或者引导去观战。
+            return self._msg(
+                "StartGuildWarBattleResponse",
+                error_message=tip_for_error(self.protocol, refused),
+                offender_player_id=refused.offender_player_id,
+                offender_battle_id=refused.offender_battle_id,
             )
-            rec.updated_ms = now_ms
-            return None, rec
-        return rec, None
 
-    def _last_finished_feud_locked(self, guild_id: int) -> _FeudState | None:
-        finished = [
-            f
-            for f in self._feuds.values()
-            if (f.issuer_guild_id == guild_id or f.target_guild_id == guild_id)
-            and f.status == FEUD_STATUS_FINISHED
-        ]
-        if not finished:
-            return None
-        finished.sort(key=lambda f: (f.ends_at_ms, f.feud_id), reverse=True)
-        return finished[0]
+    async def _start_battle(self, guild: GuildData, zone_id: int, me: int, request: Message) -> Message:
+        """先把双方和各自队友的事实一次读齐，再按参战名单规则（`war_roster`）定谁上场、按什么算。"""
+        guild_id, kind, now_ms = guild.guild_id, request.target_kind, self.clock_ms()
+        opponent_guild_id = await self._feud_opponent(guild_id, now_ms) if kind == TARGET_KIND_FEUD_OPPONENT else 0
+        targets = await self._targets_to_try(request, guild_id, opponent_guild_id, me, zone_id, now_ms)
+        try:
+            teams = await self._teams_of((*targets, me))
+        except Exception as exc:
+            # 不知道谁和谁一队就不开局：按单人开，等于把对方一队人拆开打，或者落下自己的队友。
+            logger.error("guild war battle refused, teams are unknown player=%d err=%r", me, exc)
+            raise GuildWarRejectedError(ERR_GUILD_WAR_SERVICE_BUSY) from exc
+        players = await self._war_players(with_teammates((*targets, me), teams), zone_id, now_ms)
+        if tip_id := war_self_tip(players[me]):
+            raise GuildWarRejectedError(tip_id)
 
-    def _last_feud_issued_at_locked(self, issuer_guild_id: int) -> int:
-        times = [
-            f.created_at_ms
-            for f in self._feuds.values()
-            if f.issuer_guild_id == issuer_guild_id
-            and f.status in (FEUD_STATUS_PENDING, FEUD_STATUS_ACTIVE, FEUD_STATUS_FINISHED)
-        ]
-        return max(times) if times else 0
+        roster = None
+        for target_id in targets:
+            try:
+                roster = resolve_war_roster(kind, me, target_id, teams, players, now_ms)
+                break
+            except GuildWarRejectedError:
+                # 一键开战与约战直打挨个试到能开的为止，都不行就去攻旗；指名道姓的只有一个目标，不行就回他为什么不行。
+                if kind not in (TARGET_KIND_QUICK_AUTO, TARGET_KIND_FEUD_OPPONENT):
+                    raise
+        leylines = {row.leyline_id: row for row in await self.repo.zone_leylines(zone_id, now_ms)}
+        if roster is not None:
+            fight = await self._player_fight(roster, guild_id, zone_id, now_ms)
+        else:
+            # 打守旗阵，或者一键开战、约战直打没有能打的活人。这时才认客户端指定的灵脉，没指定就打当期金脉。
+            fight = await self._siege_fight(
+                guild_id,
+                attackers_of(players, teams.get(me), me, on_site=False),
+                leylines,
+                request.leyline_id,
+                now_ms,
+                avoid_own=kind == TARGET_KIND_QUICK_AUTO,
+                opponent_guild_id=opponent_guild_id,
+            )
 
-    def _active_feud_between_locked(self, g1: int, g2: int, now_ms: int) -> _FeudState | None:
-        if g1 <= 0 or g2 <= 0 or g1 == g2:
-            return None
-        for rec in self._feuds.values():
-            if rec.status != FEUD_STATUS_ACTIVE:
-                continue
-            if {rec.issuer_guild_id, rec.target_guild_id} == {g1, g2}:
-                if rec.ends_at_ms > 0 and now_ms >= rec.ends_at_ms:
-                    return None
-                return rec
-        return None
+        rivals = await self.repo.rivals(guild_id, now_ms) if fight.defender_guild_id else ()
+        # 匹配服按「攻方帮会 + 请求号」判重。这个键全帮共用，成员各编各的号会撞，撞上旧号的人开不了战，所以每次都现发。
+        request_id = await self._new_id()
+        start = self.protocol.message(
+            "match.StartGuildWarBattleRequest",
+            battle_config_id=fight.guardian_config_id or self.rule.battle_config_id,
+            match_mode=MATCH_MODE_GUILD_WAR_PVP if fight.defenders else MATCH_MODE_GUILD_WAR_SIEGE,
+            attacker_player_ids=fight.attackers,
+            defender_player_ids=fight.defenders,
+            ai_defender_snapshots=fight.garrison,
+            request_id=request_id,
+            activity_context={
+                "kind": BATTLE_ACTIVITY_KIND_GUILD_WAR,
+                "guild_id": guild_id,
+                "initiator_player_id": me,
+                "launch_request_id": request_id,
+                "guild_war": {
+                    "war_battle_kind": fight.battle_kind,
+                    "leyline_id": fight.leyline_id,
+                    "bounty_id": fight.bounty_id,
+                    "attacker_guild_id": guild_id,
+                    "defender_guild_id": fight.defender_guild_id,
+                    "zone_id": zone_id,
+                    "gold_leyline_bonus": fight.leyline_id != 0 and fight.leyline_id == gold_leyline_for(now_ms)[0],
+                    "rivalry_bonus": fight.defender_guild_id in rivals,
+                    # 名单连同次序一起冻结，结算按它认双方首人。
+                    "attacker_player_ids": fight.attackers,
+                    "defender_player_ids": fight.defenders,
+                },
+            },
+        )
+        war_context = start.activity_context.guild_war
+        # shortcut: 协议还没同步到这个字段时不填，战斗服按自己的默认回合算；同步之后删掉这个判断。
+        if hasattr(war_context, "frenzy_start_round"):
+            war_context.frenzy_start_round = self.rule.frenzy_start_round
+        try:
+            reply = await self.match.start_guild_war_battle(start)
+        except Exception as exc:
+            logger.error("guild war battle start failed player=%d request_id=%d err=%s", me, request_id, exc)
+            raise GuildWarRejectedError(ERR_GUILD_WAR_SERVICE_BUSY) from exc
+        if reply.reject or reply.formation_state == _FORMATION_STATE_TERMINAL:
+            refusal = start_refusal(reply, fight.attackers)
+            if refusal.tip_id == ERR_GUILD_WAR_SERVICE_BUSY:
+                logger.warning(
+                    "guild war battle not started player=%d request_id=%d reject=%d formation_state=%d",
+                    me, request_id, reply.reject, reply.formation_state,
+                )
+            raise refusal
+        if fight.leyline_id:
+            await self._siege_alert(guild, leylines[fight.leyline_id], fight.defender_guild_id, reply.battle_id, now_ms)
+        return self._msg(
+            "StartGuildWarBattleResponse", battle_id=reply.battle_id, war_battle_kind=fight.battle_kind
+        )
 
-    def _record_feud_battle_locked(
+    async def _feud_opponent(self, guild_id: int, now_ms: int) -> int:
+        """正在和本帮约战的那个帮。没有进行中的约战（没发过、对方还没应，或者已经到点只等收官）就不开局。"""
+        feud, ended_feud = await self.repo.current_feud(guild_id, now_ms)
+        await self.announce_feud_ended(ended_feud)
+        if feud is None or feud.status != FEUD_STATUS_ACTIVE or now_ms >= feud.ends_at_ms:
+            raise GuildWarRejectedError(ERR_GUILD_WAR_FEUD_NOT_FOUND)
+        return feud.target_guild_id if feud.issuer_guild_id == guild_id else feud.issuer_guild_id
+
+    async def _guild_challengers(self, guild_id: int, zone_id: int, now_ms: int) -> list[PlayerStateRow]:
+        """一个帮里挂牌迎战的成员，最近动过的在前。"""
+        guild = await self.store.get_guild(guild_id)
+        if guild is None:
+            return []
+        states = await self.repo.player_states([member.player_id for member in guild.members], zone_id, now_ms)
+        return sorted(
+            (state for state in states.values() if state.open_challenge and not state.peace_mode),
+            key=lambda state: (-state.updated_ms, state.player_id),
+        )
+
+    async def _targets_to_try(
+        self, request: Message, guild_id: int, opponent_guild_id: int, me: int, zone_id: int, now_ms: int
+    ) -> tuple[int, ...]:
+        """这次开战依次要试的目标：一键开战与约战直打是几名挂牌的人，打守旗阵没有，其余恰好一名。"""
+        kind, target_id = request.target_kind, request.target_player_id
+        if kind == TARGET_KIND_LEYLINE_GARRISON:
+            return ()
+        if kind in (TARGET_KIND_QUICK_AUTO, TARGET_KIND_FEUD_OPPONENT):
+            if opponent_guild_id:
+                # 约战对手按成员去找：从全区最近动过的几十人里挑，人一多就会把他们漏掉。
+                states = await self._guild_challengers(opponent_guild_id, zone_id, now_ms)
+            else:
+                states = await self.repo.open_challengers(zone_id)
+            return tuple(
+                challenger.state.player_id
+                for challenger in await self._open_challengers(states, guild_id, me, zone_id)
+                if not challenger.battle_id
+                and now_ms >= challenger.state.protect_until_ms
+                and opponent_guild_id in (0, challenger.guild.guild_id)
+            )[:_QUICK_AUTO_CANDIDATES]
+        if kind == TARGET_KIND_BOUNTY:
+            _, bounty_id = client_war_target_hints(kind, request.leyline_id, request.bounty_id)
+            bounty = await self.repo.bounty(bounty_id)
+            if bounty is None or not bounty_huntable(bounty, self.repo.same_zones(zone_id), guild_id, now_ms):
+                raise GuildWarRejectedError(ERR_GUILD_WAR_BOUNTY_NOT_FOUND)
+            target_id = bounty.target_player_id
+        elif kind not in (TARGET_KIND_FIELD_PLAYER, TARGET_KIND_LIVE_PLAYER):
+            raise GuildWarRejectedError(ERR_GUILD_WAR_TARGET_OFFLINE)
+        if target_id in (0, me):
+            raise GuildCannotTargetSelfError()
+        return (target_id,)
+
+    async def _teams_of(self, player_ids: Collection[int]) -> dict[int, PlayerTeam]:
+        if self.match is None:
+            raise RuntimeError("match service is not configured")
+        return await self.match.read_player_teams(player_ids)
+
+    async def _war_players(self, player_ids: Collection[int], zone_id: int, now_ms: int) -> dict[int, WarPlayer]:
+        """一次读齐这些人的参战事实。等级读不到只记成 UNREAD，由各处按自己的用途处理；别的读不到都抛异常。"""
+        guilds = await self.store.get_guilds_of_players(player_ids)
+        states = await self.repo.player_states(player_ids, zone_id, now_ms)
+        scenes = await self._scenes(player_ids, zone_id)
+        battle_ids = await self._battle_ids(player_ids)
+        gates = await self.levels.gates_of(player_ids)
+        return {
+            pid: self._war_player(
+                zone_id, guilds.get(pid, _NO_GUILD), gates[pid], states[pid], scenes[pid], battle_ids[pid]
+            )
+            for pid in player_ids
+        }
+
+    def _war_player(
         self,
-        rec: _FeudState,
-        atk_guild_id: int,
-        def_guild_id: int,
-        atk_won: bool,
-        def_won: bool,
-        atk_merit: int,
-        def_merit: int,
+        zone_id: int,
+        guild: PlayerGuild,
+        level: LevelGate,
+        state: PlayerStateRow = PlayerStateRow(),
+        scene: PlayerScene = PlayerScene(),
+        battle_id: int = 0,
+    ) -> WarPlayer:
+        same_zone = self.store.merged_zones.same_zone
+        return WarPlayer(
+            guild_id=guild.guild_id,
+            same_zone=guild.guild_id != 0 and same_zone(guild.zone_id, zone_id),
+            level=level,
+            peace=bool(state.peace_mode),
+            open_challenge=bool(state.open_challenge),
+            protect_until_ms=state.protect_until_ms,
+            battle_id=battle_id,
+            scene=scene,
+            # 在别区串门的人站的是别区的灵脉，不是本区这一座。
+            leyline_id=LEYLINE_BY_SCENE.get(scene.scene_config_id, 0) if same_zone(scene.zone_id, zone_id) else 0,
+        )
+
+    async def _player_fight(self, roster: WarRoster, guild_id: int, zone_id: int, now_ms: int) -> _Fight:
+        """和真人打的一局按什么算。被点的人身上有本帮能接的追杀令就顺带结单，从哪个入口点的都一样。"""
+        target_id = roster.defenders[0]
+        bounty = (await self.repo.active_bounties_on((target_id,), now_ms)).get(target_id)
+        bounty_id, _, _ = field_target_bounty(bounty, self.repo.same_zones(zone_id), guild_id, now_ms)
+        if bounty_id:
+            battle_kind = BATTLE_KIND_BOUNTY_HUNT
+        elif not roster.on_site:
+            battle_kind = BATTLE_KIND_PANEL_PVP
+        else:
+            battle_kind = BATTLE_KIND_LEYLINE_PVP if roster.leyline_id else BATTLE_KIND_FIELD_ROAD
+        return _Fight(
+            battle_kind, roster.attackers, roster.defenders, roster.defender_guild_id, roster.leyline_id, bounty_id
+        )
+
+    async def _siege_fight(
+        self,
+        guild_id: int,
+        attackers: tuple[int, ...],
+        leylines: dict[int, LeylineRow],
+        leyline_id: int,
         now_ms: int,
-    ) -> bool:
-        if rec.status != FEUD_STATUS_ACTIVE:
-            return False
-        if atk_guild_id == rec.issuer_guild_id and def_guild_id == rec.target_guild_id:
-            if atk_won:
-                rec.issuer_wins += 1
-            elif def_won:
-                rec.target_wins += 1
-            rec.issuer_merit += atk_merit
-            rec.target_merit += def_merit
-        elif atk_guild_id == rec.target_guild_id and def_guild_id == rec.issuer_guild_id:
-            if atk_won:
-                rec.target_wins += 1
-            elif def_won:
-                rec.issuer_wins += 1
-            rec.target_merit += atk_merit
-            rec.issuer_merit += def_merit
-        finished = rec.ends_at_ms > 0 and now_ms >= rec.ends_at_ms
-        if finished:
-            rec.status = FEUD_STATUS_FINISHED
-            rec.winner_guild_id = resolve_feud_winner(
-                rec.issuer_guild_id,
-                rec.target_guild_id,
-                rec.issuer_wins,
-                rec.target_wins,
-                rec.issuer_merit,
-                rec.target_merit,
+        *,
+        avoid_own: bool,
+        opponent_guild_id: int,
+    ) -> _Fight:
+        gold_id, _ = gold_leyline_for(now_ms)
+        if opponent_guild_id:
+            # 约战直打只打对手占着的那座，打别家的不计入约战。他们没人挂牌、也没占着灵脉，就是「不在可挑战状态」。
+            leyline_id = next((row.leyline_id for row in leylines.values() if row.owner_guild_id == opponent_guild_id), 0)
+            if not leyline_id:
+                raise GuildWarRejectedError(ERR_GUILD_WAR_TARGET_OFFLINE)
+        leyline = leylines.get(leyline_id or gold_id)
+        if leyline is None:
+            raise GuildWarRejectedError(ERR_GUILD_WAR_LEYLINE_NOT_FOUND)
+        if leyline.owner_guild_id == guild_id:
+            if not avoid_own:
+                raise GuildWarRejectedError(ERR_GUILD_WAR_SAME_GUILD)
+            # 一键开战只求马上有架打：想打的那座是自家的就换一座，优先金脉。一个帮最多占一座，总换得到。
+            others = [row for row in leylines.values() if row.owner_guild_id != guild_id]
+            leyline = min(others, key=lambda row: row.leyline_id != gold_id)
+        garrison = await self._garrison_fighters(leyline.owner_guild_id, attackers) if leyline.owner_guild_id else ()
+        return _Fight(
+            BATTLE_KIND_GARRISON_SIEGE,
+            attackers,
+            defender_guild_id=leyline.owner_guild_id,
+            leyline_id=leyline.leyline_id,
+            garrison=garrison,
+            guardian_config_id=0 if garrison else LEYLINE_GUARDIAN_BATTLE_CONFIG_IDS[leyline.leyline_id],
+        )
+
+    async def _garrison_fighters(self, guild_id: int, attackers: Collection[int]) -> tuple[Message, ...]:
+        """按槽号取前几份守旗快照出战。解不开的跳过，由后面的槽位补上，那名成员重新登记即可。"""
+        fighters: list[Message] = []
+        for row in await self.repo.garrison_snapshots(guild_id):
+            if row.player_id in attackers:
+                continue
+            snapshot = self.protocol.message("BattlePlayerSnapshot")
+            with contextlib.suppress(DecodeError):
+                snapshot.ParseFromString(row.snapshot_payload)
+            if snapshot.player_id != row.player_id:
+                logger.error("guild war garrison snapshot unreadable guild=%d player=%d", guild_id, row.player_id)
+                continue
+            snapshot.team_index, snapshot.ai_controlled = 1, True
+            fighters.append(snapshot)
+            if len(fighters) == _GARRISON_FIGHTERS:
+                break
+        return tuple(fighters)
+
+    async def _siege_alert(
+        self, guild: GuildData, leyline: LeylineRow, defender_guild_id: int, battle_id: int, now_ms: int
+    ) -> None:
+        """有人在打灵脉主人时给他们全帮推踢馆警报，一座灵脉一分钟最多一次。"""
+        if not leyline.owner_guild_id or leyline.owner_guild_id != defender_guild_id:
+            return
+        try:
+            due = await self.repo.begin_siege_alert(
+                leyline.zone_id, leyline.leyline_id, defender_guild_id, _SIEGE_ALERT_COOLDOWN_MS, now_ms
             )
-        rec.updated_ms = now_ms
-        return finished
+            names = await self.store.get_guild_names((defender_guild_id,)) if due else {}
+        except Exception as exc:
+            # 局已经开了，警报发不出去不能让开战回失败。
+            logger.warning("guild war siege alert skipped battle_id=%d err=%s", battle_id, exc)
+            return
+        if due:
+            await self._alert(
+                ALERT_LEYLINE_UNDER_SIEGE,
+                guild_ids=(defender_guild_id,),
+                leyline_id=leyline.leyline_id,
+                scene_config_id=LEYLINE_SCENE_CONFIG_IDS[leyline.leyline_id],
+                attacker_guild_id=guild.guild_id,
+                attacker_guild_name=guild.name,
+                defender_guild_id=defender_guild_id,
+                defender_guild_name=names.get(defender_guild_id, ""),
+                banner_hp_percent=min(100, leyline.banner_hp * 100 // self.rule.leyline_max_banner_hp),
+                battle_id=battle_id,
+            )
+
+    # -- 领奖 ------------------------------------------------------------------------------------------
+
+    @_rpc("ClaimGuildWarMilestoneResponse")
+    async def claim_milestone(self, actor: RoleOriginal, request: Message) -> Message:
+        guild, zone_id = await self._my_guild(actor)
+        stone = self.milestones.get(request.milestone_id)
+        if stone is None:
+            raise GuildWarRejectedError(ERR_GUILD_WAR_MILESTONE_LOCKED)
+        payload = self._bundle(silver=stone.reward_silver, items=stone.reward_items)
+        op = await self.repo.claim_milestone(
+            actor,
+            guild.guild_id,
+            zone_id,
+            stone,
+            op_id=await self._new_id() if payload else 0,
+            payload=payload,
+            lease_until_ms=self._lease_until(),
+            now_ms=self.clock_ms(),
+        )
+        return self._msg(
+            "ClaimGuildWarMilestoneResponse",
+            milestone=self._milestone_view(stone, claimed=True),
+            asset_order_status=await self._deliver_now(op),
+        )
+
+    @_rpc("ClaimGuildWarDividendResponse")
+    async def claim_dividend(self, actor: RoleOriginal, _request: Message) -> Message:
+        guild, zone_id = await self._my_guild(actor)
+        claim = await self.repo.claim_dividend(
+            actor,
+            guild.guild_id,
+            zone_id,
+            op_id=await self._new_id(),
+            encode_shares=lambda shares: self._bundle(silver=shares * DIVIDEND_SILVER_PER_SHARE),
+            lease_until_ms=self._lease_until(),
+            now_ms=self.clock_ms(),
+        )
+        return self._msg(
+            "ClaimGuildWarDividendResponse",
+            claimed_count=claim.shares,
+            asset_order_status=await self._deliver_now(claim.op),
+            dividend=self._dividend_view(claim.state, claim.pool_count),
+        )
+
+    # -- 追杀令 ----------------------------------------------------------------------------------------
+
+    @_rpc("PostGuildWarBountyResponse")
+    async def post_bounty(self, actor: RoleOriginal, request: Message) -> Message:
+        """只能对近一天里打赢过本帮的人发：受害者本人随时可以，别人要长老以上；好友和同一个账号的角色不行。"""
+        guild, zone_id = await self._my_guild(actor)
+        me, target_id, now_ms = actor.player_id, request.target_player_id, self.clock_ms()
+        tier = bounty_tier_spec(self.rule, request.tier)
+        if target_id in (0, me) or tier is None:
+            raise GuildWarRejectedError(ERR_GUILD_WAR_BOUNTY_INVALID_TARGET)
+        target_guild = (await self.store.get_guilds_of_players((target_id,))).get(target_id, _NO_GUILD)
+        gates = await self.levels.gates_of((target_id,))
+        if tip_id := bounty_target_tip(self._war_player(zone_id, target_guild, gates[target_id]), guild.guild_id):
+            raise GuildWarRejectedError(tip_id)
+        battles = await self.repo.lost_battles(guild.guild_id, now_ms - BOUNTY_GRIEVANCE_WINDOW_MS)
+        beat_us, beat_me = bounty_grievance(lost_battles(battles, guild.guild_id), target_id, me)
+        if not beat_us or await self._are_friends(me, target_id):
+            raise GuildWarRejectedError(ERR_GUILD_WAR_BOUNTY_INVALID_TARGET)
+        bounty_id = await self._new_id()
+        bounty = BountyRow(
+            bounty_id=bounty_id,
+            zone_id=zone_id,
+            issuer_player_id=me,
+            issuer_guild_id=guild.guild_id,
+            target_player_id=target_id,
+            target_guild_id=target_guild.guild_id,
+            tier=request.tier,
+            escrow_silver=tier.pool_silver,
+            escrow_guild_funds=tier.cost_guild_funds,
+            public_board=int(request.public_board),
+            status=BOUNTY_STATUS_ESCROW_PENDING if tier.cost_silver else BOUNTY_STATUS_ACTIVE,
+            escrow_op_id=await self._new_id() if tier.cost_silver else 0,
+            created_at_ms=now_ms,
+            expires_at_ms=now_ms + self.rule.bounty_ttl_sec * 1000,
+            work_shard=bounty_id % WORK_SHARDS,
+        )
+        escrow = await self.repo.post_bounty(
+            actor,
+            bounty,
+            need_officer=not beat_me,
+            escrow_payload=self._bundle(silver=tier.cost_silver),
+            escrow_deadline_ms=now_ms + _ESCROW_DEADLINE_MS,
+            lease_until_ms=self._lease_until(),
+            now_ms=now_ms,
+        )
+        if escrow is not None:
+            await self._deliver_now(escrow)
+            # 当场扣款可能已经有结局：回包报库里此刻的状态，不然界面会一直停在「扣款确认中」。
+            try:
+                bounty = await self.repo.bounty(bounty_id) or bounty
+            except Exception as exc:
+                logger.warning("guild war bounty re-read failed bounty_id=%d err=%s", bounty_id, exc)
+        return self._msg("PostGuildWarBountyResponse", bounty=self._bounty_fields(bounty))
+
+    async def _are_friends(self, player_id: int, other_id: int) -> bool:
+        """问不到就不许发：当成「不是好友」，好友之间就能互挂追杀令对刷赏金。"""
+        try:
+            if self.friends is None:
+                raise RuntimeError("friend service is not configured")
+            return await self.friends.are_friends(player_id, other_id)
+        except Exception as exc:
+            logger.error(
+                "guild war bounty refused, friendship is unknown player=%d target=%d err=%r", player_id, other_id, exc
+            )
+            raise GuildWarRejectedError(ERR_GUILD_WAR_SERVICE_BUSY) from exc
+
+    @_rpc("TrackGuildWarBountyResponse")
+    async def track_bounty(self, actor: RoleOriginal, request: Message) -> Message:
+        """查追杀目标此刻在哪张图哪条线，同时给目标一声预警。"""
+        guild, zone_id = await self._my_guild(actor)
+        now_ms = self.clock_ms()
+        bounty = await self.repo.bounty(request.bounty_id)
+        if bounty is None or not bounty_huntable(bounty, self.repo.same_zones(zone_id), guild.guild_id, now_ms):
+            raise GuildWarRejectedError(ERR_GUILD_WAR_BOUNTY_NOT_FOUND)
+        scene = await self.world.player_scene(bounty.target_player_id, zone_id)  # 先查位置，查不到就不扣冷却
+        next_track_ms = await self.repo.mark_tracked(actor, zone_id, now_ms)
+        if scene.online and not scene.in_safe_zone:
+            await self._alert(
+                ALERT_PURSUER_ENTERED_MAP,
+                player_ids=(bounty.target_player_id,),
+                scene_config_id=scene.scene_config_id,
+                channel_no=scene.channel_no,
+                attacker_guild_id=guild.guild_id,
+                attacker_guild_name=guild.name,
+                bounty_id=bounty.bounty_id,
+                reward_silver=bounty.escrow_silver,
+            )
+        return self._msg(
+            "TrackGuildWarBountyResponse",
+            target_online=scene.online,
+            in_safe_zone=scene.in_safe_zone,
+            scene_config_id=scene.scene_config_id,
+            channel_no=scene.channel_no,
+            scene_id=0 if scene.in_safe_zone else scene.scene_id,
+            next_track_at_ms=next_track_ms,
+        )
+
+    # -- 战报与野外查看 ---------------------------------------------------------------------------------
+
+    @_rpc("GetGuildWarBattleResultResponse")
+    async def get_battle_result(self, actor: RoleOriginal, request: Message) -> Message:
+        """一局的结算页。参战者按名单定是哪一方；没参战的按所在帮，只看得到本帮入账的资金。"""
+        guild, _ = await self._my_guild(actor)
+        me, now_ms = actor.player_id, self.clock_ms()
+        row = await self.repo.battle(request.battle_id)
+        if row is None:
+            return self._msg("GetGuildWarBattleResultResponse", battle_id=request.battle_id)
+        summary = BattleSummary.decode(row.summary_payload)
+        # 「当前连胜」是查看者此刻的连胜，不是这一局刚结束时的。
+        state = (await self.repo.player_states((me,), row.zone_id, now_ms))[me]
+        gain = self._battle_gain(row, summary, me, guild.guild_id)
+        # 本帮输掉的局可以直接对赢方首人发追杀令，和仇敌录同一口径；他此刻在哪个帮、是不是好友，发布时再核。
+        lost = lost_battle(row, guild.guild_id)
+        candidate_id = lost.winner.lead_id if lost else 0
+        return self._msg(
+            "GetGuildWarBattleResultResponse",
+            settled=True,
+            battle_id=row.battle_id,
+            war_battle_kind=row.war_battle_kind,
+            outcome=row.outcome,
+            rounds=row.total_rounds,
+            streak_after=state.streak_count,
+            diminish_percent=row.diminish_percent,
+            leyline_id=row.leyline_id,
+            banner_hp_before=row.banner_hp_before,
+            banner_hp_after=row.banner_hp_after,
+            banner_shielded=bool(row.banner_shielded),
+            can_post_bounty=candidate_id != 0
+            and now_ms <= row.finished_at_ms + BOUNTY_GRIEVANCE_WINDOW_MS
+            and (me in lost.loser.player_ids or _is_officer(guild, me)),
+            bounty_candidate_player_id=candidate_id,
+            bounty_candidate_name=lost.winner.lead_name if lost else "",
+            gold_leyline_bonus=summary.gold_leyline,
+            rivalry_bonus=summary.rivalry_bonus,
+            feud_bonus=summary.feud_bonus,
+            **gain,
+        )
 
     @staticmethod
-    def _is_officer_or_leader(guild: GuildData, player_id: int) -> bool:
-        if guild.leader_id == player_id:
-            return True
-        member = guild.member(player_id)
-        return member is not None and role_rank(member.role) >= RANK_OFFICER
+    def _battle_gain(row: WarBattleRow, summary: BattleSummary, me: int, guild_id: int) -> dict[str, int]:
+        """查看者这一局实得的合计。额外奖励横幅只给胜方首人，数额也算进他的合计。"""
+        side_guild_id = _side_guild_of(row, summary, me, guild_id)
+        if side_guild_id == row.attacker_guild_id:
+            side_ids, won = summary.attacker_ids, row.outcome == BATTLE_OUTCOME_SIDE_A_WIN
+            base = (row.attacker_contribution, row.attacker_silver, row.attacker_merit)
+            funds = row.attacker_funds
+        elif side_guild_id and side_guild_id == row.defender_guild_id:
+            side_ids, won = summary.defender_ids, row.outcome == BATTLE_OUTCOME_SIDE_B_WIN
+            base = (row.defender_contribution, row.defender_silver, row.defender_merit)
+            funds = row.defender_funds
+        else:
+            return {}
+        if me not in side_ids:
+            return {"guild_funds_gain": funds}
+        contribution, silver, merit = (0, 0, 0) if me in summary.no_base_reward_ids else base
+        gain = {"guild_funds_gain": funds}
+        if won and me == side_ids[0]:
+            contribution += row.jackpot_contribution
+            silver += row.jackpot_silver
+            merit += row.jackpot_merit
+            gain["bounty_jackpot_contribution"] = row.jackpot_contribution
+            gain["bounty_jackpot_silver"] = row.jackpot_silver
+            gain["bounty_outcome_tag"] = row.bounty_outcome_tag
+        return gain | {"contribution_gain": contribution, "silver_gain": silver, "merit_gain": merit}
 
+    @_rpc("InspectFieldWarTargetsResponse")
+    async def inspect_field_targets(self, actor: RoleOriginal, request: Message) -> Message:
+        """野外点人面板：这些玩家的帮会、姿态、连胜，和此刻能不能打。"""
+        guild, zone_id = await self._my_guild(actor)
+        me, now_ms = actor.player_id, self.clock_ms()
+        ids = [
+            player_id
+            for player_id in dict.fromkeys(request.player_ids[:_FIELD_TARGET_LIMIT])
+            if player_id not in (0, me)
+        ]
+        states = await self.repo.player_states((me, *ids), zone_id, now_ms)
+        guilds = await self.store.get_guilds_of_players(ids)
+        # 没入帮的和同帮的本来就点不动，不问等级。
+        gates = await self.levels.gates_of(
+            [me, *(player_id for player_id, other in guilds.items() if other.guild_id != guild.guild_id)]
+        )
+        rivals = await self.repo.rivals(guild.guild_id, now_ms)
+        bounties = await self.repo.active_bounties_on(ids, now_ms)
+        names = await self._names(ids)
+        battle_ids = await self._battle_ids(ids)
+        zones, targets = self.repo.same_zones(zone_id), []
+        # 客户端问的就是身边的人，这里按「都在野外同一条分线上」判，不为按钮去读每个人的位置；真点下去时位置和队伍都会再核。
+        here = PlayerScene(online=True, scene_id=1)
+        my_guild = PlayerGuild(guild.guild_id, guild.name, zone_id)
+        myself = self._war_player(zone_id, my_guild, gates[me], states[me], here)
+        for player_id in ids:
+            state, owner = states[player_id], guilds.get(player_id, _NO_GUILD)
+            target = self._war_player(
+                zone_id, owner, gates.get(player_id, LevelGate.UNREAD), state, here, battle_ids[player_id]
+            )
+            # 只有发单帮看得到的追杀令，对别帮的人一律不显示。
+            bounty_id, reward_silver, tier = field_target_bounty(
+                bounties.get(player_id), zones, guild.guild_id, now_ms
+            )
+            targets.append(
+                self._msg(
+                    "FieldWarTargetBrief",
+                    player_id=player_id,
+                    player_name=names.get(player_id, ""),
+                    guild_id=owner.guild_id,
+                    guild_name=owner.name,
+                    peace_mode=bool(state.peace_mode),
+                    protect_until_ms=state.protect_until_ms,
+                    streak=state.streak_count,
+                    in_battle=bool(battle_ids[player_id]),
+                    battle_id=battle_ids[player_id],
+                    is_rival_guild=owner.guild_id in rivals,
+                    active_bounty_id=bounty_id,
+                    active_bounty_reward_silver=reward_silver,
+                    active_bounty_tier=tier,
+                    can_attack_now=not war_self_tip(myself)
+                    and not war_target_tip(TARGET_KIND_FIELD_PLAYER, myself, target, now_ms),
+                )
+            )
+        return self._msg("InspectFieldWarTargetsResponse", targets=targets)
+
+    # -- 约战与恩怨墙 -----------------------------------------------------------------------------------
+
+    @_rpc("IssueGuildWarFeudResponse")
     async def issue_feud(self, actor: RoleOriginal, request: Message) -> Message:
-        """567 IssueGuildWarFeud：帮主/长老向异帮下发 2 小时宿敌约战战书（15 分钟应战窗，24h 冷却）。"""
-        now_ms = self._now()
-        guild = await self.store.get_player_guild(actor.player_id)
-        if guild is None or guild.member(actor.player_id) is None:
-            return self.protocol.message(
-                "guildpb.IssueGuildWarFeudResponse",
-                error_message=self._tip(ERR_GUILD_NOT_IN_GUILD, "not in any guild"),
-            )
-        if not self._is_officer_or_leader(guild, actor.player_id):
-            return self.protocol.message(
-                "guildpb.IssueGuildWarFeudResponse",
-                error_message=self._tip(ERR_GUILD_RANK_TOO_LOW, "officer or leader required"),
-            )
-        target_guild_id = int(request.target_guild_id)
-        if target_guild_id <= 0 or target_guild_id == guild.guild_id:
-            return self.protocol.message(
-                "guildpb.IssueGuildWarFeudResponse",
-                error_message=self._tip(ERR_GUILD_WAR_FEUD_INVALID_TARGET, "invalid target guild"),
-            )
-        target_guild = await self.store.get_guild(target_guild_id)
-        if target_guild is None:
-            return self.protocol.message(
-                "guildpb.IssueGuildWarFeudResponse",
-                error_message=self._tip(ERR_GUILD_WAR_FEUD_INVALID_TARGET, "target guild not found"),
-            )
-        zone_id = self._guild_zone(guild)
-        async with self._lock:
-            a_live, a_fin = self._active_or_pending_feud_locked(guild.guild_id, now_ms)
-            if a_fin is not None:
-                self._emit_feud_alert_locked(ALERT_FEUD_ENDED, a_fin)
-            b_live, b_fin = self._active_or_pending_feud_locked(target_guild_id, now_ms)
-            if b_fin is not None:
-                self._emit_feud_alert_locked(ALERT_FEUD_ENDED, b_fin)
-            if a_live is not None or b_live is not None:
-                return self.protocol.message(
-                    "guildpb.IssueGuildWarFeudResponse",
-                    error_message=self._tip(ERR_GUILD_WAR_FEUD_ALREADY_ACTIVE, "guild already has pending or active feud"),
-                )
-            last_issued = self._last_feud_issued_at_locked(guild.guild_id)
-            if last_issued > 0 and now_ms < last_issued + FEUD_COOLDOWN_SEC * 1000:
-                return self.protocol.message(
-                    "guildpb.IssueGuildWarFeudResponse",
-                    error_message=self._tip(ERR_GUILD_WAR_FEUD_COOLDOWN, "feud issue cooldown active"),
-                )
-            self._next_feud_id += 1
-            rec = _FeudState(
-                feud_id=self._next_feud_id,
-                zone_id=zone_id,
-                issuer_guild_id=guild.guild_id,
-                issuer_guild_name=guild.name,
-                target_guild_id=target_guild.guild_id,
-                target_guild_name=target_guild.name,
-                status=FEUD_STATUS_PENDING,
-                created_at_ms=now_ms,
-                accept_deadline_ms=now_ms + FEUD_ACCEPT_WINDOW_SEC * 1000,
-                updated_ms=now_ms,
-            )
-            self._feuds[rec.feud_id] = rec
-            self._emit_feud_alert_locked(ALERT_FEUD_CHALLENGE, rec)
-            view = self._feud_view(rec)
-        return self.protocol.message(
-            "guildpb.IssueGuildWarFeudResponse",
-            feud=view,
+        guild, zone_id = await self._my_guild(actor)
+        _require_officer(guild, actor.player_id)
+        target_id, now_ms = request.target_guild_id, self.clock_ms()
+        target = await self.store.get_guild(target_id) if target_id not in (0, guild.guild_id) else None
+        # 别区的帮碰不上面，约了也打不成一场。
+        if target is None or not self.store.merged_zones.same_zone(target.zone_id, zone_id):
+            raise GuildWarRejectedError(ERR_GUILD_WAR_FEUD_INVALID_TARGET)
+        # 到期还没收官的约战先收官，不然它会一直占着位置。
+        for guild_id in (guild.guild_id, target_id):
+            _, ended_feud = await self.repo.current_feud(guild_id, now_ms)
+            await self.announce_feud_ended(ended_feud)
+        feud = FeudRow(
+            feud_id=await self._new_id(),
+            zone_id=zone_id,
+            issuer_guild_id=guild.guild_id,
+            issuer_guild_name=guild.name,
+            target_guild_id=target_id,
+            target_guild_name=target.name,
+            status=FEUD_STATUS_PENDING,
+            created_at_ms=now_ms,
+            accept_deadline_ms=now_ms + FEUD_ACCEPT_WINDOW_SEC * 1000,
+            updated_ms=now_ms,
+        )
+        await self.repo.issue_feud(actor, feud, now_ms)
+        await self._feud_alert(ALERT_FEUD_CHALLENGE, feud)
+        return self._msg(
+            "IssueGuildWarFeudResponse",
+            feud=self._row_view("GuildWarFeudView", feud),
             next_issue_at_ms=now_ms + FEUD_COOLDOWN_SEC * 1000,
         )
 
+    @_rpc("RespondGuildWarFeudResponse")
     async def respond_feud(self, actor: RoleOriginal, request: Message) -> Message:
-        """568 RespondGuildWarFeud：目标帮会管理应战/拒战，或发起方管理撤回待应答战书。"""
-        now_ms = self._now()
-        guild = await self.store.get_player_guild(actor.player_id)
-        if guild is None or guild.member(actor.player_id) is None:
-            return self.protocol.message(
-                "guildpb.RespondGuildWarFeudResponse",
-                error_message=self._tip(ERR_GUILD_NOT_IN_GUILD, "not in any guild"),
-            )
-        if not self._is_officer_or_leader(guild, actor.player_id):
-            return self.protocol.message(
-                "guildpb.RespondGuildWarFeudResponse",
-                error_message=self._tip(ERR_GUILD_RANK_TOO_LOW, "officer or leader required"),
-            )
-        feud_id = int(request.feud_id)
-        accept = bool(request.accept)
-        async with self._lock:
-            rec = self._feuds.get(feud_id)
-            if rec is None or rec.status != FEUD_STATUS_PENDING:
-                return self.protocol.message(
-                    "guildpb.RespondGuildWarFeudResponse",
-                    error_message=self._tip(ERR_GUILD_WAR_FEUD_NOT_FOUND, "feud not found or resolved"),
-                )
-            if rec.accept_deadline_ms > 0 and now_ms >= rec.accept_deadline_ms:
-                rec.status = FEUD_STATUS_EXPIRED
-                rec.updated_ms = now_ms
-                return self.protocol.message(
-                    "guildpb.RespondGuildWarFeudResponse",
-                    error_message=self._tip(ERR_GUILD_WAR_FEUD_NOT_FOUND, "feud expired"),
-                )
-            if accept:
-                if guild.guild_id != rec.target_guild_id:
-                    return self.protocol.message(
-                        "guildpb.RespondGuildWarFeudResponse",
-                        error_message=self._tip(ERR_GUILD_WAR_FEUD_NOT_FOUND, "only target guild can accept"),
-                    )
-                rec.status = FEUD_STATUS_ACTIVE
-                rec.started_at_ms = now_ms
-                rec.ends_at_ms = now_ms + FEUD_DURATION_SEC * 1000
-                rec.updated_ms = now_ms
-                self._emit_feud_alert_locked(ALERT_FEUD_STARTED, rec)
-            else:
-                if guild.guild_id not in (rec.target_guild_id, rec.issuer_guild_id):
-                    return self.protocol.message(
-                        "guildpb.RespondGuildWarFeudResponse",
-                        error_message=self._tip(ERR_GUILD_WAR_FEUD_NOT_FOUND, "not feud participant guild"),
-                    )
-                rec.status = FEUD_STATUS_DECLINED
-                rec.updated_ms = now_ms
-            view = self._feud_view(rec)
-        return self.protocol.message("guildpb.RespondGuildWarFeudResponse", feud=view)
+        guild, _ = await self._my_guild(actor)
+        _require_officer(guild, actor.player_id)
+        feud = await self.repo.respond_feud(
+            actor, request.feud_id, guild.guild_id, request.accept, self.clock_ms()
+        )
+        if feud.status == FEUD_STATUS_ACTIVE:
+            await self._feud_alert(ALERT_FEUD_STARTED, feud)
+        return self._msg("RespondGuildWarFeudResponse", feud=self._row_view("GuildWarFeudView", feud))
 
-    # -- 江湖恩怨·帮派生死状恩怨墙（547 GetGuildJianghuGrudgeWall）----------------------------------
+    @_rpc("GetGuildJianghuGrudgeWallResponse")
+    async def get_jianghu_grudge_wall(self, actor: RoleOriginal) -> Message:
+        guild, _ = await self._my_guild(actor)
+        rivals, records = await self.repo.jianghu_wall(guild.guild_id)
+        return self._msg(
+            "GetGuildJianghuGrudgeWallResponse",
+            guild_id=guild.guild_id,
+            rivals=[self._row_view("GuildJianghuRivalSummaryView", row) for row in rivals],
+            recent_records=[self._row_view("GuildJianghuGrudgeRecordView", row) for row in records],
+        )
+
+    # -- 结果入账 --------------------------------------------------------------------------------------
 
     async def record_jianghu_duel_result(self, event: Message) -> bool:
-        """幂等记入两帮纯同帮小队天墉生死状的帮派恩怨汇总与近 20 场恩怨战绩。"""
-        if event is None or int(getattr(event, "battle_id", 0)) == 0:
-            return False
-        if int(getattr(event, "match_mode", 0)) != MATCH_MODE_JIANGHU_DUEL:
-            return False
-        total_rounds = int(getattr(event, "total_rounds", 0))
-        outcome = int(getattr(event, "outcome", 0))
-        if total_rounds == 0 or outcome not in (BATTLE_OUTCOME_SIDE_A_WIN, BATTLE_OUTCOME_SIDE_B_WIN, BATTLE_OUTCOME_DRAW):
-            return False
-        if not event.HasField("jianghu_duel_context"):
-            return False
+        """把一局生死状记到两帮的恩怨墙上，各记各的视角。早已记过或与帮会无关的返回 False。"""
         duel = event.jianghu_duel_context
-        gid_a = int(duel.side_a_guild_id)
-        gid_b = int(duel.side_b_guild_id)
-        if gid_a <= 0 or gid_b <= 0 or gid_a == gid_b:
-            return False
-
-        if outcome == BATTLE_OUTCOME_SIDE_A_WIN:
-            out_a, out_b = 1, 2
-        elif outcome == BATTLE_OUTCOME_SIDE_B_WIN:
-            out_a, out_b = 2, 1
-        else:
-            out_a, out_b = 3, 3
-
-        battle_id = int(event.battle_id)
-        finished_ms = int(getattr(event, "finished_at_ms", 0)) or battle_id
-        writ_tier = int(duel.writ_tier)
-        team_size = int(duel.team_size)
-
-        sides = (
-            (gid_a, gid_b, str(duel.side_b_guild_name), out_a, str(duel.challenger_captain_name), str(duel.target_captain_name)),
-            (gid_b, gid_a, str(duel.side_a_guild_name), out_b, str(duel.target_captain_name), str(duel.challenger_captain_name)),
-        )
-        async with self._lock:
-            for gid, _, _, _, _, _ in sides:
-                if (gid, battle_id) in self._jianghu_seen:
-                    return False
-            for gid, rival_id, rival_name, out_for_guild, our_cap, rival_cap in sides:
-                self._jianghu_seen.add((gid, battle_id))
-                rivals_map = self._jianghu_rivals.setdefault(gid, {})
-                summary = rivals_map.get(rival_id)
-                if summary is None:
-                    summary = _GuildJianghuRivalSummary(rival_guild_id=rival_id, rival_guild_name=rival_name)
-                    rivals_map[rival_id] = summary
-                else:
-                    summary.rival_guild_name = rival_name
-                if out_for_guild == 1:
-                    summary.wins += 1
-                elif out_for_guild == 2:
-                    summary.losses += 1
-                else:
-                    summary.draws += 1
-                summary.last_battle_ms = max(summary.last_battle_ms, finished_ms)
-
-                recs = self._jianghu_records.setdefault(gid, [])
-                recs.append(
-                    _GuildJianghuGrudgeRec(
-                        battle_id=battle_id,
-                        rival_guild_id=rival_id,
-                        rival_guild_name=rival_name,
-                        outcome_for_guild=out_for_guild,
-                        writ_tier=writ_tier,
-                        team_size=team_size,
-                        total_rounds=total_rounds,
-                        our_captain_name=our_cap,
-                        rival_captain_name=rival_cap,
-                        finished_ms=finished_ms,
-                    )
-                )
-                recs.sort(key=lambda r: (r.finished_ms, r.battle_id), reverse=True)
-                if len(recs) > MAX_GUILD_JIANGHU_WALL_RECORDS:
-                    del recs[MAX_GUILD_JIANGHU_WALL_RECORDS:]
-        return True
-
-    async def get_jianghu_grudge_wall(self, actor: RoleOriginal) -> Message:
-        """547 GetGuildJianghuGrudgeWall：返回本帮生死状宿敌帮会汇总与最近 20 场战绩（仅本帮在册成员可读）。"""
-        guild = await self.store.get_player_guild(actor.player_id)
-        if guild is None or guild.member(actor.player_id) is None:
-            return self.protocol.message(
-                "guildpb.GetGuildJianghuGrudgeWallResponse",
-                error_message=self._tip(ERR_GUILD_NOT_IN_GUILD, "not in any guild"),
-            )
-        gid = guild.guild_id
-        async with self._lock:
-            rivals = sorted(
-                self._jianghu_rivals.get(gid, {}).values(),
-                key=lambda s: (s.last_battle_ms, s.rival_guild_id),
-                reverse=True,
-            )[:MAX_GUILD_JIANGHU_WALL_RECORDS]
-            records = list(self._jianghu_records.get(gid, ()))[:MAX_GUILD_JIANGHU_WALL_RECORDS]
-
-        resp = self.protocol.message("guildpb.GetGuildJianghuGrudgeWallResponse", guild_id=gid)
-        for s in rivals:
-            resp.rivals.add(
-                rival_guild_id=s.rival_guild_id,
-                rival_guild_name=s.rival_guild_name,
-                wins=s.wins,
-                losses=s.losses,
-                draws=s.draws,
-                last_battle_ms=s.last_battle_ms,
-            )
-        for r in records:
-            resp.recent_records.add(
-                battle_id=r.battle_id,
-                rival_guild_id=r.rival_guild_id,
-                rival_guild_name=r.rival_guild_name,
-                outcome_for_guild=r.outcome_for_guild,
-                writ_tier=r.writ_tier,
-                team_size=r.team_size,
-                total_rounds=r.total_rounds,
-                our_captain_name=r.our_captain_name,
-                rival_captain_name=r.rival_captain_name,
-                finished_ms=r.finished_ms,
-            )
-        return resp
-
-    # -- 帮战入账分流、追杀令到期退本、终态清理与待入账转换（r2-gw#2 / #5 / #6 / #7）-----------
-
-    def _encode_silver_bundle(self, silver: int) -> bytes:
-        bundle = self.protocol.message("AssetBundle")
-        bundle.currencies.add(currency_type=0, amount=int(silver))
-        return bundle.SerializeToString()
-
-    async def credit_war_asset(
-        self,
-        *,
-        player_id: int,
-        guild_id: int,
-        silver: int,
-        kind: int = OP_KIND_WAR_REWARD,
-        tx_type: int = TX_GUILD_WAR_REWARD,
-        ref_id: int = 0,
-        period_key: int = 0,
-        source_id: int = 0,
-        now_ms: int | None = None,
-        op_id: int | None = None,
-    ) -> tuple[object | None, WarCreditOwed | None, int]:
-        """将单笔帮战银两奖励/退本经 GUILD_CREDIT 分流落库（满窗或护栏冻结转入 guild_war_credit_owed，墓碑放弃）。"""
-        if player_id <= 0 or silver <= 0:
-            return None, None, CreditFenceVerdict.OPEN
-        credit_fn = getattr(self.store, "credit_or_owe_war_op", None)
-        if not callable(credit_fn):
-            return None, None, CreditFenceVerdict.OPEN
-        ts = self._now() if now_ms is None else int(now_ms)
-        minted_op_id = int(op_id) if op_id else int(await self.store._op_ids())
-        rec = WarCreditOwed(
-            player_id=player_id,
-            op_id=minted_op_id,
-            guild_id=guild_id,
-            kind=kind,
-            tx_type=tx_type,
-            ref_id=ref_id,
-            period_key=period_key,
-            payload=self._encode_silver_bundle(silver),
-            source_id=source_id,
-            created_ms=ts,
-        )
-        op_row, owed_row, verdict = await credit_fn(rec, ts)
-        if owed_row is not None:
-            logger.info(
-                "Guild war credit op %d of player %d deferred to guild_war_credit_owed (source=%d verdict=%d)",
-                owed_row.op_id, owed_row.player_id, source_id, verdict,
-            )
-        elif verdict == CreditFenceVerdict.REMOVED:
-            logger.error(
-                "Guild war credit for removed player %d abandoned (source=%d op_id=%d)",
-                player_id, source_id, minted_op_id,
-            )
-        return op_row, owed_row, verdict
-
-    async def expire_due_bounties(self, now_ms: int | None = None, *, limit: int = 200) -> dict[str, int]:
-        """r2-gw#2：到期 ACTIVE 追杀令原路退本（公费退帮会资金；银两档经 GUILD_CREDIT 分流退发布者）。"""
-        ts = self._now() if now_ms is None else int(now_ms)
-        due: list[_BountyState] = []
-        async with self._lock:
-            candidates = [
-                b for b in self._bounties.values()
-                if b.status == BOUNTY_STATUS_ACTIVE and b.expires_at_ms <= ts
-            ]
-            candidates.sort(key=lambda b: (b.expires_at_ms, b.bounty_id))
-            for b in candidates[:max(0, limit)]:
-                b.status = BOUNTY_STATUS_EXPIRED
-                b.resolved_at_ms = ts
-                due.append(b)
-
-        stats = {
-            "expired": 0,
-            "funds_refunded": 0,
-            "ops_created": 0,
-            "owed_count": 0,
-            "abandoned_count": 0,
+        guild_a, guild_b = duel.side_a_guild_id, duel.side_b_guild_id
+        mirrored = {
+            BATTLE_OUTCOME_SIDE_A_WIN: BATTLE_OUTCOME_SIDE_B_WIN,
+            BATTLE_OUTCOME_SIDE_B_WIN: BATTLE_OUTCOME_SIDE_A_WIN,
+            BATTLE_OUTCOME_DRAW: BATTLE_OUTCOME_DRAW,
         }
-        for b in due:
-            stats["expired"] += 1
-            silver, funds = bounty_expiry_refund(b)
-            if funds > 0:
-                await self._credit_guild_funds(b.issuer_guild_id, funds)
-                stats["funds_refunded"] += funds
-            if silver > 0:
-                op_row, owed_row, verdict = await self.credit_war_asset(
-                    player_id=b.issuer_player_id,
-                    guild_id=b.issuer_guild_id,
-                    silver=silver,
-                    kind=OP_KIND_BOUNTY_PAYOUT,
-                    tx_type=TX_GUILD_BOUNTY_PAYOUT,
-                    ref_id=b.tier,
-                    source_id=b.bounty_id,
-                    now_ms=ts,
-                )
-                if op_row is not None:
-                    stats["ops_created"] += 1
-                elif owed_row is not None:
-                    stats["owed_count"] += 1
-                elif verdict == CreditFenceVerdict.REMOVED:
-                    stats["abandoned_count"] += 1
-        return stats
+        if (
+            event.match_mode != MATCH_MODE_JIANGHU_DUEL
+            or not event.battle_id
+            or not event.total_rounds
+            or event.outcome not in mirrored
+            or 0 in (guild_a, guild_b)
+            or guild_a == guild_b
+        ):
+            return False
+        common = {
+            "battle_id": event.battle_id,
+            "writ_tier": duel.writ_tier,
+            "team_size": duel.team_size,
+            "total_rounds": event.total_rounds,
+            "finished_ms": event.finished_at_ms or self.clock_ms(),
+        }
+        side_a = JianghuRecordRow(
+            guild_id=guild_a,
+            rival_guild_id=guild_b,
+            rival_guild_name=duel.side_b_guild_name,
+            outcome_for_guild=event.outcome,
+            our_captain_name=duel.challenger_captain_name,
+            rival_captain_name=duel.target_captain_name,
+            **common,
+        )
+        side_b = JianghuRecordRow(
+            guild_id=guild_b,
+            rival_guild_id=guild_a,
+            rival_guild_name=duel.side_a_guild_name,
+            outcome_for_guild=mirrored[event.outcome],
+            our_captain_name=duel.target_captain_name,
+            rival_captain_name=duel.challenger_captain_name,
+            **common,
+        )
+        return await self.repo.record_jianghu_duel((side_a, side_b), self.clock_ms())
 
-    async def purge_terminal_bounties(
-        self,
-        now_ms: int | None = None,
-        *,
-        retention_ms: int = WAR_BOUNTY_TERMINAL_RETENTION_MS,
-        limit: int = 200,
-    ) -> int:
-        """r2-gw#7：按保留期批量清理终态追杀令（永不删除 ESCROW_PENDING / ACTIVE）。"""
-        ts = self._now() if now_ms is None else int(now_ms)
-        if limit <= 0 or ts <= retention_ms:
-            return 0
-        cutoff = ts - retention_ms
-        async with self._lock:
-            victim_ids = [
-                b.bounty_id
-                for b in self._bounties.values()
-                if b.status in _TERMINAL_BOUNTY_STATUSES and b.expires_at_ms < cutoff
-            ][:limit]
-            for bid in victim_ids:
-                self._bounties.pop(bid, None)
-        if victim_ids:
-            logger.info("Purged %d terminal bounties expired before %d", len(victim_ids), cutoff)
-        return len(victim_ids)
+    async def settle_battle_result(self, event: Message) -> WarSettlement | None:
+        """结算一局帮战并播报。抛异常表示什么都没提交，由调用方隔一会儿重投；早已结算过的返回 None。"""
+        facts = WarBattleFacts.from_event(event, self.clock_ms())
+        if facts is None:
+            return None
+        names = await self._names(facts.player_ids)
+        settled = await settle_war_battle(
+            self.repo,
+            facts,
+            player_names=names,
+            encode_silver=lambda silver: self._bundle(silver=silver),
+            lease_until_ms=self._lease_until(),
+        )
+        if settled is None:
+            return None
+        # 没有人拿着这次的回包，到账由终结推送告诉收款人。
+        for op in settled.asset_ops:
+            await self._deliver(op)
+        await self._announce(settled, names)
+        return settled
+
+    async def _announce(self, settled: WarSettlement, names: Mapping[int, str]) -> None:
+        facts, plan = settled.facts, settled.plan
+        attacker, defender = facts.attacker, facts.defender
+
+        def guild(prefix: str, guild_id: int) -> dict[str, object]:
+            return {f"{prefix}_guild_id": guild_id, f"{prefix}_guild_name": plan.guild_names.get(guild_id, "")}
+
+        def player(prefix: str, player_id: int) -> dict[str, object]:
+            return {f"{prefix}_player_id": player_id, f"{prefix}_name": names.get(player_id, "")}
+
+        streak, jackpot_silver = streak_alert(
+            settled.new_winner_streak, plan.ended_streak, plan.streak_bonus.silver
+        )
+        if streak:
+            winner, loser = (attacker, defender) if attacker.won else (defender, attacker)
+            await self._alert(
+                ALERT_STREAK_BOUNTY,
+                guild_ids=(winner.guild_id, loser.guild_id),
+                **guild("attacker", winner.guild_id),
+                **guild("defender", loser.guild_id),
+                **player("actor", winner.lead_id),
+                **player("target", loser.lead_id),
+                battle_id=facts.battle_id,
+                reward_silver=jackpot_silver,
+                streak_count=streak,
+            )
+        banner = plan.banner
+        if banner is not None and banner.owner_after != banner.owner_before:
+            await self._alert(
+                ALERT_LEYLINE_CAPTURED if banner.captured_by_winner else ALERT_LEYLINE_RETURNED_UNOWNED,
+                guild_ids=(attacker.guild_id, banner.owner_before),
+                leyline_id=facts.leyline_id,
+                scene_config_id=LEYLINE_SCENE_CONFIG_IDS.get(facts.leyline_id, 0),
+                **guild("attacker", attacker.guild_id),
+                **guild("defender", banner.owner_before),
+                battle_id=facts.battle_id,
+            )
+        bounty = settled.resolution.after
+        if bounty is not None:
+            still_hunted = bounty.status == BOUNTY_STATUS_ACTIVE
+            await self._alert(
+                ALERT_BOUNTY_COUNTER_KILL if still_hunted else ALERT_BOUNTY_RESOLVED,
+                guild_ids=(bounty.issuer_guild_id, attacker.guild_id, defender.guild_id),
+                **guild("attacker", attacker.guild_id),
+                **guild("defender", defender.guild_id),
+                **player("actor", attacker.lead_id),
+                **player("target", defender.lead_id),
+                bounty_id=bounty.bounty_id,
+                battle_id=facts.battle_id,
+                bounty_status=bounty.status,
+                counter_kills=bounty.counter_kills,
+                counter_kill_tear=self.rule.bounty_counter_kill_tear,
+                reward_silver=settled.resolution.escrow_share_silver,
+            )
+        for side in (attacker, defender):
+            if not side.player_ids:
+                continue
+            try:
+                await self.notifier.notify(_CHANGE_WAR_UPDATED, side.guild_id, 0, 0, side.player_ids)
+            except Exception as exc:
+                logger.warning("guild war update push failed battle_id=%d err=%s", facts.battle_id, exc)
+
+    # -- 后台轮次 --------------------------------------------------------------------------------------
+
+    async def run(self, *, stop_event: asyncio.Event | None = None) -> None:
+        """每 10 秒转一批待入账的奖励；每分钟给灵脉结分红、给到期的追杀令收尾，并清掉过了保留期的行。"""
+        stop = stop_event or asyncio.Event()
+        cursor, rounds = WarCreditOwedCursor(), 0
+        while not stop.is_set():
+            try:
+                cursor, _ = await self.convert_war_credit_owed_round(cursor)
+            except Exception:
+                logger.exception("guild war owed credit round failed")
+            if rounds % _ROUNDS_PER_MAINTENANCE == 0:
+                for step in (self.settle_due_dividends, self.expire_due_bounties, self.purge_expired_rows):
+                    try:
+                        await step()
+                    except Exception:
+                        logger.exception("guild war maintenance failed step=%s", step.__name__)
+            rounds += 1
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(stop.wait(), _ROUND_INTERVAL_SEC)
+
+    async def settle_due_dividends(self) -> None:
+        """给守满整小时的灵脉结分红。每个副本都跑；没结成的时钟没动，下一轮哪个副本都能补上。"""
+        now_ms = self.clock_ms()
+        for leyline in await self.repo.due_dividend_leylines(now_ms, _DIVIDEND_PAGE):
+            try:
+                await self.repo.settle_dividend(leyline, now_ms)
+            except Exception:
+                logger.exception(
+                    "guild war dividend settlement failed zone_id=%d leyline_id=%d", leyline.zone_id, leyline.leyline_id
+                )
+
+    async def expire_due_bounties(self) -> int:
+        """给过期满 15 分钟的追杀令收尾，把托管的银两或帮会资金退回发单方；返回收掉的张数。"""
+        now_ms, closed = self.clock_ms(), 0
+        due = await self.repo.due_bounties(now_ms - _BOUNTY_EXPIRY_GRACE_MS, self._expiry_cursor, _EXPIRY_PAGE)
+        for bounty in due:
+            silver, _ = bounty_expiry_refund(bounty)
+            # 发不出号就停在这一张之前，下一轮从它接着来。
+            op_id = await self._new_id() if silver else 0
+            self._expiry_cursor = (bounty.expires_at_ms, bounty.bounty_id)
+            try:
+                expiry = await self.repo.expire_bounty(bounty, op_id, self._bundle(silver=silver), now_ms)
+            except Exception:
+                logger.exception("guild war bounty expiry failed bounty_id=%d", bounty.bounty_id)
+                continue
+            if expiry is None:
+                continue
+            closed += 1
+            if expiry.abandoned:
+                logger.error(
+                    "guild war bounty refund abandoned, issuer is gone bounty_id=%d issuer=%d guild=%d",
+                    bounty.bounty_id, bounty.issuer_player_id, bounty.issuer_guild_id,
+                )
+            if expiry.refund_op is not None:
+                await self._deliver(expiry.refund_op)
+        if len(due) < _EXPIRY_PAGE:
+            self._expiry_cursor = (0, 0)
+        return closed
+
+    async def purge_expired_rows(self) -> None:
+        now_ms = self.clock_ms()
+        await self.repo.purge_terminal_bounties(now_ms - WAR_BOUNTY_TERMINAL_RETENTION_MS, _PURGE_LIMIT)
+        await self.repo.purge_settled_rows(now_ms, _PURGE_LIMIT)
 
     async def convert_war_credit_owed_round(
         self,
@@ -3224,61 +1540,173 @@ class GuildWarManager:
         page_size: int = 64,
         max_rows: int = 256,
     ) -> tuple[WarCreditOwedCursor, WarCreditOwedStats]:
-        """r2-gw#5 / #6：按游标翻页将 guild_war_credit_owed 转换为 GUILD_CREDIT 资产指令。"""
-        next_cursor = after
-        stats = WarCreditOwedStats()
-        list_fn = getattr(self.store, "list_war_credit_owed", None)
-        convert_fn = getattr(self.store, "convert_war_credit_owed", None)
-        if not callable(list_fn) or not callable(convert_fn):
-            return next_cursor, stats
-        ts = self._now() if now_ms is None else int(now_ms)
-        waiting: set[int] = set()
+        """把当时收不了的奖励转成资产指令，从 `after` 接着翻页；返回下一轮的起点和这一轮的统计。"""
+        now_ms = self.clock_ms() if now_ms is None else now_ms
+        cursor, stats = after, WarCreditOwedStats()
+        waiting: set[int] = set()  # 这一轮已知还收不了的人，跳过他后面的行
         while stats.scanned < max_rows:
-            page = await list_fn(next_cursor, page_size)
+            page = await self.store.list_war_credit_owed(cursor, page_size)
             for owed in page:
                 stats.scanned += 1
-                if owed.player_id not in waiting:
-                    try:
-                        status, _ = await convert_fn(owed, ts)
-                    except Exception:
-                        stats.failed += 1
-                        logger.error(
-                            "Convert owed war credit failed op_id=%d player_id=%d",
-                            owed.op_id, owed.player_id, exc_info=True,
-                        )
-                    else:
-                        if status == WarOwedConvertStatus.CONVERTED:
-                            stats.converted += 1
-                        elif status == WarOwedConvertStatus.STILL_FULL:
-                            stats.still_full += 1
-                            waiting.add(owed.player_id)
-                        elif status == WarOwedConvertStatus.FROZEN:
-                            stats.frozen += 1
-                            waiting.add(owed.player_id)
-                        elif status == WarOwedConvertStatus.ABANDONED:
-                            stats.abandoned += 1
-                            logger.error(
-                                "Owed war credit op_id=%d source=%d abandoned: player %d removed",
-                                owed.op_id, owed.source_id, owed.player_id,
-                            )
-                        elif status == WarOwedConvertStatus.GONE:
-                            stats.gone += 1
-                next_cursor = owed.cursor()
+                cursor = owed.cursor()
+                if owed.player_id in waiting:
+                    continue
+                try:
+                    status, _ = await self.store.convert_war_credit_owed(owed, now_ms)
+                except Exception:
+                    stats.failed += 1
+                    logger.exception("guild war owed credit conversion failed op_id=%d", owed.op_id)
+                    continue
+                if status == WarOwedConvertStatus.CONVERTED:
+                    stats.converted += 1
+                elif status == WarOwedConvertStatus.STILL_FULL:
+                    stats.still_full += 1
+                    waiting.add(owed.player_id)
+                elif status == WarOwedConvertStatus.FROZEN:
+                    stats.frozen += 1
+                    waiting.add(owed.player_id)
+                elif status == WarOwedConvertStatus.ABANDONED:
+                    stats.abandoned += 1
+                    logger.error(
+                        "guild war owed credit abandoned, player removed op_id=%d source_id=%d player=%d",
+                        owed.op_id, owed.source_id, owed.player_id,
+                    )
+                else:
+                    stats.gone += 1
             if len(page) < page_size:
-                next_cursor = WarCreditOwedCursor()
+                cursor = WarCreditOwedCursor()
                 break
-        await self.report_war_credit_owed_backlog()
-        return next_cursor, stats
+        return cursor, stats
 
-    async def report_war_credit_owed_backlog(self, *, limit: int = 10_000) -> int:
-        """上报帮战待入账积压行数（对齐 Go reportWarCreditOwedBacklog）；读失败只记日志并保留上一轮值。"""
-        count_fn = getattr(self.store, "count_war_credit_owed", None)
-        if not callable(count_fn):
-            return self.war_credit_owed_backlog
+    # -- 公用 ------------------------------------------------------------------------------------------
+
+    def _msg(self, name: str, **fields_) -> Message:
+        return self.protocol.message("guildpb." + name, **fields_)
+
+    def _row_view(self, name: str, row) -> Message:
+        """行里和视图同名的列原样搬过去。"""
+        view = self._msg(name)
+        for column in fields(row):
+            if column.name in view.DESCRIPTOR.fields_by_name:
+                setattr(view, column.name, getattr(row, column.name))
+        return view
+
+    async def _my_guild(self, actor: RoleOriginal) -> tuple[GuildData, int]:
+        """本人所在的帮，和它的帮战归属区；没入帮直接拒绝。"""
+        guild = await self.store.get_player_guild(actor.player_id)
+        if guild is None:
+            raise GuildNotInGuildError()
+        return guild, self.store.merged_zones.final_zone(guild.zone_id)
+
+    async def _new_id(self) -> int:
         try:
-            n = int(await count_fn(limit))
+            return await self.store.allocate_op_id()
         except Exception as exc:
-            logger.error("Count owed war credits failed, backlog gauge not updated: %s", exc)
-            return self.war_credit_owed_backlog
-        self.war_credit_owed_backlog = n
-        return n
+            raise GuildIdGenUnavailableError(f"guild war id allocation failed: {exc}") from exc
+
+    def _lease_until(self) -> int:
+        return self.clock_ms() + self.asset_op_lease_ms
+
+    def _bundle(self, *, silver: int = 0, items: Iterable[tuple[int, int]] = ()) -> bytes:
+        """资产指令的内容；没有银两也没有物品时是空串。"""
+        bundle = self.protocol.message("AssetBundle")
+        if silver:
+            bundle.currencies.add(currency_type=0, amount=silver)
+        for config_id, count in items:
+            bundle.items.add(config_id=config_id, count=count)
+        return bundle.SerializeToString(deterministic=True)
+
+    async def _deliver(self, op: AssetOpRow) -> None:
+        """指令提交之后当场投一次；投不成只记日志，后台循环会接着投。"""
+        if self.asset_loop is None:
+            return
+        try:
+            await self.asset_loop.process_one(self.store.op_to_pending(op))
+        except Exception as exc:
+            logger.warning("guild war asset delivery failed op_id=%d kind=%d err=%s", op.op_id, op.kind, exc)
+
+    async def _deliver_now(self, op: AssetOpRow | None) -> int:
+        """玩家请求里的当场投递，返回回包要报的订单状态；没有东西要进背包时就是已到账。"""
+        if op is None:
+            return ORDER_STATUS_APPLIED
+        with sync_delivery():
+            await self._deliver(op)
+        try:
+            op = await self.store.get_asset_op(op.op_id, op.player_id) or op
+        except Exception as exc:
+            logger.warning("guild war asset op re-read failed op_id=%d err=%s", op.op_id, exc)
+        return order_status_view(op.status, op.last_reason, op.reason_tip_id)[0]
+
+    async def _names(self, player_ids: Iterable[int]) -> dict[int, str]:
+        return await self.player_names.batch_get_names(sorted({player_id for player_id in player_ids if player_id}))
+
+    async def _battle_ids(self, player_ids: Iterable[int]) -> dict[int, int]:
+        ids = tuple(set(player_ids))
+        return dict(zip(ids, await asyncio.gather(*map(self.world.battle_id_of, ids)), strict=True))
+
+    async def _scenes(self, player_ids: Iterable[int], zone_id: int) -> dict[int, PlayerScene]:
+        ids = tuple(set(player_ids))
+        found = await asyncio.gather(*(self.world.player_scene(player_id, zone_id) for player_id in ids))
+        return dict(zip(ids, found, strict=True))
+
+    async def announce_feud_ended(self, feud: FeudRow | None) -> None:
+        """告诉两帮约战收官了。只有把它写成终局的那一次操作知道，谁写的谁播，漏了就再没有人播。"""
+        if feud is not None:
+            await self._feud_alert(ALERT_FEUD_ENDED, feud)
+
+    async def _feud_alert(self, kind: int, feud: FeudRow) -> None:
+        """战书只告诉被约的帮，开始和收官两帮都告诉。"""
+        await self._alert(
+            kind,
+            guild_ids=(feud.target_guild_id,)
+            if kind == ALERT_FEUD_CHALLENGE
+            else (feud.issuer_guild_id, feud.target_guild_id),
+            attacker_guild_id=feud.issuer_guild_id,
+            attacker_guild_name=feud.issuer_guild_name,
+            defender_guild_id=feud.target_guild_id,
+            defender_guild_name=feud.target_guild_name,
+            feud_id=feud.feud_id,
+            issuer_wins=feud.issuer_wins,
+            target_wins=feud.target_wins,
+        )
+
+    async def _alert(
+        self, kind: int, *, guild_ids: Iterable[int] = (), player_ids: Iterable[int] = (), **alert_fields
+    ) -> None:
+        """给这些帮的全体成员和这些玩家推一条帮战警报。推不出去只记日志，不影响已经做完的事。"""
+        try:
+            recipients = set(player_ids)
+            for guild_id in set(guild_ids) - {0}:
+                guild = await self.store.get_guild(guild_id)
+                if guild is not None:
+                    recipients.update(member.player_id for member in guild.members)
+            if recipients:
+                await self.notifier.notify_war_alert(
+                    self._msg("GuildWarAlertS2C", kind=kind, **alert_fields), sorted(recipients)
+                )
+        except Exception as exc:
+            logger.warning("guild war alert push failed kind=%d err=%s", kind, exc)
+
+
+def _side_guild_of(row: WarBattleRow, summary: BattleSummary, player_id: int, guild_id: int) -> int:
+    """查看者算哪一方的帮：参战者按名单，没参战的按他现在所在的帮。"""
+    if player_id in summary.attacker_ids:
+        return row.attacker_guild_id
+    if player_id in summary.defender_ids:
+        return row.defender_guild_id
+    return guild_id
+
+
+def _ready_at(last_ms: int, cooldown_sec: int) -> int:
+    """冷却结束的时刻；从没用过就是 0。"""
+    return last_ms + cooldown_sec * 1000 if last_ms else 0
+
+
+def _is_officer(guild: GuildData, player_id: int) -> bool:
+    member = guild.member(player_id)
+    return member is not None and role_rank(member.role) >= RANK_OFFICER
+
+
+def _require_officer(guild: GuildData, player_id: int) -> None:
+    if not _is_officer(guild, player_id):
+        raise GuildRankTooLowError()

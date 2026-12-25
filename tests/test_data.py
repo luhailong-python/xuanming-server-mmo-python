@@ -266,6 +266,58 @@ def test_remote_claim_accepts_empty_current_row_and_rejects_retired_layout(kind)
     asyncio.run(exercise())
 
 
+def test_claim_voids_saves_that_were_sent_but_never_confirmed():
+    """没有回音的空行释放、重试才拿到「被拒」的存盘之后仍可能落库：下一次认领带上它的序号，让存档节点把写权行抬过去。"""
+
+    async def exercise():
+        protocol = Protocol()
+        floors, answers = [], []
+        row_seq = 100
+
+        async def call(path, body):
+            nonlocal row_seq
+            method = path.rsplit("/", 1)[1]
+            request = protocol.parse(f"playerstore.{method}Request", body)
+            if method == "LoadAndClaim":
+                floors.append(request.save_seq_floor)
+                row_seq = max(row_seq, request.save_seq_floor)
+                return protocol.message(
+                    "playerstore.LoadAndClaimResponse", result=1, owner_epoch=9,
+                    storage_id=12, save_seq=row_seq, schema_gen=1,
+                ).SerializeToString()
+            answer = answers.pop(0)
+            if answer is None:
+                raise OSError("lost reply")
+            if answer == 1:
+                row_seq = request.save_seq
+            return protocol.message(
+                "playerstore.SavePlayerResponse", result=answer, row_save_seq=row_seq,
+            ).SerializeToString()
+
+        store = DataServicePlayerStore(protocol, call, b"scene-key" * 4)
+        answers[:] = [None]
+        assert not await store.release_detached(42, b"scene", 9)
+        snapshot = await store.load_and_claim(42, b"scene", 9)
+        assert floors[0] > 100 and snapshot.save_seq == floors[0]
+
+        # 写权行已经抬过去，记录就清了；正常提交的存盘也不留记录，序号照旧往上走。
+        answers[:] = [1]
+        saved = await store.commit(snapshot, {PlayerRowKind.WALLET: b"new"})
+        assert saved.save_seq > floors[0]
+        await store.load_and_claim(42, b"scene", 9)
+        assert floors[1] == 0
+
+        # 第一次发送没有回音、重试被拒：两次用的是同一个序号，早的那次还可能落库。
+        snapshot = await store.load_and_claim(42, b"scene", 9)
+        answers[:] = [None, 4]
+        with pytest.raises(StoreRejected):
+            await store.commit(snapshot, {PlayerRowKind.WALLET: b"late"})
+        await store.load_and_claim(42, b"scene", 9)
+        assert floors[2] == 0 and floors[3] > saved.save_seq
+
+    asyncio.run(exercise())
+
+
 def test_detached_release_checks_existing_holder_and_uses_empty_remote_request(tmp_path):
     import sqlite3
 

@@ -162,7 +162,9 @@ def test_season_v3_all_four_resonances_and_settlement_summary():
     _submit(eng_m, 201, _cmd(protocol, _ACTION_DEFEND))
     r_m = eng_m.resolve()
     debuff_remain = next((b.remain_rounds for b in eng_m.actors[201].buffs if b.buff_table_id == 150021), 0)
-    assert debuff_remain == 3
+    # 减防被共鸣多延长 1 回合；tick_on_apply 的减益在施放当回合末已经走了一拍。
+    debuff = tables.buffs[150021]
+    assert debuff_remain == debuff.config_duration_rounds + 1 - int(debuff.tick_on_apply)
     assert any(
         ev.event_type == _EVENT_ARTIFACT
         and ev.season_seal_id == 102

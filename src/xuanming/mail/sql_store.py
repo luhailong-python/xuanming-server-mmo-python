@@ -10,10 +10,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-import re
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from pathlib import Path
 from typing import TypeVar
 
 import aiomysql
@@ -21,6 +19,7 @@ import pymysql
 from google.protobuf.message import Message
 
 from .. import portal_sql
+from ..data.id_segments import work_shard, work_shard_filter
 from ..protocol import Protocol
 from .errors import (
     MailError,
@@ -36,6 +35,7 @@ from .model import (
     MailCampaignRow,
     MailCampaignShardRow,
     MailLimits,
+    MailRequestReceiptRow,
     MailRow,
     MailStateRow,
     OP_PENDING,
@@ -43,6 +43,7 @@ from .model import (
     valid_role_fence_state,
 )
 from .store import (
+    PURGE_BATCH_STATEMENTS,
     GuildDirectory,
     MailStoreCore,
     RoleFenceDirectory,
@@ -52,7 +53,6 @@ from .store import (
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_FILE = Path(__file__).resolve().parents[3] / "config" / "mail_schema.sql"
 DB_NOW_MS = "CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS UNSIGNED)"
 LOCK_ERRORS = (1205, 1213, 9007)
 DUP_ENTRY = 1062
@@ -66,6 +66,12 @@ _CAMPAIGN_COLUMNS = (
     "`sender_kind`,`campaign_id`,`manifest_generation`,`mail_id`,`request_id`,`producer`,"
     "`request_hash`,`title`,`body`,`attachments`,`expire_ms`,`expected_recipient_count`,"
     "`expected_shard_count`,`manifest_hash`,`state`,`created_ms`,`sealed_ms`,`kind`,`guild_id`"
+)
+# 双人复核留痕，只写不读，所以不进上面两份扫描用的列清单
+_APPROVAL_COLUMNS = "`approval_id`,`proposer`,`approver`"
+_RECEIPT_SELECT_SQL = (
+    "SELECT `sender_kind`,`request_id`,`mail_id`,`request_hash`,`kind`,`created_ms` "
+    "FROM `mail_request_receipt` WHERE `sender_kind`=%s AND `request_id`=%s"
 )
 _STATE_COLUMNS = (
     "COALESCE(s.`read_ms`,0),COALESCE(s.`deleted_ms`,0),"
@@ -81,13 +87,50 @@ _VISIBLE_PREDICATE = (
     "OR (m.`kind`=2 AND m.`campaign_id`=0) "
     "OR (m.`kind`=3 AND m.`campaign_id`=0 AND m.`guild_id`=%s)))))"
 )
-_SWEEP_ELIGIBLE = (
-    "m.`expire_ms`>0 AND m.`expire_ms`<%s AND m.`campaign_id`=0 AND m.`kind` IN (1,2,3) "
-    "AND NOT EXISTS(SELECT 1 FROM `mail_state` s WHERE s.`mail_id`=m.`mail_id` "
-    "AND (s.`claim_state` IS NULL OR s.`claim_state` NOT IN (0,1,3))) "
-    "AND NOT EXISTS(SELECT 1 FROM `mail_asset_op` o WHERE o.`mail_id`=m.`mail_id` "
-    "AND (o.`status` IS NULL OR o.`status` NOT IN (2,3,5)))"
+# 收集一个玩家的收件箱可能要显示的邮件号：四段各从一条索引的等值进，读多少行只跟他自己有关（有效个人邮件、有效的系统与本帮邮件、
+# 名单里有他的有效活动、过期了仍要显示的领取在途与转人工）。它只管少读，宁可多收不能漏；能不能看见仍由 _VISIBLE_PREDICATE 判。
+# 没有这一层，owner_player_id=0 会把全服每个帮的邮件和从不清理的历次活动邮件都读进来再过滤。
+_INBOX_CANDIDATES = (
+    "(SELECT `mail_id` FROM `mail_message` WHERE `owner_player_id`=%s AND `guild_id`=0 AND `expire_ms`>%s "
+    "UNION SELECT `mail_id` FROM `mail_message` WHERE `owner_player_id`=0 AND `guild_id` IN (0,%s) AND `expire_ms`>%s "
+    "UNION SELECT `mail_id` FROM `mail_campaign_recipient` WHERE `player_id`=%s AND `expire_ms`>%s "
+    "UNION SELECT `mail_id` FROM `mail_state` WHERE `player_id`=%s AND `claim_state` NOT IN (0,1,3)) v"
 )
+# 终态资产指令（APPLIED / REJECTED / ABANDONED）可以删的条件，唯一的参数是截止时刻；PENDING 与 MANUAL 永不删。
+_TERMINAL_ASSET_OP = "`status` IN (2,3,5) AND `next_attempt_ms`<%s"
+
+
+def _inbox_rows(player_id: int, guild_id: int, now_ms: int) -> tuple[str, tuple[int, ...]]:
+    """「这个玩家的收件箱现在该显示的邮件」的 FROM 与 WHERE 及实参；m 是邮件行，s 是他的状态行（没点开过的共享邮件没有）。
+
+    用它的语句都写 INL_JOIN(m)：候选只有几十到几百个，按主键逐个取，不许优化器改成扫整张 mail_message 去配。
+    """
+    return (
+        f" FROM {_INBOX_CANDIDATES} JOIN `mail_message` m ON m.`mail_id`=v.`mail_id` "
+        "LEFT JOIN `mail_state` s ON s.`player_id`=%s AND s.`mail_id`=m.`mail_id` "
+        f"WHERE {_VISIBLE_PREDICATE} AND COALESCE(s.`deleted_ms`,0)=0 "
+        "AND (m.`expire_ms`>%s OR s.`claim_state` NOT IN (0,1,3))",
+        (
+            player_id, now_ms, guild_id, now_ms, player_id, now_ms, player_id,
+            player_id, player_id, player_id, guild_id, now_ms,
+        ),
+    )
+
+
+def _sweep_eligible_sql(owner_player_id: int = 0) -> str:
+    """「可以物理删除」的条件，唯一的参数是截止时刻。给出收件人时，两张按玩家分区的派生表只读他那个分区。"""
+    s_scope = f"s.`player_id`={owner_player_id} AND " if owner_player_id else ""
+    o_scope = f"o.`player_id`={owner_player_id} AND " if owner_player_id else ""
+    return (
+        "m.`expire_ms`>0 AND m.`expire_ms`<%s AND m.`campaign_id`=0 AND m.`kind` IN (1,2,3) "
+        f"AND NOT EXISTS(SELECT 1 FROM `mail_state` s WHERE {s_scope}s.`mail_id`=m.`mail_id` "
+        "AND (s.`claim_state` IS NULL OR s.`claim_state` NOT IN (0,1,3))) "
+        f"AND NOT EXISTS(SELECT 1 FROM `mail_asset_op` o WHERE {o_scope}o.`mail_id`=m.`mail_id` "
+        "AND (o.`status` IS NULL OR o.`status` NOT IN (2,3,5)))"
+    )
+
+
+
 _APPLY_ROLE_FENCE_SQL = (
     "INSERT INTO `role_fence`(player_id,account,owner_revision,freeze_token,freeze_final,version,home_zone,updated_ms) "
     f"VALUES (%s,UNHEX(%s),%s,%s,%s,%s,%s,{DB_NOW_MS}) "
@@ -252,7 +295,7 @@ class _SqlTx:
         )
         return await self._cur.fetchone() is not None
 
-    async def purge_player_rows(self, player_id: int) -> None:
+    async def purge_player_rows(self, player_id: int) -> bool:
         await self._cur.execute("SELECT `player_id` FROM `mail_box` WHERE `player_id`=%s FOR UPDATE", (player_id,))
         await self._cur.fetchone()
         steps = (
@@ -273,10 +316,13 @@ class _SqlTx:
              "DELETE FROM `mail_box` WHERE `player_id`=%s"),
         )
         for select_sql, delete_sql in steps:
-            await self._cur.execute(select_sql, (player_id,))
+            await self._cur.execute(f"{select_sql} LIMIT %s", (player_id, PURGE_BATCH_STATEMENTS))
             keys = list(await self._cur.fetchall())
             for key in keys:
                 await self._cur.execute(delete_sql, tuple(int(v) for v in key))
+            if keys:
+                return True
+        return False
 
     async def ensure_mail_box(self, player_id: int, now_ms: int) -> None:
         await self._cur.execute(
@@ -314,10 +360,10 @@ class _SqlTx:
     async def count_personal_active_mails(self, player_id: int, now_ms: int) -> int:
         await self._cur.execute(
             "SELECT COUNT(*) FROM `mail_message` m JOIN `mail_state` s "
-            "ON s.`mail_id`=m.`mail_id` AND s.`player_id`=m.`owner_player_id` "
+            "ON s.`mail_id`=m.`mail_id` AND s.`player_id`=%s "  # 直接绑收件人：等值常量才能只读他那一个分区
             "WHERE m.`owner_player_id`=%s AND s.`deleted_ms`=0 "
             "AND (m.`expire_ms`>%s OR s.`claim_state` NOT IN (0,1,3))",
-            (player_id, now_ms),
+            (player_id, player_id, now_ms),
         )
         row = await self._cur.fetchone()
         return int(row[0]) if row else 0
@@ -338,11 +384,37 @@ class _SqlTx:
         row = await self._cur.fetchone()
         return int(row[0]) if row else 0
 
+    async def get_request_receipt(self, sender_kind: int, request_id: int) -> MailRequestReceiptRow | None:
+        await self._cur.execute(_RECEIPT_SELECT_SQL, (sender_kind, request_id))
+        row = await self._cur.fetchone()
+        return MailRequestReceiptRow(*row) if row is not None else None
+
+    async def insert_request_receipt(self, row: MailRequestReceiptRow) -> None:
+        try:
+            await self._cur.execute(
+                "INSERT INTO `mail_request_receipt` "
+                f"(`sender_kind`,`request_id`,`mail_id`,`request_hash`,`kind`,`created_ms`,{_APPROVAL_COLUMNS}) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                (
+                    row.sender_kind,
+                    row.request_id,
+                    row.mail_id,
+                    row.request_hash,
+                    row.kind,
+                    row.created_ms,
+                    *row.approval,
+                ),
+            )
+        except pymysql.err.IntegrityError as exc:
+            if _mysql_errno(exc) == DUP_ENTRY:
+                raise _DuplicateKeyError("duplicate mail_request_receipt") from exc
+            raise
+
     async def insert_message(self, row: MailRow) -> None:
         try:
             await self._cur.execute(
-                f"INSERT INTO `mail_message` ({_MESSAGE_COLUMNS}) VALUES ("
-                "%s,%s,%s,%s,%s,%s,%s,%s,%s,UNHEX(%s),%s,%s,%s,%s)",
+                f"INSERT INTO `mail_message` ({_MESSAGE_COLUMNS},{_APPROVAL_COLUMNS},`work_shard`) VALUES ("
+                "%s,%s,%s,%s,%s,%s,%s,%s,%s,UNHEX(%s),%s,%s,%s,%s,%s,%s,%s,%s)",
                 (
                     row.mail_id,
                     row.owner_player_id,
@@ -358,6 +430,8 @@ class _SqlTx:
                     row.expire_ms,
                     row.campaign_id,
                     row.manifest_generation,
+                    *row.approval,
+                    work_shard(row.mail_id),
                 ),
             )
         except pymysql.err.IntegrityError as exc:
@@ -393,8 +467,8 @@ class _SqlTx:
     async def insert_campaign(self, row: MailCampaignRow) -> None:
         try:
             await self._cur.execute(
-                f"INSERT INTO `mail_campaign` ({_CAMPAIGN_COLUMNS}) VALUES ("
-                "%s,%s,%s,%s,%s,%s,%s,%s,%s,UNHEX(%s),%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                f"INSERT INTO `mail_campaign` ({_CAMPAIGN_COLUMNS},{_APPROVAL_COLUMNS}) VALUES ("
+                "%s,%s,%s,%s,%s,%s,%s,%s,%s,UNHEX(%s),%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                 (
                     row.sender_kind,
                     row.campaign_id,
@@ -415,6 +489,7 @@ class _SqlTx:
                     row.sealed_ms,
                     row.kind,
                     row.guild_id,
+                    *row.approval,
                 ),
             )
         except pymysql.err.IntegrityError as exc:
@@ -483,23 +558,25 @@ class _SqlTx:
         ]
 
     async def insert_campaign_recipients(
-        self,
-        sender_kind: int,
-        campaign_id: int,
-        manifest_generation: int,
-        shard_index: int,
-        player_ids: Sequence[int],
+        self, camp: MailCampaignRow, shard_index: int, player_ids: Sequence[int]
     ) -> None:
         if not player_ids:
             return
-        values = ",".join(["(%s,%s,%s,%s,%s)"] * len(player_ids))
+        values = ",".join(["(%s,%s,%s,%s,%s,%s,%s)"] * len(player_ids))
         args: list[int] = []
         for pid in player_ids:
-            args.extend((sender_kind, campaign_id, manifest_generation, int(pid), shard_index))
+            # 邮件号和到期时刻抄自活动行（建好之后不再变）：开信箱按玩家直接找到有效的活动，不用逐个活动去查名单。
+            args.extend(
+                (
+                    camp.sender_kind, camp.campaign_id, camp.manifest_generation, int(pid), shard_index,
+                    camp.mail_id, camp.expire_ms,
+                )
+            )
         try:
             await self._cur.execute(
                 "INSERT INTO `mail_campaign_recipient` "
-                f"(`sender_kind`,`campaign_id`,`manifest_generation`,`player_id`,`shard_index`) VALUES {values}",
+                "(`sender_kind`,`campaign_id`,`manifest_generation`,`player_id`,`shard_index`,`mail_id`,`expire_ms`) "
+                f"VALUES {values}",
                 tuple(args),
             )
         except pymysql.err.IntegrityError as exc:
@@ -586,27 +663,31 @@ class _SqlTx:
             (now_ms, now_ms, player_id, mail_id),
         )
 
-    async def list_clearable_read_mail_ids(self, player_id: int, guild_id: int, limit: int) -> list[int]:
+    async def mark_mails_deleted(self, player_id: int, mail_ids: Sequence[int], now_ms: int) -> None:
+        marks = ",".join(["%s"] * len(mail_ids))
         await self._cur.execute(
-            "SELECT m.`mail_id` FROM `mail_message` m JOIN `mail_state` s "
-            "ON s.`mail_id`=m.`mail_id` AND s.`player_id`=%s "
-            f"WHERE s.`read_ms`>0 AND s.`deleted_ms`=0 AND {_VISIBLE_PREDICATE} "
-            "ORDER BY m.`mail_id` LIMIT %s",
-            (player_id, player_id, player_id, guild_id, limit),
+            f"UPDATE `mail_state` SET `deleted_ms`=%s,`updated_ms`=%s WHERE `player_id`=%s AND `mail_id` IN ({marks})",
+            (now_ms, now_ms, player_id, *mail_ids),
         )
-        return [int(r[0]) for r in await self._cur.fetchall()]
+
+    async def list_read_mails(
+        self, player_id: int, guild_id: int, now_ms: int, limit: int
+    ) -> list[tuple[int, int, int]]:
+        rows_sql, args = _inbox_rows(player_id, guild_id, now_ms)
+        await self._cur.execute(
+            f"SELECT /*+ INL_JOIN(m) */ m.`mail_id`,s.`claim_state`,m.`expire_ms`{rows_sql} "
+            "AND s.`read_ms`>0 ORDER BY m.`mail_id` LIMIT %s",
+            (*args, limit),
+        )
+        return [(int(r[0]), int(r[1]), int(r[2])) for r in await self._cur.fetchall()]
 
     async def list_visible_counts(self, player_id: int, guild_id: int, now_ms: int) -> tuple[int, int]:
-        base = (
-            " FROM `mail_message` m LEFT JOIN `mail_state` s ON s.`player_id`=%s AND s.`mail_id`=m.`mail_id` "
-            f"WHERE {_VISIBLE_PREDICATE} AND COALESCE(s.`deleted_ms`,0)=0 "
-            "AND (m.`expire_ms`>%s OR s.`claim_state` NOT IN (0,1,3))"
-        )
+        rows_sql, args = _inbox_rows(player_id, guild_id, now_ms)
         await self._cur.execute(
-            "SELECT COALESCE(SUM(COALESCE(s.`read_ms`,0)=0),0),"
+            "SELECT /*+ INL_JOIN(m) */ COALESCE(SUM(COALESCE(s.`read_ms`,0)=0),0),"
             "COALESCE(SUM(m.`expire_ms`>%s AND COALESCE(s.`claim_state`,IF(LENGTH(m.`attachments`)>0,1,0))=1),0)"
-            + base,
-            (now_ms, player_id, player_id, player_id, guild_id, now_ms),
+            + rows_sql,
+            (now_ms, *args),
         )
         row = await self._cur.fetchone()
         return (int(row[0]), int(row[1])) if row else (0, 0)
@@ -621,13 +702,9 @@ class _SqlTx:
         limit: int,
     ) -> list[tuple[MailRow, MailStateRow | None]]:
         cols = _prefixed(_MESSAGE_COLUMNS, "m.")
-        query = (
-            f"SELECT {cols},{_STATE_COLUMNS} FROM `mail_message` m "
-            "LEFT JOIN `mail_state` s ON s.`player_id`=%s AND s.`mail_id`=m.`mail_id` "
-            f"WHERE {_VISIBLE_PREDICATE} AND COALESCE(s.`deleted_ms`,0)=0 "
-            "AND (m.`expire_ms`>%s OR s.`claim_state` NOT IN (0,1,3))"
-        )
-        args: list = [player_id, player_id, player_id, guild_id, now_ms]
+        rows_sql, inbox_args = _inbox_rows(player_id, guild_id, now_ms)
+        query = f"SELECT /*+ INL_JOIN(m) */ {cols},{_STATE_COLUMNS}{rows_sql}"
+        args: list = [*inbox_args]
         if before_sent_ms is not None and before_mail_id is not None:
             query += " AND (m.`sent_ms`<%s OR (m.`sent_ms`=%s AND m.`mail_id`<%s))"
             args.extend((before_sent_ms, before_sent_ms, before_mail_id))
@@ -732,18 +809,21 @@ class _SqlTx:
         )
         return self._cur.rowcount == 1
 
-    async def get_asset_op_mail_id(self, op_id: int) -> int | None:
-        await self._cur.execute("SELECT `mail_id` FROM `mail_asset_op` WHERE `op_id`=%s", (op_id,))
+    # mail_asset_op 在 TiDB 上按 player_id 分区、主键是 (op_id, player_id)：按主键的语句都带两列，只读一个分区。
+    async def get_asset_op_mail_id(self, op_id: int, player_id: int) -> int | None:
+        await self._cur.execute(
+            "SELECT `mail_id` FROM `mail_asset_op` WHERE `op_id`=%s AND `player_id`=%s", (op_id, player_id)
+        )
         row = await self._cur.fetchone()
         return int(row[0]) if row is not None else None
 
-    async def lock_asset_op(self, op_id: int) -> MailAssetOpRow | None:
+    async def lock_asset_op(self, op_id: int, player_id: int) -> MailAssetOpRow | None:
         await self._cur.execute(
             "SELECT `op_id`,`player_id`,`stream`,`seq`,`stream_epoch`,`mail_id`,`claim_version`,`status`,"
             "`payload`,`tx_type`,`attempts`,`next_attempt_ms`,`lease_until_ms`,`lease_token`,`last_outcome`,"
             "`last_reason`,`durable`,`reason_tip_id`,`created_ms`,`updated_ms`,`last_send_ms`,`resolved_by`,"
-            "`resolve_reason` FROM `mail_asset_op` WHERE `op_id`=%s FOR UPDATE",
-            (op_id,),
+            "`resolve_reason` FROM `mail_asset_op` WHERE `op_id`=%s AND `player_id`=%s FOR UPDATE",
+            (op_id, player_id),
         )
         row = await self._cur.fetchone()
         return _scan_asset_op(row) if row is not None else None
@@ -751,6 +831,7 @@ class _SqlTx:
     async def update_asset_op_reschedule(
         self,
         op_id: int,
+        player_id: int,
         next_attempt_ms: int,
         durable: int,
         last_outcome: int,
@@ -761,13 +842,14 @@ class _SqlTx:
         await self._cur.execute(
             "UPDATE `mail_asset_op` SET `attempts`=`attempts`+1,`next_attempt_ms`=%s,`lease_until_ms`=0,"
             "`durable`=%s,`last_outcome`=%s,`last_reason`=%s,`updated_ms`=%s,"
-            "`last_send_ms`=GREATEST(`last_send_ms`,%s) WHERE `op_id`=%s",
-            (next_attempt_ms, durable, last_outcome, last_reason, now_ms, last_send_ms, op_id),
+            "`last_send_ms`=GREATEST(`last_send_ms`,%s) WHERE `op_id`=%s AND `player_id`=%s",
+            (next_attempt_ms, durable, last_outcome, last_reason, now_ms, last_send_ms, op_id, player_id),
         )
 
     async def update_asset_op_final(
         self,
         op_id: int,
+        player_id: int,
         final_status: int,
         last_outcome: int,
         last_reason: int,
@@ -776,8 +858,9 @@ class _SqlTx:
     ) -> None:
         await self._cur.execute(
             "UPDATE `mail_asset_op` SET `status`=%s,`durable`=1,`last_outcome`=%s,`last_reason`=%s,"
-            "`next_attempt_ms`=%s,`lease_until_ms`=0,`updated_ms`=%s,`reason_tip_id`=%s WHERE `op_id`=%s",
-            (final_status, last_outcome, last_reason, now_ms, now_ms, reason_tip_id, op_id),
+            "`next_attempt_ms`=%s,`lease_until_ms`=0,`updated_ms`=%s,`reason_tip_id`=%s "
+            "WHERE `op_id`=%s AND `player_id`=%s",
+            (final_status, last_outcome, last_reason, now_ms, now_ms, reason_tip_id, op_id, player_id),
         )
 
     async def update_mail_state_final(
@@ -797,15 +880,22 @@ class _SqlTx:
             (new_claim_state, reason_tip_id, now_ms, player_id, mail_id, op_id, claim_version),
         )
 
-    async def sweep_one_mail(self, mail_id: int, cutoff_ms: int, remaining: int) -> tuple[int, int]:
+    async def sweep_one_mail(
+        self, mail_id: int, owner_player_id: int, cutoff_ms: int, remaining: int
+    ) -> tuple[int, int]:
+        # 个人邮件的派生行只属于收件人：带上 player_id，只读他那一个分区。广播邮件（收件人 0）的派生行属于每个点开过的
+        # 玩家，散在全部分区里，只能按 mail_id 找。owner_player_id 建信后不变，候选读读到的值不会过时。
+        owner = int(owner_player_id)
+        eligible = _sweep_eligible_sql(owner)
         await self._cur.execute(
-            f"SELECT m.`mail_id` FROM `mail_message` m WHERE m.`mail_id`=%s AND {_SWEEP_ELIGIBLE} FOR UPDATE",
+            f"SELECT m.`mail_id` FROM `mail_message` m WHERE m.`mail_id`=%s AND {eligible} FOR UPDATE",
             (mail_id, cutoff_ms),
         )
         if await self._cur.fetchone() is None:
             return 0, 0
+        scope = f"`player_id`={owner} AND " if owner else ""
         await self._cur.execute(
-            "DELETE FROM `mail_state` WHERE `mail_id`=%s AND `claim_state` IN (0,1,3) LIMIT %s",
+            f"DELETE FROM `mail_state` WHERE {scope}`mail_id`=%s AND `claim_state` IN (0,1,3) LIMIT %s",
             (mail_id, remaining),
         )
         states_del = int(self._cur.rowcount)
@@ -813,8 +903,8 @@ class _SqlTx:
         if states_del < remaining:
             await self._cur.execute(
                 "DELETE FROM `mail_message` WHERE `mail_id`=%s AND `expire_ms`>0 AND `expire_ms`<%s "
-                "AND `campaign_id`=0 AND NOT EXISTS(SELECT 1 FROM `mail_state` s WHERE s.`mail_id`=%s) "
-                "AND NOT EXISTS(SELECT 1 FROM `mail_asset_op` o WHERE o.`mail_id`=%s "
+                f"AND `campaign_id`=0 AND NOT EXISTS(SELECT 1 FROM `mail_state` s WHERE {scope}s.`mail_id`=%s) "
+                f"AND NOT EXISTS(SELECT 1 FROM `mail_asset_op` o WHERE {scope}o.`mail_id`=%s "
                 "AND (o.`status` IS NULL OR o.`status` NOT IN (2,3,5)))",
                 (mail_id, cutoff_ms, mail_id, mail_id),
             )
@@ -934,6 +1024,10 @@ class _SqlDriver:
                 (player_id, now_ms),
             )
 
+    async def get_request_receipt_direct(self, sender_kind: int, request_id: int) -> MailRequestReceiptRow | None:
+        async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:
+            return await _SqlTx(cursor).get_request_receipt(sender_kind, request_id)
+
     async def get_message_by_request_direct(self, sender_kind: int, request_id: int) -> MailRow | None:
         async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:
             await cursor.execute(
@@ -957,37 +1051,35 @@ class _SqlDriver:
 
     async def list_due_ops(
         self, now_ms: int, limit: int, owned_shards: frozenset[int] | None = None
-    ) -> list[int]:
+    ) -> list[tuple[int, int]]:
         shard_expr, shard_args = _shard_sql("`player_id`", owned_shards)
-        ids: list[int] = []
-        seen: set[int] = set()
+        keys: list[tuple[int, int]] = []
         async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:
             for cmp_op in ("<", ">="):
-                remaining = limit - len(ids)
+                remaining = limit - len(keys)
                 if remaining <= 0:
                     break
                 await cursor.execute(
-                    f"SELECT `op_id` FROM `mail_asset_op` WHERE `status`={OP_PENDING} "
+                    f"SELECT `op_id`,`player_id` FROM `mail_asset_op` WHERE `status`={OP_PENDING} "
                     f"AND `next_attempt_ms`<=%s AND `lease_until_ms`<%s AND `attempts` {cmp_op} %s "
                     f"AND {shard_expr} ORDER BY `next_attempt_ms`,`op_id` LIMIT %s",
                     (now_ms, now_ms, FRESH_ATTEMPT_LIMIT, *shard_args, remaining),
                 )
                 for row in await cursor.fetchall():
-                    oid = int(row[0])
-                    if oid not in seen:
-                        seen.add(oid)
-                        ids.append(oid)
-        return ids
+                    key = (int(row[0]), int(row[1]))
+                    if key not in keys:
+                        keys.append(key)
+        return keys
 
     async def claim_op_direct(
-        self, op_id: int, now_ms: int, lease_until_ms: int, lease_token: int
+        self, op_id: int, player_id: int, now_ms: int, lease_until_ms: int, lease_token: int
     ) -> MailAssetOpRow | None:
         async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:
             await cursor.execute(
                 "UPDATE `mail_asset_op` SET `last_send_ms`=GREATEST(`last_send_ms`,`lease_until_ms`),"
                 "`lease_until_ms`=%s,`lease_token`=%s "
-                f"WHERE `op_id`=%s AND `status`={OP_PENDING} AND `lease_until_ms`<%s",
-                (lease_until_ms, lease_token, op_id, now_ms),
+                f"WHERE `op_id`=%s AND `player_id`=%s AND `status`={OP_PENDING} AND `lease_until_ms`<%s",
+                (lease_until_ms, lease_token, op_id, player_id, now_ms),
             )
             if cursor.rowcount == 0:
                 return None
@@ -995,34 +1087,58 @@ class _SqlDriver:
                 "SELECT `op_id`,`player_id`,`stream`,`seq`,`stream_epoch`,`mail_id`,`claim_version`,`status`,"
                 "`payload`,`tx_type`,`attempts`,`next_attempt_ms`,`lease_until_ms`,`lease_token`,`last_outcome`,"
                 "`last_reason`,`durable`,`reason_tip_id`,`created_ms`,`updated_ms`,`last_send_ms`,`resolved_by`,"
-                "`resolve_reason` FROM `mail_asset_op` WHERE `op_id`=%s",
-                (op_id,),
+                "`resolve_reason` FROM `mail_asset_op` WHERE `op_id`=%s AND `player_id`=%s",
+                (op_id, player_id),
             )
             row = await cursor.fetchone()
             return _scan_asset_op(row) if row is not None else None
 
     async def list_sweep_candidates(
         self, cutoff_ms: int, limit: int, owned_shards: frozenset[int] | None = None
-    ) -> tuple[list[tuple[int, int]], int]:
-        shard_expr, shard_args = _shard_sql("m.`mail_id`", owned_shards)
+    ) -> tuple[list[tuple[int, int, int]], int]:
+        """可删的邮件 (mail_id, kind, owner_player_id)，与 expire_ms=0 的行数（至多数到 limit，只计数不修）。
+
+        两条都走 (work_shard, expire_ms) 索引。不排先后，取满 limit 封就停：按到期时刻排序要把整个积压读一遍。
+        """
+        shard_expr, shard_args = work_shard_filter("m.`work_shard`", owned_shards)
         async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:
             await cursor.execute(
-                f"SELECT m.`mail_id`,m.`kind` FROM `mail_message` m WHERE {_SWEEP_ELIGIBLE} "
-                f"AND {shard_expr} ORDER BY m.`expire_ms`,m.`mail_id` LIMIT %s",
+                "SELECT m.`mail_id`,m.`kind`,m.`owner_player_id` FROM `mail_message` m "
+                f"WHERE {_sweep_eligible_sql()} AND {shard_expr} LIMIT %s",
                 (cutoff_ms, *shard_args, limit),
             )
-            candidates = [(int(r[0]), int(r[1])) for r in await cursor.fetchall()]
+            candidates = [(int(r[0]), int(r[1]), int(r[2])) for r in await cursor.fetchall()]
             await cursor.execute(
-                f"SELECT COUNT(*) FROM (SELECT m.`expire_ms` FROM `mail_message` m WHERE {shard_expr} "
-                "ORDER BY m.`mail_id` LIMIT %s) sample WHERE `expire_ms`=0",
+                f"SELECT COUNT(*) FROM (SELECT 1 FROM `mail_message` m WHERE {shard_expr} "
+                "AND m.`expire_ms`=0 LIMIT %s) invalid",
                 (*shard_args, limit),
             )
             inv_row = await cursor.fetchone()
             return candidates, (int(inv_row[0]) if inv_row else 0)
 
+    async def list_terminal_asset_ops(
+        self, cutoff_ms: int, limit: int, owned_shards: frozenset[int] | None = None
+    ) -> list[tuple[int, int]]:
+        # 终结语句把 next_attempt_ms 写成终结时刻，所以走 (status, next_attempt_ms, op_id, player_id) 索引，片条件也在索引上判。
+        shard_expr, shard_args = _shard_sql("`player_id`", owned_shards)
+        async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:
+            await cursor.execute(
+                f"SELECT `op_id`,`player_id` FROM `mail_asset_op` WHERE {_TERMINAL_ASSET_OP} AND {shard_expr} LIMIT %s",
+                (cutoff_ms, *shard_args, limit),
+            )
+            return [(int(r[0]), int(r[1])) for r in await cursor.fetchall()]
+
+    async def delete_terminal_asset_op(self, op_id: int, player_id: int, cutoff_ms: int) -> bool:
+        async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:
+            await cursor.execute(
+                f"DELETE FROM `mail_asset_op` WHERE `op_id`=%s AND `player_id`=%s AND {_TERMINAL_ASSET_OP}",
+                (op_id, player_id, cutoff_ms),
+            )
+            return cursor.rowcount == 1
+
 
 class SqlMailStore(MailStoreCore):
-    """基于 MySQL/TiDB 的 mail 存储，带建表、结构验表与索引自检。"""
+    """基于 MySQL/TiDB 的 mail 存储。"""
 
     def __init__(
         self,
@@ -1050,58 +1166,6 @@ class SqlMailStore(MailStoreCore):
             clock_ms=clock_ms,
         )
 
-    async def bootstrap(self, schema: Path = SCHEMA_FILE) -> None:
-        """幂等执行 config/mail_schema.sql 中的全部建表语句。"""
-        text = "\n".join(line for line in schema.read_text("utf-8").splitlines() if not line.startswith("--"))
-        async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:
-            for statement in re.split(r";\s*\n", text):
-                sql = statement.strip().rstrip(";")
-                if sql:
-                    await cursor.execute(sql)
-
-    async def verify_schema(self) -> None:
-        """启动前核对全部 8 张 mail_* 表、role_fence 结构与关键索引（fail-closed）。"""
-        checks = (
-            f"SELECT {_MESSAGE_COLUMNS} FROM `mail_message` LIMIT 0",
-            f"SELECT {_CAMPAIGN_COLUMNS} FROM `mail_campaign` LIMIT 0",
-            "SELECT `sender_kind`,`campaign_id`,`manifest_generation`,`shard_index`,`shard_hash`,`recipient_count` "
-            "FROM `mail_campaign_shard` LIMIT 0",
-            "SELECT `sender_kind`,`campaign_id`,`manifest_generation`,`player_id`,`shard_index` "
-            "FROM `mail_campaign_recipient` LIMIT 0",
-            "SELECT `player_id`,`created_ms` FROM `mail_box` LIMIT 0",
-            "SELECT `player_id`,`mail_id`,`read_ms`,`deleted_ms`,`claim_state`,`current_op_id`,"
-            "`claim_version`,`reason_tip_id`,`updated_ms` FROM `mail_state` LIMIT 0",
-            "SELECT `player_id`,`stream`,`next_seq`,`updated_ms`,`epoch` FROM `mail_player_op_seq` LIMIT 0",
-            "SELECT `op_id`,`player_id`,`stream`,`seq`,`stream_epoch`,`mail_id`,`claim_version`,`status`,"
-            "`payload`,`tx_type`,`attempts`,`next_attempt_ms`,`lease_until_ms`,`lease_token`,`last_outcome`,"
-            "`last_reason`,`durable`,`reason_tip_id`,`created_ms`,`updated_ms`,`last_send_ms`,`resolved_by`,"
-            "`resolve_reason` FROM `mail_asset_op` LIMIT 0",
-            "SELECT `player_id`,`account`,`owner_revision`,`freeze_token`,`freeze_final`,`version`,`home_zone`,"
-            "`updated_ms` FROM `role_fence` LIMIT 0",
-        )
-        async with portal_sql.connection(self._pool) as conn, conn.cursor() as cursor:
-            for sql in checks:
-                await cursor.execute(sql)
-            await cursor.execute(
-                "SELECT DATA_TYPE, CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS "
-                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='role_fence' AND COLUMN_NAME='account'"
-            )
-            col = await cursor.fetchone()
-            if col is None or str(col[0]).lower() != "varbinary" or int(col[1] or 0) != 191:
-                raise RuntimeError("role_fence.account must be VARBINARY(191)")
-            await cursor.execute(
-                "SELECT index_name, column_name FROM information_schema.statistics "
-                "WHERE table_schema=DATABASE() AND table_name='mail_asset_op' "
-                "ORDER BY index_name, seq_in_index"
-            )
-            indexes: dict[str, list[str]] = {}
-            for name, col_name in await cursor.fetchall():
-                indexes.setdefault(str(name), []).append(str(col_name))
-            if not any(
-                cols == ["status", "next_attempt_ms", "op_id", "player_id"] for cols in indexes.values()
-            ):
-                raise RuntimeError("mail_asset_op missing 4-column idx_mail_asset_op_0")
-
 
 async def open_pool(
     *,
@@ -1114,7 +1178,7 @@ async def open_pool(
     minsize: int = 1,
 ):
     """创建 READ-COMMITTED / autocommit / utf8mb4 连接池。"""
-    return await aiomysql.create_pool(
+    return portal_sql.track_pool("mail", await aiomysql.create_pool(
         host=host,
         port=port,
         user=user,
@@ -1125,5 +1189,5 @@ async def open_pool(
         connect_timeout=3,
         autocommit=True,
         charset="utf8mb4",
-        init_command="SET SESSION transaction_isolation='READ-COMMITTED'",
-    )
+        init_command=f"SET SESSION transaction_isolation='READ-COMMITTED', {portal_sql.STRICT_MODE}",
+    ))

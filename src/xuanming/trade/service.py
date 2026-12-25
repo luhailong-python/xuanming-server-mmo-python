@@ -13,14 +13,16 @@ import logging
 import socket
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 
 import grpc
-from google.protobuf.message import Message
+from google.protobuf.message import DecodeError, Message
 
 from ..dualcontrol import ApprovalMissingError, DualControlError, extract_approval, validate_admin_approval
 from ..grpc_runtime import verify_service_call
 from ..login.caller_auth import AuthError, CallerVerifier, SESSION_DETAIL, parse_details
 from ..protocol import Protocol
+from . import metrics
 from .commerce_engine import (
     CommerceEngine,
     ManualRequest,
@@ -44,7 +46,6 @@ from .economy_credit import (
     SellerCreditService,
     SellerEnvironmentEvent,
     SellerReviewRequest,
-    SellerViolationRecord,
     StoreDailyPlayerTradeTracker,
     StoreOwnershipLookup,
     StoreReferencePriceReader,
@@ -138,6 +139,8 @@ _VERDICT_REFUSED = 3
 _VERDICT_VERSION_CHANGED = 4
 _VERDICT_RETRY = 5
 
+_MARKET_SIDE_SELL = 2
+
 _AUTO = object()
 
 
@@ -186,6 +189,7 @@ class TradeService:
         content_guard: ContentGuardChecker | None = None,
         credits: SellerCreditService | None | object = _AUTO,
         reference_prices: ReferencePriceReader | None | object = _AUTO,
+        market_depth: Callable[..., Awaitable[tuple[list, list]]] | None = None,
         player_trade_policy: PlayerTradePolicy = PlayerTradePolicy(),
         daily_outflow: DailyPlayerTradeTracker | None | object = _AUTO,
         manual_resolution_secret: bytes = b"",
@@ -221,6 +225,7 @@ class TradeService:
             self._reference_prices: ReferencePriceReader | None = StoreReferencePriceReader(store)
         else:
             self._reference_prices = reference_prices  # type: ignore[assignment]
+        self._market_depth = market_depth or store.query_market_depth
         self._player_trade_policy = player_trade_policy
         if daily_outflow is _AUTO:
             if (
@@ -296,8 +301,6 @@ class TradeService:
                 "SeedListing": self.seed_listing,
                 "ListManualContracts": self.list_manual_contracts,
                 "ResolveManualContract": self.resolve_manual_contract,
-                "RecordSellerEnvironment": self.record_seller_environment,
-                "RecordSellerViolation": self.record_seller_violation,
             },
             SERVICE_ROLE_FENCE: {
                 "PrepareRoleFreeze": self.prepare_role_freeze,
@@ -325,7 +328,13 @@ class TradeService:
         account = str(details.authenticated_account)
         if not player_id or not owner_rev or not valid_account(account):
             await context.abort(CODE.PERMISSION_DENIED, "incomplete online role identity in gate session")
-        original = RoleOriginal(player_id=player_id, account=account, owner_revision=owner_rev)
+        original = RoleOriginal(
+            player_id=player_id,
+            account=account,
+            owner_revision=owner_rev,
+            client_ip=str(details.client_ip),
+            client_device_digest=str(details.client_device_digest),
+        )
         try:
             await self.store.verify_original_owner(original)
         except TradeRoleConflictError as exc:
@@ -358,21 +367,6 @@ class TradeService:
         if not verify_service_call(path, request, MANUAL_RESOLUTION_CALLER, self._clock_ms(), self._manual_secret):
             logger.error("trade manual resolution caller proof invalid path=%s", path)
             await context.abort(CODE.PERMISSION_DENIED, "manual resolution caller proof is invalid")
-
-    async def _admit_credit_internal(self, context, request: Message, path: str) -> None:
-        """校验卖家信用内部管理入口：拒绝客户端会话；配置密钥时验签，非 dev/test 缺密钥直接拒绝。"""
-        if _has_session_metadata(context):
-            await context.abort(CODE.PERMISSION_DENIED, "clients cannot call internal seller credit admin endpoints")
-        if len(self._manual_secret) >= 32:
-            if not verify_service_call(path, request, MANUAL_RESOLUTION_CALLER, self._clock_ms(), self._manual_secret):
-                logger.error("trade seller credit admin caller proof invalid path=%s", path)
-                await context.abort(CODE.PERMISSION_DENIED, "manual resolution caller proof is invalid")
-            return
-        if self._mode not in ("dev", "test"):
-            await context.abort(
-                CODE.PERMISSION_DENIED,
-                "internal seller credit admin endpoint requires signed serviceauth",
-            )
 
     async def _with_budget(self, coro):
         if self._budget_sec > 0:
@@ -431,6 +425,28 @@ class TradeService:
                 view.currency = str(w.external_currency)
         return view
 
+    def _fill_offer_item(self, entry: Message, inst: Message) -> None:
+        """托管里的一件装备或封卷道籍。只发 ID 与数值，名字由客户端查自己的配表。
+
+        强化等级只在实例数据里，双方确认前要看得见，否则同名装备 +10 换成 +0 看不出来；实例解不开时按没强化显示。
+        """
+        entry.instance_id = int(inst.item_uuid)
+        entry.config_id = int(inst.config_id)
+        entry.count = int(inst.stack_size)
+        item = self.protocol.message("ItemComp")
+        try:
+            item.ParseFromString(bytes(inst.instance_proto))
+        except DecodeError:
+            return
+        entry.level = int(item.equip.enhance_level)
+
+    @staticmethod
+    def _fill_offer_pet(entry: Message, pet: Message) -> None:
+        entry.instance_id = int(pet.pet_id)
+        entry.config_id = int(pet.pet_table_id)
+        entry.pet_custom_name = str(pet.name)
+        entry.level = int(pet.level)
+
     def _order_response(self, rec: Message | None, error: BaseException | None = None, tip: int = 0) -> Message:
         now = self._now_ms()
         resp = self.protocol.message("trade.CommerceOrderResponse", server_now_ms=now)
@@ -450,7 +466,6 @@ class TradeService:
             resp.seller_assets.CopyFrom(w.seller_assets)
         if w.HasField("buyer_assets"):
             resp.buyer_assets.CopyFrom(w.buyer_assets)
-        titles = self.commerce.policy.item_titles if self.commerce is not None else {}
         for l in w.legs:
             if int(l.outcome) != 2 or not l.HasField("snapshot"):
                 continue
@@ -460,17 +475,9 @@ class TradeService:
             if target_items is None:
                 continue
             for it in l.snapshot.items:
-                entry = target_items.add()
-                entry.instance_id = int(it.item_uuid)
-                entry.config_id = int(it.config_id)
-                entry.count = int(it.stack_size)
-                entry.name = titles.get(int(it.config_id), "")
+                self._fill_offer_item(target_items.add(), it)
             if l.snapshot.HasField("pet") and int(l.snapshot.pet.pet_id) != 0:
-                pet_target = resp.seller_pet if l.role == "seller_debit" else resp.buyer_pet
-                pet_target.instance_id = int(l.snapshot.pet.pet_id)
-                pet_target.config_id = int(l.snapshot.pet.pet_table_id)
-                pet_target.name = str(l.snapshot.pet.name)
-                pet_target.level = int(l.snapshot.pet.level)
+                self._fill_offer_pet(resp.seller_pet if l.role == "seller_debit" else resp.buyer_pet, l.snapshot.pet)
         for sel, inst_list in (
             (resp.seller_assets if resp.HasField("seller_assets") else None, resp.seller_item_instances),
             (resp.buyer_assets if resp.HasField("buyer_assets") else None, resp.buyer_item_instances),
@@ -480,10 +487,6 @@ class TradeService:
                     entry = inst_list.add()
                     entry.config_id = int(cfg_id)
                     entry.count = int(cnt)
-                    entry.name = titles.get(int(cfg_id), "")
-            for inst in inst_list:
-                if not inst.name:
-                    inst.name = titles.get(int(inst.config_id), "")
         return resp
 
     def _market_view(self, rec: Message | None) -> Message | None:
@@ -584,7 +587,7 @@ class TradeService:
         )
         try:
             async def _run():
-                total = await self.store.count_listings(q)
+                total = await self.store.count_listings(q, self._market.max_page * page_size)
                 page, page_count, offset = page_window(total, int(request.page), page_size, self._market.max_page)
                 recs = await self.store.query_listings(q, offset, page_size)
                 favs = await self.store.favorite_ids(original.player_id, [int(r.listing_id) for r in recs])
@@ -799,6 +802,16 @@ class TradeService:
             resp.error_message.id = ERR_SERVICE_UNAVAILABLE
             return resp
         try:
+            await self._with_budget(
+                self._record_seller_environment(
+                    replace(
+                        original,
+                        player_id=int(owned.role.player_id),
+                        account=str(owned.account),
+                        owner_revision=int(owned.owner_revision),
+                    )
+                )
+            )
             rec = await self._with_budget(
                 self._rmb.create(
                     original,
@@ -888,7 +901,7 @@ class TradeService:
             await self._with_budget(self._rmb.cancel(original, str(owned.account), lid))
             resp.listing.listing_id = lid
             resp.listing.state = "CANCEL_PENDING"
-            resp.listing.phase = "awaiting_escrow_return"
+            resp.listing.phase = "CANCEL_PENDING"
         except Exception as exc:
             resp.error_message.id = commerce_tip_id(exc)
         return resp
@@ -1099,6 +1112,7 @@ class TradeService:
                 zone = await self._home_zones.home_zone(target_id)
                 if zone == 0:
                     raise TradeRejection(ERR_TRADE_COUNTERPARTY_UNKNOWN, "designated buyer unknown")
+            await self._record_seller_environment(orig)
             return await eng.create_consignment(orig, request)
 
         return await self._run_commerce_order(context, path, _call)
@@ -1132,6 +1146,8 @@ class TradeService:
             resp.error_message.id = ERR_INVALID_PARAMETER
             return resp
         try:
+            if int(request.side) == _MARKET_SIDE_SELL:
+                await self._with_budget(self._record_seller_environment(original))
             rec = await self._with_budget(self.commerce.place_market_order(original, request))
             resp.order.CopyFrom(self._market_view(rec))
         except Exception as exc:
@@ -1192,17 +1208,17 @@ class TradeService:
         limit = min(max(int(request.limit), 1), 50)
         try:
             asks, bids = await self._with_budget(
-                self.store.query_market_depth(1, int(request.item_config_id), self.commerce.policy.currencies[0], limit)
+                self._market_depth(1, int(request.item_config_id), self.commerce.policy.currencies[0])
             )
         except Exception as exc:
             logger.error("trade GetMarketDepth failed err=%s", exc)
             resp.error_message.id = ERR_SERVICE_UNAVAILABLE
             return resp
-        for price, qty in asks:
+        for price, qty in asks[:limit]:
             lvl = resp.asks.add()
             lvl.unit_price = price
             lvl.quantity = qty
-        for price, qty in bids:
+        for price, qty in bids[:limit]:
             lvl = resp.bids.add()
             lvl.unit_price = price
             lvl.quantity = qty
@@ -1220,7 +1236,6 @@ class TradeService:
                 entry = resp.markets.add()
                 entry.market_id = 1
                 entry.item_config_id = item_cfg
-                entry.title = self.commerce.policy.item_titles.get(item_cfg, "")
                 entry.currency_type = currency
         return resp
 
@@ -1232,6 +1247,7 @@ class TradeService:
             resp.error_message.id = ERR_TRADE_FEATURE_DISABLED
             return resp
         try:
+            await self._with_budget(self._record_seller_environment(original))
             rec = await self._with_budget(self.commerce.create_auction_lot(original, request))
             lot_v = self._lot_view(rec)
             if lot_v is not None:
@@ -1324,7 +1340,6 @@ class TradeService:
         except Exception as exc:
             resp.error_message.id = commerce_tip_id(exc)
             return resp
-        titles = self.commerce.policy.item_titles
         for r in rows:
             resp.next_cursor = str(r.commerce_id)
             try:
@@ -1342,21 +1357,13 @@ class TradeService:
                     it = offer.item_instances.add()
                     it.config_id = int(cfg_id)
                     it.count = int(cnt)
-                    it.name = titles.get(int(cfg_id), "")
             for l in w.legs:
                 if l.role != "seller_debit" or not l.HasField("snapshot"):
                     continue
                 for inst in l.snapshot.items:
-                    it = offer.item_instances.add()
-                    it.instance_id = int(inst.item_uuid)
-                    it.config_id = int(inst.config_id)
-                    it.count = int(inst.stack_size)
-                    it.name = titles.get(int(inst.config_id), "")
+                    self._fill_offer_item(offer.item_instances.add(), inst)
                 if l.snapshot.HasField("pet") and int(l.snapshot.pet.pet_id) != 0:
-                    offer.pet.instance_id = int(l.snapshot.pet.pet_id)
-                    offer.pet.config_id = int(l.snapshot.pet.pet_table_id)
-                    offer.pet.name = str(l.snapshot.pet.name)
-                    offer.pet.level = int(l.snapshot.pet.level)
+                    self._fill_offer_pet(offer.pet, l.snapshot.pet)
             if int(r.kind) == COMMERCE_KIND_AUCTION_LOT:
                 lot_v = self._lot_view(r)
                 if lot_v is not None:
@@ -1365,8 +1372,30 @@ class TradeService:
 
     # -- Economy & Seller Credit RPCs (4) -----------------------------------------------------------
 
+    async def _record_seller_environment(self, seller: RoleOriginal, *, existing_only: bool = False) -> None:
+        """把这次会话的来源网络与设备登记到 seller 的店铺信用上。
+
+        来源只取 gate 签名的会话；看不到来源的会话（本机联调）、没接信用的部署不登记。登记失败时不建单。
+        """
+        if self._credits is None or not (seller.client_ip or seller.client_device_digest):
+            return
+        await self._credits.record_seller_environment(
+            SellerEnvironmentEvent(
+                seller_player_id=seller.player_id,
+                owner_account=seller.account,
+                owner_revision=seller.owner_revision,
+                ip=seller.client_ip,
+                device_id=seller.client_device_digest,
+                observed_at_ms=self._now_ms(),
+                existing_only=existing_only,
+            )
+        )
+
     async def get_seller_credit(self, request: Message, context, path: str) -> Message:
-        """查询指定卖家在当前权威持有周期下的店铺信用档案（严格脱敏，不下发账号/IP/设备）。"""
+        """查询指定卖家在当前权威持有周期下的店铺信用档案（严格脱敏，不下发账号/IP/设备）。
+
+        客户端每次进游戏查一次自己的，顺带登记来源：常用网络与设备靠它攒起来，换了人的店铺也不用等到下一次挂货才清 0。
+        """
         original = await self._admit_client(context, path)
         now = self._now_ms()
         resp = self.protocol.message("trade.SellerCreditResponse", server_now_ms=now)
@@ -1374,15 +1403,24 @@ class TradeService:
             resp.error_message.id = ERR_TRADE_FEATURE_DISABLED
             return resp
         target_id = int(request.seller_player_id) or original.player_id
+        if target_id == original.player_id:
+            try:
+                await self._with_budget(self._record_seller_environment(original, existing_only=True))
+            except Exception as exc:
+                # 不挡他查看：下次进游戏、下次挂货还会登记。
+                logger.error("trade recording the seller environment on entry failed seller_id=%d err=%s", target_id, exc)
+        listing_limit = 0
         try:
-            prof = await self._with_budget(self._credits.get_profile(target_id, now))
+            prof = await self._with_budget(self._credits.get_profile(target_id))
+            if target_id == original.player_id and self.commerce is not None:
+                listing_limit = await self._with_budget(self.commerce.listing_limit(prof))
         except Exception as exc:
             code = commerce_tip_id(exc)
             if code == ERR_SERVICE_UNAVAILABLE:
                 logger.error("trade GetSellerCredit failed seller_id=%d err=%s", target_id, exc)
             resp.error_message.id = code
             return resp
-        resp.profile.CopyFrom(seller_credit_view(self.protocol, prof))
+        resp.profile.CopyFrom(seller_credit_view(self.protocol, prof, listing_limit=listing_limit))
         return resp
 
     async def submit_seller_review(self, request: Message, context, path: str) -> Message:
@@ -1432,6 +1470,7 @@ class TradeService:
         if fact.buyer_player_id != original.player_id:
             resp.error_message.id = ERR_TRADE_ORDER_NOT_FOUND
             return resp
+        fact = replace(fact, buyer_ip=original.client_ip, buyer_device_id=original.client_device_digest)
         try:
             review_rec, prof, replayed = await self._with_budget(
                 self._credits.submit_review(
@@ -1548,21 +1587,13 @@ class TradeService:
         if not w.HasField("wanted_skill_book"):
             return None
         terms = w.wanted_skill_book
-        skill_name = ""
-        scroll_name = ""
-        if self.commerce is not None and self.commerce.wanted_skills is not None:
-            info, _ = self.commerce.wanted_skills.wanted_skill(int(terms.skill_table_id))
-            skill_name = info.skill_name
-            scroll_name = info.scroll_name
         return self.protocol.message(
             "trade.WantedSkillBookOrderView",
             order_id=str(rec.commerce_id),
             poster_player_id=int(rec.buyer_player_id),
             poster_name=str(terms.poster_name),
             skill_table_id=int(terms.skill_table_id),
-            skill_name=skill_name,
             scroll_id=int(terms.scroll_id),
-            scroll_name=scroll_name,
             require_master_signature=bool(terms.require_master_signature),
             reward_gold=int(terms.reward_gold),
             seller_net_gold=int(terms.seller_net_gold),
@@ -1871,6 +1902,7 @@ class TradeService:
                 return ""
             if not self._manual_allow_unapproved:
                 return "dual_control_approval_required"
+            metrics.MANUAL_UNAPPROVED.inc()
             logger.error(
                 "[CommerceManual] EXECUTE accepted without a dual-control approval record commerce_id=%d operator=%r (Commerce.ManualResolutionAllowUnapproved is on)",
                 int(req.commerce_id),
@@ -1898,6 +1930,7 @@ class TradeService:
             f"[CommerceManual] operator={str(req.operator)!r} commerce_id={int(req.commerce_id)} "
             f"action={str(req.action)!r} mode={int(req.mode)} verdict={int(out.verdict)} "
             f"refusal={str(out.refusal)!r} stage={str(out.stage)} status={int(out.status)} "
+            f"credit_change={str(out.plan.credit_change)!r} "
             f"target={self._manual_target} replica={self._replica} reason={str(req.reason)!r} "
             f"approval_id={approval_id!r} approver={approver!r} "
             f"already_executed={bool(out.already_executed)} executed={executed}"
@@ -1907,77 +1940,6 @@ class TradeService:
             logger.error("%s", line)
         else:
             logger.info("%s", line)
-
-    async def record_seller_environment(self, request: Message, context, path: str) -> Message:
-        """接收上游登录/风控上报的脱敏环境信号（仅换 IP 不扣分；异地新 IP + 陌生新设备清 0 正面信用并保留黑历史）。"""
-        await self._admit_credit_internal(context, request, path)
-        resp = self.protocol.message("trade.RecordSellerEnvironmentResponse")
-        if self._credits is None:
-            resp.error_message.id = ERR_TRADE_FEATURE_DISABLED
-            return resp
-        observed_ms = int(request.observed_at_ms) or self._now_ms()
-        try:
-            prof, cleared = await self._with_budget(
-                self._credits.record_seller_environment(
-                    SellerEnvironmentEvent(
-                        seller_player_id=int(request.seller_player_id),
-                        owner_account=str(request.owner_account).strip(),
-                        owner_revision=int(request.owner_revision),
-                        ip=str(request.client_ip).strip(),
-                        device_id=str(request.device_id).strip(),
-                        observed_at_ms=observed_ms,
-                    )
-                )
-            )
-        except Exception as exc:
-            code = commerce_tip_id(exc)
-            if code == ERR_SERVICE_UNAVAILABLE:
-                logger.error(
-                    "trade RecordSellerEnvironment failed seller_id=%d err=%s",
-                    int(request.seller_player_id),
-                    exc,
-                )
-            resp.error_message.id = code
-            return resp
-        resp.env_credit_cleared = bool(cleared)
-        resp.profile.CopyFrom(seller_credit_view(self.protocol, prof))
-        return resp
-
-    async def record_seller_violation(self, request: Message, context, path: str) -> Message:
-        """记录经核实的卖家违约黑历史（按 case_id 幂等，异地换机清 0 时永久保留防洗白）。"""
-        await self._admit_credit_internal(context, request, path)
-        resp = self.protocol.message("trade.RecordSellerViolationResponse")
-        if self._credits is None:
-            resp.error_message.id = ERR_TRADE_FEATURE_DISABLED
-            return resp
-        recorded_ms = int(request.recorded_at_ms) or self._now_ms()
-        try:
-            prof = await self._with_budget(
-                self._credits.record_violation(
-                    SellerViolationRecord(
-                        case_id=str(request.case_id).strip(),
-                        order_id=str(request.order_id).strip(),
-                        seller_player_id=int(request.seller_player_id),
-                        seller_account=str(request.seller_account).strip(),
-                        seller_owner_revision=int(request.seller_owner_revision),
-                        reason=str(request.reason).strip(),
-                        recorded_at_ms=recorded_ms,
-                    )
-                )
-            )
-        except Exception as exc:
-            code = commerce_tip_id(exc)
-            if code == ERR_SERVICE_UNAVAILABLE:
-                logger.error(
-                    "trade RecordSellerViolation failed seller_id=%d case_id=%s err=%s",
-                    int(request.seller_player_id),
-                    str(request.case_id),
-                    exc,
-                )
-            resp.error_message.id = code
-            return resp
-        resp.profile.CopyFrom(seller_credit_view(self.protocol, prof))
-        return resp
 
     # -- RoleFenceParticipant (3 RPCs) --------------------------------------------------------------
 
@@ -2016,8 +1978,15 @@ class TradeService:
 
     async def purge_removed_role(self, request: Message, context, path: str) -> Message:
         await self._admit_coordinator(context, request, path)
+
+        async def _purge_all() -> None:
+            while await self.store.purge_removed_role(request.state):
+                pass
+
         try:
-            return await self._with_budget(self.store.purge_removed_role(request.state))
+            # 预算内抹不完就回 retry，协调者下一轮接着抹；已提交的批不会重来。
+            await self._with_budget(_purge_all())
+            return self.protocol.message("rolefence.PurgeRemovedRoleResponse")
         except InvalidRoleFenceStateError as exc:
             await context.abort(CODE.INVALID_ARGUMENT, str(exc))
         except Exception:

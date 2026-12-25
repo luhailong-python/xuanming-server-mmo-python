@@ -10,6 +10,8 @@ import hmac
 import json
 import re
 from contextlib import asynccontextmanager
+from pathlib import Path
+from types import SimpleNamespace
 from dataclasses import dataclass
 
 import aiohttp
@@ -100,7 +102,6 @@ from xuanming.payment import (
     REFUND_REQUESTED,
     REFUND_UNSUPPORTED,
     REVOCATION_TOMBSTONE_REASON,
-    SCHEMA_FILE,
     SpendLimit,
     SqlPaymentStore,
     TradeState,
@@ -1317,13 +1318,13 @@ async def test_minor_spending_limits() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 6. SqlPaymentStore DDL、bootstrap / verify_schema 与 READ COMMITTED SQL 验证
+# 6. SqlPaymentStore DDL 与 READ COMMITTED SQL 验证
 # ---------------------------------------------------------------------------
 
 
 @_async_test
 async def test_sql_payment_store_ddl_verify_and_queries() -> None:
-    ddl = SCHEMA_FILE.read_text("utf-8")
+    ddl = (Path(__file__).resolve().parents[1] / "config" / "payment_schema.sql").read_text("utf-8")
     for table in ("payment_intent", "payment_spend", "payment_txn", "payment_channel_cursor"):
         assert f"CREATE TABLE IF NOT EXISTS `{table}`" in ddl
     for idx in (
@@ -1352,26 +1353,7 @@ async def test_sql_payment_store_ddl_verify_and_queries() -> None:
 
         async def execute(self, sql: str, args=None) -> None:
             executed.append((sql, tuple(args or ())))
-            if "information_schema.statistics" in sql:
-                table = args[0]
-                if table == "payment_intent":
-                    self._rows = [
-                        ("idx_payment_intent_0", "state"),
-                        ("idx_payment_intent_0", "next_check_ms"),
-                        ("idx_payment_intent_1", "spender_hi"),
-                        ("idx_payment_intent_1", "spender_lo"),
-                        ("idx_payment_intent_1", "state"),
-                        ("idx_payment_intent_1", "paid_ms"),
-                    ]
-                elif table == "payment_txn":
-                    self._rows = [
-                        ("idx_payment_txn_0", "mall_due"),
-                        ("idx_payment_txn_0", "next_attempt_ms"),
-                        ("idx_payment_txn_1", "finalize_state"),
-                        ("idx_payment_txn_1", "finalize_next_ms"),
-                    ]
-            else:
-                self._rows = []
+            self._rows = []
 
         async def fetchall(self):
             return list(self._rows)
@@ -1404,17 +1386,7 @@ async def test_sql_payment_store_ddl_verify_and_queries() -> None:
             yield FakeConn()
 
     sql_store = SqlPaymentStore(FakePool())
-    await sql_store.bootstrap()
-    create_stmts = [sql for sql, _ in executed if sql.startswith("CREATE TABLE")]
-    assert len(create_stmts) == 4
-
-    executed.clear()
-    await sql_store.verify_schema()
-    assert len([sql for sql, _ in executed if "LIMIT 0" in sql]) == 4
-    assert len([sql for sql, _ in executed if "information_schema.statistics" in sql]) == 4
-
     # 验证 reserve_intent 在 READ COMMITTED 显式事务下锁 payment_spend 并 FOR UPDATE 校验额度
-    executed.clear()
     hi, lo = order_key(ORDER_1)
     rec = PaymentIntentRecord(
         order_hi=hi,
@@ -1549,3 +1521,77 @@ async def test_mall_push_409_rejected_and_503_retry_and_error_tips() -> None:
     finally:
         await mall_client.close()
         await mall_server.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. 到点扫描从随机一片起、取满就停；积压告警与推进分开
+# ---------------------------------------------------------------------------
+
+
+@_async_test
+async def test_due_scan_starts_at_a_random_shard_and_stops_when_full(monkeypatch) -> None:
+    executed: list[tuple] = []
+
+    class Cursor:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def execute(self, sql: str, args=()) -> None:
+            assert "ORDER BY `work_shard`,`mall_due`,`next_attempt_ms`" in sql
+            executed.append(args)
+
+        async def fetchall(self):
+            return [("row",)] * found_per_query
+
+    class Pool:
+        @asynccontextmanager
+        async def acquire(self):
+            yield SimpleNamespace(cursor=Cursor, commit=_noop, rollback=_noop, close=lambda: None)
+
+    async def _noop() -> None:
+        return None
+
+    monkeypatch.setattr("xuanming.payment.sql_store.random.randrange", lambda _n: 60)
+    monkeypatch.setattr("xuanming.payment.sql_store._scan_txn", lambda row: row)
+    store = SqlPaymentStore(Pool())
+    # 第一段没取满：接着扫第 0～59 片，只取还差的行数
+    found_per_query = 3
+    assert len(await store.due_mall_txns(BASE_NOW_MS, 5)) == 6
+    assert executed == [(60, 61, 62, 63, 1, BASE_NOW_MS, 5), (*range(60), 1, BASE_NOW_MS, 2)]
+    # 第一段取满就停
+    executed.clear()
+    found_per_query = 5
+    assert len(await store.due_mall_txns(BASE_NOW_MS, 5)) == 5
+    assert len(executed) == 1
+
+
+@_async_test
+async def test_backlog_query_never_holds_up_the_push_loop(monkeypatch, caplog) -> None:
+    clock = ManualClock(BASE_NOW_MS)
+    store = MemoryPaymentStore()
+    workers = PaymentWorkers(PaymentCore(store, None, [], {}, clock_ms=clock))
+    await store.insert_txn(
+        PaymentTxnRecord(channel=PAY_CHANNEL_DEVPAY, txn_hi=1, txn_lo=2, transaction_id="tx-1", mall_due=1,
+                         next_attempt_ms=BASE_NOW_MS + 86_400_000, created_ms=BASE_NOW_MS)
+    )
+
+    async def stuck() -> int:
+        await asyncio.sleep(3600)
+        return 0
+
+    # 一项查询卡死只用掉它自己的期限；另一项照常查、照常告警
+    monkeypatch.setattr("xuanming.payment.workers.OLDEST_PENDING_TIMEOUT_SEC", 0.01)
+    monkeypatch.setattr(store, "oldest_finalize_pending_ms", stuck)
+    await workers.observe_oldest_pending_once()
+    assert "backlog alert" not in caplog.text and "channel finalization failed" in caplog.text
+    clock.ms += 11 * 60 * 1000
+    await workers.observe_oldest_pending_once()
+    assert "waiting for the mall has waited 660s" in caplog.text
+
+    # 推进循环根本不碰这两项查询
+    monkeypatch.setattr(store, "oldest_mall_pending_ms", stuck)
+    await asyncio.wait_for(workers.push_mall_once(), 1)
+    await asyncio.wait_for(workers.finalize_once(), 1)

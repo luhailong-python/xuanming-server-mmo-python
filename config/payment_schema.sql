@@ -24,8 +24,9 @@ CREATE TABLE IF NOT EXISTS `payment_intent` (
   `spender_lo` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:20',
   `paid_ms` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:21',
   `minor_age` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:22',
-  PRIMARY KEY (`order_hi`,`order_lo`),
-  INDEX `idx_payment_intent_0` (`state`,`next_check_ms`),
+  `work_shard` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:23',
+  PRIMARY KEY (`order_hi`,`order_lo`) /*T![clustered_index] CLUSTERED */,
+  INDEX `idx_payment_intent_0` (`work_shard`,`state`,`next_check_ms`),
   INDEX `idx_payment_intent_1` (`spender_hi`,`spender_lo`,`state`,`paid_ms`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='payment_intent';
 
@@ -33,7 +34,7 @@ CREATE TABLE IF NOT EXISTS `payment_spend` (
   `spender_hi` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:1',
   `spender_lo` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:2',
   `updated_ms` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:3',
-  PRIMARY KEY (`spender_hi`,`spender_lo`)
+  PRIMARY KEY (`spender_hi`,`spender_lo`) /*T![clustered_index] CLUSTERED */
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='payment_spend';
 
 CREATE TABLE IF NOT EXISTS `payment_txn` (
@@ -73,9 +74,10 @@ CREATE TABLE IF NOT EXISTS `payment_txn` (
   `finalize_state` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:34',
   `finalize_next_ms` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:35',
   `product_id` MEDIUMTEXT COMMENT 'pb:36',
-  PRIMARY KEY (`channel`,`txn_hi`,`txn_lo`),
-  INDEX `idx_payment_txn_0` (`mall_due`,`next_attempt_ms`),
-  INDEX `idx_payment_txn_1` (`finalize_state`,`finalize_next_ms`)
+  `work_shard` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:37',
+  PRIMARY KEY (`channel`,`txn_hi`,`txn_lo`) /*T![clustered_index] CLUSTERED */,
+  INDEX `idx_payment_txn_0` (`work_shard`,`mall_due`,`next_attempt_ms`),
+  INDEX `idx_payment_txn_1` (`work_shard`,`finalize_state`,`finalize_next_ms`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='payment_txn';
 
 CREATE TABLE IF NOT EXISTS `payment_channel_cursor` (
@@ -84,5 +86,5 @@ CREATE TABLE IF NOT EXISTS `payment_channel_cursor` (
   `lease_until_ms` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:3',
   `lease_owner` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:4',
   `updated_ms` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:5',
-  PRIMARY KEY (`channel`)
+  PRIMARY KEY (`channel`) /*T![clustered_index] CLUSTERED */
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='payment_channel_cursor';

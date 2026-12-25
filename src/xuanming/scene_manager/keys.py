@@ -120,6 +120,23 @@ def node_scene_node_type_key(zone_id: int, node_id: str) -> str:
     return f"node:{scene_control_tag(zone_id)}:{node_id}:scene_node_type"
 
 
+def node_holder_key(zone_id: int, node_id: str) -> str:
+    """这个节点号最近一次登记的进程，值为 ``<etcd ModRevision>:<node_uuid>``；场景节点据它认出自己的号已被别的进程接走。"""
+    return f"node:{scene_control_tag(zone_id)}:{node_id}:holder"
+
+
+def node_holder_epoch_key(zone_id: int, node_id: str) -> str:
+    return f"node:{scene_control_tag(zone_id)}:{node_id}:holder_epoch"
+
+
+def etcd_revision_seen_key(zone_id: int) -> str:
+    return f"scene_manager:etcd_revision_seen:{scene_control_tag(zone_id)}"
+
+
+def etcd_epoch_key(zone_id: int) -> str:
+    return f"scene_manager:etcd_epoch:{scene_control_tag(zone_id)}"
+
+
 def node_load_key(zone_id: int) -> str:
     return f"scene_nodes:{scene_control_tag(zone_id)}:load"
 
@@ -195,12 +212,21 @@ def world_desired_channels_key(zone_id: int) -> str:
     return f"world_channels:desired:{scene_control_tag(zone_id)}"
 
 
+def world_autoscale_cooldown_key(zone_id: int, conf_id: int) -> str:
+    return f"world_channels:cooldown:{scene_control_tag(zone_id)}:{conf_id}"
+
+
 def scene_draining_key(zone_id: int, scene_id: int) -> str:
     return f"scene:{scene_control_tag(zone_id)}:{scene_id}:draining"
 
 
 def world_init_lock_key(zone_id: int) -> str:
     return f"world_init:lock:{scene_control_tag(zone_id)}"
+
+
+def leader_lock_key(zone_id: int) -> str:
+    """本 zone 的选主锁：键名只由 zone 决定、不可配置，与 Go LeaderLockKey 逐字节一致。"""
+    return f"scene_manager:leader:lock:{scene_control_tag(zone_id)}"
 
 
 def world_placement_seq_key(zone_id: int) -> str:
@@ -239,6 +265,11 @@ def owner_epoch_key(player_id: int) -> str:
 
 def owner_epoch_confirmed_key(player_id: int) -> str:
     return f"player:{player_tag(player_id)}:owner_epoch_confirmed"
+
+
+def owner_epoch_store_observed_key(player_id: int) -> str:
+    """存档写权行上见过的最大归属代次（规范十进制）：scene 认领被拒时报回来，本服务只读，铸造要越过它。"""
+    return f"player:{player_tag(player_id)}:owner_epoch_store_observed"
 
 
 def handoff_key(player_id: int) -> str:
@@ -296,6 +327,18 @@ def leave_delete_keys(player_id: int) -> tuple[str, str, str, str, str, str]:
     return (
         location_key(player_id),
         owner_epoch_key(player_id),
+        handoff_key(player_id),
+        leave_release_wait_key(player_id),
+        location_revision_key(player_id),
+        location_revision_floor_key(player_id),
+    )
+
+
+def unqualified_revoke_keys(player_id: int) -> tuple[str, str, str, str, str, str, str]:
+    return (
+        location_key(player_id),
+        owner_epoch_key(player_id),
+        handoff_fence_key(player_id),
         handoff_key(player_id),
         leave_release_wait_key(player_id),
         location_revision_key(player_id),

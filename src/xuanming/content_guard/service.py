@@ -16,10 +16,12 @@ from typing import Protocol as TypingProtocol
 import grpc
 from google.protobuf.message import Message
 
+from ..metrics import on_scrape
 from ..protocol import Protocol
 from .config import DEFAULT_MAX_TEXT_BYTES
 from .engine import Engine, SceneClass, Verdict
-from .wordlist import Category
+from .metrics import CHECKS, LEXICON_VERSION
+from .wordlist import Category, category_name
 
 SERVICE_NAME = "content_guard.ContentGuard"
 CHECK_TEXT_FULL_METHOD = "/content_guard.ContentGuard/CheckText"
@@ -107,6 +109,15 @@ class ContentGuardService:
         self._require_lexicon = require_lexicon
         self._max_text_bytes = max_text_bytes
         self._reviewer = reviewer
+        on_scrape(self._report_version)
+
+    def _report_version(self) -> None:
+        LEXICON_VERSION.set(self.engine.current().version)
+
+    @staticmethod
+    def _count(scene: int, verdict: str, category: int = 0) -> None:
+        mapped = class_of(scene)
+        CHECKS.inc(scene=mapped[1] if mapped else "unknown", verdict=verdict, category=category_name(category))
 
     def ready(self) -> bool:
         """报告本实例是否具备对外判定能力；要求词库时必须已加载非 0 版本。"""
@@ -124,16 +135,19 @@ class ContentGuardService:
     async def _validate_and_local_check(self, scene: int, text: str, context) -> Message:
         mapped = class_of(scene)
         if mapped is None:
+            self._count(scene, "invalid")
             await context.abort(CODE.INVALID_ARGUMENT, "unknown text scene")
         scene_class, _scene_name = mapped
 
         text_bytes = len(text.encode("utf-8"))
         if text_bytes > self._max_text_bytes:
+            self._count(scene, "invalid")
             await context.abort(
                 CODE.INVALID_ARGUMENT,
                 f"text is {text_bytes} bytes, the limit is {self._max_text_bytes}",
             )
         if not self.ready():
+            self._count(scene, "unavailable")
             await context.abort(CODE.UNAVAILABLE, "lexicon not loaded")
 
         result = self.engine.check(scene_class, text)
@@ -146,7 +160,7 @@ class ContentGuardService:
         )
         return response
 
-    async def _apply_platform_result(self, response: Message, ext: ReviewResult, context) -> None:
+    async def _apply_platform_result(self, scene: int, response: Message, ext: ReviewResult, context) -> None:
         if ext.outcome == ReviewOutcome.REJECT:
             response.verdict = int(Verdict.REJECT)
             response.masked_text = ""
@@ -155,6 +169,7 @@ class ContentGuardService:
         elif ext.outcome == ReviewOutcome.PENDING:
             response.pending_platform_review = True
         elif ext.outcome == ReviewOutcome.UNAVAILABLE:
+            self._count(scene, "unavailable")
             await context.abort(CODE.UNAVAILABLE, "external content reviewer unavailable")
 
     async def check_text(self, request: Message, context, path: str) -> Message:
@@ -170,7 +185,8 @@ class ContentGuardService:
             )
             if inspect.isawaitable(ext):
                 ext = await ext
-            await self._apply_platform_result(response, ext, context)
+            await self._apply_platform_result(int(request.scene), response, ext, context)
+        self._count(int(request.scene), Verdict(response.verdict).name.lower(), response.category)
         return response
 
     async def check_platform_text(self, request: Message, context, path: str) -> Message:
@@ -185,5 +201,6 @@ class ContentGuardService:
             )
             if inspect.isawaitable(ext):
                 ext = await ext
-            await self._apply_platform_result(response, ext, context)
+            await self._apply_platform_result(int(request.scene), response, ext, context)
+        self._count(int(request.scene), Verdict(response.verdict).name.lower(), response.category)
         return response

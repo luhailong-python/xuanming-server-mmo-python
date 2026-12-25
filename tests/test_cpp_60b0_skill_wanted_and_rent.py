@@ -16,6 +16,7 @@ from types import SimpleNamespace
 
 from test_monopoly import TOKEN, _enter, _settings
 from xuanming.data import ConfigTables, PlayerRowCodec, SqlitePlayerStore
+from xuanming.nodes import scene_skill_craft
 from xuanming.nodes.scene import SceneNode
 from xuanming.nodes.scene_afk_pass import SceneAfkPass
 from xuanming.nodes.scene_assets import SceneAssets
@@ -414,7 +415,7 @@ def test_560_to_563_retired_and_craft_state_clean(tmp_path):
     asyncio.run(run())
 
 
-def test_573_proxy_stall_v2_v5_team_free_reputation_hot_rank_and_ack_digest(tmp_path):
+def test_573_proxy_stall_v2_v5_team_free_reputation_hot_rank_and_ack_digest(tmp_path, monkeypatch):
     async def run():
         env = await _make_two_player_scene(tmp_path, gold=50_000, roll_fn=lambda _b: 0)
         try:
@@ -440,12 +441,13 @@ def test_573_proxy_stall_v2_v5_team_free_reputation_hot_rank_and_ack_digest(tmp_
             assert opened.state.team_free_proxy is True
             assert 4 in list(opened.state.unlocked_craft_title_ids)
 
-            # 1) 同队玩家查询摊位可见 viewer_gets_free_proxy=True，且代制免手工费
-            team_map = {1: 888, 2: 888}
-            env.scene.team = SimpleNamespace(
-                team_id=lambda pid: team_map.get(pid, 0),
-                departed=lambda _p: None,
-            )
+            # 1) 同队玩家查询摊位可见 viewer_gets_free_proxy=True，且代制免手工费（只看买家这一侧现读的队伍名单）
+            roster = {1, 2}
+
+            async def read_roster(_scene, player):
+                return frozenset(roster if player.player_id in roster else ())
+
+            monkeypatch.setattr(scene_skill_craft, "read_team_roster", read_roster)
             stalls_team = await env.rpc(1, "SceneSkillClientPlayer", "ListCraftProxyStalls")
             assert len(stalls_team.stalls) == 1
             assert stalls_team.stalls[0].viewer_gets_free_proxy is True
@@ -470,14 +472,30 @@ def test_573_proxy_stall_v2_v5_team_free_reputation_hot_rank_and_ack_digest(tmp_
             assert not crafted_free.error_message.id
             # 同队免 80 手工费，仅扣基底 random_gold_cost
             assert crafted_free.state.gold_balance == gold_before - reg_scroll.random_gold_cost
-            assert crafted_free.crafted_book.crafter_name == "制卷宗师·乙宗师"
+            # 署名拆成名字与雅号编号，「雅号·名字」由客户端拼。
+            assert crafted_free.crafted_book.crafter_name == "乙宗师"
+            assert crafted_free.crafted_book.crafter_player_id == 2 and crafted_free.crafted_book.crafter_title_id == 4
 
             # 2) 拆队后再代制：收取 80 手工费（95% 净银两 76 寄出并记入未读营业战报 + 24h 热榜排名 1）
-            team_map.clear()
+            roster.clear()
             stalls_solo = await env.rpc(1, "SceneSkillClientPlayer", "ListCraftProxyStalls")
             assert stalls_solo.stalls[0].viewer_gets_free_proxy is False
             assert stalls_solo.stalls[0].hot_rank == 1
             assert stalls_solo.stalls[0].recent_24h_orders == 1
+
+            # 下单时以为免费、此刻已经不同队：价比同意的上限高，拒绝且什么都不扣。
+            too_dear = await env.rpc(
+                1, "SceneSkillClientPlayer", "CraftSkillBook",
+                scroll_id=reg_scroll.scroll_id,
+                mode=CRAFT_MODE_RANDOM_REGULAR,
+                proxy_master_player_id=2,
+                expected_revision=crafted_free.state.scroll_craft_revision,
+                client_request_id=7303,
+                max_proxy_fee_gold=79,
+            )
+            assert too_dear.error_message.id == 28039
+            assert too_dear.state.gold_balance == crafted_free.state.gold_balance
+            assert too_dear.state.fragment_owned == crafted_free.state.fragment_owned
 
             crafted_paid = await env.rpc(
                 1, "SceneSkillClientPlayer", "CraftSkillBook",
@@ -486,6 +504,7 @@ def test_573_proxy_stall_v2_v5_team_free_reputation_hot_rank_and_ack_digest(tmp_
                 proxy_master_player_id=2,
                 expected_revision=crafted_free.state.scroll_craft_revision,
                 client_request_id=7302,
+                max_proxy_fee_gold=100,  # 比报价宽：照实际的 80 收
             )
             assert not crafted_paid.error_message.id
             assert crafted_paid.state.gold_balance == crafted_free.state.gold_balance - reg_scroll.random_gold_cost - 80
@@ -570,7 +589,7 @@ def test_565_rent_skill_loadout_slots_and_unified_attribute_schemes(tmp_path):
             assert book0.loadout.rent_period_days == 0
             assert book0.loadout.rent_max_remaining_days == 0
             assert book0.loadout.diamond_balance == 200
-            assert book0.loadout.schemes[0].name == "方案一"
+            assert book0.loadout.schemes[0].name == "@@i18n:202076"
 
             # 2) 非法方案名被拒 7029
             bad_name = await env.rpc(

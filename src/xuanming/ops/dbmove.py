@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any
 
 from xuanming.login.password_auth import parse_mysql_dsn
+from xuanming.portal_sql import STRICT_MODE
 
 logger = logging.getLogger(__name__)
 
@@ -2204,6 +2205,7 @@ async def _open_pool_from_side(side: SideConfig):
         maxsize=4,
         autocommit=True,
         charset="utf8mb4",
+        init_command=f"SET SESSION {STRICT_MODE}",
     )
 
 

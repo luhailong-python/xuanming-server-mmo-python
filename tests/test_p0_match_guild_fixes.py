@@ -10,7 +10,7 @@ from unittest.mock import patch
 import pytest
 
 from xuanming.data.config_tables import ConfigTableError
-from xuanming.guild.war import load_guild_war_tables
+from xuanming.guild.war_rules import load_guild_war_tables
 from xuanming.match import MemoryPresenceProvider, PlayerPresence
 from xuanming.match.errors import (
     ERR_JIANGHU_DUEL_SILVER_FEE_PENDING,
@@ -37,13 +37,9 @@ from xuanming.match.store import (
     apply_confirm_ranked_preset_rule,
     apply_invite_to_team_rule,
     apply_kick_member_rule,
-    resolve_formation_flags,
 )
 from xuanming.match.tactical_puzzle import TacticalPuzzleManager
-from xuanming.match.tournament import (
-    REWARD_TIER_PREDICTION,
-    TournamentCatalog,
-)
+from xuanming.match.tournament_rules import REWARD_TIER_PREDICTION, TournamentCatalog
 from xuanming.match.trial_cards import TrialChallengeCardManager
 from xuanming.protocol import Protocol
 
@@ -154,9 +150,12 @@ class _FakeSqlCursor:
         elif s.startswith("INSERT INTO `team_membership`"):
             pid, tid, ep = int(params[0]), int(params[1]), int(params[2])
             self.memberships[pid] = (tid, ep)
-        elif s.startswith("SELECT `ticket`,`state` FROM `match_authority_ticket` WHERE `player_id`=%s"):
+        elif s.startswith("SELECT `player_id`,`ticket`,") and "FROM `match_authority_ticket` WHERE `player_id`=%s" in s:
             row = self.tickets.get(int(params[0]))
-            self._rows = [row] if row is not None else []
+            if row is not None:  # 列序同 sql_store._TICKET_COLS
+                self._rows = [(
+                    int(params[0]), row[0], "", MODE_PVE_SOLO, 1, 1, row[1], 0, 0, 1, 0, 0, 0, b"", 2**60, 0, "acc", 1, 0, b"",
+                )]
         elif s.startswith("UPDATE `match_authority_ticket` SET `state`=%s,`formation_id`=%s"):
             pid = int(params[3])
             tk = str(params[4])
@@ -246,7 +245,7 @@ async def _run_memory_and_sql_store_parity():
         tickets={101: ("tk-101", 1)},
         formations={},
     )
-    sql_store = SqlMatchStore(object(), protocol, clock_ms=lambda: now)
+    sql_store = SqlMatchStore(object(), protocol, next_id=mem.next_id, clock_ms=lambda: now)
 
     with patch("xuanming.match.sql_store.portal_sql.connection", side_effect=lambda _pool: _FakeConnCtx(_FakeSqlConn(cursor))):
         # (a) invite_to_team：同队重复邀请 200 不占上限，且刷新 zone_id 并 prune 过期邀请 299
@@ -296,14 +295,11 @@ async def _run_memory_and_sql_store_parity():
         assert mem_k3.kept == sql_k3.kept == (101,)
         assert mem_k3.left == sql_k3.left == (102,)
 
-        # (d) claim_formation：合并五行灵塔与试炼誓约标记后清理暂存
+        # (d) claim_formation：五行灵塔与试炼誓约标记写进成局行
         mem._state.tickets[101] = protocol.message(
-            "match.MatchAuthorityTicketRecord", player_id=101, ticket="tk-101", state=1, mode=MODE_PVE_SOLO
+            "match.MatchAuthorityTicketRecord", player_id=101, ticket="tk-101", state=1, mode=MODE_PVE_SOLO,
+            expires_ms=2**60,
         )
-        mem._state.tower_tickets.add(101)
-        mem._state.trial_vow_tickets[101] = 0b101
-        sql_store._tower_tickets.add(101)
-        sql_store._trial_vow_tickets[101] = 0b101
 
         f_mem = await mem.claim_formation(
             mode=MODE_PVE_SOLO,
@@ -316,6 +312,8 @@ async def _run_memory_and_sql_store_parity():
             release_track="",
             battle_deadline_ms=60_000,
             requeue_on_failure=False,
+            is_wuxing_tower=True,
+            trial_vow_mask=0b101,
         )
         f_sql = await sql_store.claim_formation(
             mode=MODE_PVE_SOLO,
@@ -328,11 +326,11 @@ async def _run_memory_and_sql_store_parity():
             release_track="",
             battle_deadline_ms=60_000,
             requeue_on_failure=False,
+            is_wuxing_tower=True,
+            trial_vow_mask=0b101,
         )
         assert f_mem.is_wuxing_tower is True and f_sql.is_wuxing_tower is True
         assert int(f_mem.trial_vow_mask) == int(f_sql.trial_vow_mask) == 0b101
-        assert 101 not in mem._state.tower_tickets and 101 not in sql_store._tower_tickets
-        assert 101 not in mem._state.trial_vow_tickets and 101 not in sql_store._trial_vow_tickets
 
 
 def test_shared_team_rules_locked_and_member_check_order():
@@ -355,18 +353,6 @@ def test_shared_team_rules_locked_and_member_check_order():
     with pytest.raises(TeamBusinessError) as e_preset_locked:
         apply_confirm_ranked_preset_rule(rec, caller_id=101, char_preset=1, pet_preset=2, rule_version=1, now=1000)
     assert e_preset_locked.value.code == ERR_TEAM_IN_MATCH
-
-    # resolve_formation_flags：显式参数优先于票据缓存
-    tower, vow = resolve_formation_flags(
-        mode=MODE_PVE_SOLO,
-        is_wuxing_tower=False,
-        trial_vow_mask=0b10,
-        member_ids=[101],
-        skip_ticket_check=False,
-        tower_tickets={101},
-        trial_vow_tickets={101: 0b11},
-    )
-    assert tower is True and vow == 0b10
 
     # apply_invite_to_team_rule：验证同队刷新允许而他队满上限拒绝
     rec.match_lock_token = ""
@@ -414,15 +400,18 @@ async def _run_jianghu_puzzle_trial_cards_tip_check():
         player_id=101, account="acc101", owner_revision=1, session_id=1, gate_node_id=1, gate_instance_id="g1", session_incarnation=1
     )
 
-    # 1. jianghu：evaluate_scene_eligibility_response 返回的中文 msg 绝不下发给客户端
+    # 1. jianghu：资格不过只回提示码
     scene_resp = protocol.message("CheckJianghuDuelEligibilityResponse", payer_silver_fee_pending=True)
-    code, chinese_msg = evaluate_scene_eligibility_response(scene_resp, payer_player_id=101, side_a_ids=[101])
-    assert code == ERR_JIANGHU_DUEL_SILVER_FEE_PENDING and chinese_msg
+    code = evaluate_scene_eligibility_response(scene_resp, payer_player_id=101, side_a_ids=[101])
+    assert code == ERR_JIANGHU_DUEL_SILVER_FEE_PENDING
 
     async def fake_eligibility(*_args):
-        return code, chinese_msg
+        return code
 
-    jm = JianghuManager(protocol, store, presence, eligibility_checker=fake_eligibility)
+    async def strangers(*_args):
+        return False, False
+
+    jm = JianghuManager(protocol, store, presence, social_checker=strangers, eligibility_checker=fake_eligibility)
     req = protocol.message("match.CreateJianghuDuelInviteRequest", target_player_id=102, writ_tier=1)
     j_resp = await jm.create_invite(caller, req)
     assert int(j_resp.error_message.id) == ERR_JIANGHU_DUEL_SILVER_FEE_PENDING

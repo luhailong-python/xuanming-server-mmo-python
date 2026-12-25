@@ -6,11 +6,13 @@ import asyncio
 import functools
 import re
 from contextlib import AsyncExitStack
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import grpc
 import pytest
+from wake_redis import check_parked_until_landing
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
@@ -66,6 +68,7 @@ from xuanming.trade import (
     LISTING_TAB_PUBLIC_NOTICE,
     MANUAL_RESOLUTION_CALLER,
     MARKET_SCOPE_GLOBAL,
+    ManualRequest,
     MARKET_SCOPE_ZONE,
     MarketLimits,
     MemoryTradeStore,
@@ -74,23 +77,27 @@ from xuanming.trade import (
     OP_STATUS_APPLIED,
     OP_STATUS_APPLIED_PARTIAL,
     OP_STATUS_PENDING,
+    OP_STATUS_REJECTED,
     REQUIRED_TABLES,
     ROLE_BLOCKER_ASSET_OP,
     ROLE_BLOCKER_COMMERCE,
     ROLE_FENCE_SECRET_ENV,
-    SCHEMA_FILE,
     SceneTarget,
     SqlTradeStore,
     TRADE_NODE_TYPE,
     TX_AUCTION_BUY,
     TX_AUCTION_RETURN,
     TX_AUCTION_SELL,
+    TX_PAYMENT_REVERSAL,
     TradeConfig,
     TradePolicy,
     TradeService,
     decode_workflow,
+    parse_partial_part,
 )
-from xuanming.trade.errors import RoleFenceUnavailableError
+from xuanming.trade.commerce_engine import _debit_taken
+from xuanming.trade.errors import AssetOpLeaseLostError, ManualNotAllowedError, RoleFenceUnavailableError
+from xuanming.trade.model import OP_STATUS_ABANDONED
 
 PROTOCOL = Protocol()
 
@@ -183,6 +190,8 @@ class FakeSceneAndLedger:
         self.commit_to_sql: bool = True
         self.reject_credits_for: set[int] = set()
         self.partial_credits_for: set[int] = set()
+        self.partial_debits_for: set[int] = set()
+        self.offline: set[int] = set()  # 找不到他，写权行也已释放
         self.instance_snapshots: dict[int, object] = {}  # item_uuid -> AssetItemInstance
         self.calls: list[tuple[str, object]] = []
         self.credit_tx_types: list[tuple[int, int]] = []  # (player_id, tx_type)
@@ -195,7 +204,12 @@ class FakeSceneAndLedger:
         return led
 
     async def resolve(self, player_id: int):
+        if player_id in self.offline:
+            return None, True
         return SceneTarget(endpoint="fake-scene:1", call=self._handle_rpc), False
+
+    async def read_store_ledger(self, player_id: int):
+        return await self.read_sql_committed_ledger(player_id), player_id in self.offline
 
     async def read_sql_committed_ledger(self, player_id: int):
         if not self.commit_to_sql:
@@ -271,8 +285,9 @@ class FakeSceneAndLedger:
                         instance_proto=f"raw-item-{uid}".encode(),
                     )
                 snap.items.add().CopyFrom(inst)
-        record_ledger(led, req, Outcome.APPLIED, 0, snapshot=snap)
-        resp = PROTOCOL.message("AssetOpResponse", outcome=int(Outcome.APPLIED), durable=True)
+        partial = pid in self.partial_debits_for
+        record_ledger(led, req, Outcome.APPLIED, ERR_ASSET_PARTIAL_APPLIED if partial else 0, snapshot=snap, partial=partial)
+        resp = PROTOCOL.message("AssetOpResponse", outcome=int(Outcome.APPLIED), durable=True, partial=partial)
         if snap is not None:
             resp.snapshot.CopyFrom(snap)
         return resp.SerializeToString()
@@ -316,7 +331,6 @@ class TradeTestRig:
         )
         self.policy = policy or TradePolicy(
             items=(1001, 1002),
-            item_titles={1001: "Spirit Herb", 1002: "Dragon Scale"},
             pets=(2001,),
             currencies=(CURRENCY_GOLD,),
             allow_instances=True,
@@ -1203,8 +1217,8 @@ async def test_asset_op_two_segment_list_due_and_sticky_partial_27007():
     await store.run_tx(_seed_ops)
 
     # limit=1 时两段扫描必选新行 (102)，不被老行 (101) 饿死；limit=2 时新行排在老行前
-    assert await store.list_due_ops(now, 1) == [102]
-    assert await store.list_due_ops(now, 2) == [102, 101]
+    assert await store.list_due_ops(now, 1) == [(102, 10)]
+    assert await store.list_due_ops(now, 2) == [(102, 10), (101, 10)]
 
     # 粘性 27007 测试：首次 Scene 回 partial=True 但 SQL 未提交 -> 重排记住 last_reason=27007；
     # 即使后续 SQL 账本未标 partial_seqs，终结仍保持 OP_STATUS_APPLIED_PARTIAL (5)
@@ -1214,7 +1228,7 @@ async def test_asset_op_two_segment_list_due_and_sticky_partial_27007():
     caller = AssetOpCaller(PROTOCOL, scene, SECRET_ASSET_TRADE, requery_delays_sec=(), clock_ms=clock)
     loop = AssetOpLoop(PROTOCOL, store, caller, scene, clock_ms=clock, rnd=lambda: 0.5)
 
-    assert await loop.claim_and_process(102) is True
+    assert await loop.claim_and_process(102, 10) is True
     mid = store.get_asset_op_record(102)
     assert int(mid.status) == OP_STATUS_PENDING and int(mid.last_reason) == ERR_ASSET_PARTIAL_APPLIED
 
@@ -1223,9 +1237,200 @@ async def test_asset_op_two_segment_list_due_and_sticky_partial_27007():
     st = find_stream(scene.ledgers[10], ASSET_STREAM_TRADE_CREDIT)
     del st.partial_seqs[:]
     clock.advance(2_000)
-    assert await loop.claim_and_process(102) is True
+    assert await loop.claim_and_process(102, 10) is True
     final_op = store.get_asset_op_record(102)
     assert int(final_op.status) == OP_STATUS_APPLIED_PARTIAL
+
+
+@_async_test
+async def test_terminal_asset_ops_are_cleaned_after_retention():
+    store = MemoryTradeStore(PROTOCOL, clock_ms=FakeClock())
+    # op_id: (状态, 归属种类, 合同已不再读, 收据待确认, 终结时刻)
+    ops = {
+        1: (OP_STATUS_APPLIED, 1, False, False, 100),
+        2: (OP_STATUS_REJECTED, 2, True, False, 100),
+        3: (OP_STATUS_APPLIED, 2, False, False, 100),  # 合同还要读
+        4: (OP_STATUS_APPLIED, 2, True, True, 100),  # 收据没确认
+        5: (OP_STATUS_APPLIED_PARTIAL, 1, False, False, 100),  # 人工补偿的依据
+        6: (OP_STATUS_PENDING, 1, False, False, 100),
+        7: (OP_STATUS_APPLIED, 1, False, False, 200),  # 没到期限
+    }
+
+    async def _seed(tx):
+        for op_id, (status, ref_kind, consumed, ack_pending, ended_ms) in ops.items():
+            await tx.insert_asset_op(
+                PROTOCOL.message(
+                    "trade.TradeAssetOpRecord", op_id=op_id, player_id=10, stream=ASSET_STREAM_TRADE_CREDIT, seq=op_id,
+                    stream_epoch=1, status=status, ref_kind=ref_kind, ref_id=1, business_consumed=consumed,
+                    receipt_ack_pending=ack_pending, durable=ack_pending, next_attempt_ms=ended_ms,
+                )
+            )
+
+    await store.run_tx(_seed)
+    assert await store.cleanup_terminal_ops(200, frozenset({11})) == 0  # 他是 10 号片，归别的副本
+    assert await store.cleanup_terminal_ops(200) == 2
+    assert await store.cleanup_terminal_ops(200) == 0
+    acks = [await store.list_ack_due_ops(0, 9, owned) for owned in (frozenset({11}), frozenset({10}))]
+    assert [len(rows) for rows in acks] == [0, 1]  # 4 号那一笔的收据
+
+    async def _left(tx):
+        return [op_id for op_id in ops if await tx.read_leg_outcome(op_id, 10) is not None]
+
+    assert await store.run_tx(_left) == [3, 4, 5, 6, 7]
+
+
+@_async_test
+async def test_debit_pending_for_180_days_is_abandoned_only_with_proof():
+    clock = FakeClock()
+    store = MemoryTradeStore(PROTOCOL, clock_ms=clock)
+    scene = FakeSceneAndLedger(clock)
+    old = clock() - 181 * 86_400_000
+    # 每人一条；键就是 op_id，玩家号是 op_id + 100
+    fields = {
+        1: {},
+        2: {},  # 他还在线
+        3: {},  # 没有写权行，读不到账本
+        4: {},  # 账本里已有结局
+        5: {},  # 账本纪元比请求新，给不出结论
+        6: {"last_send_ms": clock() - 1_000},  # 请求可能还在路上
+        7: {"stream": ASSET_STREAM_TRADE_CREDIT},
+        8: {"tx_type": TX_PAYMENT_REVERSAL},
+        9: {"created_ms": clock() - 179 * 86_400_000},
+    }
+
+    async def _seed(tx):
+        for op_id, extra in fields.items():
+            row = dict(
+                op_id=op_id, player_id=op_id + 100, stream=ASSET_STREAM_TRADE_DEBIT, stream_epoch=5, seq=1, kind=1,
+                status=OP_STATUS_PENDING, attempts=9, next_attempt_ms=clock(), tx_type=TX_AUCTION_BUY, ref_kind=1, ref_id=1,
+                created_ms=old, updated_ms=old, last_send_ms=old,
+            )
+            await tx.insert_asset_op(PROTOCOL.message("trade.TradeAssetOpRecord", **{**row, **extra}))
+
+    await store.run_tx(_seed)
+    scene.offline = {op_id + 100 for op_id in fields if op_id != 2}
+    for op_id in fields.keys() - {3}:
+        scene._ledger(op_id + 100)
+    seen = PROTOCOL.message("AssetOpRequest", player_id=104, stream=ASSET_STREAM_TRADE_DEBIT, stream_epoch=5, seq=1)
+    record_ledger(scene.ledgers[104], seen, Outcome.APPLIED, 0)
+    seen.player_id, seen.stream_epoch = 105, 6
+    record_ledger(scene.ledgers[105], seen, Outcome.APPLIED, 0)
+
+    caller = AssetOpCaller(PROTOCOL, scene, SECRET_ASSET_TRADE, requery_delays_sec=(), clock_ms=clock)
+    loop = AssetOpLoop(PROTOCOL, store, caller, scene, clock_ms=clock)
+    assert await loop.abandon_once() == 1
+    assert scene.calls == []  # 只看证据，不发请求
+
+    async def _statuses(tx):
+        return {op_id: (await tx.read_leg_outcome(op_id, op_id + 100)).status for op_id in fields}
+
+    assert await store.run_tx(_statuses) == {op_id: OP_STATUS_PENDING for op_id in fields} | {1: OP_STATUS_ABANDONED}
+    # 没放弃的都把租约还了，也没把「最后一次可能的发送」往后推
+    for op_id in (2, 3, 4, 5, 6):
+        op = await store.claim_op(op_id, op_id + 100, clock(), clock() + 1, clock(), 77)
+        assert op is not None and op.last_send_ms == fields[op_id].get("last_send_ms", old)
+    # 租约被别人拿走就落空
+    with pytest.raises(AssetOpLeaseLostError):
+        await store.abandon_op(replace(op, lease_token=1), clock())
+    # 2 下线了、6 的请求也不可能还在路上了：下一轮放弃这两条
+    scene.offline.add(102)
+    clock.advance(3_600_001)
+    assert await loop.abandon_once() == 2
+
+
+@_async_test
+async def test_consignment_unwinds_after_the_buyer_debit_is_abandoned():
+    async with TradeTestRig() as rig:
+        rig.register_player(611, "gone_sell", 1, home_zone=1)
+        rig.register_player(612, "gone_buy", 1, home_zone=1)
+        req = PROTOCOL.message(
+            "trade.CreateConsignmentRequest", client_request_id="abandon-001", currency_type=CURRENCY_GOLD, price=200,
+            duration_ms=300_000,
+        )
+        req.assets.items[1001] = 1
+        created = await rig.call_client("CreateConsignment", req, "trade.CommerceOrderResponse", 611, "gone_sell")
+        cid = int(created.order.order_id)
+        await rig.pump()
+
+        rig.scene.offline.add(612)
+        rig.scene._ledger(612)
+        buy = PROTOCOL.message("trade.BuyConsignmentRequest", listing_id=str(cid), client_request_id="abandon-buy-01")
+        await rig.call_client("BuyConsignment", buy, "trade.CommerceOrderResponse", 612, "gone_buy")
+        await rig.pump()
+        rig.clock.advance(181 * 86_400_000)
+        await rig.pump()
+        assert int((await rig.store.get_commerce(cid)).status) not in (COMMERCE_SETTLED, COMMERCE_CANCELLED)
+
+        # 他的扣款从没到过 scene：放弃之后合同按「没扣到」收尾，托管的货退给卖家
+        assert await rig.asset_loop.abandon_once() == 1
+        await rig.pump()
+        assert int((await rig.store.get_commerce(cid)).status) == COMMERCE_CANCELLED
+        (owner, bundle), = rig.scene.credit_bundles
+        assert owner == 611 and [(i.config_id, i.count) for i in bundle.items] == [(1001, 1)]
+
+
+@_async_test
+async def test_partial_escrow_debit_returns_only_what_was_taken():
+    async with TradeTestRig() as rig:
+        rig.register_player(621, "part_sell", 1, home_zone=1)
+        rig.register_player(622, "part_buy", 1, home_zone=1)
+        req = PROTOCOL.message("trade.CreatePlayerTradeRequest", client_request_id="partial-debit-1", buyer_player_id=622)
+        req.seller_assets.items[1001] = 3
+        req.seller_assets.currency_type = CURRENCY_GOLD
+        req.seller_assets.currency_amount = 40
+        req.buyer_assets.items[1002] = 1
+        rig.scene.partial_debits_for.add(621)
+        created = await rig.call_client("CreatePlayerTrade", req, "trade.CommerceOrderResponse", 621, "part_sell")
+        cid = int(created.order.order_id)
+        await rig.pump()
+        rec = await rig.store.get_commerce(cid)
+        assert int(rec.status) == COMMERCE_MANUAL
+
+        async def resolve(action: str, *parts: str, execute: bool = True):
+            return await rig.commerce.resolve_manual(
+                ManualRequest(
+                    cid, int(rec.version), action, "oncall", "ticket-9", tuple(parse_partial_part(p) for p in parts)
+                ),
+                execute=execute,
+            )
+
+        # 整单退回不能把扣到的那部分漏掉；缺口要说得通
+        for action, *parts in (
+            ("refund",), ("partial", "seller_debit=currency:9"), ("partial", "seller_debit=pet"),
+            ("partial", "seller_debit=instance:5"),
+        ):
+            with pytest.raises(ManualNotAllowedError):
+                await resolve(action, *parts, execute=False)
+
+        plan = await resolve("partial", "seller_debit=currency:0")
+        assert plan.new_legs == ["seller_debit/refund"]
+        assert [(c.currency_type, c.amount) for c in plan.partial_parts[0].missing.currencies] == [(CURRENCY_GOLD, 40)]
+        await rig.pump()
+        assert int((await rig.store.get_commerce(cid)).status) == COMMERCE_CANCELLED
+        (owner, bundle), = rig.scene.credit_bundles
+        assert owner == 621 and not bundle.currencies
+        assert [(i.config_id, i.count) for i in bundle.items] == [(1001, 3)]
+
+
+def test_partial_debit_shortfall_follows_the_scene_order():
+    def taken(spec: str, **bundle):
+        got, missing = _debit_taken(PROTOCOL, PROTOCOL.message("AssetBundle", **bundle), parse_partial_part(f"x={spec}").missing)
+        return [c.currency_type for c in got.currencies], [c.currency_type for c in missing.currencies]
+
+    money = [{"currency_type": 0, "amount": 5}, {"currency_type": 1, "amount": 6}]
+    assert taken("currency:1", currencies=money) == ([0], [1])
+    items = [{"config_id": 1001, "count": 2}]
+    assert taken("instance:8,instance:9,pet,currency:0,currency:1", items=items, item_uuids=[8, 9], pet_id=3, currencies=money) == ([], [0, 1])
+    for spec, bundle in (
+        ("currency:0", {"currencies": money}),  # 货币只可能缺后面的
+        ("currency:0,currency:1", {"currencies": money}),  # 全没扣到不算部分扣出
+        ("instance:9", {"items": items, "item_uuids": [8, 9]}),  # 扣到了一件实例，没有托管原件退不了
+        ("currency:0", {"items": items, "pet_id": 3, "currencies": money[:1]}),  # 宝宝已经扣走
+        ("pet", {"items": items, "pet_id": 3, "currencies": money}),  # 宝宝没扣到，货币也不会扣
+        ("currency:0", {"items": items, "currencies": money[:1] * 2}),
+    ):
+        with pytest.raises(ManualNotAllowedError):
+            taken(spec, **bundle)
 
 
 @_async_test
@@ -1455,7 +1660,8 @@ async def test_role_fence_participant_freeze_and_purge():
         # PurgeRemovedRole 墓碑：只清理 trade_favorite，绝不删 trade_player_op_seq 和 trade_commerce
         purge = PROTOCOL.message("rolefence.PurgeRemovedRoleRequest")
         purge.state.CopyFrom(
-            PROTOCOL.message("rolefence.RoleFenceState", player_id=801, account="", owner_revision=0, version=3)
+            # 墓碑只清空账号，归属修订号与归属区照样有（data_service 就是这样发的）
+            PROTOCOL.message("rolefence.RoleFenceState", player_id=801, account="", owner_revision=1, version=3, home_zone=1)
         )
         sign_service_call(
             "/rolefence.RoleFenceParticipant/PurgeRemovedRole", purge, "coordinator", rig.clock(), SECRET_COORDINATOR
@@ -1564,7 +1770,7 @@ async def test_gate_and_hmac_auth_fail_closed():
 # -- 11. SqlTradeStore DDL、UNHEX 绑定、READ COMMITTED 与永不删 trade_player_op_seq 守卫 -----------------
 
 def test_sql_trade_store_ddl_unhex_and_never_deletes_seq_rows():
-    ddl = SCHEMA_FILE.read_text(encoding="utf-8")
+    ddl = (Path(__file__).resolve().parents[1] / "config" / "trade_schema.sql").read_text(encoding="utf-8")
     for table in REQUIRED_TABLES:
         assert f"CREATE TABLE IF NOT EXISTS `{table}`" in ddl or f"CREATE TABLE IF NOT EXISTS {table}" in ddl
     assert "`on_book`" in ddl
@@ -1587,7 +1793,7 @@ async def test_sql_trade_store_recorded_bindings_with_fake_pool():
     class FakeCursor:
         def __init__(self) -> None:
             self.rowcount = 1
-            self._rows = [(t,) for t in REQUIRED_TABLES]
+            self._rows = []
 
         async def __aenter__(self):
             return self
@@ -1597,10 +1803,7 @@ async def test_sql_trade_store_recorded_bindings_with_fake_pool():
 
         async def execute(self, sql: str, args=()):
             executed.append((sql, tuple(args) if args else ()))
-            if "SHOW TABLES" in sql:
-                self._rows = [(t,) for t in REQUIRED_TABLES]
-            else:
-                self._rows = []
+            self._rows = []
 
         async def fetchall(self):
             return self._rows
@@ -1633,7 +1836,6 @@ async def test_sql_trade_store_recorded_bindings_with_fake_pool():
             return FakePoolCtx()
 
     sql_store = SqlTradeStore(FakePool(), PROTOCOL)
-    await sql_store.verify_schema()
 
     rec = PROTOCOL.message(
         "trade.TradeCommerceRecord",
@@ -1655,7 +1857,8 @@ async def test_sql_trade_store_recorded_bindings_with_fake_pool():
     sql_stmt, args = insert_calls[0]
     assert sql_stmt.count("UNHEX(%s)") == 2
     assert args[2] == "00ffab"  # request_digest hex
-    assert args[-1] == 1  # on_book projected from workflow stage="market_open"
+    # on_book（由 workflow stage="market_open" 推出）、work_shard、成交时刻、买卖双方的历史时刻
+    assert args[21:] == (1, 1, 0, 0, 0)
 
 
 # -- 12. TradeConfig 校验（端口 50800、NodeType=12、canary、禁用绑定币） ---------------------------------
@@ -1674,17 +1877,18 @@ def test_trade_config_defaults_canary_and_validation():
         release_track="canary",
         data_service="127.0.0.1:50100",
         redis="redis://127.0.0.1:6379/0",
+        scene_control_redis="redis://127.0.0.1:6381/0",
+        redis_cluster=False,
         etcd="127.0.0.1:2379",
         trade_node={
             "node_id": 109,
             "advertise_host": "127.0.0.1",
             "commerce_items": [1001],
-            "commerce_item_titles": {"1001": "Herb"},
             "commerce_currencies": [CURRENCY_GOLD],
         },
     )
     cfg = TradeConfig.from_settings(settings, environ=env)
-    assert cfg.grpc_port == 50800
+    assert cfg.grpc_port == 50800 and cfg.scene_control_redis == settings.scene_control_redis
     assert cfg.runs_background_work is False
 
     # 绑定灵石禁售
@@ -1700,3 +1904,29 @@ def test_trade_config_defaults_canary_and_validation():
     )
     with pytest.raises(ValueError, match="non-tradable currency"):
         TradeConfig.from_settings(bad_settings, environ=env)
+
+
+@_async_test
+async def test_an_offline_sellers_debit_is_parked_and_sent_when_he_lands():
+    async with TradeTestRig() as rig:
+        rig.register_player(731, "late_sell", 1, home_zone=1)
+        rig.scene.offline.add(731)
+        req = PROTOCOL.message(
+            "trade.CreateConsignmentRequest", client_request_id="parked-sell-1", currency_type=CURRENCY_GOLD, price=200,
+            duration_ms=86_400_000,
+        )
+        req.assets.items[1001] = 1
+        await rig.call_client("CreateConsignment", req, "trade.CommerceOrderResponse", 731, "late_sell")
+        await rig.commerce.tick()
+
+        async def row():
+            return rig.store.get_asset_op_record(9000)
+
+        async def land() -> None:
+            rig.scene.offline.discard(731)
+
+        await check_parked_until_landing(
+            lambda **options: AssetOpLoop(PROTOCOL, rig.store, rig.caller, rig.scene, clock_ms=rig.clock, **options),
+            row, 731, rig.clock, rig.clock.advance, land, "trade",
+        )
+        assert int((await row()).status) == OP_STATUS_APPLIED

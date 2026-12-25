@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 import hashlib
 import re
 
+from ..data.asset_ledger import WINDOW, WORDS
 from .model import (
     MAX_UINT64,
     RECALL_KIND_CURRENCY,
@@ -27,7 +28,7 @@ RECALL_OPERATOR_MAX_RUNES = 64
 RECALL_REASON_MAX_RUNES = 191
 RECALL_AUDIT_TYPE = 4
 RECALL_STREAM_GM_RECALL = 6          # ASSET_OP_STREAM_GM_RECALL
-RECALL_TX_TYPE = 9                   # TransactionType.TX_BATCH_RECALL (兜底值，优先从协议枚举读取)
+RECALL_TX_TYPE = 19                  # TransactionType.TX_BATCH_RECALL，Scene 的回收流只认它
 CREDIT_STREAMS = frozenset((2, 4, 5))  # GUILD_CREDIT / TRADE_CREDIT / SYSTEM_CREDIT
 
 # RecallReviewReason 枚举值（data_service.proto）
@@ -42,11 +43,7 @@ REVIEW_LEDGER_NOT_APPLIED = 7
 REVIEW_ROWS_DISAGREE = 8
 VALID_REVIEW_REASONS = frozenset((2, 3, 4, 5, 6, 7, 8))
 
-# 账本位图窗口常量（对齐 Go shared/assetop/classify.go）
-_WINDOW_BITS = 1024
-_WINDOW_WORDS = 16
-_MAX_SEQ_JUMP = 1024
-_DEFAULT_QUIET_GAP_MS = 60_000
+_DEFAULT_QUIET_GAP_MS = 30 * 60_000  # 一次投递的生命期以秒计，隔这么久就没有在途请求（Go ``ManualQuietFloor``）
 
 _STATUS_LABELS = {
     RECALL_OP_PENDING: "PENDING",
@@ -246,20 +243,20 @@ def classify_seq(stream_ledger, epoch: int, seq: int) -> str:
     if epoch < ledger_epoch:
         return "stale_epoch"
     if epoch > ledger_epoch:
-        return "unseen" if seq <= _WINDOW_BITS else "jump_too_far"
+        return "unseen" if seq <= WINDOW else "jump_too_far"
     seen = list(stream_ledger.seen_bits)
     applied = list(stream_ledger.applied_bits)
-    if len(seen) != _WINDOW_WORDS or len(applied) != _WINDOW_WORDS:
+    if len(seen) != WORDS or len(applied) != WORDS:
         return "invalid"
     watermark = int(stream_ledger.watermark)
-    if watermark > MAX_UINT64 - _WINDOW_BITS:
+    if watermark > MAX_UINT64 - WINDOW:
         return "invalid"
     if seq <= watermark:
         return "behind_window"
     max_seq = int(stream_ledger.max_seq)
-    if max_seq <= MAX_UINT64 - _MAX_SEQ_JUMP and seq > max_seq + _MAX_SEQ_JUMP:
+    if max_seq <= MAX_UINT64 - WINDOW and seq > max_seq + WINDOW:
         return "jump_too_far"
-    if seq > watermark + _WINDOW_BITS:
+    if seq > watermark + WINDOW:
         return "ahead_of_window"
     idx = seq - watermark - 1
     if not _bit_at(seen, idx):
@@ -407,6 +404,22 @@ def build_recall_plan(
     return plan
 
 
+def recall_line_of(bundle, snapshot):
+    """回收收据的明细：恰好一条、资产和数量就是请求里的、扣到 + 欠账 + 缺口等于请求量。对不上回 None，调用方不得终结。"""
+    if snapshot is None or len(snapshot.recall_lines) != 1 or snapshot.items or snapshot.HasField("pet"):
+        return None
+    line = snapshot.recall_lines[0]
+    if len(bundle.currencies) == 1 and not bundle.items:
+        asked = bundle.currencies[0]
+        same = not line.config_id and line.currency_type == asked.currency_type and line.requested == asked.amount
+    elif len(bundle.items) == 1 and not bundle.currencies:
+        asked = bundle.items[0]
+        same = line.config_id == asked.config_id and line.requested == asked.count and not line.debt
+    else:
+        same = False
+    return line if same and line.taken + line.debt + line.shortfall == line.requested else None
+
+
 def judge_manual_resolve(
     ledger_snapshot: tuple[bool, bool, object],
     op_state: dict,
@@ -435,9 +448,10 @@ def judge_manual_resolve(
     if state in ("unseen", "ahead_of_window"):
         if not released:
             return "none", "committed ledger has not seen this seq, but owner row is still held by a scene"
-        lease_until = int(op_state.get("lease_until_ms", 0))
-        last_send = int(op_state.get("last_send_ms", 0))
-        if lease_until > now_ms or last_send == 0 or now_ms < last_send + quiet_gap_ms:
+        # 每次发送都落在某个租约里，没正常收尾的租约留着到期时刻：最后一次可能的发送是两者中较晚的
+        last_send = int(op_state["last_send_ms"])
+        last_possible = max(last_send, int(op_state["lease_until_ms"]))
+        if last_send == 0 or now_ms < last_possible + quiet_gap_ms:
             return "none", "owner row released and seq unseen, but op has not been quiet long enough"
         return "never_applied", "owner row released, committed ledger unseen, and op was quiet past quiet gap"
     return "none", f"committed ledger cannot tell ({state})"

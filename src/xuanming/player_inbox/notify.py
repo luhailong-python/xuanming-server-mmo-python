@@ -76,6 +76,10 @@ class RedisLocationReader:
             return None
         return raw if isinstance(raw, bytes) else bytes(raw)
 
+    async def owner_epoch(self, player_id: int) -> int:
+        """核心 Redis 里的归属代次；没有这个键算 0。"""
+        return int(await self._redis.get(f"player:{{{player_id}}}:owner_epoch") or 0)
+
 
 class NullInboxNotifier:
     """空提醒器：未装配 Kafka/Redis 时不发提醒，由补发循环或玩家落地拉取兜底。"""

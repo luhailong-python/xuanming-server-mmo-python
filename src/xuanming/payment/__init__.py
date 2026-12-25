@@ -286,7 +286,7 @@ from .service import (
     is_minor_intent,
     same_fact,
 )
-from .sql_store import SCHEMA_FILE, SqlPaymentStore, open_pool
+from .sql_store import SqlPaymentStore, open_pool
 from .steam_dlc import (
     CHANNEL_STEAM_DLC,
     DIST_DOUYIN_MINIGAME_UNLICENSED,
@@ -511,7 +511,6 @@ __all__ = [
     "RecordMinorPaymentOutcome",
     "RecordNotFoundError",
     "RefundProgress",
-    "SCHEMA_FILE",
     "SERVICE_CLIENT",
     "STEAM_PARTNER_API_BASE",
     "SpendLimit",

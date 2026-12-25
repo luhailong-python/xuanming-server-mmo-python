@@ -22,7 +22,8 @@ from urllib.parse import quote, urlencode
 
 import aiohttp
 
-from ..grpc_runtime import GrpcClient
+from ..grpc_runtime import GrpcClient, sign_service_call
+from ..http_body import read_limited
 from ..protocol import Protocol
 from .config import (
     DEFAULT_ASYNC_TIMEOUT_MS,
@@ -30,6 +31,7 @@ from .config import (
     DEFAULT_SYNC_TIMEOUT_MS,
     DEFAULT_WORLD_TIMEOUT_MS,
 )
+from .metrics import PLATFORM_REVIEWS
 from .service import ReviewOutcome, ReviewResult
 from .wordlist import Category
 
@@ -77,7 +79,7 @@ _DOUYIN_TOKEN_INVALID_CODES = frozenset((401, 40002, 40020))
 
 @dataclass(frozen=True, slots=True)
 class Identity:
-    """玩家登录渠道与平台用户标识，来自 account 前缀解析或 DataService 查询。"""
+    """填写者最近一次登录的渠道与平台用户标识，由 data_service 的账号目录给出。"""
 
     channel: str = ""
     open_id: str = ""
@@ -85,10 +87,10 @@ class Identity:
 
 
 class IdentityLookup(TypingProtocol):
-    """根据 ``player_id`` 查询玩家渠道与 openid 的异步接口。"""
+    """查填写者的渠道与 openid：有 ``player_id`` 按角色查，为 0 时按账号查（建角时角色还没发号）。"""
 
-    async def lookup_identity(self, player_id: int) -> Identity:
-        """查询玩家渠道身份；不存在时返回空 ``Identity()``，故障时抛异常。"""
+    async def lookup_identity(self, player_id: int, account: str) -> Identity:
+        """不存在时返回空 ``Identity()``，故障时抛异常。"""
         ...
 
 
@@ -105,25 +107,16 @@ class PlatformAdapter(TypingProtocol):
         ...
 
 
-def parse_channel_account(account: str) -> tuple[str, str]:
-    """从登录系统写入的账号名解析渠道与 openid。"""
-    if account.startswith("wx_") and len(account) > 3:
-        return PROVIDER_WECHAT, account[3:]
-    if account.startswith("dy_") and len(account) > 3:
-        return PROVIDER_DOUYIN, account[3:]
-    return "", ""
-
-
 def provider_from_identity(identity: Identity) -> tuple[str, str]:
-    """从 ``Identity`` 推导平台标识与 openid，优先使用显式 channel 字段。"""
-    channel = identity.channel.strip().lower()
-    if channel in ("wechat", "wechat_minigame"):
+    """按最近一次登录的渠道选平台，只认两个小游戏渠道，用户标识只用目录里记的那个。
+
+    平台审核要的是本小游戏 AppID 下的 openid。账号名的后缀是 unionid，App 端微信登录的 openid 属于另一个 AppID：
+    拿它们去调都会被平台拒掉，名字类场景又按「不可用就拒绝」处理，这些玩家会一直起不了名、建不了角。
+    """
+    if identity.channel == "wechat_minigame":
         return PROVIDER_WECHAT, identity.open_id
-    if channel in ("douyin", "douyin_minigame"):
+    if identity.channel == "douyin_minigame":
         return PROVIDER_DOUYIN, identity.open_id
-    provider, open_id = parse_channel_account(identity.account)
-    if provider:
-        return provider, identity.open_id or open_id
     return "", ""
 
 
@@ -162,7 +155,7 @@ class _TokenError(RuntimeError):
 
 async def _read_json_object(resp: aiohttp.ClientResponse) -> dict[str, Any]:
     """按 64 KiB 上限读取响应体并解析为 JSON 对象。"""
-    raw = await resp.content.read(MAX_PLATFORM_RESP_BYTES + 1)
+    raw = await read_limited(resp.content, MAX_PLATFORM_RESP_BYTES)
     if len(raw) > MAX_PLATFORM_RESP_BYTES:
         raise ValueError("platform response exceeded max bytes")
     parsed = json.loads(raw.decode("utf-8"))
@@ -513,18 +506,22 @@ class GrpcIdentityLookup:
         self,
         protocol: Protocol,
         endpoint: str,
+        secret: bytes,
         *,
         timeout_sec: float = DEFAULT_LOOKUP_TIMEOUT_MS / 1000.0,
         client: GrpcClient | None = None,
     ) -> None:
         self._protocol = protocol
+        self._secret = secret  # 应答里有账号与平台 openid，data_service 只认带证明的调用
         self._owns_client = client is None
         self._timeout_sec = timeout_sec if timeout_sec > 0 else DEFAULT_LOOKUP_TIMEOUT_MS / 1000.0
         self._client = client if client is not None else GrpcClient(endpoint, timeout=self._timeout_sec)
 
-    async def lookup_identity(self, player_id: int) -> Identity:
+    async def lookup_identity(self, player_id: int, account: str) -> Identity:
         """发起单次 gRPC 查询；服务端请求重试或传输异常时抛错触发上层 fail-closed。"""
-        req = self._protocol.message("data_service.GetPlayerChannelIdentityRequest", player_id=player_id)
+        req = self._protocol.message("data_service.GetPlayerChannelIdentityRequest", player_id=player_id, account=account)
+        sign_service_call(DATA_SERVICE_GET_IDENTITY_METHOD, req, "content_guard", time.time_ns() // 1_000_000,
+                          self._secret)
         raw = await self._client.call(
             DATA_SERVICE_GET_IDENTITY_METHOD,
             req.SerializeToString(deterministic=True),
@@ -548,7 +545,7 @@ class _IdentityCache:
 
     def __init__(
         self,
-        lookup: IdentityLookup | Callable[[int], Awaitable[Identity]],
+        lookup: IdentityLookup | Callable[[int, str], Awaitable[Identity]],
         *,
         ttl_sec: float = DEFAULT_IDENTITY_TTL_SEC,
         timeout_sec: float = DEFAULT_LOOKUP_TIMEOUT_MS / 1000.0,
@@ -560,22 +557,21 @@ class _IdentityCache:
         self._timeout_sec = timeout_sec if timeout_sec > 0 else DEFAULT_LOOKUP_TIMEOUT_MS / 1000.0
         self._max_size = max_size if max_size > 0 else IDENTITY_CACHE_MAX_SIZE
         self._clock = monotonic_clock
-        self._entries: dict[int, tuple[Identity, float]] = {}
+        self._entries: dict[tuple[int, str], tuple[Identity, float]] = {}
 
-    async def get(self, player_id: int) -> Identity:
-        if player_id <= 0:
-            return Identity()
+    async def get(self, player_id: int, account: str) -> Identity:
+        key = (player_id, "" if player_id else account)
         now = self._clock()
-        cached = self._entries.get(player_id)
+        cached = self._entries.get(key)
         if cached is not None and now < cached[1]:
             return cached[0]
 
         call = self._lookup.lookup_identity if hasattr(self._lookup, "lookup_identity") else self._lookup
-        identity = await asyncio.wait_for(call(player_id), timeout=self._timeout_sec)
+        identity = await asyncio.wait_for(call(*key), timeout=self._timeout_sec)
         if identity.channel or identity.account or identity.open_id:
-            if player_id not in self._entries and len(self._entries) >= self._max_size:
+            if key not in self._entries and len(self._entries) >= self._max_size:
                 self._entries.clear()
-            self._entries[player_id] = (identity, now + self._ttl_sec)
+            self._entries[key] = (identity, now + self._ttl_sec)
         return identity
 
     async def close(self) -> None:
@@ -591,7 +587,7 @@ class PlatformRouter:
         self,
         adapters: Iterable[PlatformAdapter],
         *,
-        lookup: IdentityLookup | Callable[[int], Awaitable[Identity]] | None = None,
+        lookup: IdentityLookup | Callable[[int, str], Awaitable[Identity]] | None = None,
         sync_timeout_ms: int = DEFAULT_SYNC_TIMEOUT_MS,
         world_timeout_ms: int = DEFAULT_WORLD_TIMEOUT_MS,
         async_timeout_ms: int = DEFAULT_ASYNC_TIMEOUT_MS,
@@ -628,21 +624,12 @@ class PlatformRouter:
         return tuple(sorted(self._adapters))
 
     async def _resolve_adapter(self, player_id: int, account: str) -> tuple[PlatformAdapter | None, str]:
-        if account:
-            provider, open_id = parse_channel_account(account)
-            if provider:
-                return self._adapters.get(provider), open_id
-        if player_id > 0 and self._identities is not None:
-            identity = await self._identities.get(player_id)
-            provider, open_id = provider_from_identity(identity)
-            if provider:
-                return self._adapters.get(provider), open_id
+        if player_id == 0 and not account:  # 没有填写者的系统文本：只有不需要用户标识的平台能审
+            return self._adapters.get(PROVIDER_DOUYIN), ""
+        if self._identities is None:
             return None, ""
-        if player_id == 0 and account == "":
-            douyin = self._adapters.get(PROVIDER_DOUYIN)
-            if douyin is not None:
-                return douyin, ""
-        return None, ""
+        provider, open_id = provider_from_identity(await self._identities.get(player_id, account))
+        return self._adapters.get(provider), open_id
 
     async def _check_with_timeout(
         self,
@@ -651,6 +638,18 @@ class PlatformRouter:
         open_id: str,
         text: str,
         timeout_sec: float,
+        *,
+        can_defer: bool = False,
+    ) -> ReviewResult:
+        """``can_defer``：没审成就先放行、之后再审，不算平台不可用。"""
+        result = await self._check_once(adapter, scene, open_id, text, timeout_sec)
+        deferred = can_defer and result.outcome == ReviewOutcome.UNAVAILABLE
+        PLATFORM_REVIEWS.inc(provider=adapter.provider, outcome="deferred" if deferred else result.outcome.name.lower())
+        return result
+
+    @staticmethod
+    async def _check_once(
+        adapter: PlatformAdapter, scene: int, open_id: str, text: str, timeout_sec: float
     ) -> ReviewResult:
         try:
             return await asyncio.wait_for(adapter.check(scene, open_id, text), timeout=timeout_sec)
@@ -695,10 +694,13 @@ class PlatformRouter:
         if adapter is None:
             return ReviewResult(ReviewOutcome.SKIP)
         if adapter.provider == PROVIDER_WECHAT and not open_id:
+            PLATFORM_REVIEWS.inc(provider=PROVIDER_WECHAT, outcome="skip")
             return ReviewResult(ReviewOutcome.SKIP, provider=PROVIDER_WECHAT)
 
         if scene == TEXT_SCENE_CHAT_WORLD:
-            res = await self._check_with_timeout(adapter, scene, open_id, text, self._world_timeout_sec)
+            res = await self._check_with_timeout(
+                adapter, scene, open_id, text, self._world_timeout_sec, can_defer=async_platform
+            )
             if res.outcome == ReviewOutcome.UNAVAILABLE:
                 return ReviewResult(
                     ReviewOutcome.PENDING if async_platform else ReviewOutcome.SKIP,
@@ -732,6 +734,7 @@ class PlatformRouter:
         if adapter is None:
             return ReviewResult(ReviewOutcome.SKIP)
         if adapter.provider == PROVIDER_WECHAT and not open_id:
+            PLATFORM_REVIEWS.inc(provider=PROVIDER_WECHAT, outcome="skip")
             return ReviewResult(ReviewOutcome.SKIP, provider=PROVIDER_WECHAT)
 
         budget_sec = self._async_timeout_sec if scene == TEXT_SCENE_CHAT_WORLD else self._sync_timeout_sec

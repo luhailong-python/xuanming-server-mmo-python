@@ -39,29 +39,11 @@ from xuanming.friend.model import ActorIdentity as FriendActor, FriendRules, Pla
 from xuanming.friend.service import FriendService
 from xuanming.friend.store import MemoryFriendStore
 from xuanming.grpc_runtime import GrpcClient, serve_grpc, session_metadata
-from xuanming.guild.errors import (
-    ERR_GUILD_NOT_IN_GUILD,
-    ERR_GUILD_RANK_TOO_LOW,
-    ERR_GUILD_WAR_FEUD_ALREADY_ACTIVE,
-    ERR_GUILD_WAR_FEUD_COOLDOWN,
-    ERR_GUILD_WAR_FEUD_INVALID_TARGET,
-    ERR_GUILD_WAR_FEUD_NOT_FOUND,
-)
+from xuanming.guild.errors import ERR_GUILD_NOT_IN_GUILD, ERR_GUILD_RANK_TOO_LOW, ERR_GUILD_WAR_FEUD_INVALID_TARGET
 from xuanming.guild.model import BATTLE_OUTCOME_SIDE_A_WIN, BATTLE_OUTCOME_SIDE_B_WIN, MATCH_MODE_JIANGHU_DUEL, RoleOriginal
 from xuanming.guild.service import GuildService
 from xuanming.guild.store import MemoryGuildStore
-from xuanming.guild.war import (
-    ALERT_FEUD_CHALLENGE,
-    ALERT_FEUD_ENDED,
-    ALERT_FEUD_STARTED,
-    FEUD_COOLDOWN_SEC,
-    FEUD_DURATION_SEC,
-    FEUD_STATUS_ACTIVE,
-    FEUD_STATUS_DECLINED,
-    FEUD_STATUS_PENDING,
-    TARGET_KIND_LIVE_PLAYER,
-    _diminish_percent_for_count,
-)
+from xuanming.guild.war_rules import FEUD_COOLDOWN_SEC, FEUD_STATUS_ACTIVE, FEUD_STATUS_PENDING
 from xuanming.login.caller_auth import CallerVerifier
 from xuanming.match import (
     BattleNodeEntry,
@@ -70,7 +52,6 @@ from xuanming.match import (
     JianghuManager,
     MatchConfig,
     MatchGrpcService,
-    Matchmaker,
     MemoryMatchStore,
     MemoryPresenceProvider,
     PlayerPresence,
@@ -85,6 +66,7 @@ from xuanming.match.errors import (
     ERR_JIANGHU_BLOCKED_BY_PEER,
     ERR_JIANGHU_DAILY_INVITE_LIMIT_REACHED,
     ERR_JIANGHU_GRUDGE_NOT_FOUND,
+    ERR_JIANGHU_INSUFFICIENT_WRIT_OR_SILVER,
     ERR_JIANGHU_INVITE_PENDING_OR_EXPIRED,
     ERR_JIANGHU_SAME_TARGET_COOLDOWN,
     ERR_JIANGHU_TARGET_REFUSES_STRANGERS,
@@ -195,7 +177,7 @@ class _RecordingGatherRpc:
         if path.endswith("/QueryBattleCreation"):
             req = self._p.parse("QueryBattleCreationRequest", data)
             return self._p.message(
-                "QueryBattleCreationResponse",
+                "QueryBattleCreationResponse", state=2,
                 target_instance_id=req.target_instance_id,
                 supported_outcome_protocol_version=1,
                 rejects_new_battles=False,
@@ -268,7 +250,7 @@ def test_chat_publish_system_world_notice_templates_idempotency_and_auth():
             assert resp.error_message.id == 0 and not resp.deduplicated
             assert len(pusher.messages) == 1
             assert pusher.messages[0].sender_player_id == 0
-            assert pusher.messages[0].content == "【天墉生死擂】青云剑客 向 烈火刀修 下达江湖战书，点击观战！"
+            assert pusher.messages[0].content == "@@i18n:200001|青云剑客|烈火刀修"  # 正文是文本号加参数，客户端拼成句子
 
             # 3. 同 notice_id 重放命中幂等：deduplicated=True 且不二次广播
             raw_dup = await client.call(path, req_start.SerializeToString())
@@ -278,12 +260,12 @@ def test_chat_publish_system_world_notice_templates_idempotency_and_auth():
 
             # 4. 校验 3V3 金帖、胜负、平局、连胜与雪耻模板
             cases = [
-                ("n2", SYSTEM_WORLD_NOTICE_JIANGHU_DUEL_START_GOLD, "甲", "乙", 0, 0, 3, "【金帖生死状】甲 向 乙 掷出金帖生死状（3V3），名动天墉，点击观战！"),
-                ("n3", SYSTEM_WORLD_NOTICE_JIANGHU_DUEL_WIN_SILVER, "甲", "乙", 7, 0, 1, "【天墉生死擂】甲 历经 7 回合击败 乙，略胜一筹！"),
-                ("n4", SYSTEM_WORLD_NOTICE_JIANGHU_DUEL_WIN_GOLD, "甲", "乙", 9, 0, 1, "【金帖生死状】甲 历经 9 回合大破 乙，快意恩仇！"),
-                ("n5", SYSTEM_WORLD_NOTICE_JIANGHU_DUEL_DRAW, "甲", "乙", 30, 0, 1, "【天墉生死擂】甲 与 乙 大战 30 回合难分胜负，各自收剑！"),
-                ("n6", SYSTEM_WORLD_NOTICE_JIANGHU_DUEL_STREAK_MILESTONE, "甲", "乙", 0, 4, 1, "【宿敌连胜】甲 再度力克宿敌 乙，豪取 4 连胜！"),
-                ("n7", SYSTEM_WORLD_NOTICE_JIANGHU_DUEL_STREAK_BROKEN, "乙", "甲", 0, 4, 1, "【快意雪耻】乙 终结了宿敌 甲 的 4 连胜，扬眉吐气！"),
+                ("n2", SYSTEM_WORLD_NOTICE_JIANGHU_DUEL_START_GOLD, "甲", "乙", 0, 0, 3, "@@i18n:200004|甲|乙|3|3"),
+                ("n3", SYSTEM_WORLD_NOTICE_JIANGHU_DUEL_WIN_SILVER, "甲", "乙", 7, 0, 1, "@@i18n:200005|甲|7|乙"),
+                ("n4", SYSTEM_WORLD_NOTICE_JIANGHU_DUEL_WIN_GOLD, "甲", "乙", 9, 0, 1, "@@i18n:200006|甲|9|乙"),
+                ("n5", SYSTEM_WORLD_NOTICE_JIANGHU_DUEL_DRAW, "甲", "乙", 30, 0, 1, "@@i18n:200007|甲|乙|30"),
+                ("n6", SYSTEM_WORLD_NOTICE_JIANGHU_DUEL_STREAK_MILESTONE, "甲", "乙", 0, 4, 1, "@@i18n:200008|甲|乙|4"),
+                ("n7", SYSTEM_WORLD_NOTICE_JIANGHU_DUEL_STREAK_BROKEN, "乙", "甲", 0, 4, 1, "@@i18n:200009|乙|甲|4"),
             ]
             for nid, tmpl, a, b, rnds, streak, tsz, expected in cases:
                 now[0] += 10
@@ -324,7 +306,7 @@ def test_chat_publish_system_world_notice_templates_idempotency_and_auth():
             )
             pull_resp = protocol.parse("chatpb.PullChatHistoryResponse", pull_raw)
             assert pull_resp.error_message.id == 0
-            assert any("【金帖生死状】" in m.content and m.sender_player_id == 0 for m in pull_resp.messages)
+            assert any(m.content.startswith("@@i18n:200004|") and m.sender_player_id == 0 for m in pull_resp.messages)
         finally:
             await client.close()
             await svc.close()
@@ -488,63 +470,15 @@ def test_guild_jianghu_grudge_wall_and_war_feud_lifecycle():
             r_self = await call(1001, "IssueGuildWarFeud", protocol.message("guildpb.IssueGuildWarFeudRequest", target_guild_id=gid_a))
             assert r_self.error_message.id == ERR_GUILD_WAR_FEUD_INVALID_TARGET
 
-            # 青云阁帮主 1001 向天煞盟发起约战战书 -> PENDING + ALERT_FEUD_CHALLENGE
+            # 青云阁帮主 1001 向天煞盟发起约战战书 -> PENDING
             issued = await call(1001, "IssueGuildWarFeud", protocol.message("guildpb.IssueGuildWarFeudRequest", target_guild_id=gid_b))
             assert issued.error_message.id == 0
             assert issued.feud.status == FEUD_STATUS_PENDING
             assert issued.next_issue_at_ms == now[0] + FEUD_COOLDOWN_SEC * 1000
-            assert any(int(a.kind) == ALERT_FEUD_CHALLENGE for a in svc.war.alerts)
 
-            # 已有在途战书不能重复发 -> ERR_GUILD_WAR_FEUD_ALREADY_ACTIVE
-            dup_issue = await call(1001, "IssueGuildWarFeud", protocol.message("guildpb.IssueGuildWarFeudRequest", target_guild_id=gid_b))
-            assert dup_issue.error_message.id == ERR_GUILD_WAR_FEUD_ALREADY_ACTIVE
-
-            # 发起方不能自己 accept -> ERR_GUILD_WAR_FEUD_NOT_FOUND
-            self_acc = await call(1001, "RespondGuildWarFeud", protocol.message("guildpb.RespondGuildWarFeudRequest", feud_id=issued.feud.feud_id, accept=True))
-            assert self_acc.error_message.id == ERR_GUILD_WAR_FEUD_NOT_FOUND
-
-            # 天煞盟帮主 2001 应战 -> ACTIVE + ALERT_FEUD_STARTED
+            # 天煞盟帮主 2001 应战 -> ACTIVE；比分、收官与冷却见 test_guild_war
             accepted = await call(2001, "RespondGuildWarFeud", protocol.message("guildpb.RespondGuildWarFeudRequest", feud_id=issued.feud.feud_id, accept=True))
             assert accepted.error_message.id == 0 and accepted.feud.status == FEUD_STATUS_ACTIVE
-            assert any(int(a.kind) == ALERT_FEUD_STARTED for a in svc.war.alerts)
-
-            # 约战递减曲线验证：前 3 场 100%，第 4 场 20%，第 5 场 0%
-            assert [_diminish_percent_for_count(c, feud_active=True) for c in range(5)] == [100, 100, 100, 20, 0]
-
-            # 在 2 小时约战窗口内打一场真人帮战 -> feud_bonus=True + 计入比分
-            await call(1001, "SetGuildWarStance", protocol.message("guildpb.SetGuildWarStanceRequest", set_peace_mode=False, set_open_challenge=True))
-            await call(2001, "SetGuildWarStance", protocol.message("guildpb.SetGuildWarStanceRequest", set_peace_mode=False, set_open_challenge=True))
-            started = await call(
-                1001,
-                "StartGuildWarBattle",
-                protocol.message("guildpb.StartGuildWarBattleRequest", target_kind=TARGET_KIND_LIVE_PLAYER, target_player_id=2001),
-            )
-            assert started.error_message.id == 0 and started.battle_id > 0
-            settled = await svc.war.settle_battle(started.battle_id, outcome=BATTLE_OUTCOME_SIDE_A_WIN, rounds=5)
-            assert settled is not None and settled.feud_bonus is True
-            res_view = await call(1001, "GetGuildWarBattleResult", protocol.message("guildpb.GetGuildWarBattleResultRequest", battle_id=started.battle_id))
-            assert res_view.settled and res_view.feud_bonus is True
-
-            ov_active = await call(1001, "GetGuildWarOverview", protocol.message("guildpb.GetGuildWarOverviewRequest"))
-            assert ov_active.active_feud.feud_id == issued.feud.feud_id and ov_active.active_feud.issuer_wins == 1
-
-            # 快进超过 2 小时 -> GetGuildWarOverview 惰性收官 + ALERT_FEUD_ENDED + last_feud_summary
-            now[0] += FEUD_DURATION_SEC * 1000 + 1000
-            ov_done = await call(1001, "GetGuildWarOverview", protocol.message("guildpb.GetGuildWarOverviewRequest"))
-            assert ov_done.active_feud.feud_id == 0
-            assert "青云阁 1:0 胜 天煞盟" in ov_done.last_feud_summary
-            assert any(int(a.kind) == ALERT_FEUD_ENDED for a in svc.war.alerts)
-
-            # 24 小时冷却内再次发起 -> ERR_GUILD_WAR_FEUD_COOLDOWN
-            cd_resp = await call(1001, "IssueGuildWarFeud", protocol.message("guildpb.IssueGuildWarFeudRequest", target_guild_id=gid_b))
-            assert cd_resp.error_message.id == ERR_GUILD_WAR_FEUD_COOLDOWN
-
-            # 超过 24 小时冷却后发起并撤回 -> DECLINED
-            now[0] += FEUD_COOLDOWN_SEC * 1000 + 1000
-            issued2 = await call(1001, "IssueGuildWarFeud", protocol.message("guildpb.IssueGuildWarFeudRequest", target_guild_id=gid_b))
-            assert issued2.error_message.id == 0
-            declined = await call(1001, "RespondGuildWarFeud", protocol.message("guildpb.RespondGuildWarFeudRequest", feud_id=issued2.feud.feud_id, accept=False))
-            assert declined.error_message.id == 0 and declined.feud.status == FEUD_STATUS_DECLINED
         finally:
             await client.close()
             await server.stop(0)
@@ -575,7 +509,7 @@ def test_match_jianghu_duel_1v1_2v2_gather_and_grudges():
         assert rule.streak_highlight_threshold == 3
 
         store = MemoryMatchStore(protocol, clock_ms=lambda: now[0])
-        config = MatchConfig(require_network_probe=False, pve_team_sizes={101: 5})
+        config = MatchConfig(require_network_probe=False)
         presence = MemoryPresenceProvider()
         for pid, name in ((1001, "青云子"), (1002, "清风"), (2001, "煞星"), (2002, "黑煞")):
             presence.set_presence(
@@ -605,14 +539,19 @@ def test_match_jianghu_duel_1v1_2v2_gather_and_grudges():
         async def _eligibility(side_a, side_b, payer_id, tier, r, all_friends):
             for pid in side_b:
                 if pid in refuse_strangers and not all_friends:
-                    return ERR_JIANGHU_TARGET_REFUSES_STRANGERS, "对方开启了闭关免战"
-            return 0, ""
+                    return ERR_JIANGHU_TARGET_REFUSES_STRANGERS
+            return 0
 
         async def _guild_lookup(pid: int):
             return (10, "青云阁") if pid < 2000 else (20, "天煞盟")
 
         async def _publish_notice(req):
             notices.append(req)
+
+        pushed: list = []
+
+        async def _push(player_id, message_id, message):
+            pushed.append((player_id, message_id, message))
 
         jianghu = JianghuManager(
             protocol,
@@ -623,6 +562,7 @@ def test_match_jianghu_duel_1v1_2v2_gather_and_grudges():
             eligibility_checker=_eligibility,
             guild_resolver=_guild_lookup,
             world_notice_publisher=_publish_notice,
+            push_sender=_push,
             clock_ms=lambda: now[0],
         )
         team_svc = TeamGrpcService(
@@ -665,7 +605,7 @@ def test_match_jianghu_duel_1v1_2v2_gather_and_grudges():
             assert inv1.error_message.id == 0
             assert inv1.invite.state == INVITE_STATE_PENDING_TARGET
             assert inv1.invite.side_a_guild_id == 10 and inv1.invite.side_b_guild_id == 20
-            assert any(pid == 2001 and mid == MSG_NOTIFY_JIANGHU_DUEL_INVITE for pid, mid, _ in jianghu.pushed_events)
+            assert any(pid == 2001 and mid == MSG_NOTIFY_JIANGHU_DUEL_INVITE for pid, mid, _ in pushed)
 
             # 同目标 5 分钟冷却生效
             cd_hit = await call_match(1001, "CreateJianghuDuelInvite", protocol.message("match.CreateJianghuDuelInviteRequest", target_player_id=2001, writ_tier=WRIT_TIER_SILVER))
@@ -690,6 +630,8 @@ def test_match_jianghu_duel_1v1_2v2_gather_and_grudges():
 
             # 3. 2V2 完整双方确认流程（发起方确认 -> PENDING_TARGET -> 目标队长应战 -> 目标队确认 -> MATCHED）
             now[0] += 400_000  # 越过同目标 5 分钟冷却
+            for pid in (1001, 2001):  # 第一局的结算已入账，票放掉了
+                store._state.tickets[pid].state = 4
             t_a = await call_team(1001, "CreateTeam", protocol.message("teampb.CreateTeamRequest", request_id=str(uuid.uuid4())))
             await call_team(1002, "ApplyJoinTeam", protocol.message("teampb.ApplyJoinTeamRequest", target_player_id=1001, request_id=str(uuid.uuid4())))
             await call_team(1001, "HandleApplication", protocol.message("teampb.HandleApplicationRequest", applicant_id=1002, approve=True, expected_team_id=t_a.team.team_id, request_id=str(uuid.uuid4())))
@@ -712,7 +654,7 @@ def test_match_jianghu_duel_1v1_2v2_gather_and_grudges():
 
             c2 = await call_match(2002, "ConfirmJianghuDuelMember", protocol.message("match.ConfirmJianghuDuelMemberRequest", duel_invite_id=inv2.invite.duel_invite_id, agree=True))
             assert c2.error_message.id == 0 and c2.invite.state == INVITE_STATE_MATCHED and c2.invite.battle_id > 0
-            assert any(mid == MSG_NOTIFY_JIANGHU_DUEL_STATUS and msg.reason_code == "matched" for _, mid, msg in jianghu.pushed_events)
+            assert any(mid == MSG_NOTIFY_JIANGHU_DUEL_STATUS and msg.reason_code == "matched" for _, mid, msg in pushed)
 
             # 4. 终局恩怨入账：3 连胜触发 STREAK_MILESTONE，第 4 局翻盘触发 STREAK_BROKEN，一笔勾销后再交手自动显现
             duel_ctx = c_req.jianghu_duel_context
@@ -726,8 +668,8 @@ def test_match_jianghu_duel_1v1_2v2_gather_and_grudges():
                     finished_at_ms=now[0] + seq * 1000,
                     jianghu_duel_context=duel_ctx,
                 )
-                summary, applied = await jianghu.apply_battle_result(ev, owner_revs={1001: 1, 2001: 1})
-                assert applied is True
+                summary = await jianghu.apply_battle_result(ev)
+                assert summary is not None and await jianghu.apply_battle_result(ev) is None  # 重投不再记一次
                 if seq == 3:
                     assert summary.winner_new_win_streak == 3
                 if seq == 4:
@@ -758,8 +700,7 @@ def test_match_jianghu_duel_1v1_2v2_gather_and_grudges():
                 finished_at_ms=now[0] + 9000,
                 jianghu_duel_context=duel_ctx,
             )
-            _, applied5 = await jianghu.apply_battle_result(ev5, owner_revs={1001: 1, 2001: 1})
-            assert applied5 is True
+            assert await jianghu.apply_battle_result(ev5) is not None
             lst2 = await call_match(1001, "ListJianghuGrudges", protocol.message("match.ListJianghuGrudgesRequest"))
             assert len(lst2.grudges) == 1 and lst2.grudges[0].draws == 1
             assert any(int(n.template_id) == SYSTEM_WORLD_NOTICE_JIANGHU_DUEL_DRAW for n in notices)
@@ -791,11 +732,12 @@ def test_match_trial_challenge_cards_and_vow_mask_propagation():
         assert supports_trial_vows(101) is True
 
         store = MemoryMatchStore(protocol, clock_ms=lambda: now[0])
-        config = MatchConfig(require_network_probe=False, pve_team_sizes={101: 5})
+        config = MatchConfig(require_network_probe=False)
         presence = MemoryPresenceProvider()
         for pid, name in ((1001, "试炼先锋"), (1002, "好友观摩")):
             presence.set_presence(
-                PlayerPresence(player_id=pid, online=True, zone_id=1, scene_grpc_endpoint="scene-1:9001", name=name)
+                PlayerPresence(player_id=pid, online=True, zone_id=1, scene_grpc_endpoint="scene-1:9001", name=name,
+                               session_id=pid * 10, gate_instance_id="gate-1")
             )
         nodes = StaticBattleNodeResolver(
             [BattleNodeEntry(node_id=10, node_uuid="battle-uuid-1", grpc_endpoint="battle-1:9100", physical_region=1)]
@@ -848,10 +790,7 @@ def test_match_trial_challenge_cards_and_vow_mask_propagation():
                 protocol.message("match.JoinQueueRequest", mode=MODE_PVE_SOLO, battle_config_id=101, request_id=str(uuid.uuid4()), trial_vow_mask=0x05),
             )
             assert ok_jq.error_code == 0
-            mm = Matchmaker(protocol, store, config, gather, nodes)
-            formed = await mm.run_once()
-            assert len(formed) == 1
-            solo_bid = formed[0]
+            solo_bid = int(rpc.create_reqs[-1].battle_id)
             assert rpc.create_reqs[-1].record_replay is True
             assert int(rpc.create_reqs[-1].trial_context.journal_entry_id) == 101
             assert int(rpc.create_reqs[-1].trial_context.challenge_vow_mask) == 0x05
@@ -1062,15 +1001,35 @@ def test_real_gate_tcp_routes_jianghu_guild_feud_and_trial_cards(tmp_path):
                     )
                     assert feud_acc.error_message.id == 0 and feud_acc.feud.status == FEUD_STATUS_ACTIVE
 
-                    # Match 548 / 550 / 551 / 552 真实 Gate TCP 路由
-                    inv = await _gate_call(
-                        client_a,
-                        206,
-                        "MatchServiceCreateJianghuDuelInvite",
-                        target_player_id=player_b,
-                        writ_tier=WRIT_TIER_SILVER,
-                    )
+                    # Match 548 / 550 / 551 / 552 真实 Gate TCP 路由；下战书要先过好友服与场景两道核验
+                    async def challenge(call_id):
+                        return await _gate_call(
+                            client_a, call_id, "MatchServiceCreateJianghuDuelInvite", target_player_id=player_b,
+                            writ_tier=WRIT_TIER_SILVER,
+                        )
+
+                    async def tell(call_id, message_name, **fields):
+                        assert not (await _gate_call(client_b, call_id, message_name, **fields)).error_message.id
+
+                    await tell(221, "ClientPlayerFriendBlock", target_player_id=player_a)
+                    assert (await challenge(222)).error_message.id == ERR_JIANGHU_BLOCKED_BY_PEER
+                    await tell(223, "ClientPlayerFriendUnblock", target_player_id=player_a)
+                    assert (await challenge(224)).error_message.id == ERR_JIANGHU_INSUFFICIENT_WRIT_OR_SILVER
+
+                    scene = runtime.scene
+                    challenger = scene.locations[player_a].players[player_a]
+                    funded = scene.rows.assemble(challenger.snapshot)
+                    assert scene.assets.add_currency(funded, 0, 5000) == 0
+                    await scene.commit_player_data(challenger, funded)
+
+                    await tell(225, "SceneJianghuClientPlayerSetJianghuRefuseStrangers", refuse_strangers=True)
+                    assert (await challenge(226)).error_message.id == ERR_JIANGHU_TARGET_REFUSES_STRANGERS
+                    await tell(227, "SceneJianghuClientPlayerSetJianghuRefuseStrangers", refuse_strangers=False)
+
+                    inv = await challenge(206)
                     assert inv.error_message.id == 0 and inv.invite.state == INVITE_STATE_PENDING_TARGET
+                    guilds = (inv.invite.side_a_guild_id, inv.invite.side_b_guild_id)
+                    assert guilds == (ga.guild.guild_id, gb.guild.guild_id)
 
                     decl = await _gate_call(
                         client_b,

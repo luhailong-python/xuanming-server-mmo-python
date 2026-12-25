@@ -5,4 +5,6 @@ namespace: xuanming
 resources:
   - namespace.yaml
   - schemamigrate-job.yaml
+  - kafka-topic-init-job.yaml
+  - match-battle-pod-reader-rbac.yaml
   - services.yaml

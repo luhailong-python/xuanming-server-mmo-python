@@ -123,7 +123,7 @@ async def run(settings: Settings) -> None:
 
             logger.info(
                 "client_rpc_router ready node_id=%d zone=%d track=%s grpc=%s:%d targets=%d",
-                config.node_id, config.zone_id, config.release_track, config.advertise_host, port, len(targets),
+                info.node_id, config.zone_id, config.release_track, config.advertise_host, port, len(targets),
             )
             done, _ = await asyncio.wait(
                 {keepalive, asyncio.ensure_future(stop.wait())},

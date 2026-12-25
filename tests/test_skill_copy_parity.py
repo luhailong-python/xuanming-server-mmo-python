@@ -131,7 +131,8 @@ def test_copy_target_skill_mirrors_planned_enemy_skill_with_own_stats_and_no_ext
     enemy_after = engine.actors[201]
     assert all(b.buff_table_id != 100410 for b in enemy_after.buffs)
     self_after = engine.actors[101]
-    assert self_after.skill_cooldown_rounds.get(10041, 0) == 3
+    # 表里冷却 3：施放当回合末已经走了 1 回合。
+    assert self_after.skill_cooldown_rounds.get(10041, 0) == 2
     assert self_after.skill_cooldown_rounds.get(10006, 0) == 0
     mana_events = [ev for ev in turn.events if ev.event_type == 14 and ev.source_id == 101]
     assert len(mana_events) == 1

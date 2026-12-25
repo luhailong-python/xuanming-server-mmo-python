@@ -1,4 +1,4 @@
-"""player_inbox 核心存储引擎、外部目录适配协议与内存双胞胎（MemoryInboxStore）。"""
+"""player_inbox 核心存储引擎与外部目录适配协议；SQL 在 sql_store.py，赠礼的账在 gifts.py。"""
 
 from __future__ import annotations
 
@@ -11,8 +11,10 @@ from typing import Protocol as TypingProtocol, TypeVar
 import grpc
 from google.protobuf.message import DecodeError, Message
 
+from ..data_service.model import is_removal_token
 from ..grpc_runtime import sign_service_call
 from ..protocol import Protocol
+from . import metrics
 from .errors import (
     BattleSettlementOriginalError,
     ERR_IDEMPOTENCY_CONFLICT,
@@ -21,14 +23,16 @@ from .errors import (
     ERR_ITEM_NOT_FOUND,
     ERR_ITEM_STATE_CONFLICT,
     ERR_PLAYER_NOT_FOUND,
-    InboxError,
+    ERR_ROLE_REMOVED,
     InvalidRoleFenceStateError,
     OriginalRoleError,
     RoleFenceStaleError,
     RoleFenceUnavailableError,
     RoleNotFoundError,
+    RoleRemovedError,
     StoreUnavailableError,
 )
+from .gifts import REASON_RECIPIENT_REMOVED, refund_reason
 from .model import (
     ACK_CONFLICT,
     ACK_FINALIZED,
@@ -37,19 +41,18 @@ from .model import (
     AUDIT_VOID,
     ACK_MAX_DECISIONS,
     AuditInput,
-    AuditRow,
     DELIVERY_WARN_THRESHOLD,
     DIRECTIVE_NONE,
-    DIRECTIVE_VOID,
-    DOMAIN_BATTLE_SETTLEMENT,
+    DOMAIN_COSMETIC_GIFT,
     DOMAIN_UNSPECIFIED,
     EnqueueParams,
     EnqueueResult,
+    FENCE_EPOCH_AHEAD,
     FENCE_EPOCH_REQUIRED,
     FENCE_NO_STREAM,
+    FENCE_STALE,
     FETCH_DEFAULT_ITEMS,
     FETCH_MAX_ITEMS,
-    FINALIZER_ADMIN,
     FINALIZER_CONSUMER,
     FORCE_VOID_PROVEN,
     HOME_ZONE_TIMEOUT_SEC,
@@ -59,6 +62,8 @@ from .model import (
     LIST_DEFAULT_LIMIT,
     LIST_MAX_LIMIT,
     MSG_BATTLE_SETTLEMENT,
+    MSG_COSMETIC_GIFT_REFUND,
+    MSG_COSMETIC_GIFT_REVOKE,
     MSG_GM_BLOCK_ITEM_GAIN,
     MSG_GM_UNBLOCK_ITEM_GAIN,
     MAX_OPERATOR_BYTES,
@@ -66,16 +71,17 @@ from .model import (
     NOTIFY_TIMEOUT_SEC,
     OUTCOME_APPLIED,
     PRODUCER_MATCH,
+    PURGE_BATCH_ROWS,
+    PURGE_BATCH_STATEMENTS,
+    REAL_OUTCOME_DOMAINS,
     RECONCILE_DIFF_UNSPECIFIED,
-    ROLE_BLOCKER_ITEM,
     ROLE_FENCE_TIMEOUT_SEC,
     RoleFenceRow,
     STATE_PENDING,
+    STATE_REJECTED,
     STATE_SETTLED_UNKNOWN,
     STATE_UNSPECIFIED,
     STATE_VOIDED,
-    StreamRow,
-    TERMINAL_STATES,
     VALID_PRODUCERS,
     VALID_STATES,
     VALID_VOID_MODES,
@@ -118,42 +124,9 @@ logger = logging.getLogger(__name__)
 
 _DATA_SERVICE_PREFIX = "/data_service.DataService/"
 _UNMAPPED_HOME_ZONE_TEXT = "no home zone mapping"
+OWNER_EPOCH_READ_TIMEOUT_SEC = 0.5
+LOST_SEQS_IN_LOG = 32  # 够定位丢的是哪一段；全部清单用 ReconcilePlayer 查
 _ITEM_GAIN_SANCTION_TYPES = (MSG_GM_BLOCK_ITEM_GAIN, MSG_GM_UNBLOCK_ITEM_GAIN)
-
-# 启动期表与核心列自检清单（与 Go player_inbox/internal/inbox/store.go VerifySchema 严格对齐）。
-INBOX_REQUIRED_SCHEMA: dict[str, tuple[str, ...]] = {
-    "player_inbox_stream": ("shard", "player_id", "domain", "next_seq", "fence_epoch"),
-    "player_inbox_item": ("shard", "player_id", "domain", "seq", "state", "owner_account", "owner_revision"),
-    "player_inbox_audit": ("shard", "player_id", "domain", "seq", "operator"),
-}
-
-
-async def verify_inbox_schema(cursor) -> None:
-    """启动期只读核验 player_inbox 三张权威表与核心列存在性（缺表缺列立即拒启，提示先跑 -migrate）。"""
-    await cursor.execute(
-        "SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS "
-        "WHERE TABLE_SCHEMA = DATABASE() "
-        "AND TABLE_NAME IN ('player_inbox_stream', 'player_inbox_item', 'player_inbox_audit')"
-    )
-    found: dict[str, set[str]] = {}
-    for table_name, column_name in await cursor.fetchall():
-        tname = table_name.decode("utf-8") if isinstance(table_name, (bytes, bytearray)) else str(table_name)
-        cname = column_name.decode("utf-8") if isinstance(column_name, (bytes, bytearray)) else str(column_name)
-        found.setdefault(tname.lower(), set()).add(cname.lower())
-
-    missing_tables = [t for t in INBOX_REQUIRED_SCHEMA if t not in found]
-    if missing_tables:
-        raise StoreUnavailableError(
-            f"player_inbox schema check failed (run player_inbox -migrate first): missing tables {missing_tables}"
-        )
-    for table_name, required_cols in INBOX_REQUIRED_SCHEMA.items():
-        cols = found[table_name]
-        missing_cols = [c for c in required_cols if c not in cols]
-        if missing_cols:
-            raise StoreUnavailableError(
-                f"player_inbox schema check failed (run player_inbox -migrate first): "
-                f"table {table_name} missing columns {missing_cols}"
-            )
 
 T = TypeVar("T")
 
@@ -275,151 +248,6 @@ class GrpcDataServiceDirectory:
         return resp.block, True
 
 
-class TxHandle(TypingProtocol):
-    """单事务内底层存储原语协议（SqlDriver 与 MemoryDriver 共享同一接口）。"""
-
-    async def lock_role_fence(self, player_id: int) -> RoleFenceRow | None: ...
-
-    async def apply_role_fence(self, state: Message, now_ms: int) -> bool: ...
-
-    async def has_pending_item_any_domain(self, shard: int, player_id: int) -> bool: ...
-
-    async def has_mismatched_pending_original(
-        self, shard: int, player_id: int, account: str, owner_revision: int
-    ) -> bool: ...
-
-    async def ensure_stream(self, shard: int, player_id: int, domain: int, now_ms: int) -> None: ...
-
-    async def lock_stream(self, shard: int, player_id: int, domain: int) -> StreamRow | None: ...
-
-    async def update_stream_enqueue(
-        self, shard: int, player_id: int, domain: int, next_seq: int, open_count: int, notify_due_ms: int, now_ms: int
-    ) -> None: ...
-
-    async def update_stream_fetch(
-        self, shard: int, player_id: int, domain: int, fence_epoch: int, next_seq: int, now_ms: int
-    ) -> None: ...
-
-    async def update_stream_ack(
-        self, shard: int, player_id: int, domain: int, open_count: int, fence_epoch: int, now_ms: int
-    ) -> None: ...
-
-    async def update_stream_open_count(
-        self, shard: int, player_id: int, domain: int, open_count: int, now_ms: int
-    ) -> None: ...
-
-    async def read_item_by_request(
-        self, shard: int, player_id: int, producer_kind: int, request_id: int
-    ) -> ItemRow | None: ...
-
-    async def read_item(self, shard: int, player_id: int, domain: int, seq: int) -> ItemRow | None: ...
-
-    async def read_items_by_seq(
-        self, shard: int, player_id: int, domain: int, seqs: tuple[int, ...]
-    ) -> dict[int, ItemRow]: ...
-
-    async def query_pending_items(self, shard: int, player_id: int, domain: int, limit: int) -> list[ItemRow]: ...
-
-    async def insert_item(self, row: ItemRow) -> None: ...
-
-    async def mark_item_delivered(
-        self, shard: int, player_id: int, domain: int, seq: int, epoch: int, now_ms: int
-    ) -> None: ...
-
-    async def finalize_item(
-        self,
-        shard: int,
-        player_id: int,
-        domain: int,
-        seq: int,
-        new_state: int,
-        finalizer: int,
-        decided_epoch: int,
-        outcome_reason: int,
-        now_ms: int,
-    ) -> None: ...
-
-    async def void_item_direct(
-        self, shard: int, player_id: int, domain: int, seq: int, void_reason: int, now_ms: int
-    ) -> None: ...
-
-    async def attach_void_directive(
-        self, shard: int, player_id: int, domain: int, seq: int, void_reason: int, now_ms: int
-    ) -> None: ...
-
-    async def force_void_item(
-        self, shard: int, player_id: int, domain: int, seq: int, void_reason: int, request_id: int, now_ms: int
-    ) -> None: ...
-
-    async def insert_audit(self, row: AuditRow) -> None: ...
-
-    async def purge_player_rows(self, shard: int, player_id: int) -> None: ...
-
-
-class InboxDriver(TypingProtocol):
-    """存储驱动协议：提供事务封装与非事务点读/簿记更新。"""
-
-    async def run_tx(self, work: Callable[[TxHandle], Awaitable[T]]) -> T: ...
-
-    async def apply_role_fence_direct(self, state: Message, now_ms: int) -> bool: ...
-
-    async def clear_notify_due(self, shard: int, player_id: int, domain: int, expect_next_seq: int) -> bool: ...
-
-    async def read_streams_for_player(self, shard: int, player_id: int) -> list[StreamRow]: ...
-
-    async def read_stream(self, shard: int, player_id: int, domain: int) -> StreamRow | None: ...
-
-    async def read_pending_aggregates(self, shard: int, player_id: int) -> dict[int, tuple[int, int]]: ...
-
-    async def list_items(
-        self, shard: int, player_id: int, domain: int, state: int, after_seq: int, limit: int
-    ) -> list[ItemRow]: ...
-
-    async def read_item_by_request_direct(
-        self, shard: int, player_id: int, producer_kind: int, request_id: int
-    ) -> ItemRow | None: ...
-
-    async def list_player_items_for_reconcile(self, shard: int, player_id: int, domain: int) -> list[ItemRow]: ...
-
-    async def read_pending_item_gain_sanctions(
-        self, shard: int, player_id: int, domain: int, msg_types: tuple[int, ...], limit: int
-    ) -> list[ItemRow]: ...
-
-
-class InboxStore(TypingProtocol):
-    """收件箱业务存储协议（MemoryInboxStore 与 SqlInboxStore 的公共契约）。"""
-
-    registry: InboxRegistry
-
-    async def enqueue(self, params: EnqueueParams, *, audit: AuditInput | None = None) -> EnqueueResult: ...
-
-    async def enqueue_battle_settlement(self, req: Message) -> Message: ...
-
-    async def lookup_battle_settlement(self, req: Message) -> Message: ...
-
-    async def fetch(self, req: Message, *, peer_addr: str = "unknown") -> Message: ...
-
-    async def ack(self, req: Message, *, peer_addr: str = "unknown") -> Message: ...
-
-    async def void_item(self, params: VoidParams) -> Message: ...
-
-    async def summary(self, player_id: int) -> Message: ...
-
-    async def list_items(self, req: Message) -> Message: ...
-
-    async def lookup_by_request(self, req: Message) -> Message: ...
-
-    async def reconcile_player(self, req: Message) -> Message: ...
-
-    async def item_gain_blocks(self, player_id: int) -> Message: ...
-
-    async def prepare_role_freeze(self, state: Message, *, dry_run: bool = False) -> Message: ...
-
-    async def apply_role_fence(self, state: Message) -> Message: ...
-
-    async def purge_removed_role(self, state: Message) -> Message: ...
-
-
 def _set_tip(resp: Message, code: int) -> None:
     if code:
         resp.error_message.id = code
@@ -442,12 +270,33 @@ def _require_item_original(row: ItemRow | None, fence: RoleFenceRow) -> None:
         raise OriginalRoleError("item original owner mismatch")
 
 
+def _require_receipt_original(row: ItemRow | None, fence: RoleFenceRow) -> None:
+    """判重用。赠礼的收据不随换主失效：前一任主人收下过的礼单照收据答，不会再给新主人建条目。"""
+    if (row is not None and row.domain == DOMAIN_COSMETIC_GIFT and row.player_id == fence.player_id
+            and 0 < row.owner_revision < fence.owner_revision):
+        return
+    _require_item_original(row, fence)
+
+
 def _battle_original_matches(req: Message, fence: RoleFenceRow) -> bool:
     return (
         int(req.player_id) == fence.player_id
         and req.expected_owner_account == fence.account
         and int(req.expected_owner_revision) == fence.owner_revision
     )
+
+
+def _require_removed_role_battle_original(row: ItemRow, req: Message) -> None:
+    # 注销收尾会把原账号清空，那之后只核修订号。
+    if (row.owner_revision == 0 or row.owner_revision != int(req.expected_owner_revision)
+            or row.owner_account not in ("", req.expected_owner_account)):
+        raise BattleSettlementOriginalError("battle permanent receipt owner mismatch")
+
+
+def _require_battle_content(row: ItemRow, digest: bytes, issued_at_ms: int) -> None:
+    # 只核摘要：终结满保留期后载荷会被清空，收据照样有效。
+    if row.msg_type != MSG_BATTLE_SETTLEMENT or row.content_sha256 != digest or row.issued_at_ms != issued_at_ms:
+        raise BattleSettlementOriginalError("battle permanent receipt content mismatch")
 
 
 class InboxStoreCore:
@@ -458,14 +307,17 @@ class InboxStoreCore:
         protocol: Protocol,
         registry: InboxRegistry,
         directory: DataServiceDirectory,
-        driver: InboxDriver,
+        driver,
         *,
         allowed_types: frozenset[int] = frozenset(),
         notifier: InboxNotifier | None = None,
+        owner_epoch: Callable[[int], Awaitable[int]] | None = None,
         clock_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000,
     ) -> None:
         registry.check_allowlist(allowed_types)
         self.protocol = protocol
+        self._label = metrics.Labels(protocol)
+        self._owner_epoch = owner_epoch  # 读核心 Redis 的归属代次，只用来给 STALE 分类
         self.registry = registry
         self.directory = directory
         self.driver = driver
@@ -517,21 +369,23 @@ class InboxStoreCore:
     async def _with_player_tx(
         self,
         player_id: int,
-        action: Callable[[TxHandle, RoleFenceRow], Awaitable[T]],
+        action: Callable[[object, RoleFenceRow], Awaitable[T]],
     ) -> T:
         """锁 role_fence 副本并执行事务；副本缺行或冻结时回滚后向目录自愈并重试一次。"""
         if player_id <= 0:
             raise OriginalRoleError("player_id must be non-zero")
 
         async def run_once() -> T:
-            async def tx_work(tx: TxHandle) -> T:
+            async def tx_work(tx) -> T:
                 fence = await tx.lock_role_fence(player_id)
                 if fence is None:
                     raise RoleFenceStaleError((player_id,))
+                if not fence.account:
+                    raise RoleRemovedError("role has been removed")
                 if fence.freeze_token != 0:
                     raise RoleFenceStaleError((player_id,))
-                if not fence.account or not valid_account(fence.account) or fence.owner_revision == 0:
-                    raise OriginalRoleError("role deleted or invalid ownership in role_fence")
+                if not valid_account(fence.account) or fence.owner_revision == 0:
+                    raise OriginalRoleError("invalid ownership in role_fence")
                 return await action(tx, fence)
 
             return await self.driver.run_tx(tx_work)
@@ -548,7 +402,7 @@ class InboxStoreCore:
             except RoleFenceStaleError as exc:
                 raise OriginalRoleError("role fence still frozen or missing after heal") from exc
 
-    async def _notify_and_clear(self, player_id: int, domain: int, expect_next_seq: int) -> NotifyResult:
+    async def notify_and_clear(self, player_id: int, domain: int, expect_next_seq: int) -> NotifyResult:
         if self.notifier is None:
             return NotifyResult.ERROR
         try:
@@ -556,7 +410,8 @@ class InboxStoreCore:
                 result = await self.notifier.notify(player_id, domain)
         except Exception:
             logger.info("player_inbox post-commit notify timed out player=%d domain=%d", player_id, domain)
-            return NotifyResult.ERROR
+            result = NotifyResult.ERROR
+        metrics.NOTIFY.inc(result=result.name.lower())
         if not result.settled:
             return result
         try:
@@ -573,7 +428,23 @@ class InboxStoreCore:
 
     # -- 入箱与 Battle 生产面 -------------------------------------------------------------------------
 
-    async def enqueue(self, params: EnqueueParams, *, audit: AuditInput | None = None) -> EnqueueResult:
+    async def enqueue(
+        self,
+        params: EnqueueParams,
+        *,
+        audit: AuditInput | None = None,
+        in_tx: Callable[[object, ItemRow], Awaitable[None]] | None = None,
+    ) -> EnqueueResult:
+        """入箱。``in_tx`` 只在新建条目时调用，与条目同一事务。"""
+        result = "error"
+        try:
+            res = await self._enqueue(params, audit, in_tx)
+            result = metrics.enqueue_result(res.code, res.created)
+            return res
+        finally:
+            metrics.ENQUEUE.inc(type=self._label("type", params.msg_type), result=result)
+
+    async def _enqueue(self, params: EnqueueParams, audit: AuditInput | None, in_tx) -> EnqueueResult:
         if (
             params.player_id == 0
             or params.request_id == 0
@@ -608,13 +479,13 @@ class InboxStoreCore:
         payload = params.payload or b""
         digest = content_sha256(params.msg_type, params.issued_at_ms, payload)
 
-        async def work(tx: TxHandle, fence: RoleFenceRow) -> EnqueueResult:
+        async def work(tx, fence: RoleFenceRow) -> EnqueueResult:
             if params.battle_original is not None and not _battle_original_matches(params.battle_original, fence):
                 raise BattleSettlementOriginalError("battle original account or revision mismatch")
             existing = await tx.read_item_by_request(shard, params.player_id, params.producer_kind, params.request_id)
             if existing is not None:
                 try:
-                    _require_item_original(existing, fence)
+                    _require_receipt_original(existing, fence)
                 except OriginalRoleError as exc:
                     if params.battle_original is not None:
                         raise BattleSettlementOriginalError("battle permanent receipt owner mismatch") from exc
@@ -638,7 +509,7 @@ class InboxStoreCore:
                 raise StoreUnavailableError("stream row vanished after ensure_stream")
 
             existing = await tx.read_item_by_request(shard, params.player_id, params.producer_kind, params.request_id)
-            _require_item_original(existing, fence)
+            _require_receipt_original(existing, fence)
             decided, proceed = decide_enqueue_locked(existing, digest, stream.open_count, domain_spec.max_pending)
             if not proceed:
                 return decided
@@ -678,11 +549,22 @@ class InboxStoreCore:
             )
             if audit is not None:
                 await tx.insert_audit(build_audit_row(item, audit, tx_now_ms))
+            if in_tx is not None:
+                await in_tx(tx, item)
             return EnqueueResult(seq=seq, created=True, state=STATE_PENDING)
 
-        res = await self._with_player_tx(params.player_id, work)
+        try:
+            res = await self._with_player_tx(params.player_id, work)
+        except RoleRemovedError:
+            row = await self.driver.read_item_by_request_direct(
+                shard, params.player_id, params.producer_kind, params.request_id)
+            if row is None:
+                return EnqueueResult(code=ERR_ROLE_REMOVED)
+            if params.battle_original is not None:
+                _require_removed_role_battle_original(row, params.battle_original)
+            return result_for_existing(row, digest)
         if res.created:
-            notify_res = await self._notify_and_clear(params.player_id, domain, res.seq + 1)
+            notify_res = await self.notify_and_clear(params.player_id, domain, res.seq + 1)
             if not notify_res.settled:
                 logger.info(
                     "player_inbox post-commit notify not settled player=%d domain=%d seq=%d result=%s",
@@ -728,7 +610,7 @@ class InboxStoreCore:
         digest = content_sha256(MSG_BATTLE_SETTLEMENT, issued_at_ms, payload)
         shard = row_shard(player_id)
 
-        async def work(tx: TxHandle, fence: RoleFenceRow) -> tuple[int, int, bytes]:
+        async def work(tx, fence: RoleFenceRow) -> tuple[int, int, bytes]:
             if not _battle_original_matches(req, fence):
                 raise BattleSettlementOriginalError("battle original account or revision mismatch")
             row = await tx.read_item_by_request(shard, player_id, PRODUCER_MATCH, battle_id)
@@ -738,17 +620,23 @@ class InboxStoreCore:
                 _require_item_original(row, fence)
             except OriginalRoleError as exc:
                 raise BattleSettlementOriginalError("battle permanent receipt owner mismatch") from exc
-            if (
-                row.msg_type != MSG_BATTLE_SETTLEMENT
-                or row.content_sha256 != digest
-                or row.payload != payload
-                or row.issued_at_ms != issued_at_ms
-            ):
-                raise BattleSettlementOriginalError("battle permanent receipt content mismatch")
+            _require_battle_content(row, digest, issued_at_ms)
             return row.seq, row.state, row.content_sha256
 
-        seq, state, stored_digest = await self._with_player_tx(player_id, work)
-        return self.protocol.message(
+        code = 0
+        try:
+            seq, state, stored_digest = await self._with_player_tx(player_id, work)
+        except RoleRemovedError:
+            # 注销之后按永久收据答；没有收据就是再也不会有了。
+            seq, state, stored_digest = 0, STATE_UNSPECIFIED, digest
+            row = await self.driver.read_item_by_request_direct(shard, player_id, PRODUCER_MATCH, battle_id)
+            if row is None:
+                code = ERR_ROLE_REMOVED
+            else:
+                _require_removed_role_battle_original(row, req)
+                _require_battle_content(row, digest, issued_at_ms)
+                seq, state = row.seq, row.state
+        resp = self.protocol.message(
             "player_inbox.BattleSettlementInboxResponse",
             player_id=player_id,
             battle_id=battle_id,
@@ -756,6 +644,8 @@ class InboxStoreCore:
             state=state,
             content_sha256=stored_digest,
         )
+        _set_tip(resp, code)
+        return resp
 
     # -- Scene 消费与确认 -----------------------------------------------------------------------------
 
@@ -766,6 +656,27 @@ class InboxStoreCore:
             raise OriginalRoleError("admission identity fields invalid")
         if not await self.directory.verify_role_admission(admission):
             raise OriginalRoleError("role admission rejected by directory")
+
+    async def _report_stale(self, rpc: str, verdict: int, player_id: int, domain: int, req_epoch: int, fence: int,
+                            req: Message, peer_addr: str) -> None:
+        """围栏拒绝的日志。STALE 再读一次核心 Redis 分类：那边的代次不高于请求的，就是它倒退了，要人处理。"""
+        regressed = False
+        if verdict == FENCE_STALE and self._owner_epoch is not None:
+            try:
+                async with asyncio.timeout(OWNER_EPOCH_READ_TIMEOUT_SEC):
+                    regressed = await self._owner_epoch(player_id) <= req_epoch
+            except Exception:
+                logger.info("player_inbox %s STALE left unclassified player=%d", rpc, player_id, exc_info=True)
+        if regressed:
+            metrics.FENCE_REGRESSED.inc()
+        elif verdict == FENCE_EPOCH_AHEAD:
+            metrics.EPOCH_AHEAD.inc()
+        logger.log(
+            logging.ERROR if regressed or verdict == FENCE_EPOCH_AHEAD else logging.INFO,
+            "player_inbox %s fence rejected verdict=%s player=%d domain=%d req_epoch=%d fence=%d peer=%s scene_node_id=%d%s",
+            rpc, self._label("fence", verdict), player_id, domain, req_epoch, fence, peer_addr, int(req.scene_node_id),
+            ": core Redis owner_epoch went backwards; run epoch-raise, never reset the fence" if regressed else "",
+        )
 
     async def fetch(self, req: Message, *, peer_addr: str = "unknown") -> Message:
         player_id = int(req.player_id)
@@ -791,14 +702,17 @@ class InboxStoreCore:
                 peer_addr,
                 int(req.scene_node_id),
             )
+            metrics.FETCH.inc(domain=self._label("domain", domain), fence="epoch_required", path="fast")
             return resp
 
         await self._verify_scene_admission(player_id, req_epoch, req.admission)
         shard = row_shard(player_id)
         max_items = clamp_limit(int(req.max_items), FETCH_DEFAULT_ITEMS, FETCH_MAX_ITEMS)
         decided_through_seq = int(req.consumer_decided_through)
+        lost_seqs: list[int] = []  # 重试时不清空：终结不会反悔，而提交结局未知的那次重试会判成 MATCH、不再查
 
-        async def work(tx: TxHandle, fence: RoleFenceRow):
+        async def work(tx, fence: RoleFenceRow):
+            nonlocal lost_seqs
             _require_admission_original(req.admission, fence)
             if await tx.has_mismatched_pending_original(shard, player_id, fence.account, fence.owner_revision):
                 raise OriginalRoleError("pending item owner mismatch during fetch")
@@ -813,6 +727,10 @@ class InboxStoreCore:
 
             now_ms = self._now_ms()
             new_next_seq, raised = raise_next_seq(stream.next_seq, decided_through_seq)
+            # 新归属头一次拉取时的水位就是存档里的水位，而确认只在落盘之后才发：水位之上有确认过的条目，就是存档回退过。
+            if fence_writes(verdict) and new_next_seq > decided_through_seq + 1:
+                lost_seqs = await tx.acked_seqs_above(
+                    shard, player_id, domain, decided_through_seq, LOST_SEQS_IN_LOG) or lost_seqs
             rows = await tx.query_pending_items(shard, player_id, domain, max_items + 1)
             has_more = len(rows) > max_items
             page = rows[:max_items]
@@ -839,21 +757,24 @@ class InboxStoreCore:
                 await tx.update_stream_fetch(shard, player_id, domain, new_fence, new_next_seq, now_ms)
             return verdict, locked_fence, delivered, has_more, raised, new_next_seq
 
-        verdict, locked_fence, items, has_more, cursor_ahead, raised_to = await self._with_player_tx(player_id, work)
+        try:
+            verdict, locked_fence, items, has_more, cursor_ahead, raised_to = await self._with_player_tx(player_id, work)
+        finally:  # 提交结局未知也要报
+            if lost_seqs:
+                metrics.CURSOR_BEHIND.inc()
+                logger.error(
+                    "player_inbox cursor behind player=%d domain=%d consumer_decided_through=%d owner_epoch=%d scene_node_id=%d "
+                    "acked_seqs=%s: the save this owner loaded lost outcomes the inbox already finalized; they are never "
+                    "delivered again, run ReconcilePlayer and re-issue by hand",
+                    player_id, domain, decided_through_seq, req_epoch, int(req.scene_node_id), lost_seqs)
         resp.fence = verdict
+        metrics.FETCH.inc(domain=self._label("domain", domain), fence=self._label("fence", verdict),
+                          path="fast" if verdict == FENCE_NO_STREAM else "locked")
         if verdict == FENCE_NO_STREAM:
             return resp
         if not fence_allows(verdict):
             _set_tip(resp, fence_reject_tip(verdict))
-            logger.info(
-                "player_inbox fetch fence rejected verdict=%d player=%d domain=%d req_epoch=%d fence=%d peer=%s",
-                verdict,
-                player_id,
-                domain,
-                req_epoch,
-                locked_fence,
-                peer_addr,
-            )
+            await self._report_stale("fetch", verdict, player_id, domain, req_epoch, locked_fence, req, peer_addr)
             return resp
         for item in items:
             resp.items.append(item)
@@ -868,6 +789,7 @@ class InboxStoreCore:
                 )
         resp.has_more = has_more
         if cursor_ahead:
+            metrics.CURSOR_AHEAD.inc()
             logger.error(
                 "player_inbox cursor ahead player=%d domain=%d consumer_decided_through=%d raised_next_seq=%d",
                 player_id,
@@ -905,13 +827,14 @@ class InboxStoreCore:
                 peer_addr,
                 int(req.scene_node_id),
             )
+            metrics.ACK.inc(domain=self._label("domain", domain), result="epoch_required")
             return resp
 
         await self._verify_scene_admission(player_id, req_epoch, req.admission)
         shard = row_shard(player_id)
         seqs = tuple(int(report.seq) for report in req.decisions)
 
-        async def work(tx: TxHandle, fence: RoleFenceRow):
+        async def work(tx, fence: RoleFenceRow):
             _require_admission_original(req.admission, fence)
             if await tx.has_mismatched_pending_original(shard, player_id, fence.account, fence.owner_revision):
                 raise OriginalRoleError("pending item owner mismatch during ack")
@@ -925,17 +848,18 @@ class InboxStoreCore:
                     )
                     for report in req.decisions
                 ]
-                return FENCE_NO_STREAM, 0, unknown_results
+                return FENCE_NO_STREAM, 0, unknown_results, []
 
             locked_fence = stream.fence_epoch
             verdict = decide_fence(req_epoch, locked_fence, req_epoch)
             if not fence_allows(verdict):
-                return verdict, locked_fence, []
+                return verdict, locked_fence, [], []
 
             rows = await tx.read_items_by_seq(shard, player_id, domain, seqs)
             now_ms = self._now_ms()
             finalized = 0
             results: list[Message] = []
+            rejected_gifts: list[ItemRow] = []
             for report in req.decisions:
                 row = rows.get(int(report.seq))
                 _require_item_original(row, fence)
@@ -964,6 +888,13 @@ class InboxStoreCore:
                         now_ms,
                     )
                     finalized += 1
+                    if decision.new_state in (STATE_REJECTED, STATE_VOIDED):
+                        await self._record_refund_owed(
+                            tx, row, refund_reason(decision.new_state, ack_outcome_reason(report)), now_ms)
+                    if decision.new_state == STATE_REJECTED and row.msg_type in (
+                        MSG_COSMETIC_GIFT_REFUND, MSG_COSMETIC_GIFT_REVOKE,
+                    ):
+                        rejected_gifts.append(row)
                 results.append(
                     self.protocol.message(
                         "player_inbox.PlayerInboxAckItem",
@@ -985,29 +916,26 @@ class InboxStoreCore:
                     )
                 new_fence = req_epoch if fence_writes(verdict) else locked_fence
                 await tx.update_stream_ack(shard, player_id, domain, new_open, new_fence, now_ms)
-            return verdict, locked_fence, results
+            return verdict, locked_fence, results, rejected_gifts
 
-        verdict, locked_fence, results = await self._with_player_tx(player_id, work)
+        verdict, locked_fence, results, rejected_gifts = await self._with_player_tx(player_id, work)
+        domain_label = self._label("domain", domain)
+        for row in rejected_gifts:
+            metrics.GIFT_REJECTED_BY_SCENE.inc(type=self._label("type", row.msg_type))
+            logger.error("player_inbox gift item rejected by the scene msg_type=%d player=%d seq=%d gift=%d; "
+                         "nothing retries it, settle it by hand", row.msg_type, player_id, row.seq, row.request_id)
         resp.fence = verdict
-        if verdict == FENCE_NO_STREAM:
-            for item in results:
-                resp.results.append(item)
-            return resp
-        if not fence_allows(verdict):
+        if verdict != FENCE_NO_STREAM and not fence_allows(verdict):
             _set_tip(resp, fence_reject_tip(verdict))
-            logger.info(
-                "player_inbox ack fence rejected verdict=%d player=%d domain=%d req_epoch=%d fence=%d peer=%s",
-                verdict,
-                player_id,
-                domain,
-                req_epoch,
-                locked_fence,
-                peer_addr,
-            )
+            metrics.ACK.inc(domain=domain_label, result=self._label("fence", verdict))
+            await self._report_stale("ack", verdict, player_id, domain, req_epoch, locked_fence, req, peer_addr)
             return resp
         for item in results:
             resp.results.append(item)
-            if item.result == ACK_FINALIZED and item.state == STATE_SETTLED_UNKNOWN:
+            settled_unknown = item.result == ACK_FINALIZED and item.state == STATE_SETTLED_UNKNOWN
+            metrics.ACK.inc(domain=domain_label, result="finalized_settled_unknown" if settled_unknown
+                            else self._label("ack", item.result))
+            if settled_unknown:
                 logger.error(
                     "player_inbox item settled as SETTLED_UNKNOWN player=%d domain=%d seq=%d epoch=%d peer=%s",
                     player_id,
@@ -1022,8 +950,7 @@ class InboxStoreCore:
 
     async def void_item(self, params: VoidParams) -> Message:
         resp = self.protocol.message("player_inbox.VoidPlayerInboxItemResponse")
-        # Battle 结算域永不可作废，只允许消费方真实 APPLIED 终结。
-        if params.domain == DOMAIN_BATTLE_SETTLEMENT:
+        if params.domain in REAL_OUTCOME_DOMAINS:
             _set_tip(resp, ERR_ITEM_STATE_CONFLICT)
             return resp
         if (
@@ -1048,7 +975,7 @@ class InboxStoreCore:
 
         shard = row_shard(params.player_id)
 
-        async def work(tx: TxHandle, fence: RoleFenceRow) -> tuple[str, int]:
+        async def work(tx, fence: RoleFenceRow) -> tuple[str, int]:
             if await tx.has_mismatched_pending_original(shard, params.player_id, fence.account, fence.owner_revision):
                 raise OriginalRoleError("pending item owner mismatch during void")
             stream = await tx.lock_stream(shard, params.player_id, params.domain)
@@ -1085,6 +1012,8 @@ class InboxStoreCore:
                         peer_addr=params.peer_addr,
                         reason=params.note,
                         void_reason=params.reason,
+                        approval_id=params.approval_id,
+                        approver=params.approver,
                     ),
                     now_ms,
                 )
@@ -1093,10 +1022,16 @@ class InboxStoreCore:
 
         action, state = await self._with_player_tx(params.player_id, work)
         tip, resp_state, void_requested = void_outcome(action, state)
+        self._count_void(params, action)
         _set_tip(resp, tip)
         resp.state = resp_state
         resp.void_requested = void_requested
         return resp
+
+    def _count_void(self, params: VoidParams, action: str) -> None:
+        path = {"direct": "direct", "directive": "directive", "already_requested": "already", "forced": "force"}.get(action)
+        if path:
+            metrics.VOID.inc(domain=self._label("domain", params.domain), reason=self._label("void", params.reason), path=path)
 
     async def _force_void(self, params: VoidParams) -> Message:
         resp = self.protocol.message("player_inbox.VoidPlayerInboxItemResponse")
@@ -1108,7 +1043,7 @@ class InboxStoreCore:
         ledger, found = await self.directory.read_inbox_ledger(params.player_id)
         shard = row_shard(params.player_id)
 
-        async def work(tx: TxHandle, fence: RoleFenceRow):
+        async def work(tx, fence: RoleFenceRow):
             if await tx.has_mismatched_pending_original(shard, params.player_id, fence.account, fence.owner_revision):
                 raise OriginalRoleError("pending item owner mismatch during force void")
             stream = await tx.lock_stream(shard, params.player_id, params.domain)
@@ -1135,6 +1070,8 @@ class InboxStoreCore:
                         peer_addr=params.peer_addr,
                         reason=params.note,
                         void_reason=params.reason,
+                        approval_id=params.approval_id,
+                        approver=params.approver,
                     ),
                     now_ms,
                 )
@@ -1143,6 +1080,7 @@ class InboxStoreCore:
 
         action, state, verdict = await self._with_player_tx(params.player_id, work)
         tip, resp_state, void_requested = void_outcome(action, state)
+        self._count_void(params, action)
         _set_tip(resp, tip)
         resp.state = resp_state
         resp.void_requested = void_requested
@@ -1309,11 +1247,11 @@ class InboxStoreCore:
         player_id = int(state.player_id)
         shard = row_shard(player_id)
         now_ms = self._now_ms()
+        removal = is_removal_token(int(state.freeze_token))
 
-        async def work(tx: TxHandle) -> Message:
+        async def work(tx) -> Message:
             if dry_run:
-                has_pending = await tx.has_pending_item_any_domain(shard, player_id)
-                blocker = ROLE_BLOCKER_ITEM if has_pending else ""
+                blocker = await tx.role_blocker(shard, player_id, removal=removal)
                 raise _TxRollbackReturn(
                     self.protocol.message(
                         "rolefence.PrepareRoleFreezeResponse",
@@ -1327,10 +1265,8 @@ class InboxStoreCore:
                 raise StoreUnavailableError(f"role_fence missing after apply player={player_id}")
             if fence.version != int(state.version) or fence.freeze_token != int(state.freeze_token):
                 raise _TxRollbackReturn(self.protocol.message("rolefence.PrepareRoleFreezeResponse", stale=True))
-            if await tx.has_pending_item_any_domain(shard, player_id):
-                raise _TxRollbackReturn(
-                    self.protocol.message("rolefence.PrepareRoleFreezeResponse", blocker=ROLE_BLOCKER_ITEM)
-                )
+            if blocker := await tx.role_blocker(shard, player_id, removal=removal):
+                raise _TxRollbackReturn(self.protocol.message("rolefence.PrepareRoleFreezeResponse", blocker=blocker))
             return self.protocol.message("rolefence.PrepareRoleFreezeResponse", clean=True)
 
         return await self.driver.run_tx(work)
@@ -1342,419 +1278,30 @@ class InboxStoreCore:
         return self.protocol.message("rolefence.ApplyRoleFenceResponse")
 
     async def purge_removed_role(self, state: Message) -> Message:
+        """注销收尾：还没终结的结算与赠礼改成作废（赠礼退款给送礼方），条目去掉载荷与身份，行与摘要留作永久收据。
+
+        一批一个事务；调用方的预算用完就停在两批之间，下一轮接着清。
+        """
         if not valid_role_fence_state(state) or state.account != "" or int(state.freeze_token) != 0:
             raise InvalidRoleFenceStateError("PurgeRemovedRole requires tombstone state")
         player_id = int(state.player_id)
         shard = row_shard(player_id)
-        now_ms = self._now_ms()
+        voids_per_batch = PURGE_BATCH_STATEMENTS // 2  # 每条至多两条语句：作废、记退款
 
-        async def work(tx: TxHandle) -> Message:
+        async def purge_batch(tx) -> bool:
+            now_ms = self._now_ms()
             await tx.apply_role_fence(state, now_ms)
             fence = await tx.lock_role_fence(player_id)
             if fence is None or fence.account != "":
                 raise StoreUnavailableError(f"role_fence is not tombstone player={player_id}")
-            await tx.purge_player_rows(shard, player_id)
-            return self.protocol.message("rolefence.PurgeRemovedRoleResponse")
+            await tx.delete_streams(shard, player_id)
+            open_items = await tx.items_to_void_on_removal(shard, player_id, voids_per_batch)
+            for row in open_items:
+                await tx.void_item_on_removal(row, now_ms)
+                await self._record_refund_owed(tx, row, REASON_RECIPIENT_REMOVED, now_ms)
+            return (len(open_items) == voids_per_batch
+                    or await tx.deidentify_items(shard, player_id, PURGE_BATCH_ROWS) == PURGE_BATCH_ROWS)
 
-        return await self.driver.run_tx(work)
-
-
-# ── 内存存储驱动与双胞胎实现 ────────────────────────────────────────────────────────────────────────────
-
-
-class _MemoryState:
-    """内存表快照容器，用于事务内原子提交与异常回滚。"""
-
-    def __init__(self) -> None:
-        self.role_fences: dict[int, RoleFenceRow] = {}
-        self.streams: dict[tuple[int, int, int], StreamRow] = {}
-        self.items: dict[tuple[int, int, int, int], ItemRow] = {}
-        self.items_by_req: dict[tuple[int, int, int, int], tuple[int, int, int, int]] = {}
-        self.audits: dict[tuple[int, int, int, int, int], AuditRow] = {}
-
-    def clone(self) -> "_MemoryState":
-        copy = _MemoryState()
-        copy.role_fences = dict(self.role_fences)
-        copy.streams = dict(self.streams)
-        copy.items = dict(self.items)
-        copy.items_by_req = dict(self.items_by_req)
-        copy.audits = dict(self.audits)
-        return copy
-
-
-class _MemoryTx:
-    """基于不可变 dataclass 行的内存事务句柄。"""
-
-    def __init__(self, state: _MemoryState) -> None:
-        self._s = state
-
-    async def lock_role_fence(self, player_id: int) -> RoleFenceRow | None:
-        return self._s.role_fences.get(player_id)
-
-    async def apply_role_fence(self, state: Message, now_ms: int) -> bool:
-        pid = int(state.player_id)
-        existing = self._s.role_fences.get(pid)
-        if existing is not None and int(state.version) <= existing.version:
-            return False
-        self._s.role_fences[pid] = RoleFenceRow(
-            player_id=pid,
-            account=state.account,
-            owner_revision=int(state.owner_revision),
-            freeze_token=int(state.freeze_token),
-            freeze_final=bool(state.freeze_final),
-            version=int(state.version),
-            home_zone=int(state.home_zone),
-            updated_ms=now_ms,
-        )
-        return True
-
-    async def has_pending_item_any_domain(self, shard: int, player_id: int) -> bool:
-        return any(
-            row.shard == shard and row.player_id == player_id and row.state not in TERMINAL_STATES
-            for row in self._s.items.values()
-        )
-
-    async def has_mismatched_pending_original(
-        self, shard: int, player_id: int, account: str, owner_revision: int
-    ) -> bool:
-        want_acct = account.encode("utf-8")
-        for row in self._s.items.values():
-            if row.shard != shard or row.player_id != player_id:
-                continue
-            if row.state in TERMINAL_STATES:
-                continue
-            if (
-                row.state != STATE_PENDING
-                or row.owner_account.encode("utf-8") != want_acct
-                or row.owner_revision != owner_revision
-            ):
-                return True
-        return False
-
-    async def ensure_stream(self, shard: int, player_id: int, domain: int, now_ms: int) -> None:
-        key = (shard, player_id, domain)
-        if key not in self._s.streams:
-            self._s.streams[key] = StreamRow(shard, player_id, domain, 1, 0, 0, 0, now_ms, now_ms)
-
-    async def lock_stream(self, shard: int, player_id: int, domain: int) -> StreamRow | None:
-        return self._s.streams.get((shard, player_id, domain))
-
-    async def update_stream_enqueue(
-        self, shard: int, player_id: int, domain: int, next_seq: int, open_count: int, notify_due_ms: int, now_ms: int
-    ) -> None:
-        key = (shard, player_id, domain)
-        st = self._s.streams.get(key)
-        if st is None:
-            raise StoreUnavailableError("stream row missing on update_stream_enqueue")
-        self._s.streams[key] = StreamRow(
-            st.shard, st.player_id, st.domain, next_seq, st.fence_epoch, open_count, notify_due_ms, st.created_ms, now_ms
-        )
-
-    async def update_stream_fetch(
-        self, shard: int, player_id: int, domain: int, fence_epoch: int, next_seq: int, now_ms: int
-    ) -> None:
-        key = (shard, player_id, domain)
-        st = self._s.streams.get(key)
-        if st is None:
-            raise StoreUnavailableError("stream row missing on update_stream_fetch")
-        self._s.streams[key] = StreamRow(
-            st.shard, st.player_id, st.domain, next_seq, fence_epoch, st.open_count, st.notify_due_ms, st.created_ms, now_ms
-        )
-
-    async def update_stream_ack(
-        self, shard: int, player_id: int, domain: int, open_count: int, fence_epoch: int, now_ms: int
-    ) -> None:
-        key = (shard, player_id, domain)
-        st = self._s.streams.get(key)
-        if st is None:
-            raise StoreUnavailableError("stream row missing on update_stream_ack")
-        self._s.streams[key] = StreamRow(
-            st.shard, st.player_id, st.domain, st.next_seq, fence_epoch, open_count, st.notify_due_ms, st.created_ms, now_ms
-        )
-
-    async def update_stream_open_count(
-        self, shard: int, player_id: int, domain: int, open_count: int, now_ms: int
-    ) -> None:
-        key = (shard, player_id, domain)
-        st = self._s.streams.get(key)
-        if st is None:
-            raise StoreUnavailableError("stream row missing on update_stream_open_count")
-        self._s.streams[key] = StreamRow(
-            st.shard, st.player_id, st.domain, st.next_seq, st.fence_epoch, open_count, st.notify_due_ms, st.created_ms, now_ms
-        )
-
-    async def read_item_by_request(
-        self, shard: int, player_id: int, producer_kind: int, request_id: int
-    ) -> ItemRow | None:
-        pk = self._s.items_by_req.get((shard, player_id, producer_kind, request_id))
-        return self._s.items.get(pk) if pk is not None else None
-
-    async def read_item(self, shard: int, player_id: int, domain: int, seq: int) -> ItemRow | None:
-        return self._s.items.get((shard, player_id, domain, seq))
-
-    async def read_items_by_seq(
-        self, shard: int, player_id: int, domain: int, seqs: tuple[int, ...]
-    ) -> dict[int, ItemRow]:
-        out: dict[int, ItemRow] = {}
-        for seq in seqs:
-            row = self._s.items.get((shard, player_id, domain, seq))
-            if row is not None:
-                out[seq] = row
-        return out
-
-    async def query_pending_items(self, shard: int, player_id: int, domain: int, limit: int) -> list[ItemRow]:
-        rows = [
-            row
-            for row in self._s.items.values()
-            if row.shard == shard and row.player_id == player_id and row.domain == domain and row.state == STATE_PENDING
-        ]
-        rows.sort(key=lambda r: r.seq)
-        return rows[:limit]
-
-    async def insert_item(self, row: ItemRow) -> None:
-        pk = (row.shard, row.player_id, row.domain, row.seq)
-        uk = (row.shard, row.player_id, row.producer_kind, row.request_id)
-        if pk in self._s.items or uk in self._s.items_by_req:
-            raise StoreUnavailableError("duplicate key while role fence is held")
-        self._s.items[pk] = row
-        self._s.items_by_req[uk] = pk
-
-    def _replace_item(self, pk: tuple[int, int, int, int], **changes) -> None:
-        row = self._s.items.get(pk)
-        if row is None:
-            raise StoreUnavailableError("item row missing during update")
-        data = {field: getattr(row, field) for field in ItemRow.__slots__}
-        data.update(changes)
-        self._s.items[pk] = ItemRow(**data)
-
-    async def mark_item_delivered(
-        self, shard: int, player_id: int, domain: int, seq: int, epoch: int, now_ms: int
-    ) -> None:
-        pk = (shard, player_id, domain, seq)
-        row = self._s.items.get(pk)
-        if row is None or row.state != STATE_PENDING:
-            raise StoreUnavailableError("mark_item_delivered state changed under stream lock")
-        self._replace_item(
-            pk,
-            delivery_count=row.delivery_count + 1,
-            last_delivered_epoch=epoch,
-            last_delivered_ms=now_ms,
-            updated_ms=now_ms,
-        )
-
-    async def finalize_item(
-        self,
-        shard: int,
-        player_id: int,
-        domain: int,
-        seq: int,
-        new_state: int,
-        finalizer: int,
-        decided_epoch: int,
-        outcome_reason: int,
-        now_ms: int,
-    ) -> None:
-        pk = (shard, player_id, domain, seq)
-        row = self._s.items.get(pk)
-        if row is None or row.state != STATE_PENDING:
-            raise StoreUnavailableError("finalize_item state changed under stream lock")
-        self._replace_item(
-            pk,
-            state=new_state,
-            finalized_by=finalizer,
-            decided_epoch=decided_epoch,
-            outcome_reason=outcome_reason,
-            updated_ms=now_ms,
-        )
-
-    async def void_item_direct(
-        self, shard: int, player_id: int, domain: int, seq: int, void_reason: int, now_ms: int
-    ) -> None:
-        pk = (shard, player_id, domain, seq)
-        row = self._s.items.get(pk)
-        if row is None or row.state != STATE_PENDING or row.delivery_count != 0:
-            raise StoreUnavailableError("void_item_direct precondition failed")
-        self._replace_item(
-            pk,
-            state=STATE_VOIDED,
-            finalized_by=FINALIZER_ADMIN,
-            void_reason=void_reason,
-            updated_ms=now_ms,
-        )
-
-    async def attach_void_directive(
-        self, shard: int, player_id: int, domain: int, seq: int, void_reason: int, now_ms: int
-    ) -> None:
-        pk = (shard, player_id, domain, seq)
-        row = self._s.items.get(pk)
-        if row is None or row.state != STATE_PENDING:
-            raise StoreUnavailableError("attach_void_directive precondition failed")
-        self._replace_item(pk, directive=DIRECTIVE_VOID, void_reason=void_reason, updated_ms=now_ms)
-
-    async def force_void_item(
-        self, shard: int, player_id: int, domain: int, seq: int, void_reason: int, request_id: int, now_ms: int
-    ) -> None:
-        pk = (shard, player_id, domain, seq)
-        row = self._s.items.get(pk)
-        if row is None or row.state != STATE_PENDING or row.delivery_count <= 0 or row.request_id != request_id:
-            raise StoreUnavailableError("force_void_item precondition failed")
-        self._replace_item(
-            pk,
-            state=STATE_VOIDED,
-            finalized_by=FINALIZER_ADMIN,
-            void_reason=void_reason,
-            updated_ms=now_ms,
-        )
-
-    async def insert_audit(self, row: AuditRow) -> None:
-        key = (row.shard, row.player_id, row.domain, row.seq, row.action)
-        if key not in self._s.audits:
-            self._s.audits[key] = row
-
-    async def purge_player_rows(self, shard: int, player_id: int) -> None:
-        for key in [k for k in self._s.streams if k[0] == shard and k[1] == player_id]:
-            del self._s.streams[key]
-        for pk in [k for k in self._s.items if k[0] == shard and k[1] == player_id]:
-            row = self._s.items.pop(pk)
-            self._s.items_by_req.pop((row.shard, row.player_id, row.producer_kind, row.request_id), None)
-
-
-class _MemoryDriver:
-    """线程/协程安全、支持原子回滚的内存存储驱动。"""
-
-    def __init__(self) -> None:
-        self._lock = asyncio.Lock()
-        self.state = _MemoryState()
-
-    async def run_tx(self, work: Callable[[TxHandle], Awaitable[T]]) -> T:
-        async with self._lock:
-            staging = self.state.clone()
-            tx = _MemoryTx(staging)
-            try:
-                result = await work(tx)
-            except _TxRollbackReturn as ret:
-                return ret.value
-            self.state = staging
-            return result
-
-    async def apply_role_fence_direct(self, state: Message, now_ms: int) -> bool:
-        async with self._lock:
-            tx = _MemoryTx(self.state)
-            return await tx.apply_role_fence(state, now_ms)
-
-    async def clear_notify_due(self, shard: int, player_id: int, domain: int, expect_next_seq: int) -> bool:
-        async with self._lock:
-            key = (shard, player_id, domain)
-            st = self.state.streams.get(key)
-            if st is None or st.next_seq != expect_next_seq or st.notify_due_ms == 0:
-                return False
-            self.state.streams[key] = StreamRow(
-                st.shard, st.player_id, st.domain, st.next_seq, st.fence_epoch, st.open_count, 0, st.created_ms, st.updated_ms
-            )
-            return True
-
-    async def read_streams_for_player(self, shard: int, player_id: int) -> list[StreamRow]:
-        async with self._lock:
-            rows = [st for st in self.state.streams.values() if st.shard == shard and st.player_id == player_id]
-            rows.sort(key=lambda s: s.domain)
-            return rows
-
-    async def read_stream(self, shard: int, player_id: int, domain: int) -> StreamRow | None:
-        async with self._lock:
-            return self.state.streams.get((shard, player_id, domain))
-
-    async def read_pending_aggregates(self, shard: int, player_id: int) -> dict[int, tuple[int, int]]:
-        async with self._lock:
-            delivered: dict[int, int] = {}
-            oldest: dict[int, int] = {}
-            for row in self.state.items.values():
-                if row.shard != shard or row.player_id != player_id or row.state != STATE_PENDING:
-                    continue
-                if row.delivery_count > 0:
-                    delivered[row.domain] = delivered.get(row.domain, 0) + 1
-                prev = oldest.get(row.domain, 0)
-                if prev == 0 or row.created_ms < prev:
-                    oldest[row.domain] = row.created_ms
-            domains = set(delivered) | set(oldest)
-            return {dom: (delivered.get(dom, 0), oldest.get(dom, 0)) for dom in domains}
-
-    async def list_items(
-        self, shard: int, player_id: int, domain: int, state: int, after_seq: int, limit: int
-    ) -> list[ItemRow]:
-        async with self._lock:
-            rows = [
-                row
-                for row in self.state.items.values()
-                if row.shard == shard
-                and row.player_id == player_id
-                and row.domain == domain
-                and row.seq > after_seq
-                and (state == STATE_UNSPECIFIED or row.state == state)
-            ]
-            rows.sort(key=lambda r: r.seq)
-            return rows[:limit]
-
-    async def read_item_by_request_direct(
-        self, shard: int, player_id: int, producer_kind: int, request_id: int
-    ) -> ItemRow | None:
-        async with self._lock:
-            pk = self.state.items_by_req.get((shard, player_id, producer_kind, request_id))
-            return self.state.items.get(pk) if pk is not None else None
-
-    async def list_player_items_for_reconcile(self, shard: int, player_id: int, domain: int) -> list[ItemRow]:
-        async with self._lock:
-            rows = [
-                row
-                for row in self.state.items.values()
-                if row.shard == shard
-                and row.player_id == player_id
-                and (domain == DOMAIN_UNSPECIFIED or row.domain == domain)
-            ]
-            rows.sort(key=lambda r: (r.domain, r.seq))
-            return rows
-
-    async def read_pending_item_gain_sanctions(
-        self, shard: int, player_id: int, domain: int, msg_types: tuple[int, ...], limit: int
-    ) -> list[ItemRow]:
-        async with self._lock:
-            allowed = set(msg_types)
-            rows = [
-                row
-                for row in self.state.items.values()
-                if row.shard == shard
-                and row.player_id == player_id
-                and row.domain == domain
-                and row.state == STATE_PENDING
-                and row.msg_type in allowed
-            ]
-            rows.sort(key=lambda r: r.seq)
-            return rows[:limit]
-
-
-class MemoryInboxStore(InboxStoreCore):
-    """纯内存双胞胎收件箱存储，支持完整事务回滚与单测状态检查。"""
-
-    def __init__(
-        self,
-        protocol: Protocol,
-        registry: InboxRegistry,
-        directory: DataServiceDirectory,
-        *,
-        allowed_types: frozenset[int] = frozenset(),
-        notifier: InboxNotifier | None = None,
-        clock_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000,
-    ) -> None:
-        self._mem = _MemoryDriver()
-        super().__init__(
-            protocol,
-            registry,
-            directory,
-            self._mem,
-            allowed_types=allowed_types,
-            notifier=notifier,
-            clock_ms=clock_ms,
-        )
-
-    @property
-    def mem_state(self) -> _MemoryState:
-        return self._mem.state
+        while await self.driver.run_tx(purge_batch):
+            pass
+        return self.protocol.message("rolefence.PurgeRemovedRoleResponse")

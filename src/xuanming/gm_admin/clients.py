@@ -27,8 +27,10 @@ import aiohttp
 import grpc
 from google.protobuf import json_format
 from google.protobuf.message import Message
+from yarl import URL
 
 from ..grpc_runtime import GrpcClient, sign_service_call
+from ..http_body import read_limited
 from ..protocol import Protocol
 from .config import (
     MAX_SCENE_CHANNELS,
@@ -42,6 +44,7 @@ from .journal import (
     INT64_MAX,
     UINT64_MAX,
     CallFailure,
+    GmHttpError,
     MailCampaignManifest,
 )
 
@@ -213,6 +216,14 @@ def _proto_method_types(protocol: Protocol, path: str) -> tuple[str, str]:
     return method_desc.input_type.full_name, method_desc.output_type.full_name
 
 
+def connect(target: str, *, plaintext: bool, budget_sec: float) -> GrpcClient | None:
+    """所有游戏服务连接的唯一建法：只收 host:port；明文只许本机回环或集群内 Service 名，其余一律 TLS。"""
+    if not target.strip():
+        return None
+    return GrpcClient(validate_grpc_target(target, plaintext=plaintext, label="game service"), timeout=budget_sec,
+                      receive_limit=1 << 20, enable_retries=False, tls=not plaintext)
+
+
 async def _invoke_unary(
     protocol: Protocol,
     client: GrpcClient,
@@ -222,15 +233,17 @@ async def _invoke_unary(
     timeout: float,
     writing: bool,
     unknown_message: str,
+    metadata: tuple = (),
+    refused_codes: frozenset[grpc.StatusCode] = _REFUSED_GRPC_CODES,
 ) -> Message:
     if timeout <= 0:
         raise CallFailure("DEADLINE_EXCEEDED", "游戏服务调用预算已耗尽", outcome_unknown=False)
     _, output_type = _proto_method_types(protocol, path)
     try:
-        raw_reply = await client.call(path, request_msg.SerializeToString(), timeout=timeout)
+        raw_reply = await client.call(path, request_msg.SerializeToString(), metadata=metadata, timeout=timeout)
     except grpc.aio.AioRpcError as error:
         code = error.code()
-        refused = code in _REFUSED_GRPC_CODES
+        refused = code in refused_codes
         unknown = writing and not refused
         msg = unknown_message if unknown else f"游戏服务调用未完成：{code.name}"
         raise CallFailure(code.name, msg, outcome_unknown=unknown) from error
@@ -302,7 +315,7 @@ class GamePlayerAdmin:
         self._discovery_ttl_sec = max(0.0, discovery_ttl_sec)
         self._clock_ms = clock_ms
         self._channel_factory = channel_factory or (
-            lambda endpoint: GrpcClient(endpoint, timeout=budget_sec, receive_limit=1 << 20, enable_retries=False)
+            lambda endpoint: connect(endpoint, plaintext=plaintext, budget_sec=budget_sec)
         )
         self._etcd_range_url = (
             f"{validate_http_url(scene_etcd_url, label='scene_etcd_url')}/v3/kv/range"
@@ -577,7 +590,7 @@ class GamePlayerAdmin:
                 allow_redirects=False,
                 timeout=aiohttp.ClientTimeout(total=timeout),
             ) as response:
-                raw = await response.content.read(MAX_ETCD_RESPONSE_BYTES + 1)
+                raw = await read_limited(response.content, MAX_ETCD_RESPONSE_BYTES)
                 if response.status != 200 or len(raw) > MAX_ETCD_RESPONSE_BYTES:
                     raise CallFailure("SCENE_DISCOVERY_UNAVAILABLE", "场景服务发现返回异常状态", outcome_unknown=False)
                 root = json.loads(raw)
@@ -677,7 +690,6 @@ class GameServicesClient:
         data_client: GrpcClient | None = None,
         locator_client: GrpcClient | None = None,
         mail_client: GrpcClient | None = None,
-        login_client: GrpcClient | None = None,
         player_admin: GamePlayerAdmin | None = None,
         clock_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000,
     ) -> None:
@@ -693,7 +705,6 @@ class GameServicesClient:
         self._data = data_client or self._make_client(config.data_service)
         self._locator = locator_client or self._make_client(config.player_locator)
         self._mail = mail_client or self._make_client(config.mail_service)
-        self._login = login_client or self._make_client(config.login_service)
         self._http_session: aiohttp.ClientSession | None = None
 
         self.player_admin = player_admin or GamePlayerAdmin(
@@ -709,11 +720,9 @@ class GameServicesClient:
         )
 
     def _make_client(self, target: str) -> GrpcClient | None:
-        if not target or not target.strip():
-            return None
-        validated = validate_grpc_target(target, plaintext=self._config.plaintext, label="game service")
-        client = GrpcClient(validated, timeout=self._budget_sec, receive_limit=1 << 20, enable_retries=False)
-        self._owned_clients.append(client)
+        client = connect(target, plaintext=self._config.plaintext, budget_sec=self._budget_sec)
+        if client is not None:
+            self._owned_clients.append(client)
         return client
 
     def currency_types(self) -> list[dict[str, Any]]:
@@ -742,16 +751,14 @@ class GameServicesClient:
                 result["zonesAvailable"] = False
                 return result
             try:
-                if self._http_session is None or self._http_session.closed:
-                    self._http_session = aiohttp.ClientSession()
                 url = f"{self._config.gateway_url.rstrip('/')}/admin/zones"
-                async with self._http_session.get(
+                async with self._gateway_session().get(
                     url,
                     headers={"X-Admin-Key": self._config.gateway_admin_key},
                     allow_redirects=False,
                     timeout=aiohttp.ClientTimeout(total=5.0),
                 ) as response:
-                    raw = await response.content.read(MAX_ZONES_RESPONSE_BYTES + 1)
+                    raw = await read_limited(response.content, MAX_ZONES_RESPONSE_BYTES)
                     if response.status != 200 or len(raw) > MAX_ZONES_RESPONSE_BYTES:
                         raise RuntimeError("unexpected gateway zones response")
                     zones = json.loads(raw)
@@ -762,6 +769,43 @@ class GameServicesClient:
             except Exception:
                 result["zonesAvailable"] = False
         return result
+
+    def _gateway_session(self) -> aiohttp.ClientSession:
+        if self._http_session is None or self._http_session.closed:
+            self._http_session = aiohttp.ClientSession()
+        return self._http_session
+
+    async def gateway_write(
+        self, method: str, path: str, payload: dict[str, Any] | None, operator: str
+    ) -> dict[str, Any]:
+        """转发一次网关管理面写操作；网关据操作人头打自己的审计行，这里另打一行。"""
+        if not self._config.gateway_url:
+            raise GmHttpError(503, "网关管理地址未配置")
+        try:
+            async with self._gateway_session().request(
+                method,
+                URL(self._config.gateway_url.rstrip("/") + path, encoded=True),
+                headers={
+                    "X-Admin-Key": self._config.gateway_admin_key,
+                    "X-Admin-Operator": operator,
+                    "Content-Type": "application/json",
+                },
+                data=None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=8.0),
+            ) as response:
+                status, raw = response.status, await read_limited(response.content, MAX_ZONES_RESPONSE_BYTES)
+            if len(raw) > MAX_ZONES_RESPONSE_BYTES:
+                raise OSError("gateway admin response is too large")
+        except (aiohttp.ClientError, TimeoutError, OSError):
+            logger.warning("GM gateway admin write outcome unknown operator=%s method=%s path=%s", operator, method, path)
+            raise GmHttpError(502, "网关管理请求结果未知，请刷新核对后再决定是否重做") from None
+        logger.info("GM gateway admin write operator=%s method=%s path=%s status=%d", operator, method, path, status)
+        try:
+            body = json.loads(raw) if raw else None
+        except ValueError:
+            body = raw.decode("utf-8", "replace")
+        return {"status": status, "body": body}
 
     async def player(self, player_id: str) -> dict[str, Any]:
         """按玩家 ID 查询展示信息、归属区与在线会话落点（全链路共享单一预算）。"""

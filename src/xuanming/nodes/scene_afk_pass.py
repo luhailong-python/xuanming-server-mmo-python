@@ -25,9 +25,10 @@ from ..data.asset_inventory import (
     clone,
 )
 from ..data.asset_ledger import UINT64_MAX
+from ..metrics import Counter
 from .scene_connection_hold import afk_pass_key
 from .scene_player import _bag
-from .scene_travel_pass import add_bonus_cosmetic, is_valid_cosmetic_key
+from .scene_travel_pass import MAX_BONUS_FRAME_PLAN_ID, grant_bonus_cosmetic, is_valid_cosmetic_key
 
 logger = logging.getLogger(__name__)
 
@@ -104,14 +105,14 @@ class AfkPassRuleData:
     bonus_item_id: int = 0
     bonus_item_count: int = 0
     bonus_frame_key: str = ""
-    plan_name: str = ""
     icon_key: str = ""
 
 
 def rule_problem(rule: AfkPassRuleData, valid_currencies: frozenset[int]) -> str | None:
     """校验规则表取值；合法返回 ``None``，否则返回英文原因供日志记录。"""
-    if rule.plan_id == 0:
-        return "plan_id must be non-zero"
+    # 每个套餐对一个玩家只送一次附赠框，记在游历手记组件的套餐位图第 id-1 位，所以套餐 id 只能是 1..64（表上 id 永不删除复用）。
+    if not 1 <= rule.plan_id <= MAX_BONUS_FRAME_PLAN_ID:
+        return "plan id must be in 1..64: each plan owns one bonus-frame bit per player"
     if not 1 <= rule.period_days <= MAX_PERIOD_DAYS:
         return "period_days is not in 1..366"
     if rule.price_currency_type not in valid_currencies:
@@ -151,6 +152,10 @@ def gm_expiry(now_unix_sec: int, remaining_seconds: int) -> int:
     return 0 if remaining_seconds == 0 else now_unix_sec + remaining_seconds
 
 
+_PROJECTION_FAILURES = Counter(
+    "scene_afk_pass_projection_failures_total", "AFK pass Redis projection writes that failed since process start.")
+
+
 class SceneAfkPass:
     """挂机月卡客户端 RPC 处理器与 Redis 投影同步器。"""
 
@@ -171,31 +176,9 @@ class SceneAfkPass:
         self.player_redis = player_redis
         self._allow_gm = allow_gm
         self.now_s = now_s or (lambda: time.time_ns() // 1_000_000_000)
-        self._projection_failures: int = 0
         tx_enum = self.protocol.pool.FindEnumTypeByName("TransactionType")
         buy_tx = tx_enum.values_by_name.get("TX_AFK_PASS_BUY") or tx_enum.values_by_name["TX_CURRENCY_DEDUCT"]
         self.buy_tx = buy_tx.number
-
-    @property
-    def projection_failures(self) -> int:
-        """累计挂机月卡 Redis 投影写失败次数（对齐 C++ AfkPassSystem::ProjectionFailures）。"""
-        return self._projection_failures
-
-    def render_metrics(self, hosting_events: dict[str, int] | None = None) -> str:
-        """导出挂机托管与月卡投影失败计数 Prometheus 文本指标（对齐 C++ AfkHostingSystem::WriteMetrics）。"""
-        events = hosting_events or {}
-        lines = [
-            "# HELP scene_afk_hosting_events_total Offline hosting events on this scene node since process start.",
-            "# TYPE scene_afk_hosting_events_total counter",
-        ]
-        for name in ("probe", "probe_failed", "hosted", "renewed", "ended"):
-            lines.append(f'scene_afk_hosting_events_total{{event="{name}"}} {int(events.get(name, 0))}')
-        lines.extend([
-            "# HELP scene_afk_pass_projection_failures_total AFK pass Redis projection writes that failed since process start.",
-            "# TYPE scene_afk_pass_projection_failures_total counter",
-            f"scene_afk_pass_projection_failures_total {self._projection_failures}",
-        ])
-        return "\n".join(lines) + "\n"
 
     @property
     def allow_gm(self) -> bool:
@@ -228,7 +211,6 @@ class SceneAfkPass:
             bonus_item_id=int(getattr(row, "bonus_item_id", 0)),
             bonus_item_count=int(getattr(row, "bonus_item_count", 0)),
             bonus_frame_key=str(getattr(row, "bonus_frame_key", "")),
-            plan_name=str(getattr(row, "plan_name", "")),
             icon_key=str(getattr(row, "icon_key", "")),
         )
 
@@ -318,20 +300,15 @@ class SceneAfkPass:
         except KeyError:
             item_table = None
         for p in plans:
-            item_name = ""
-            if p.bonus_item_id and item_table is not None:
-                irow = item_table.get(p.bonus_item_id)
-                if irow is not None:
-                    item_name = str(irow.name)
+            item_row = item_table.get(p.bonus_item_id) if p.bonus_item_id and item_table is not None else None
             info.plans.add(
                 plan_id=p.plan_id,
-                plan_name=p.plan_name,
                 period_days=p.period_days,
                 price_currency_type=p.price_currency_type,
                 price=p.price,
                 bonus_item_id=p.bonus_item_id,
                 bonus_item_count=p.bonus_item_count,
-                bonus_item_name=item_name,
+                bonus_item_icon_key="" if item_row is None else str(item_row.icon_key),
                 bonus_frame_key=p.bonus_frame_key,
                 icon_key=p.icon_key,
             )
@@ -355,12 +332,12 @@ class SceneAfkPass:
                 await self.player_redis.delete(key)
             return True
         except Exception:
-            self._projection_failures += 1
+            _PROJECTION_FAILURES.inc()
             logger.warning(
                 "AfkPass redis projection failed player_id=%d expires_at=%d failures_total=%d",
                 player_id,
                 expires_at,
-                self._projection_failures,
+                _PROJECTION_FAILURES.value(),
                 exc_info=True,
             )
             return False
@@ -450,6 +427,7 @@ class SceneAfkPass:
         if prior is not None:
             response = self.protocol.message(route.response_type, replayed=True)
             self._fill_info(data, now_sec, response.info)
+            self._fill_bag(data, player, response)
             return response
 
         plans, plans_problem = self.all_plans()
@@ -487,15 +465,21 @@ class SceneAfkPass:
 
         before_data = clone(data) if self.assets.audit_enabled else None
         staged = clone(data)
+        # 附赠框先记进候选存档再收钱（与满包零扣费同一原则），不然灵石扣了、天数加了，框却静默丢了。
+        # 附赠键数按构造不超过上限，正常存档这里不会拒；拒了就是游历手记存档坏了。
+        if not grant_bonus_cosmetic(staged.travel_pass, rule.plan_id, rule.bonus_frame_key):
+            logger.error(
+                "AfkPass purchase refused: bonus frame cannot be recorded, travel pass save is malformed "
+                "player_id=%d plan_id=%d bonus_frame_key=%s",
+                player.player_id, rule.plan_id, rule.bonus_frame_key,
+            )
+            return self._reject(route, AFK_PASS_UNAVAILABLE)
         if rule.bonus_item_id and rule.bonus_item_count:
             bonus_err = await self._grant_bound_bonus_item(staged, rule.bonus_item_id, rule.bonus_item_count)
             if bonus_err:
                 return self._reject(route, bonus_err)
             if not self.scene.mutable(player):
                 return self._reject(route, AFK_PASS_FROZEN)
-        if rule.bonus_frame_key:
-            if not add_bonus_cosmetic(staged.travel_pass, rule.bonus_frame_key):
-                return self._reject(route, AFK_PASS_UNAVAILABLE)
 
         deduct_err = self.assets.deduct_currency(staged, rule.price_currency_type, rule.price)
         if deduct_err == INSUFFICIENT:
@@ -543,12 +527,14 @@ class SceneAfkPass:
         )
         response = self.protocol.message(route.response_type)
         self._fill_info(staged, now_sec, response.info)
-        if rule.bonus_item_id and rule.bonus_item_count:
-            bag_resp = _bag(self.scene, self.tables, player, 0)
-            if not bag_resp.error_message.id and bag_resp.HasField("bag"):
-                response.bag.CopyFrom(bag_resp.bag)
-                self.assets.enrich_bag_enhance_preview(staged, 0, response.bag)
+        self._fill_bag(staged, player, response)
         return response
+
+    def _fill_bag(self, data, player, response) -> None:
+        bag_resp = _bag(self.scene, self.tables, player, 0)
+        if not bag_resp.error_message.id and bag_resp.HasField("bag"):
+            response.bag.CopyFrom(bag_resp.bag)
+            self.assets.enrich_bag_enhance_preview(data, 0, response.bag)
 
     async def gm_set_pass(self, _world, player, route, request):
         if not self.allow_gm:

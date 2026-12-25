@@ -1,11 +1,10 @@
-"""纯 Python 商城（mall_game）+ 门户代理（portal_mall_admin）+ 支付/交易 + GM 后台 + 配置表节点联调测试。"""
+"""纯 Python 商城（mall_game）+ 支付/交易 + GM 后台 + 配置表节点联调测试。"""
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
 from contextlib import AsyncExitStack
-from types import SimpleNamespace
 
 import aiohttp
 from aiohttp import web
@@ -17,6 +16,7 @@ from xuanming.gm_admin.app import create_gm_app
 from xuanming.gm_admin.clients import GameServicesClient
 from xuanming.gm_admin.config import GmAdminConfig
 from xuanming.gm_admin.journal import MemoryGmJournal
+from xuanming.gm_admin.ops import GameOpsClient
 from xuanming.grpc_runtime import GrpcClient, serve_grpc
 from xuanming.login.caller_auth import CallerVerifier
 from xuanming.login.directory import DataService as LoginDirectoryClient
@@ -29,8 +29,6 @@ from xuanming.payment.mall_client import HttpMallClient, MallPayment
 from xuanming.player_locator.config import PlayerLocatorConfig
 from xuanming.player_locator.service import PlayerLocatorService
 from xuanming.player_locator.store import MemorySessionStore
-from xuanming.portal_mall_admin import register_routes as register_portal_mall_admin
-from xuanming.portal_observability import Metrics
 from xuanming.protocol import Protocol
 from xuanming.trade.mall_adapter import MallAdapter
 from xuanming.trade.model import RoleOriginal
@@ -47,7 +45,7 @@ async def _start_http(stack: AsyncExitStack, app: web.Application) -> str:
 
 
 def test_python_commerce_gm_and_config_node_e2e():
-    """真实回环 HTTP + gRPC 贯通：portal_mall_admin -> mall_game <- trade/payment，gm_admin -> data_service/mail，config_node。"""
+    """真实回环 HTTP + gRPC 贯通：gm_admin -> mall_game <- trade/payment，gm_admin -> data_service/mail，config_node。"""
 
     async def scenario():
         protocol = Protocol()
@@ -55,7 +53,6 @@ def test_python_commerce_gm_and_config_node_e2e():
         pay_secret = "pay-secret-0123456789abcdef0123456789abcde"
         del_secret = "del-secret-0123456789abcdef0123456789abcde"
         adm_secret = "adm-secret-0123456789abcdef0123456789abcde"
-        portal_key = "portal-admin-key-0123456789abcdef012345678"
         gm_token = "gm-admin-token-0123456789abcdef01234567890"
         mail_secret = "mail-admin-secret-0123456789abcdef01234567"
         ds_secret = b"ds-secret-0123456789abcdef0123456789abcdef"
@@ -76,27 +73,25 @@ def test_python_commerce_gm_and_config_node_e2e():
             mall_store = MemoryMallStore(mall_cfg)
             mall_url = await _start_http(stack, create_mall_app(mall_store, mall_cfg))
 
-            # 2. 启动带 portal_mall_admin 路由的 Portal HTTP 应用，反代到纯 Python mall_game
-            portal_app = web.Application()
-            deps = SimpleNamespace(
-                settings=SimpleNamespace(
-                    admin_api_key=portal_key,
-                    mall_admin_base_url=mall_url,
-                    mall_admin_subject="mall-admin",
-                    mall_admin_secret=adm_secret,
-                ),
-                metrics=Metrics(),
-            )
-            register_portal_mall_admin(portal_app, deps)
-            portal_url = await _start_http(stack, portal_app)
+            # 2. 启动 GM 后台：商城管理只有这一个入口
+            def gm_headers(operator):
+                return {"X-Admin-Key": gm_token, "X-Gm-Operator": operator}
 
-            # 3. 经 Portal /admin/mall/skus/create 创建官方充值 SKU，并经 /admin/mall/skus/list 回查
+            async def start_gm(config):
+                clients, ops = GameServicesClient(protocol, config), GameOpsClient(protocol, config)
+                stack.push_async_callback(clients.close)
+                stack.push_async_callback(ops.close)
+                return await _start_http(stack, create_gm_app(MemoryGmJournal(), clients, config, ops))
+
+            mall_gm_url = await start_gm(GmAdminConfig(admin_token=gm_token, mall_url=mall_url, mall_admin_secret=adm_secret))
+
+            # 3. 一人发起、另一人批准，创建官方充值 SKU，再查回来；商城自己核批准记录
             async with aiohttp.ClientSession(trust_env=False) as http:
                 async with http.post(
-                    f"{portal_url}/admin/mall/skus/create",
-                    headers={"X-Admin-Key": portal_key},
-                    json={
-                        "requestId": "req-create-sku-e2e-1",
+                    f"{mall_gm_url}/gm/ops/drafts",
+                    headers=gm_headers("ops-e2e"),
+                    json={"clientRequestId": "22222222-2222-4222-8222-222222222222", "reason": "上架测试档位",
+                          "target": "mall", "command": "skus/create", "body": {
                         "skuId": 9501,
                         "terms": {
                             "productId": 950,
@@ -109,20 +104,19 @@ def test_python_commerce_gm_and_config_node_e2e():
                             "title": "测试充值档位",
                         },
                         "stock": 100,
-                    },
+                    }},
                 ) as resp:
                     assert resp.status == 200, await resp.text()
-                    sku_body = await resp.json()
-                    assert sku_body["skuId"] == 9501
-
+                    sku_draft = (await resp.json())["result"]
                 async with http.post(
-                    f"{portal_url}/admin/mall/skus/list",
-                    headers={"X-Admin-Key": portal_key},
-                    json={"limit": 20},
+                    f"{mall_gm_url}/gm/ops/commands/{sku_draft['id']}/send", headers=gm_headers("ops-approver"),
                 ) as resp:
+                    created = (await resp.json())["result"]
+                    assert (created["status"], created["result"]["skuId"]) == ("EXECUTED", 9501), created
+
+                async with http.get(f"{mall_gm_url}/gm/ops/mall/skus?limit=20", headers=gm_headers("ops-e2e")) as resp:
                     assert resp.status == 200
-                    listed = await resp.json()
-                    assert any(item["skuId"] == 9501 for item in listed["skus"])
+                    assert any(item["skuId"] == 9501 for item in (await resp.json())["result"]["skus"])
 
             # 4. Trade MallAdapter 下单 -> Payment HttpMallClient 记账 -> Trade 轮询交付并回执 DELIVERED
             trade_adapter = MallAdapter(
@@ -234,6 +228,7 @@ def test_python_commerce_gm_and_config_node_e2e():
                 caller_verifier=CallerVerifier(()),
                 producer_secrets={"admin": mail_secret.encode("utf-8")},
                 coordinator_secret=b"mail-coord-secret-0123456789abcdef0123456",
+                allow_unapproved=False,
             )
             mail_server, mail_port = await serve_grpc(
                 protocol, "127.0.0.1:0", mail_service.services(), pass_context=True,
@@ -250,16 +245,11 @@ def test_python_commerce_gm_and_config_node_e2e():
                 mail_admin_secret=mail_secret.encode("utf-8"),
                 caller_secret=ds_secret,
             )
-            gm_clients = GameServicesClient(protocol, gm_cfg)
-            stack.push_async_callback(gm_clients.close)
-            gm_journal = MemoryGmJournal()
-            gm_url = await _start_http(stack, create_gm_app(gm_journal, gm_clients, gm_cfg))
-
-            gm_headers = {"X-Admin-Key": gm_token, "X-Gm-Operator": "ops-e2e"}
+            gm_url = await start_gm(gm_cfg)
             async with aiohttp.ClientSession(trust_env=False) as http:
                 async with http.get(
                     f"{gm_url}/gm/players/{player_id}",
-                    headers=gm_headers,
+                    headers=gm_headers("ops-e2e"),
                 ) as resp:
                     assert resp.status == 200, await resp.text()
                     profile = (await resp.json())["result"]
@@ -269,7 +259,7 @@ def test_python_commerce_gm_and_config_node_e2e():
 
                 async with http.post(
                     f"{gm_url}/gm/mail/drafts",
-                    headers=gm_headers,
+                    headers=gm_headers("ops-e2e"),
                     json={
                         "clientRequestId": "11111111-1111-4111-8111-111111111111",
                         "playerId": str(player_id),
@@ -284,9 +274,9 @@ def test_python_commerce_gm_and_config_node_e2e():
                     draft = (await resp.json())["result"]
                     cmd_id = draft["id"]
 
-                async with http.post(
+                async with http.post(  # 另一名管理员批准，邮件服要核对批准记录
                     f"{gm_url}/gm/mail/commands/{cmd_id}/send",
-                    headers=gm_headers,
+                    headers=gm_headers("ops-approver"),
                 ) as resp:
                     assert resp.status == 200, await resp.text()
                     sent = (await resp.json())["result"]

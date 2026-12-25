@@ -100,7 +100,7 @@ def parse_openai_endpoint_url(url: str | None) -> ParsedEndpointUrl | None:
         return None
     if not 1 <= port <= 65535:
         return None
-    path = parts.path or "/"
+    path = parts.path or "/v1/chat/completions"
     if parts.query:
         path = f"{path}?{parts.query}"
     return ParsedEndpointUrl(scheme=scheme, host=host, port=port, path=path)
@@ -112,26 +112,26 @@ class PveLlmConfig:
     endpoint_url: str = ""
     api_key: str = ""
     model: str = "qwen2.5:3b"
-    timeout_ms: int = 1500
+    timeout_ms: int = 2500
     interval_rounds: int = 3
-    max_inflight: int = 4
+    max_inflight: int = 8
     failure_threshold: int = 5
-    cooldown_ms: int = 60_000
+    cooldown_ms: int = 30_000
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> PveLlmConfig:
         src = os.environ if env is None else env
         enabled = _parse_bool_env(src.get("MMORPG_PVE_LLM_ENABLED"))
-        endpoint_url = (src.get("MMORPG_PVE_LLM_ENDPOINT") or "").strip()
+        endpoint_url = (src.get("MMORPG_PVE_LLM_BASE_URL") or "").strip()
         api_key = (src.get("MMORPG_PVE_LLM_API_KEY") or "").strip()
         model = (src.get("MMORPG_PVE_LLM_MODEL") or "qwen2.5:3b").strip() or "qwen2.5:3b"
-        timeout_ms = _parse_int_env(src.get("MMORPG_PVE_LLM_TIMEOUT_MS"), 1500, 200, 10_000)
+        timeout_ms = _parse_int_env(src.get("MMORPG_PVE_LLM_TIMEOUT_MS"), 2500, 300, 10_000)
         interval_rounds = _parse_int_env(src.get("MMORPG_PVE_LLM_INTERVAL_ROUNDS"), 3, 1, 10)
-        max_inflight = _parse_int_env(src.get("MMORPG_PVE_LLM_MAX_INFLIGHT"), 4, 1, 64)
-        failure_threshold = _parse_int_env(src.get("MMORPG_PVE_LLM_FAILURE_THRESHOLD"), 5, 1, 50)
-        cooldown_ms = _parse_int_env(src.get("MMORPG_PVE_LLM_COOLDOWN_MS"), 60_000, 1000, 600_000)
+        max_inflight = _parse_int_env(src.get("MMORPG_PVE_LLM_MAX_INFLIGHT"), 8, 1, 64)
+        failure_threshold = _parse_int_env(src.get("MMORPG_PVE_LLM_CIRCUIT_FAILURES"), 5, 1, 50)
+        cooldown_ms = _parse_int_env(src.get("MMORPG_PVE_LLM_CIRCUIT_COOLDOWN_MS"), 30_000, 1000, 300_000)
         if enabled and parse_openai_endpoint_url(endpoint_url) is None:
-            _LOG.warning("MMORPG_PVE_LLM_ENABLED is set but MMORPG_PVE_LLM_ENDPOINT is invalid; disabling director")
+            _LOG.warning("MMORPG_PVE_LLM_ENABLED is set but MMORPG_PVE_LLM_BASE_URL is invalid; disabling director")
             enabled = False
         return cls(
             enabled=enabled,

@@ -781,7 +781,7 @@ def test_battle_engine_wuxing_v2_all_core_boons_and_resonances():
     assert eng.has_realm_resonance(WUXING_ELEMENT_METAL)
     m1_actor, m2_actor = [a for a in eng.actors.values() if a.team_index == 1]
     # 给 m1 挂 500 护盾以便一击击碎触发 601 + 631
-    eng.opening_shield_by_actor[m1_actor.actor_id] = 500
+    eng.add_opening_shield(m1_actor.actor_id, 500)
     eng.pending[101] = protocol.message("BattleAction", action_type=1, target_id=m1_actor.actor_id)
     eng.resolve()
     # 601 破盾返还 50% 最大法力（200 -> 700）
@@ -796,7 +796,7 @@ def test_battle_engine_wuxing_v2_all_core_boons_and_resonances():
     eng.resolve()
     assert m2_actor.is_dead is True
 
-    # 2) 水系 3 奇策（621 免耗 + 622 延控/免疫易伤 + 623 第 3 招连发）+ 3 水共鸣（冷却额外 -1 & 回蓝 +30%）
+    # 2) 水系 3 奇策（621 免耗 + 622 延控/免疫易伤 + 623 第 3 招连发）+ 3 水共鸣（冷却少 1 回合 & 回蓝 +30%）
     ctrl_buff = BattleBuff(battle_op=BattleEffectOp.CONTROL, state_kind=BattleStateKind.FREEZE, config_duration_rounds=1, application_chance=1.0)
     ctrl_skill = BattleSkill(
         base_damage=0, mana_percent=0.10, cooldown_rounds=3, battle_model=1,
@@ -822,11 +822,11 @@ def test_battle_engine_wuxing_v2_all_core_boons_and_resonances():
     )
     assert eng_w.has_realm_resonance(WUXING_ELEMENT_WATER)
     mw_actor = next(a for a in eng_w.actors.values() if a.team_index == 1)
-    # 回合 1：水灵脉回蓝 5%(50) × 3 水共鸣 130% = 65 -> 565；621 首招免耗；622 延控 1+1=2 回合（当回合 applied_round 不扣减）；冷却 3+1=4 回合末 3 水共鸣 -2 剩 2
+    # 回合 1：水灵脉回蓝 5%(50) × 3 水共鸣 130% = 65 -> 565；621 首招免耗；622 延控 1+1=2 回合（当回合 applied_round 不扣减）；冷却 3，挂上时 3 水共鸣先减成 2，回合末再减 1 剩 1
     eng_w.pending[102] = protocol.message("BattleAction", action_type=2, skill_table_id=9911, target_id=mw_actor.actor_id)
     eng_w.resolve()
     assert eng_w.actors[102].attributes.mana == 565
-    assert eng_w.actors[102].skill_cooldown_rounds[9911] == 2
+    assert eng_w.actors[102].skill_cooldown_rounds[9911] == 1
     assert (
         any(b.buff_table_id == 9901 and b.remain_rounds == 2 for b in mw_actor.buffs)
         or eng_w.boon_runtime.vulnerable_until_round.get(mw_actor.actor_id, 0) == 3

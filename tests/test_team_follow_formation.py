@@ -1,12 +1,14 @@
-from math import ceil, cos, radians, sin
+from math import ceil, cos, hypot, radians, sin
 
 import pytest
 
 from xuanming.nodes.team_follow_formation import (
+    SPACING,
     FeedResult,
     TeamFollowBroadcastState,
     TeamFollowFormation,
     TeamFollowMember,
+    TeamFollowStyle,
     TeamFollowTrail,
     horizontal_distance,
     should_broadcast,
@@ -17,8 +19,9 @@ def _point(x, y=0.0, z=0.0):
     return x, y, z
 
 
-def _column(size):
-    formation = TeamFollowFormation(_point(0))
+# 手算坐标的用例固定用 1.4，改生产间距时不用重算；生产间距由直走那条用例覆盖。
+def _column(size, spacing=1.4):
+    formation = TeamFollowFormation(_point(0), spacing)
     for i in range(1, 41):
         formation.tick(_point(i * 0.5), 0.05)
     for rank in reversed(range(size)):
@@ -37,6 +40,14 @@ def _walk(formation, start, end):
 
 def _positions(formation):
     return [formation.trail.point_at(member.cursor_odo) for member in formation.members]
+
+
+def test_straight_walk_keeps_every_member_at_the_production_spacing():
+    formation = _column(4, SPACING)
+    for steps in _walk(formation, _point(20), _point(29)):
+        assert len(steps) == 4
+        assert all(not step.placed and step.moved == pytest.approx(0.45) for step in steps)
+    assert [point[0] for point in _positions(formation)] == pytest.approx([26, 23, 20, 17])
 
 
 def test_followers_move_on_the_same_tick_and_take_the_leaders_corner():
@@ -174,3 +185,81 @@ def test_broadcast_throttle_matches_native_start_stop_turn_speed_and_interval():
     assert not should_broadcast(east, TeamFollowBroadcastState(True, 11.5), 1)
     assert should_broadcast(east, TeamFollowBroadcastState(True, 11.501), 1)
     assert should_broadcast(TeamFollowBroadcastState(True), east, 1)
+
+
+def _march(formation, start, ticks, walkable=None, step=0.25):
+    """沿 X 轴一步一步走，返回每一步的结果；一步 0.1 秒，横移一步最多 1.08 米。"""
+    return [formation.tick(_point(start + step * i), 0.1, walkable) for i in range(1, ticks + 1)]
+
+
+def _spread(style):
+    """四名队员从队长脚下出发，跟着走 15 米，按阵型站满。"""
+    formation = TeamFollowFormation(_point(0), style=style)
+    for rank in range(4):
+        assert formation.add(TeamFollowMember(100 + rank, rank + 1))
+    return formation, _march(formation, 0, 60)[-1]
+
+
+def _assert_at(steps, *points):
+    assert [axis for step in steps for axis in step.position] == pytest.approx(
+        [axis for x, y in points for axis in _point(x, y)])
+
+
+# 沿 +X 走时右手边是 -Y，所以负的横移落在 +Y 一侧。
+@pytest.mark.parametrize("style, points", (
+    (TeamFollowStyle.COLUMN, ((12, 0), (9, 0), (6, 0), (3, 0))),
+    (TeamFollowStyle.ECHELON, ((12, 2), (12, -2), (9, 3.6), (9, -3.6))),
+    (TeamFollowStyle.WUXING, ((12.45, 2.4), (12.45, -2.4), (9.9, 0), (7.35, 0))),
+    (9, ((12, 0), (9, 0), (6, 0), (3, 0))),  # 不认识的取值按长蛇纵队走
+))
+def test_each_formation_style_stands_in_the_native_slots(style, points):
+    _, steps = _spread(style)
+    _assert_at(steps, *points)
+    assert all(step.trail_position == (step.position[0], 0, 0) for step in steps)
+
+
+def test_switching_style_while_walking_slides_members_into_their_new_slots():
+    formation, _ = _spread(TeamFollowStyle.ECHELON)
+    formation.style = TeamFollowStyle.WUXING
+    marched = _march(formation, 15, 20)
+    assert not any(step.placed for steps in marched for step in steps)
+    assert [steps[2].position[1] for steps in marched[:4]] == pytest.approx([2.52, 1.44, 0.36, 0])
+    _assert_at(marched[-1], (17.45, 2.4), (17.45, -2.4), (14.9, 0), (12.35, 0))
+
+
+def test_side_members_fold_onto_the_leaders_path_in_a_narrow_corridor_and_spread_again():
+    formation, _ = _spread(TeamFollowStyle.WUXING)
+    marched = _march(formation, 15, 20, lambda start, end: abs(end[1]) <= 0.5)
+    assert all(step.position == step.trail_position and step.moved > 0 for steps in marched for step in steps)
+    _assert_at(marched[-1], (17.45, 0), (17.45, 0), (14.9, 0), (12.35, 0))
+    # 全宽站不下、一半站得下时横移减半；路一宽就重新站开。
+    half = _march(formation, 20, 3, lambda start, end: abs(end[1]) <= 1.9)
+    assert [steps[0].position[1] for steps in half] == pytest.approx([1.08, 1.2, 1.2])
+    assert [steps[0].position[1] for steps in _march(formation, 20.75, 2)] == pytest.approx([2.28, 2.4])
+
+
+def test_members_walk_across_to_fill_a_gap_behind_a_standing_leader_and_then_stop():
+    formation, _ = _spread(TeamFollowStyle.ECHELON)
+    assert formation.remove(100)
+    for _ in range(7):  # 后面的人各补前一位，左右都要换边
+        steps = formation.tick(_point(15), 0.1)
+        assert all(not step.placed and step.moved <= hypot(1.08, 1.08) + 1e-9 for step in steps)
+    _assert_at(steps, (12, 2), (12, -2), (9, 3.6))
+    assert all(step.moved == 0 for step in formation.tick(_point(15), 0.1))
+
+
+def test_member_left_too_far_behind_is_placed_straight_into_the_side_slot():
+    formation, _ = _spread(TeamFollowStyle.ECHELON)
+    formation.set_suspended(100, True)
+    _march(formation, 15, 100)
+    formation.set_suspended(100, False)
+    step = formation.tick(_point(40), 0.1)[0]
+    assert step.placed and step.position == pytest.approx(_point(37, 2))
+    assert formation.tick(_point(40), 0.1)[0].moved == 0
+
+
+def test_leader_turning_back_on_the_same_path_swaps_sides_without_placing_anyone():
+    formation, _ = _spread(TeamFollowStyle.ECHELON)
+    for steps in _march(formation, 15, 48, step=-0.25):  # 折返的那一点前后重合，分不出左右，只能站在路中间
+        assert not any(step.placed for step in steps)
+    _assert_at(steps, (6, -2), (6, 2), (9, -3.6), (9, 3.6))

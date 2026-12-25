@@ -5,11 +5,11 @@ from dataclasses import replace
 import grpc
 import pytest
 
-from xuanming.cluster import EtcdDirectory, command_route
+from xuanming.cluster import BATTLE, GATE, SCENE, EtcdDirectory, command_route
 from xuanming.grpc_runtime import GrpcClient
 from xuanming.protocol import Protocol, RouteNode, RpcKind
 from xuanming.runtime import Runtime, grpc_address
-from xuanming.settings import Settings
+from xuanming.settings import NodeSettings, Settings
 from xuanming.smoke import smoke
 from xuanming.transport import Packet, decode_packet, encode_packet
 
@@ -118,6 +118,74 @@ def test_battle_grpc_keeps_native_placement_guards(tmp_path):
                 await client.close()
 
     asyncio.run(exercise())
+
+
+def test_cluster_node_knows_its_id_before_subscribing_and_registers_its_own_pod(monkeypatch):
+    started = []
+
+    class Directory:
+        def __init__(self, *_args) -> None:
+            pass
+
+        async def claim_node_id(self, info) -> None:
+            info.node_id = 7
+
+        async def close(self) -> None:
+            pass
+
+    class Kafka:
+        def __init__(self, *_args, **_options) -> None:
+            pass
+
+        async def start(self, role, node_id) -> None:
+            started.append((role, node_id))
+
+        async def close(self) -> None:
+            pass
+
+    monkeypatch.setattr("xuanming.runtime.EtcdDirectory", Directory)
+    monkeypatch.setattr("xuanming.runtime.KafkaCommands", Kafka)
+    monkeypatch.setenv("POD_IP", "10.0.0.7")
+    monkeypatch.setenv("GATE_CLIENT_RPC_ROUTER", "0")
+
+    async def exercise(role, kind, **options):
+        settings = Settings(etcd="etcd:2379", kafka="kafka:9092", match="match:1", player_store="p:1", data_service="d:1",
+                            scene_manager="s:1", redis="redis://r", player_inbox="i:1",
+                            **{role: NodeSettings(0, advertise_host="shared-name", **options)})
+        runtime = Runtime(settings, role)
+        infos = []
+
+        async def listen() -> None:
+            infos.append(runtime._info(role, kind))
+            await runtime._listen_tcp(role, infos[0], lambda *_: None)
+
+        monkeypatch.setattr(runtime, f"_{role}", listen)
+        async with runtime:
+            return infos[0]
+
+    async def run_all():
+        # 命令分区按节点号定：占到 7 号之后才订阅，订的就是 7 号的分区。
+        gate = await exercise("gate", GATE, client_host="gate.example", client_port=443)
+        assert started == [("gate", 7)] and gate.node_id == 7
+        assert gate.endpoint.ip == "10.0.0.7"
+        # 副本之间连的是各自的 Pod；给客户端的地址不跟着变，没单独配时还是原来那个名字。
+        assert (gate.client_endpoint.ip, gate.client_endpoint.port) == ("gate.example", 443)
+        battle = await exercise("battle", BATTLE)
+        assert (battle.client_endpoint.ip, battle.client_endpoint.port) == ("shared-name", battle.endpoint.port)
+        scene = await exercise("scene", SCENE)
+        assert scene.endpoint.ip == "10.0.0.7" and not scene.HasField("client_endpoint")
+        assert started[1:] == [(None, 7), ("scene", 7)]
+
+    asyncio.run(run_all())
+
+
+def test_node_ids_left_out_of_a_cluster_config_are_claimed_later(tmp_path):
+    cluster, local = tmp_path / "cluster.toml", tmp_path / "local.toml"
+    cluster.write_text('etcd = "e:1"\n[gate]\nport = 1\n[scene]\nnode_id = 9\n', encoding="utf-8")
+    local.write_text("[gate]\nport = 1\n", encoding="utf-8")
+    settings = Settings.load(cluster)
+    assert (settings.gate.node_id, settings.scene.node_id) == (0, 9)
+    assert Settings.load(local).gate.node_id == Settings().gate.node_id == 1
 
 
 def test_etcd_registration_uses_protobuf_json_names_for_go_discovery():

@@ -26,6 +26,7 @@ from .model import (
     audit_shard_of,
     decide_claim,
     decide_save,
+    is_fencing_release,
     prepare_snapshot_records,
     prepare_transaction_log_records,
     validate_claim_request,
@@ -50,8 +51,12 @@ class PlayerStoreBackend(Protocol):
         owner_epoch: int,
         instance_id: bytes,
         binary_schema_gen: int,
+        save_seq_floor: int = 0,
     ) -> ClaimOutcome:
-        """在同一事务内锁定写权行、执行认领判定、递增 ``claim_seq`` 并读出全部数据行。"""
+        """在同一事务内锁定写权行、执行认领判定、递增 ``claim_seq`` 并读出全部数据行。
+
+        ``save_seq_floor`` 是本实例发出过、还没确认提交的最大存盘序号，写权行的序号抬到不低于它。
+        """
 
     async def save_player(
         self,
@@ -66,8 +71,12 @@ class PlayerStoreBackend(Protocol):
         *,
         transaction_logs: Sequence = (),
         audit_snapshots: Sequence = (),
+        detached: bool = False,
     ) -> SaveOutcome:
-        """在同一事务内锁定写权行、执行存盘围栏判定、写入脏行与可选审计发件箱。"""
+        """在同一事务内锁定写权行、执行存盘围栏判定、写入脏行与可选审计发件箱。
+
+        ``detached``：实体已经没了的空行释放，见 ``is_fencing_release``。
+        """
 
 
 @dataclass(slots=True)
@@ -194,6 +203,7 @@ class MemoryPlayerStore:
         owner_epoch: int,
         instance_id: bytes,
         binary_schema_gen: int,
+        save_seq_floor: int = 0,
     ) -> ClaimOutcome:
         bucket = self._storage(storage_id)
         invalid = validate_claim_request(player_id, owner_epoch, instance_id)
@@ -221,6 +231,7 @@ class MemoryPlayerStore:
             record.holder = bytes(instance_id)
             record.released = 0
             record.claim_seq += 1
+            record.save_seq = max(record.save_seq, save_seq_floor)
             data_rows = tuple(sorted(bucket.rows.get(player_id, {}).items()))
             return ClaimOutcome(
                 result=ClaimResult.CLAIMED,
@@ -243,6 +254,7 @@ class MemoryPlayerStore:
         *,
         transaction_logs: Sequence = (),
         audit_snapshots: Sequence = (),
+        detached: bool = False,
     ) -> SaveOutcome:
         bucket = self._storage(storage_id)
         invalid = validate_save_request(player_id, owner_epoch, save_seq, instance_id, rows, self._limits)
@@ -258,6 +270,11 @@ class MemoryPlayerStore:
             decision = decide_save(
                 row, owner_epoch, save_seq, schema_gen, len(rows) > 0, instance_id, self._known_gen
             )
+            if is_fencing_release(decision, rows, detached):
+                record.owner_epoch, record.holder, record.released = owner_epoch, b"", 1
+                record.save_seq = max(record.save_seq, save_seq)
+                return SaveOutcome(result=SaveResult.COMMITTED, row_owner_epoch=owner_epoch,
+                                   row_save_seq=record.save_seq)
             if decision != SaveResult.COMMITTED:
                 return SaveOutcome(
                     result=decision,

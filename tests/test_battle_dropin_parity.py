@@ -6,6 +6,9 @@ import pytest
 
 from xuanming.nodes.battle import BattleError, BattleNode, TurnEngine
 from xuanming.nodes.battle_dropin_effects import (
+    BattleDamageOrigin,
+    BattleEffectOp,
+    BattleStateKind,
     BossPhaseId,
     DungeonMonsterAiProfile,
     LinearUtilityModel,
@@ -153,13 +156,10 @@ def test_equipment_passive_stats_resist_crit_and_validation_caps():
     )
     req = _create_request(p, [_player_snapshot(p, 1, 0, equipment_effects=equip), _player_snapshot(p, 2, 1)], match_mode=1)
     engine = TurnEngine(p, req, skills={}, items={}, max_rounds=10)
+    # 攻击、气血、速度的万分比在场景的人物面板里已经乘过，引擎照快照原值用，不能再乘一次。
     a1 = engine.actors[1]
-    assert a1.physical_attack == 120
-    assert a1.magic_attack == 138
-    assert a1.max_health == 1050
-    assert a1.attributes.health == 1050
-    assert a1.attributes.speed == 102
-    assert a1.entry_max_health == 1050
+    assert (a1.physical_attack, a1.magic_attack, a1.attributes.speed) == (100, 120, 100)
+    assert a1.max_health == a1.attributes.health == a1.entry_max_health == 1000
     assert engine._critical_chance(a1, BattleSkill(10, physical=True)) == pytest.approx(0.08)
 
     # 验证装备抗性降低承伤且遵守 0.4 保底比例
@@ -201,23 +201,27 @@ def test_equipment_artifacts_defend_mana_damage_reduction_shield_break_and_lifes
     shield_cap = engine.equipment_effects.grant_shield(engine.actors[2], 500.0)
     assert shield_cap == 500
 
-    # 回合 1：玩家 1 普攻玩家 2 -> 触发法宝 6 减伤 + 护盾吸收 + 法宝 1 物理削盾
+    # 回合 1：玩家 1 普攻玩家 2 -> 护盾先整段接住（没有剩余伤害，不触发法宝 6）+ 法宝 1 物理削盾
     engine.pending[1] = p.message("BattleAction", action_type=1, target_id=2)
     engine.pending[2] = p.message("BattleAction", action_type=3)
     turn1 = engine.resolve()
 
     artifact_events = [e for e in turn1.events if e.event_type == 21]
     shield_events = [e for e in turn1.events if e.event_type == 20]
-    assert any(e.source_id == 2 and e.artifact_effect_id == 6 and e.value > 0 for e in artifact_events)
+    assert not any(e.artifact_effect_id == 6 for e in artifact_events)
     assert len(shield_events) >= 2
     assert any(e.source_id == 1 and e.artifact_effect_id == 1 and e.value > 0 for e in artifact_events)
     assert 1 in engine.trial_tracker.shield_break_players
 
-    # 清除残余护盾后回合 2：玩家 1 普攻命中气血触发吸血回复
+    # 清除残余护盾后回合 2：玩家 1 普攻打到气血，触发法宝 6 减伤与吸血回复
     engine.actors[2].ClearField("buffs")
     engine.pending[1] = p.message("BattleAction", action_type=1, target_id=2)
     engine.pending[2] = p.message("BattleAction", action_type=3)
     turn2_ls = engine.resolve()
+    assert any(
+        e.event_type == 21 and e.source_id == 2 and e.artifact_effect_id == 6 and e.value > 0
+        for e in turn2_ls.events
+    )
     assert any(e.event_type == 4 and e.source_id == 1 and e.target_id == 1 and e.value > 0 for e in turn2_ls.events)
     assert engine.actors[1].attributes.health > 700
 
@@ -233,15 +237,14 @@ def test_equipment_artifacts_defend_mana_damage_reduction_shield_break_and_lifes
 
 def test_equipment_mana_discount_emergency_heal_and_ailment_artifacts():
     p = Protocol()
-    heal_skill = BattleSkill(
-        0,
-        class_id=1,
-        unlock_level=1,
-        max_rank=10,
-        target_team=2,
-        max_targets=1,
-        mana_percent=0.20,  # 200 * 20% = 40 蓝耗
-        heal_multiplier=1.0,
+    # 两个治疗一样大：耗 200 * 20% = 40 蓝，回 100% 法攻；一个是配置化战法，一个是职业技能
+    configured_heal = BattleSkill(
+        0, battle_model=1, caster_mask=1, ability_kind=1, unlock_level=1, max_rank=10,
+        target_team=2, max_targets=1, mana_percent=0.20, effects=(700,),
+    )
+    class_heal = BattleSkill(
+        0, class_id=1, unlock_level=1, max_rank=10,
+        target_team=2, max_targets=1, mana_percent=0.20, heal_multiplier=1.0,
     )
     eq = p.message("EquipmentEffects", outgoing_heal_bps=2000)
     eq.mana_reduction_bps[3] = 1200  # 治疗类技能减耗 12% -> 40 - 4 = 36
@@ -255,28 +258,36 @@ def test_equipment_mana_discount_emergency_heal_and_ailment_artifacts():
     )
     eq.artifacts.add(item_id=3002, effect_id=8, bonus_bps=2500, per_round_limit=1, battle_limit=2)
 
-    # 玩家 1 仅剩 36 蓝（低于原耗 40，刚好够折后 36）且当前残血 40%
-    p1 = _player_snapshot(
-        p, 1, 0, health=1000, mana=36, magic_attack=100, skills=(10,), skill_ranks={10: 1}, equipment_effects=eq
-    )
-    p1.max_mana = 200
-    p1.base_attributes.health = 400
-    p2 = _player_snapshot(p, 2, 1, health=1000)
-    engine = TurnEngine(p, _create_request(p, [p1, p2], match_mode=1), skills={10: heal_skill}, items={}, max_rounds=10)
-
     cast = p.message("BattleAction", action_type=2, skill_table_id=10, target_id=1)
+
+    def _build(skill: BattleSkill, mana: int) -> TurnEngine:
+        p1 = _player_snapshot(  # 残血 40%，低于法宝 4 的触发线
+            p, 1, 0, health=1000, mana=mana, magic_attack=100, skills=(10,), skill_ranks={10: 1}, equipment_effects=eq
+        )
+        p1.max_mana = 200
+        p1.base_attributes.health = 400
+        return TurnEngine(
+            p, _create_request(p, [p1, _player_snapshot(p, 2, 1, health=1000)], match_mode=1), skills={10: skill},
+            buffs={700: BattleBuff(battle_op=BattleEffectOp.HEAL, value_basis=2, ratio=1.0)}, items={}, max_rounds=10,
+        )
+
+    def _heal_once(engine: TurnEngine) -> tuple[int, bool]:
+        assert engine.validate(engine.actors[1], cast) == 0
+        engine.pending[1] = cast
+        engine.pending[2] = p.message("BattleAction", action_type=3)
+        turn = engine.resolve()
+        assert engine.actors[1].attributes.mana == 0
+        healed = next(e.value for e in turn.events if e.event_type == 4 and e.target_id == 1)
+        return healed, any(e.event_type == 21 and e.artifact_effect_id == 4 for e in turn.events)
+
+    # 配置化战法：36 蓝刚好够折后的耗蓝，治疗吃 +20% 装备常驻与 +30% 法宝 4（100 -> 150）
     assert discount_mana(40, 1200.0) == 36
-    assert engine.validate(engine.actors[1], cast) == 0
-
-    engine.pending[1] = cast
-    engine.pending[2] = p.message("BattleAction", action_type=3)
-    turn = engine.resolve()
-
-    # 精确消耗 36 蓝，治疗享受 +20% 装备常驻 + 30% 低血法宝 4 急救增幅（100 -> 150）
-    assert engine.actors[1].attributes.mana == 0
-    heal_ev = next(e for e in turn.events if e.event_type == 4 and e.target_id == 1)
-    assert heal_ev.value == 150
-    assert any(e.event_type == 21 and e.artifact_effect_id == 4 for e in turn.events)
+    engine = _build(configured_heal, 36)
+    assert _heal_once(engine) == (150, True)
+    # 职业技能三样都不吃：36 蓝放不出来，40 蓝放出来只回 100，也不触发法宝 4
+    short_of_mana = _build(class_heal, 36)
+    assert short_of_mana.validate(short_of_mana.actors[1], cast) == 7004
+    assert _heal_once(_build(class_heal, 40)) == (100, False)
 
     # 法宝 8（清心防控制）在异常判定时触发并计入试炼事实
     dummy_turn = p.message("TurnResultS2C")
@@ -295,8 +306,17 @@ def test_equipment_mana_discount_emergency_heal_and_ailment_artifacts():
 
 def test_pet_cultivation_damage_poison_shield_and_support_summary():
     p = Protocol()
-    poison_buff = BattleBuff(buff_type=50, max_layer=1, duration_rounds=2, interval_rounds=1, interval_damage=100.0)
-    pet_skill = BattleSkill(50.0, physical=False, effects=(500,))
+    buffs = {
+        500: BattleBuff(
+            battle_op=BattleEffectOp.PERIODIC_DAMAGE, state_kind=BattleStateKind.POISON, application_chance=1.0,
+            flat_value=100.0, tick_count=2, tick_on_apply=True,
+        ),
+        501: BattleBuff(battle_op=BattleEffectOp.DAMAGE),
+    }
+    pet_skill = BattleSkill(
+        50.0, battle_model=1, caster_mask=2, ability_kind=1, unlock_level=1, max_rank=10, target_team=1,
+        effects=(501, 500),
+    )
 
     def _build_with_pet(phys_bps: int, magic_bps: int, poison_bps: int, shield_bps: int):
         pet = p.message(
@@ -331,7 +351,9 @@ def test_pet_cultivation_damage_poison_shield_and_support_summary():
             match_mode=4,
             seed=99,
         )
-        return TurnEngine(p, req, skills={77: pet_skill}, items={}, buffs={500: poison_buff}, max_rounds=10)
+        engine = TurnEngine(p, req, skills={77: pet_skill}, items={}, buffs=buffs, max_rounds=10)
+        engine.rng.unit = lambda: 0.0  # 中毒命中上限 95%，这里只看伤害，固定掷中
+        return engine
 
     base_engine = _build_with_pet(0, 0, 0, 0)
     boosted_engine = _build_with_pet(5000, 5000, 4000, 3000)
@@ -345,11 +367,14 @@ def test_pet_cultivation_damage_poison_shield_and_support_summary():
 
     base_dmg = next(e.value for e in t_base.events if e.event_type == 3 and e.target_id == 2)
     boost_dmg = next(e.value for e in t_boost.events if e.event_type == 3 and e.target_id == 2)
-    assert boost_dmg > base_dmg
+    # (50 × 2 + 100) × 2760/2880 = 191.67 → 192；法伤修炼 +50% 后 287.5 → 288（宝宝先手，对方还没进防御）
+    assert (base_dmg, boost_dmg) == (192, 288)
 
-    base_tick = next(e.value for e in t_base.events if e.event_type == 7 and e.target_id == 2)
-    boost_tick = next(e.value for e in t_boost.events if e.event_type == 7 and e.target_id == 2)
-    assert boost_tick > base_tick
+    def _poison_tick(turn) -> int:
+        return next(e.value for e in turn.events if e.event_type == 3 and e.damage_origin == BattleDamageOrigin.PERIODIC)
+
+    # 毒每跳 100，挂上时按毒伤修炼 +40% 记成 140；跳的时候对方在防御，减半
+    assert (_poison_tick(t_base), _poison_tick(t_boost)) == (50, 70)
 
     pet_actor = next(a for a in boosted_engine.actors.values() if a.actor_type == 3)
     assert PetAndSupportEffects.pet_damage_bonus(pet_actor, 1, hit_kind=2) == 0.0  # 反击不吃加成
@@ -414,7 +439,7 @@ def test_season_seal_caps_init_bonuses_and_runtime_triggers():
             max_rounds=10,
         )
 
-    # 合法赛季印：+500 bps 气血、+500 bps 防御 + 赛季印效果 6（开局减伤）
+    # 合法赛季印：气血、防御加成场景已算进快照，引擎只认赛季印效果 6（开局减伤）
     eq1 = p.message("EquipmentEffects", season_max_health_bps=500, season_defense_bps=500)
     eq1.season_seal.CopyFrom(
         p.message(
@@ -426,7 +451,6 @@ def test_season_seal_caps_init_bonuses_and_runtime_triggers():
             cap_bps=1000,
             battle_limit=1,
             active_rounds=2,
-            name="守心季印",
         )
     )
     eq2 = p.message("EquipmentEffects")
@@ -439,7 +463,6 @@ def test_season_seal_caps_init_bonuses_and_runtime_triggers():
             bonus_bps=2500,
             per_round_limit=1,
             battle_limit=2,
-            name="回灵季印",
         )
     )
     p1 = _player_snapshot(p, 1, 0, health=1000, defense=200, speed=80, equipment_effects=eq1)
@@ -447,9 +470,8 @@ def test_season_seal_caps_init_bonuses_and_runtime_triggers():
     p2.max_mana = 200
     engine = TurnEngine(p, _create_request(p, [p1, p2], match_mode=4), skills={}, items={}, max_rounds=10)
 
-    assert engine.actors[1].max_health == 1050
-    assert engine.actors[1].attributes.health == 1050
-    assert engine.actors[1].defense == 210
+    assert engine.actors[1].max_health == engine.actors[1].attributes.health == 1000
+    assert engine.actors[1].defense == 200
 
     # 回合 1：P2 攻 P1 -> P1 触发赛季印 101 减伤；P1 防御
     engine.pending[1] = p.message("BattleAction", action_type=3)
@@ -674,8 +696,10 @@ def test_trial_fact_tracker_populates_battle_settlement_end_to_end():
     assert facts.self_or_pet_ever_died is False
     assert facts.boss_guard_heal_total == 0
     assert facts.team_dealt_magic_direct_damage is True
-    assert s101.manual_action_rounds == 1
-    assert s101.effective_combat_contribution is True
+    # 出手回合与有效贡献只管对人战的负 / 平局奖励，打怪不写进结算，引擎里照记
+    assert s101.manual_action_rounds == 0 and s101.effective_combat_contribution is False
+    assert room.engine.trial_tracker.manual_action_rounds[101] == {1}
+    assert 101 in room.engine.trial_tracker.effective_contribution_players
     assert room.engine.trial_tracker.total_rounds == 1
     assert room.engine.trial_tracker.player_deaths[101] == 0
     assert room.engine.trial_tracker.min_hp_bps[101] == 10_000
@@ -711,9 +735,11 @@ def test_trial_fact_tracker_populates_battle_settlement_end_to_end():
 
 def test_trial_fact_tracker_guard_heal_stance_dispel_and_pet_death():
     p = Protocol()
-    guard_buff = BattleBuff(buff_type=11, max_layer=1, duration_rounds=3, tags=frozenset({"Debuff"}))
-    dispel_skill = BattleSkill(
-        0.0, class_id=1, unlock_level=1, max_rank=10, target_team=1, max_targets=1, dispel_count=1
+    # 护势是增益，要用驱散增益的战法拆；职业技能的驱散只摘减益
+    guard_buff = BattleBuff(buff_type=11, max_layer=1, duration_rounds=3)
+    strip_buff = BattleBuff(battle_op=BattleEffectOp.DISPEL_BUFF, effect_count=1)
+    strip_skill = BattleSkill(
+        0.0, battle_model=1, ability_kind=1, caster_mask=1, unlock_level=1, max_rank=10, target_team=1, effects=(703,)
     )
     regen_buff = BattleBuff(
         buff_type=40, max_layer=1, duration_rounds=2, interval_rounds=1, health_regeneration=lambda lvl, miss: 80.0
@@ -739,9 +765,9 @@ def test_trial_fact_tracker_guard_heal_stance_dispel_and_pet_death():
         p,
         _create_request(p, [p1]),
         monsters=[boss, guard],
-        skills={901: dispel_skill},
+        skills={901: strip_skill},
         items={},
-        buffs={701: guard_buff, 702: regen_buff},
+        buffs={701: guard_buff, 702: regen_buff, 703: strip_buff},
         max_rounds=10,
         trial_context=TrialContext(
             journal_entry_id=2001, trial_rule_version=1, guard_monster_table_id=4002, guard_stance_buff_id=701

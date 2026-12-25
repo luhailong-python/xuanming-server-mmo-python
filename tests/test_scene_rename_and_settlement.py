@@ -12,7 +12,7 @@ from data_service_fakes import MemoryStore
 
 from xuanming.content_guard import Category, ContentGuardService, Engine, Entry, Lexicon, Mode
 from xuanming.data import ConfigTables, PlayerRowCodec, SqlitePlayerStore
-from xuanming.data.asset_inventory import held_item_count
+from xuanming.data.asset_inventory import balance, held_item_count
 from xuanming.data_service.service import DataService
 from xuanming.grpc_runtime import GrpcClient, serve_grpc
 from xuanming.login.directory import DataService as DirectoryClient
@@ -46,26 +46,14 @@ _SECRETS = {
 
 def _grant_bag_item(protocol: Protocol, data, *, item_id: int, config_id: int, size: int, pos: int = 0) -> None:
     """向角色主背包写入可堆叠道具（兼容 Item 表尚未同步改名卡 3401 的场景）。"""
-    item = protocol.message("ItemComp", item_id=item_id, config_id=config_id, size=size, acquire_seq=item_id)
-    entry = data.bag_component.items.add(pos=pos, bag_type=0)
-    entry.instance.CopyFrom(item)
-    entry.item_uuid = item.item_id
-    entry.config_id = item.config_id
-    entry.stack_size = item.size
-    entry.acquire_seq = item.acquire_seq
+    data.bag_component.items.add(pos=pos, instance={
+        "item_id": item_id, "config_id": config_id, "size": size, "acquire_seq": item_id,
+    })
 
 
 def _count_bag_item(data, config_id: int) -> int:
-    total = 0
-    for entry in data.bag_component.items:
-        if entry.bag_type != 0:
-            continue
-        if entry.HasField("instance"):
-            if entry.instance.config_id == config_id:
-                total += entry.instance.size
-        elif entry.config_id == config_id:
-            total += entry.stack_size
-    return total
+    return sum(entry.instance.size for entry in data.bag_component.items
+               if entry.bag_type == 0 and entry.instance.config_id == config_id)
 
 
 def _decode_rename_notifies(protocol: Protocol, pushes: list[tuple[int, int, bytes]], player_id: int) -> list:
@@ -100,7 +88,7 @@ async def _make_scene_env(
         data.level_component.level = 10
         data.currency.values.extend([1000, 100, 0])
         data.profile_component.name = initial_name
-        data.pet_component.SetInParent()
+        data.pet_component.starter_pet_granted = True  # 老角色:首宠早已发过
         data.season_component.SetInParent()
         data.trial_journal_component.SetInParent()
         if rename_cards > 0:
@@ -529,21 +517,16 @@ def test_battle_settlement_progression_hooks_season_trial_and_material(tmp_path)
             env.scene.equip_craft.register()
             settlement_svc = BattleSettlement(env.scene, env.tables, env.assets, missions, clock=env.clock)
 
+            def ledger(source):
+                return source.client_request_ledger.material_reward
+
             # 1. PVE 试炼首领（entry 101）5 回合胜出：同时更新赛季、试炼志与材料自选额度。
             data = env.scene.rows.assemble(env.player.snapshot)
             pve_win = env.protocol.message(
                 "BattleSettlementData",
-                battle_id=7001,
-                player_id=3001,
-                outcome=1,
-                player_team_index=0,
-                health=100,
-                mana=50,
-                total_rounds=5,
-                finished_at_ms=now[0],
-                match_mode=4,
-                battle_config_id=101,
-                participated=True,
+                battle_id=7001, player_id=3001, outcome=1, player_team_index=0, health=100, mana=50,
+                total_rounds=5, finished_at_ms=now[0], match_mode=4, battle_config_id=101, participated=True,
+                trial_facts={"journal_entry_id": 101, "trial_rule_version": 1, "initial_human_count": 1},
             )
             assert await settlement_svc.apply(env.player, data, pve_win) is True
             await env.scene.commit_player_data(env.player, data)
@@ -560,133 +543,118 @@ def test_battle_settlement_progression_hooks_season_trial_and_material(tmp_path)
             rec_101 = next(r for r in saved.trial_journal_component.records if r.entry_id == 101)
             assert rec_101.solo_best.best_rounds == 5
 
-            # 装备材料自选额度入账 10 份。
-            mat_resp = await env.rpc("SceneBagClientPlayer", "GetEquipmentMaterialReward")
-            assert mat_resp.error_message.id == 0
-            assert mat_resp.snapshot.available_units == MATERIAL_REWARD_BATTLE_UNITS
-            assert mat_resp.snapshot.earned_today == MATERIAL_REWARD_BATTLE_UNITS
+            # 装备材料自选额度入账 10 份（首套永久池，全绑定），近期战果同口径。
+            assert ledger(saved).available_units == ledger(saved).lifetime_earned == MATERIAL_REWARD_BATTLE_UNITS
+            assert ledger(saved).available_tradable_units == 0
+            assert saved.battle_results.entries[-1].material_credit_units_added == MATERIAL_REWARD_BATTLE_UNITS
+
+            # 没升级，但赛季印涨了点数会抬高属性，结算完照样要把新面板推给客户端。
+            pushed = []
+            env.scene.attributes = SimpleNamespace(notify=lambda player: pushed.append(player.player_id))
+            await settlement_svc.complete(env.player, pve_win)
+            assert pushed == [3001] and saved.battle_results.entries[-1].level_after <= saved.battle_results.entries[-1].level_before
+            del env.scene.attributes
 
             # 2. 相同 battle_id 幂等重放不重复加分或发额度。
-            data_dup = env.scene.rows.assemble(env.player.snapshot)
-            assert await settlement_svc.apply(env.player, data_dup, pve_win) is True
-            assert data_dup.season_component.records[0].progress_points == 1
-            mat_dup = await env.rpc("SceneBagClientPlayer", "GetEquipmentMaterialReward")
-            assert mat_dup.snapshot.available_units == MATERIAL_REWARD_BATTLE_UNITS
+            assert await settlement_svc.apply(env.player, saved, pve_win) is True
+            assert saved.season_component.records[0].progress_points == 1
+            assert ledger(saved).available_units == MATERIAL_REWARD_BATTLE_UNITS
 
-            # 3. PVP 败北（match_mode=3, outcome=2, player_team_index=0）：赛季 +1 (pvp_other_points)、材料 +10，不碰试炼志。
-            data_pvp = env.scene.rows.assemble(env.player.snapshot)
-            pvp_loss = env.protocol.message(
+            # 3. PVP 败北：没过防挂机门槛只有赛季 +1；过了门槛材料 +10；胜局 +15；都不碰试炼志。
+            def pvp(battle_id, **fields):
+                return env.protocol.message(
+                    "BattleSettlementData", battle_id=battle_id, player_id=3001, player_team_index=0,
+                    health=100, mana=50, total_rounds=4, finished_at_ms=now[0] + 5_000, match_mode=3,
+                    battle_config_id=1, **fields,
+                )
+
+            for battle_id, fields, units in (
+                (7002, {"outcome": 2}, 0),
+                (7006, {"outcome": 2, "manual_action_rounds": 2, "effective_combat_contribution": True}, 10),
+                (7007, {"outcome": 1}, 15),
+            ):
+                before = ledger(saved).available_units
+                assert await settlement_svc.apply(env.player, saved, pvp(battle_id, **fields)) is True
+                assert ledger(saved).available_units - before == units
+                entry = saved.battle_results.entries[-1]
+                assert (entry.material_credit_units_added, entry.material_pvp_loss_ineligible) == (units, units == 0)
+            progress = saved.season_component.records[0].progress_points
+            assert progress >= 4
+
+            # 4. 没打赢的 PVE、逃跑与作废（outcome=4）不推进任何成长进度；没带试炼事实的结算不碰试炼志。
+            for battle_id, fields in (
+                (7003, {"outcome": 1, "fled": True, "total_rounds": 2, "health": 100, "mana": 50}),
+                (7008, {"outcome": 2, "total_rounds": 2, "health": 100, "mana": 50}),
+                (7004, {"outcome": 4}),
+            ):
+                skipped = env.protocol.message(
+                    "BattleSettlementData", battle_id=battle_id, player_id=3001, player_team_index=0,
+                    match_mode=4, battle_config_id=102, **fields,
+                )
+                before = ledger(saved).available_units
+                assert await settlement_svc.apply(env.player, saved, skipped) is True
+                assert saved.season_component.records[0].progress_points == progress
+                assert ledger(saved).available_units == before
+                assert not any(r.entry_id == 102 for r in saved.trial_journal_component.records)
+
+            # 5. 双人合战按试炼事实记合战最佳，不看战斗配置号。
+            coop = env.protocol.message(
                 "BattleSettlementData",
-                battle_id=7002,
-                player_id=3001,
-                outcome=2,
-                player_team_index=0,
-                health=100,
-                mana=50,
-                total_rounds=4,
-                finished_at_ms=now[0] + 5_000,
-                match_mode=3,
-                battle_config_id=1,
+                battle_id=7005, player_id=3001, outcome=1, player_team_index=0, health=100, mana=50,
+                total_rounds=6, finished_at_ms=now[0] + 10_000, match_mode=5, participated=True,
+                trial_facts={
+                    "journal_entry_id": 102, "trial_rule_version": 1, "initial_human_count": 2,
+                    "guard_stance_dispelled": True, "team_dealt_physical_direct_damage": True,
+                    "used_pet_table_id": 1001, "used_artifact_effect_ids": [1], "used_season_seal_id": 101,
+                    "teammate_names": ["道友乙"],
+                },
             )
-            assert await settlement_svc.apply(env.player, data_pvp, pvp_loss) is True
-            await env.scene.commit_player_data(env.player, data_pvp)
-            assert data_pvp.season_component.records[0].progress_points == 2
-            mat_pvp = await env.rpc("SceneBagClientPlayer", "GetEquipmentMaterialReward")
-            assert mat_pvp.snapshot.available_units == MATERIAL_REWARD_BATTLE_UNITS * 2
-
-            # 4. 逃跑与作废（outcome=4）不推进任何成长进度。
-            data_skip = env.scene.rows.assemble(env.player.snapshot)
-            fled_battle = env.protocol.message(
-                "BattleSettlementData",
-                battle_id=7003,
-                player_id=3001,
-                outcome=1,
-                player_team_index=0,
-                health=100,
-                mana=50,
-                fled=True,
-                total_rounds=2,
-                match_mode=4,
-                battle_config_id=102,
-            )
-            assert await settlement_svc.apply(env.player, data_skip, fled_battle) is True
-            assert data_skip.season_component.records[0].progress_points == 2
-            assert not any(r.entry_id == 102 for r in data_skip.trial_journal_component.records)
-
-            void_battle = env.protocol.message(
-                "BattleSettlementData",
-                battle_id=7004,
-                player_id=3001,
-                outcome=4,
-                player_team_index=0,
-                match_mode=4,
-                battle_config_id=102,
-            )
-            assert await settlement_svc.apply(env.player, data_skip, void_battle) is True
-            assert data_skip.season_component.records[0].progress_points == 2
-
-            # 5. 带 trial_facts 的结算对象走精确试炼事实口径（含合战最佳记录）。
-            class _TrialFactsSettlement:
-                def __init__(self, base, facts):
-                    self._base = base
-                    self.trial_facts = facts
-
-                def __getattr__(self, item):
-                    return getattr(self._base, item)
-
-                def HasField(self, name: str) -> bool:
-                    return True if name == "trial_facts" else self._base.HasField(name)
-
-                def ListFields(self):
-                    return self._base.ListFields()
-
-            base_coop = env.protocol.message(
-                "BattleSettlementData",
-                battle_id=7005,
-                player_id=3001,
-                outcome=1,
-                player_team_index=0,
-                health=100,
-                mana=50,
-                total_rounds=6,
-                finished_at_ms=now[0] + 10_000,
-                match_mode=5,
-                battle_config_id=0,
-                participated=True,
-            )
-            facts = SimpleNamespace(
-                journal_entry_id=102,
-                trial_rule_version=1,
-                initial_human_count=2,
-                self_or_pet_ever_died=False,
-                boss_guard_heal_total=0,
-                guard_stance_dispelled=True,
-                team_dealt_physical_direct_damage=True,
-                team_dealt_magic_direct_damage=False,
-                boss_wind_hit_unprotected_death=False,
-                dealt_yang_bell_physical_damage=False,
-                dealt_yin_drum_magic_damage=False,
-                finished_in_ebb_tide=False,
-                guard_survived=False,
-                self_triggered_shield_break=False,
-                self_triggered_anti_control_or_season_skill=False,
-                used_pet_table_id=1001,
-                used_artifact_effect_ids=(1,),
-                used_season_seal_id=101,
-                teammate_names=("道友乙",),
-            )
-            data_coop = env.scene.rows.assemble(env.player.snapshot)
-            settlement_svc._apply_progression_hooks(
-                env.player, data_coop, _TrialFactsSettlement(base_coop, facts), now[0] + 10_000,
-            )
-            rec_102 = next(r for r in data_coop.trial_journal_component.records if r.entry_id == 102)
+            assert await settlement_svc.apply(env.player, saved, coop) is True
+            rec_102 = next(r for r in saved.trial_journal_component.records if r.entry_id == 102)
             assert rec_102.coop_best.best_rounds == 6
             assert rec_102.coop_best.party_size == 2
             assert list(rec_102.coop_best.teammate_names) == ["道友乙"]
             # entry 102 的破阵(bit 3)、速破(bit 4)、破势(bit 5)均已点亮。
-            assert has_packed_bit(data_coop.trial_journal_component.lit_seal_bits, 3)
-            assert has_packed_bit(data_coop.trial_journal_component.lit_seal_bits, 4)
-            assert has_packed_bit(data_coop.trial_journal_component.lit_seal_bits, 5)
+            assert has_packed_bit(saved.trial_journal_component.lit_seal_bits, 3)
+            assert has_packed_bit(saved.trial_journal_component.lit_seal_bits, 4)
+            assert has_packed_bit(saved.trial_journal_component.lit_seal_bits, 5)
+        finally:
+            await env.scene.close()
+
+    asyncio.run(exercise())
+
+
+def test_isolated_battles_never_touch_items_currency_or_health(tmp_path):
+    """正式论剑、免费预设场、帮战、爬塔的结算即使带了道具、货币和血量，也只记进度，不动场外资产。"""
+
+    async def exercise():
+        env = await _make_scene_env(tmp_path, player_id=3002, initial_name="论剑客", rename_cards=2)
+        try:
+            settlement_svc = BattleSettlement(
+                env.scene, env.tables, env.assets, Missions(env.scene, env.tables, env.assets), clock=env.clock,
+            )
+            for battle_id, fields in enumerate((
+                {"match_mode": 3, "competitive_ranked": True, "participated": True},
+                {"match_mode": 8, "use_free_preset": True},
+                {"match_mode": 9},
+                {"match_mode": 4, "tower_settlement": {"floor": 1}},
+            ), start=8001):
+                data = env.scene.rows.assemble(env.player.snapshot)
+                health, diamond = data.derived_attributes_component.health, balance(data, 1)
+                settlement = env.protocol.message(
+                    "BattleSettlementData", battle_id=battle_id, player_id=3002, outcome=1, player_team_index=0,
+                    health=1, mana=1, total_rounds=5, **fields,
+                )
+                settlement.items_consumed.add(item_table_id=DEFAULT_RENAME_ITEM_ID, count=1)
+                settlement.items_gained.add(item_table_id=DEFAULT_RENAME_ITEM_ID, count=5)
+                settlement.currency_gains.add(currency_type=1, amount=99)
+                assert await settlement_svc.apply(env.player, data, settlement) is True
+                assert _count_bag_item(data, DEFAULT_RENAME_ITEM_ID) == 2
+                assert balance(data, 1) == diamond
+                assert data.derived_attributes_component.health == health
+                entry = data.battle_results.entries[-1]
+                assert not entry.items_gained and not entry.items_consumed
+                assert all(line.currency_type == 0 for line in entry.currencies)
         finally:
             await env.scene.close()
 

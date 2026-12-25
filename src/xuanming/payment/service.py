@@ -16,6 +16,7 @@ import grpc
 
 from ..login.caller_auth import AuthError, CallerVerifier, SESSION_DETAIL, parse_details
 from ..protocol import Protocol
+from . import metrics
 from .channels import PaymentChannel, ReceiptChannel
 from .errors import (
     ChannelMismatchError,
@@ -170,6 +171,7 @@ class PaymentCore:
                 raise ValueError(f"payment: channel registered twice: {ch.name}")
             self._channels[ch.channel_id] = ch
             self._by_name[ch.name] = ch
+            metrics.prime(ch.name)
 
         self._platforms: dict[int, tuple[int, ...]] = {}
         for platform, ch_list in platforms.items():
@@ -427,7 +429,8 @@ class PaymentCore:
             device_os=cmd.device_os,
         )
         async with asyncio.timeout(self.options.request_call_timeout_sec):
-            prepared = await ch.prepare(order, intent.channel_ref, intent.channel_ref_ms)
+            prepared = await metrics.channel_call(
+                ch.name, "prepare", ch.prepare(order, intent.channel_ref, intent.channel_ref_ms))
 
         if prepared.ref.value or prepared.payer_id:
             ref_val = prepared.ref.value or intent.channel_ref
@@ -514,7 +517,7 @@ class PaymentCore:
             amount_minor=intent.amount_minor,
             currency=intent.currency,
         )
-        result = await ch.query(req)
+        result = await metrics.channel_call(ch.name, "query", ch.query(req))
         if result.state in (TradeState.PAID, TradeState.REFUNDED_OUTSIDE) and result.payment is None:
             raise RuntimeError("payment: channel reported paid without payment details")
         return result
@@ -540,7 +543,7 @@ class PaymentCore:
         )
         try:
             async with asyncio.timeout(self.options.request_call_timeout_sec):
-                result = await ch.verify(receipt)
+                result = await metrics.channel_call(ch.name, "verify", ch.verify(receipt))
         except Exception as exc:
             logger.error("payment verify failed channel=%s: %s", ch.name, exc)
             owned = await self._owned_intent(cmd.player_id, cmd.order_id)
@@ -637,7 +640,7 @@ class PaymentCore:
     async def _verify_receipt(self, ch: PaymentChannel, receipt: ChannelReceipt) -> None:
         assert isinstance(ch, ReceiptChannel)
         async with asyncio.timeout(self.options.background_call_timeout_sec):
-            result = await ch.verify(receipt)
+            result = await metrics.channel_call(ch.name, "verify", ch.verify(receipt))
         if result.state in (TradeState.PAID, TradeState.REFUNDED_OUTSIDE) and result.payment is not None:
             await self.record(ch, result.payment, refunded_outside=(result.state == TradeState.REFUNDED_OUTSIDE))
         elif result.state == TradeState.CLOSED and result.payment is not None:
@@ -661,6 +664,21 @@ class PaymentCore:
         *,
         refunded_outside: bool,
     ) -> PaymentTxnRecord:
+        outcome = "store_error"
+        try:
+            stored, inserted = await self._record(ch, payment, refunded_outside)
+            outcome = "duplicate" if not inserted else "orphan" if stored.mall_state == MALL_ORPHAN else "recorded"
+            return stored
+        except FactConflictError:
+            outcome = "conflict"
+            raise
+        finally:
+            metrics.FACTS.inc(channel=ch.name, outcome=outcome)
+
+    async def _record(
+        self, ch: PaymentChannel, payment: ChannelPayment, refunded_outside: bool
+    ) -> tuple[PaymentTxnRecord, bool]:
+        """记下一笔付款事实，返回库里的那一行、是不是这次写进去的。"""
         now_ms = self.now_ms()
         paid_ms = payment.paid_ms if payment.paid_ms > 0 else now_ms
         tx_hi, tx_lo = txn_key(payment.transaction_id)
@@ -763,7 +781,7 @@ class PaymentCore:
             and stored.mall_last_error == REVOCATION_TOMBSTONE_REASON
             and stored.transaction_id == rec.transaction_id
         ):
-            return stored
+            return stored, False
 
         if not inserted and not same_fact(stored, rec):
             logger.error(
@@ -790,7 +808,7 @@ class PaymentCore:
             )
 
         self.kick()
-        return stored
+        return stored, inserted
 
     def _screen(
         self,
@@ -972,6 +990,7 @@ class PaymentCore:
                 next_state = INTENT_CLOSED if revocation.revoked else INTENT_PAID
                 await self.apply_flip(txn.order_hi, txn.order_lo, next_state, now_ms)
 
+            metrics.FACTS.inc(channel=ch.name, outcome="revoked" if revocation.revoked else "reinstated")
             logger.info(
                 "payment fact flipped channel=%s tx_tail=%s revision=%d detail=%s",
                 ch.name,

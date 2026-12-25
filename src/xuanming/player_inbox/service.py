@@ -1,9 +1,10 @@
 """player_inbox 三组 gRPC 服务适配层与 5 凭据 fail-closed 鉴权。
 
 对外暴露：
-- ``player_inbox.PlayerInbox``: FetchItems / AckItems / EnqueueBattleSettlement / LookupBattleSettlement
+- ``player_inbox.PlayerInbox``: FetchItems / AckItems / EnqueueBattleSettlement / LookupBattleSettlement /
+  EnqueueCosmeticGiftCredit
 - ``player_inbox.PlayerInboxAdmin``: GmSanctionPlayer / GetSummary / ListItems / LookupByRequest /
-  VoidItem / ReconcilePlayer / GetItemGainBlocks
+  VoidItem / ReconcilePlayer / GetItemGainBlocks / RevokeCosmeticGifts
 - ``rolefence.RoleFenceParticipant``: PrepareRoleFreeze / ApplyRoleFence / PurgeRemovedRole
 """
 
@@ -21,6 +22,7 @@ from google.protobuf.message import Message
 from ..dualcontrol import DualControlError, extract_approval, validate_admin_approval
 from ..grpc_runtime import service_digest, sign_service_call, verify_service_call
 from ..protocol import Protocol
+from . import metrics
 from .config import MIN_ADMIN_TOKEN_BYTES
 from .errors import (
     BattleSettlementOriginalError,
@@ -47,7 +49,7 @@ from .model import (
     VoidParams,
     validate_text,
 )
-from .store import InboxStore
+from .store import InboxStoreCore
 
 logger = logging.getLogger(__name__)
 
@@ -112,7 +114,7 @@ class PlayerInboxService:
     def __init__(
         self,
         protocol: Protocol,
-        store: InboxStore,
+        store: InboxStoreCore,
         *,
         scene_secret: bytes,
         coordinator_secret: bytes,
@@ -139,6 +141,7 @@ class PlayerInboxService:
                 "AckItems": self.ack_items,
                 "EnqueueBattleSettlement": self.enqueue_battle_settlement,
                 "LookupBattleSettlement": self.lookup_battle_settlement,
+                "EnqueueCosmeticGiftCredit": self.enqueue_cosmetic_gift_credit,
             },
             SERVICE_ADMIN: {
                 "GmSanctionPlayer": self.gm_sanction_player,
@@ -148,6 +151,7 @@ class PlayerInboxService:
                 "VoidItem": self.void_item,
                 "ReconcilePlayer": self.reconcile_player,
                 "GetItemGainBlocks": self.get_item_gain_blocks,
+                "RevokeCosmeticGifts": self.revoke_cosmetic_gifts,
             },
             SERVICE_ROLE_FENCE: {
                 "PrepareRoleFreeze": self.prepare_role_freeze,
@@ -305,7 +309,35 @@ class PlayerInboxService:
         sign_service_call(path + "/reply", resp, "inbox", self._clock_ms(), self._match_secret)
         return resp
 
+    async def enqueue_cosmetic_gift_credit(self, request: Message, context, path: str) -> Message:
+        """场景投来的赠礼到账，回执带签名：送礼方据此删记录或退灵石，说不清的一律回 gRPC 错误，不给业务结论。"""
+        await self._admit_scene(context, request, path)
+        try:
+            resp = await self._with_budget(self.store.enqueue_cosmetic_gift_credit(request))
+        except OriginalRoleError as exc:
+            logger.info("player_inbox gift credit role not verified recipient=%d reason=%s", request.recipient_player_id, exc)
+            await context.abort(CODE.ABORTED, "recipient role is not verified")
+        except Exception:
+            logger.error("player_inbox gift credit failed recipient=%d", request.recipient_player_id, exc_info=True)
+            await context.abort(CODE.UNAVAILABLE, "gift credit receipt unconfirmed")
+        resp.request_digest = service_digest(request)
+        sign_service_call(path + "/reply", resp, "inbox", self._clock_ms(), self._scene_secret)
+        return resp
+
     # -- PlayerInboxAdmin -----------------------------------------------------------------------------
+
+    async def revoke_cosmetic_gifts(self, request: Message, context, path: str) -> Message:
+        await self._admit_admin(context, path)
+        if not request.dry_run:  # 演练只读，不用批准
+            await self._admit_approval(context, path, request, request_id=int(request.request_id))
+        try:
+            return await self._with_budget(self.store.revoke_cosmetic_gifts(request, peer_addr=_peer_addr(context)))
+        except Exception:
+            logger.error("player_inbox RevokeCosmeticGifts failed sender=%d request_id=%d", request.sender_player_id,
+                         request.request_id, exc_info=True)
+            resp = self.protocol.message("player_inbox.RevokeCosmeticGiftsResponse")
+            resp.error_message.id = ERR_STORE_UNAVAILABLE
+            return resp
 
     async def _admit_approval(
         self,
@@ -330,6 +362,7 @@ class PlayerInboxService:
             logger.error("[player_inbox] Rejecting %s: %s peer=%s", path, exc, _peer_addr(context))
             await context.abort(CODE.PERMISSION_DENIED, f"{path}: {exc}")
         if not approved:
+            metrics.ADMIN_UNAPPROVED.inc(method=path.rsplit("/", 1)[-1])
             logger.error(
                 "[player_inbox] %s accepted without a dual-control approval record operator=%r (PlayerInbox.AdminAllowUnapproved is on) peer=%s",
                 path,
@@ -387,6 +420,8 @@ class PlayerInboxService:
             operator=request.operator,
             peer_addr=peer,
             reason=request.reason,
+            approval_id=request.approval.approval_id,
+            approver=request.approval.approver,
         )
         try:
             res = await self._with_budget(self.store.enqueue(params, audit=audit))
@@ -472,6 +507,8 @@ class PlayerInboxService:
             note=request.note,
             peer_addr=_peer_addr(context),
             mode=int(request.mode),
+            approval_id=request.approval.approval_id,
+            approver=request.approval.approver,
         )
         try:
             return await self._with_budget(self.store.void_item(params))

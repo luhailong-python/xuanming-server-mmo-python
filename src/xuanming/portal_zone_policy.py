@@ -7,10 +7,17 @@ import logging
 import grpc
 from aiohttp import web
 
+from .metrics import Counter
 from .portal_db import as_bool
 from .portal_sql import connection
 
 _LOG = logging.getLogger(__name__)
+_POLICY_PUBLISH = Counter(
+    "gateway_zone_policy_publish_total", "Zone policy publish rounds of the home zones by outcome.",
+    {"outcome": ("written", "unchanged", "zone_missing", "error")})
+_CAPACITY_CHECK = Counter(
+    "gateway_role_capacity_check_total", "Role capacity checks of the home zones by outcome.",
+    {"outcome": ("no_cap", "already_closed", "below", "closed", "raced", "zone_missing", "error")})
 _ZONE_BACKGROUND_TASKS_KEY = web.AppKey("zone_background_tasks", list[asyncio.Task])
 
 
@@ -72,12 +79,13 @@ async def check_capacity(deps, zone):
     return "closed" if count else "raced"
 
 
-async def _loop(deps, operation, interval):
+async def _loop(deps, operation, interval, counter):
     while True:
         for zone in deps.settings.home_zone_ids:
             try:
-                await operation(deps, zone)
+                counter.inc(outcome=await operation(deps, zone))
             except Exception:
+                counter.inc(outcome="error")
                 _LOG.warning("portal zone background operation %s failed for zone %s", operation.__name__, zone,
                              exc_info=True)
         await asyncio.sleep(interval)
@@ -86,8 +94,8 @@ async def _loop(deps, operation, interval):
 def register_background(app, deps):
     async def start(_app):
         app[_ZONE_BACKGROUND_TASKS_KEY] = [
-            asyncio.create_task(_loop(deps, publish_zone, deps.settings.zone_policy_interval_seconds)),
-            asyncio.create_task(_loop(deps, check_capacity, deps.settings.role_capacity_interval_seconds)),
+            asyncio.create_task(_loop(deps, publish_zone, deps.settings.zone_policy_interval_seconds, _POLICY_PUBLISH)),
+            asyncio.create_task(_loop(deps, check_capacity, deps.settings.role_capacity_interval_seconds, _CAPACITY_CHECK)),
         ] if deps.settings.home_zone_ids else []
 
     async def stop(_app):

@@ -14,7 +14,9 @@ def _request(p):
 
 def _state(p, round_index):
     state = p.message("BattleStateS2C", battle_id=9001, round_index=round_index,
-                      action_deadline_ms=1_700_000_006_000, pending_actor_ids=[11])
+                      action_deadline_ms=1_700_000_006_000,
+                      action_window_start_ms=1_700_000_002_000,
+                      pending_actor_ids=[11])
     for actor_id, name, team in ((11, "甲", 0), (22, "乙", 1)):
         actor = state.actors.add(actor_id=actor_id, name=name, team_index=team, max_health=1000)
         actor.attributes.health = 1000 - round_index * 10
@@ -45,6 +47,7 @@ def test_replay_matches_native_envelope_fields_and_strips_private_data():
     assert not replay.start_state.pending_actor_ids and not replay.start_state.self_items
     assert not replay.start_state.actors[0].HasField("combat") and not replay.start_state.actors[0].skill_cooldown_rounds
     assert all(not frame.state.action_deadline_ms for frame in replay.rounds)
+    assert all(not frame.state.action_window_start_ms for frame in replay.rounds)
     # Native C++ protobuf, using the same source recorder fixture before gzip.
     assert hashlib.sha256(replay.SerializeToString(deterministic=True)).hexdigest() == (
         "1674bfae1c65ac49d2c67348a26362225378dce8964ae96bde187a764e453fac"
@@ -64,6 +67,7 @@ def test_replay_stops_at_budget_and_bounds_decompression(monkeypatch):
     assert replay.truncated and replay.total_rounds == 2 and replay.end_reason == 2
     assert len(replay.rounds) < replay.total_rounds and replay.final_state.round_index == 3
     assert replay.final_state.action_deadline_ms == 0
+    assert replay.final_state.action_window_start_ms == 0
     envelope.raw_bytes -= 1
     with pytest.raises(ValueError):
         decode_replay(p, envelope)
